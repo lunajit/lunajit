@@ -109,7 +109,7 @@ function Lexer:lex()
 					local content = sub(self.src, body_start, close_start - 1)
 					if byte(content, 1) == 10 then content = sub(content, 2) end
 					self.ptr = close_finish + 1
-					self.tokens[#self.tokens + 1] = { type = "string", value = content, span = { start, self.ptr } }
+					self.tokens[#self.tokens + 1] = { type = "string", value = content, s = start, e = self.ptr }
 					break
 				end
 			end
@@ -126,7 +126,8 @@ function Lexer:lex()
 					end
 				end
 				if self.ptr > hex_start then
-					self.tokens[#self.tokens + 1] = { type = "number", value = tonumber(sub(self.src, start, self.ptr - 1)), span = { start, self.ptr } }
+					self.tokens[#self.tokens + 1] = { type = "number", value = tonumber(sub(self.src, start, self.ptr - 1)), s =
+					start, e = self.ptr }
 					break
 				end
 				self.ptr = start
@@ -164,7 +165,7 @@ function Lexer:lex()
 				if self.ptr > ns then
 					local val = tonumber(sub(self.src, ns, self.ptr - 1))
 					if val then
-						self.tokens[#self.tokens + 1] = { type = "number", value = val, span = { start, self.ptr } }
+						self.tokens[#self.tokens + 1] = { type = "number", value = val, s = start, e = self.ptr }
 						break
 					end
 				end
@@ -230,7 +231,7 @@ function Lexer:lex()
 						chars[#chars + 1] = sub(self.src, self.ptr, self.ptr); self.ptr = self.ptr + 1
 					end
 				end
-				self.tokens[#self.tokens + 1] = { type = "string", value = concat(chars), span = { sstart, self.ptr } }
+				self.tokens[#self.tokens + 1] = { type = "string", value = concat(chars), s = sstart, e = self.ptr }
 				break
 			end
 
@@ -244,9 +245,9 @@ function Lexer:lex()
 				end
 				local ident = sub(self.src, id_start, self.ptr - 1)
 				if special[ident] then
-					self.tokens[#self.tokens + 1] = { type = ident, span = { start, self.ptr } }
+					self.tokens[#self.tokens + 1] = { type = ident, s = start, e = self.ptr }
 				else
-					self.tokens[#self.tokens + 1] = { type = "ident", value = ident, span = { start, self.ptr } }
+					self.tokens[#self.tokens + 1] = { type = "ident", value = ident, s = start, e = self.ptr }
 				end
 				break
 			end
@@ -254,7 +255,7 @@ function Lexer:lex()
 			if self.ptr + 2 <= self.len then
 				local three = sub(self.src, self.ptr, self.ptr + 2)
 				if special[three] then
-					self.tokens[#self.tokens + 1] = { type = three, span = { start, self.ptr + 3 } }
+					self.tokens[#self.tokens + 1] = { type = three, s = start, e = self.ptr + 3 }
 					self.ptr = self.ptr + 3
 					break
 				end
@@ -263,7 +264,7 @@ function Lexer:lex()
 			if self.ptr + 1 <= self.len then
 				local two = sub(self.src, self.ptr, self.ptr + 1)
 				if special[two] then
-					self.tokens[#self.tokens + 1] = { type = two, span = { start, self.ptr + 2 } }
+					self.tokens[#self.tokens + 1] = { type = two, s = start, e = self.ptr + 2 }
 					self.ptr = self.ptr + 2
 					break
 				end
@@ -271,12 +272,12 @@ function Lexer:lex()
 
 			local one = sub(self.src, self.ptr, self.ptr)
 			if special[one] then
-				self.tokens[#self.tokens + 1] = { type = one, span = { start, self.ptr + 2 } }
+				self.tokens[#self.tokens + 1] = { type = one, s = start, e = self.ptr + 2 }
 				self.ptr = self.ptr + 1
 				break
 			end
 
-			local pos = span.resolve(span.new(self.ptr, self.ptr), self.src).start
+			local pos = span.resolve(self.ptr, self.ptr, self.src).start
 			error(string.format("unexpected character: %s at line %d, col %d", sub(self.src, self.ptr, self.ptr + 1),
 				pos.line, pos.col))
 		until true

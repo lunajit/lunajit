@@ -264,7 +264,7 @@ end
 
 function Parser:_formatMessage(message)
 	local token = self.tokens[self.i - 1]
-	local pos = span.resolve(token.span, self.src).start
+	local pos = span.resolve(token.s, token.e, self.src).start
 	return string.format("%s at line %d, col %d", message, pos.line, pos.col)
 end
 
@@ -304,10 +304,10 @@ function Parser:string()
 	return self:consume("string") --[[@as Token.String]]
 end
 
-function Parser:separated(method)
+function Parser:separated(fn)
 	local items = {}
 	while true do
-		local item = self[method](self)
+		local item = fn(self)
 		if not item then break end
 		items[#items + 1] = item
 		if not self:consume(",") then break end
@@ -315,10 +315,10 @@ function Parser:separated(method)
 	return items
 end
 
-function Parser:delimited(method)
+function Parser:delimited(fn)
 	local items = {}
 	if not self:consume(")") then
-		items = self:separated(method)
+		items = self:separated(fn)
 		self:assert(self:consume(")"), "expected ')'")
 	end
 	return items
@@ -407,12 +407,12 @@ function Parser:consumePrefix()
 			self:assert(self:consume("]"), "expected ']'")
 			node = { type = "index", prefix = node, key = key }
 		elseif self:consume("(") then
-			local args = self:delimited("exprParser")
+			local args = self:delimited(self.exprParser)
 			node = { type = "call", prefix = node, args = args }
 		elseif self:consume(":") then
 			local method = self:assert(self:ident(), "expected method name")
 			self:assert(self:consume("("), "expected '('")
-			local args = self:delimited("exprParser")
+			local args = self:delimited(self.exprParser)
 			node = { type = "call", prefix = node, method = method.value, args = args }
 		else
 			break
@@ -522,9 +522,9 @@ function Parser:consumeStmt()
 			local funcNode = self:parseFuncBody()
 			return { type = "local", vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
 		end
-		local vars = self:separated("identParser")
+		local vars = self:separated(self.identParser)
 		if self:consume("=") then
-			local exprs = self:separated("exprParser")
+			local exprs = self:separated(self.exprParser)
 			return { type = "local", vars = vars, exprs = exprs }
 		end
 		return { type = "local", vars = vars, exprs = {} }
@@ -544,7 +544,7 @@ function Parser:consumeStmt()
 			if not self:consume(",") then break end
 		end
 		self:assert(self:consume("="), "expected '='")
-		local exprs = self:separated("exprParser")
+		local exprs = self:separated(self.exprParser)
 		return { type = "assign", vars = vars, exprs = exprs }
 	end
 
@@ -584,7 +584,7 @@ function Parser:consumeStmt()
 	end
 
 	if self:consume("return") then
-		local exprs = self:separated("optExprParser")
+		local exprs = self:separated(self.optExprParser)
 		return { type = "return", exprs = exprs }
 	end
 
@@ -610,7 +610,7 @@ function Parser:consumeStmt()
 				idents[#idents + 1] = self:assert(self:ident(), "expected identifier").value
 			end
 			self:assert(self:consume("in"), "expected 'in'")
-			local exprs = self:separated("exprParser")
+			local exprs = self:separated(self.exprParser)
 			local body = self:assert(self:consumeBlock("do", "end"), "expected 'do'")
 			return { type = "tfor", idents = idents, exprs = exprs, body = body }
 		end

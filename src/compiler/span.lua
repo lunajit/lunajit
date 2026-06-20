@@ -11,22 +11,20 @@ end
 
 ---@alias LineCol { line: integer, col: integer }
 
---- Binary searches source string to resolve span to line, col
----@param sp Span
+--- Resolve span from start/finish offsets
+---@param start integer
+---@param finish integer
 ---@param src string
 ---@return { start: LineCol, finish: LineCol }
-function span.resolve(sp, src)
-	-- Build array of line-start byte offsets
+function span.resolve(start, finish, src)
 	local lines = { 1 }
 	for i = 1, #src do
-		if string.byte(src, i) == 10 then -- '\n'
+		if string.byte(src, i) == 10 then
 			lines[#lines + 1] = i + 1
 		end
 	end
-	lines[#lines + 1] = #src + 1 -- sentinel for last line
+	lines[#lines + 1] = #src + 1
 
-	---@param offset integer
-	---@return LineCol
 	local function resolveOffset(offset)
 		local lo, hi = 1, #lines
 		while lo < hi do
@@ -41,8 +39,8 @@ function span.resolve(sp, src)
 	end
 
 	return {
-		start = resolveOffset(sp[1]),
-		finish = resolveOffset(sp[2]),
+		start = resolveOffset(start),
+		finish = resolveOffset(finish),
 	}
 end
 

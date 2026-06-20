@@ -201,10 +201,10 @@ end)
 
 test.it("records correct spans for tokens", function()
 	local tokens = lex("local x = 1")
-	test.equal(tokens[1].span[1], 1) -- "local" starts at 1
-	test.equal(tokens[2].span[1], 7) -- "x" starts at 7
-	test.equal(tokens[3].span[1], 9) -- "=" starts at 9
-	test.equal(tokens[4].span[1], 11) -- "1" starts at 11
+	test.equal(tokens[1].s, 1)
+	test.equal(tokens[2].s, 7)
+	test.equal(tokens[3].s, 9)
+	test.equal(tokens[4].s, 11)
 end)
 
 -- Mixed sequences
