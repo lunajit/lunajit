@@ -22,9 +22,9 @@
 ---@format disable-next
 local special = {
 	"if", "true", "false", "then", "elseif", "else", "nil", "while", "do", "end",
-	"function", "return", "local", "break", "goto", "(", ")", "[", "]", "{", "}",
-	"for", "in", "=", "==", "...", ".", "..", ",", ";", "+", "-", "*", "/",
-	"<", ">", "<=", ">=", "~="
+	"function", "return", "local", "break", "goto", "and", "or", "(", ")", "[", "]", "{", "}",
+	"for", "in", "=", "==", "...", ".", "..", ",", ";", "+", "-", "*", "/", "//",
+	"%", "^", "<", ">", "<=", ">=", "~=", "<<", ">>", "|", "~", "&"
 }
 
 for _, k in ipairs(special) do

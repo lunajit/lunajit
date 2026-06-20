@@ -170,7 +170,7 @@ local operators = {
 	["<<"]  = { prec = 7 }, [">>"]  = { prec = 7 },
 	[".."]  = { prec = 8, right = true },
 	["+"]   = { prec = 9 }, ["-"]   = { prec = 9 },
-	["*"]   = { prec = 10 }, ["/"]   = { prec = 10 }, ["//"]  = { prec = 10 }, ["%"]   = { prec = 10 },
+	["*"]   = { prec = 10 }, ["/"]   = { prec = 10 }, ["%"]   = { prec = 10 },
 	["^"]   = { prec = 12, right = true },
 }
 

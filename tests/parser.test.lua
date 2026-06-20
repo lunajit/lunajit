@@ -360,3 +360,112 @@ test.it("errors on unsupported statement", function()
 	local ok = pcall(function() p("return 1") end)
 	test.falsy(ok)
 end)
+
+-- Binary operators
+
+---@param node Node
+---@param op string
+---@param lhsCheck fun(n: Node)?
+---@param rhsCheck fun(n: Node)?
+local function bin(node, op, lhsCheck, rhsCheck)
+	test.equal(node.type, op)
+	if lhsCheck then lhsCheck(node.lhs) end
+	if rhsCheck then rhsCheck(node.rhs) end
+end
+
+local function num(v)
+	return function(n)
+		test.equal(n.type, "number")
+		test.equal(n.value, v)
+	end
+end
+
+local function id(name)
+	return function(n)
+		test.equal(n.type, "ident")
+		test.equal(n.value, name)
+	end
+end
+
+test.it("parses a simple binary expression", function()
+	local expr = p("local x = a + b").body[1].exprs[1]
+	bin(expr, "+", id("a"), id("b"))
+end)
+
+test.it("respects left associativity", function()
+	local expr = p("local x = a + b + c").body[1].exprs[1]
+	bin(expr, "+", function(n) bin(n, "+", id("a"), id("b")) end, id("c"))
+end)
+
+test.it("multiplication binds tighter than addition (right)", function()
+	local expr = p("local x = a + b * c").body[1].exprs[1]
+	bin(expr, "+", id("a"), function(n) bin(n, "*", id("b"), id("c")) end)
+end)
+
+test.it("multiplication binds tighter than addition (left)", function()
+	local expr = p("local x = a * b + c").body[1].exprs[1]
+	bin(expr, "+", function(n) bin(n, "*", id("a"), id("b")) end, id("c"))
+end)
+
+test.it("parentheses override precedence", function()
+	local expr = p("local x = (a + b) * c").body[1].exprs[1]
+	bin(expr, "*", function(n) bin(n, "+", id("a"), id("b")) end, id("c"))
+end)
+
+test.it("power is right-associative", function()
+	local expr = p("local x = a ^ b ^ c").body[1].exprs[1]
+	bin(expr, "^", id("a"), function(n) bin(n, "^", id("b"), id("c")) end)
+end)
+
+test.it("concat is right-associative", function()
+	local expr = p("local x = a .. b .. c").body[1].exprs[1]
+	bin(expr, "..", id("a"), function(n) bin(n, "..", id("b"), id("c")) end)
+end)
+
+test.it("parses comparison operators", function()
+	local expr = p("local x = a < b").body[1].exprs[1]
+	bin(expr, "<", id("a"), id("b"))
+end)
+
+test.it("parses equality operators", function()
+	local expr = p("local x = a == b").body[1].exprs[1]
+	bin(expr, "==", id("a"), id("b"))
+end)
+
+test.it("logical and binds tighter than or", function()
+	local expr = p("local x = a and b or c").body[1].exprs[1]
+	bin(expr, "or", function(n) bin(n, "and", id("a"), id("b")) end, id("c"))
+end)
+
+test.it("precedence: all comparison operators are equal", function()
+	local expr = p("local x = a < b and b < c").body[1].exprs[1]
+	bin(expr, "and",
+		function(n) bin(n, "<", id("a"), id("b")) end,
+		function(n) bin(n, "<", id("b"), id("c")) end
+	)
+end)
+
+test.it("parses binary expression in condition", function()
+	local node = p("if a + b > c then end")
+	local cond = node.body[1].cond
+	bin(cond, ">",
+		function(n) bin(n, "+", id("a"), id("b")) end,
+		id("c")
+	)
+end)
+
+test.it("parses deeply nested binary expression", function()
+	local expr = p("local x = 1 + 2 * 3 ^ 4 - 5").body[1].exprs[1]
+	bin(expr, "-",
+		function(n)
+			bin(n, "+", num(1),
+				function(n)
+					bin(n, "*", num(2),
+						function(n) bin(n, "^", num(3), num(4)) end
+					)
+				end
+			)
+		end,
+		num(5)
+	)
+end)
