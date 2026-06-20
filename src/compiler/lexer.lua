@@ -42,15 +42,6 @@ local tonumber = tonumber
 local function lex(src)
 	local ptr, len = 1, #src
 
-	---@param pattern string
-	---@return string?
-	local function consume(pattern)
-		local s, f, m = find(src, pattern, ptr)
-		if s then
-			ptr = f + 1; return m or true
-		end
-	end
-
 	local consumeComment = function()
 		-- Already confirmed starts with --
 		-- Long comment --[[...]] or --[=[...]=]

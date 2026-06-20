@@ -143,9 +143,9 @@
 ---@field body Node
 
 ---@class Node.Field
----@field key Node?               -- for [expr] = value
+---@field key Node?
 ---@field value Node
----@field name string?             -- for name = value
+---@field name string?
 
 ---@class Node.Table: Node.Base
 ---@field type "table"
@@ -248,440 +248,392 @@ local operators = {
 	["^"]   = { prec = 12, right = true },
 }
 
+local _error = error
+
+local Parser = {}
+Parser.__index = Parser
+
+function Parser:new(tokens, src)
+	return setmetatable({
+		tokens = tokens,
+		src = src,
+		i = 1,
+		len = #tokens,
+	}, Parser)
+end
+
+function Parser:_formatMessage(message)
+	local token = self.tokens[self.i - 1]
+	local pos = span.resolve(token.span, self.src).start
+	return string.format("%s at line %d, col %d", message, pos.line, pos.col)
+end
+
+function Parser:_error(message, level)
+	_error(self:_formatMessage(message), level)
+end
+
+function Parser:assert(cond, message)
+	if not cond then
+		self:_error(message, 0)
+	end
+	return cond
+end
+
+function Parser:consume(t)
+	local token = self.tokens[self.i]
+	if token and token.type == t then
+		self.i = self.i + 1
+		return token
+	end
+end
+
+function Parser:peek(t)
+	local token = self.tokens[self.i]
+	return token and token.type == t
+end
+
+function Parser:ident()
+	return self:consume("ident") --[[@as Token.Ident]]
+end
+
+function Parser:number()
+	return self:consume("number") --[[@as Token.Number]]
+end
+
+function Parser:string()
+	return self:consume("string") --[[@as Token.String]]
+end
+
+function Parser:separated(method)
+	local items = {}
+	while true do
+		local item = self[method](self)
+		if not item then break end
+		items[#items + 1] = item
+		if not self:consume(",") then break end
+	end
+	return items
+end
+
+function Parser:delimited(method)
+	local items = {}
+	if not self:consume(")") then
+		items = self:separated(method)
+		self:assert(self:consume(")"), "expected ')'")
+	end
+	return items
+end
+
+--- Expression parsers (used as `separated` methods)
+function Parser:exprParser()
+	return self:assert(self:consumeExpr(), "expected expression")
+end
+
+function Parser:optExprParser()
+	return self:consumeExpr()
+end
+
+function Parser:identParser()
+	return { type = "ident", value = self:assert(self:ident(), "expected identifier").value }
+end
+
+function Parser:parseUnary()
+	if self:consume("-") then return { type = "unm", rhs = self:parseUnary() } end
+	if self:consume("not") then return { type = "not", rhs = self:parseUnary() } end
+	if self:consume("#") then return { type = "len", rhs = self:parseUnary() } end
+	return self:consumeAtom()
+end
+
+function Parser:consumeAtom()
+	if self:consume("true") then return { type = "bool", value = true } end
+	if self:consume("false") then return { type = "bool", value = false } end
+	if self:consume("nil") then return { type = "nil" } end
+	if self:consume("...") then return { type = "vararg" } end
+
+	if self:consume("(") then
+		local e = self:consumeExpr()
+		self:assert(self:consume(")"), "expected ')'")
+		return e
+	end
+
+	if self:consume("{") then
+		local fields = {}
+		while not self:consume("}") do
+			if self:consume("[") then
+				local key = self:assert(self:consumeExpr(), "expected expression")
+				self:assert(self:consume("]"), "expected ']'")
+				self:assert(self:consume("="), "expected '='")
+				local value = self:assert(self:consumeExpr(), "expected expression")
+				fields[#fields + 1] = { key = key, value = value }
+			elseif self:peek("ident") then
+				local saved = self.i
+				local name = self:assert(self:ident(), "expected identifier")
+				if self:consume("=") then
+					local value = self:assert(self:consumeExpr(), "expected expression")
+					fields[#fields + 1] = { name = name.value, value = value }
+				else
+					self.i = saved
+					local value = self:assert(self:consumeExpr(), "expected expression")
+					fields[#fields + 1] = { value = value }
+				end
+			else
+				local value = self:assert(self:consumeExpr(), "expected expression")
+				fields[#fields + 1] = { value = value }
+			end
+			if not self:consume(",") and not self:consume(";") then
+				self:assert(self:consume("}"), "expected '}' or separator")
+				break
+			end
+		end
+		return { type = "table", fields = fields }
+	end
+
+	if self:consume("function") then
+		return self:parseFuncBody()
+	end
+
+	return self:ident() or self:number() or self:string() --[[@as Node?]]
+end
+
+function Parser:consumePrefix()
+	local node = self:parseUnary()
+	if not node then return nil end
+	while true do
+		if self:consume(".") then
+			local field = self:assert(self:ident(), "expected field name")
+			node = { type = "dot", prefix = node, field = field.value }
+		elseif self:consume("[") then
+			local key = self:assert(self:consumeExpr(), "expected expression")
+			self:assert(self:consume("]"), "expected ']'")
+			node = { type = "index", prefix = node, key = key }
+		elseif self:consume("(") then
+			local args = self:delimited("exprParser")
+			node = { type = "call", prefix = node, args = args }
+		elseif self:consume(":") then
+			local method = self:assert(self:ident(), "expected method name")
+			self:assert(self:consume("("), "expected '('")
+			local args = self:delimited("exprParser")
+			node = { type = "call", prefix = node, method = method.value, args = args }
+		else
+			break
+		end
+	end
+	return node
+end
+
+function Parser:parseExpr(minPrec)
+	minPrec = minPrec or 0
+	local lhs = self:consumePrefix()
+	if not lhs then return nil end
+	while true do
+		local tok = self.tokens[self.i]
+		local op = tok and operators[tok.type]
+		if not op or op.prec < minPrec then break end
+		self.i = self.i + 1
+		lhs = {
+			type = tok.type,
+			lhs = lhs,
+			rhs = self:parseExpr(op.right and op.prec or (op.prec + 1)),
+		}
+	end
+	return lhs
+end
+
+function Parser:consumeExpr()
+	return self:parseExpr()
+end
+
+function Parser:parseFuncBody()
+	self:assert(self:consume("("), "expected '('")
+	local params = {}
+	local vararg = false
+	while not self:consume(")") do
+		if self:consume("...") then
+			vararg = true
+			self:assert(self:consume(")"), "expected ')' after '...'")
+			break
+		end
+		local p = self:assert(self:ident(), "expected parameter name")
+		params[#params + 1] = p.value
+		if not self:consume(",") then
+			self:assert(self:consume(")"), "expected ')'")
+			break
+		end
+	end
+	local body = self:assert(self:consumeBlock(nil, "end"), "expected function body")
+	return { type = "func", params = params, vararg = vararg, body = body }
+end
+
+function Parser:consumeBlock(start, finish)
+	if start and not self:consume(start) then return end
+	local stmts = {}
+	while true do
+		self:assert(self.i <= self.len, "expected '" .. finish .. "'")
+		if self:consume(finish) then break end
+		local stmt = self:consumeStmt()
+		if stmt then stmts[#stmts + 1] = stmt end
+	end
+	return { type = "block", body = stmts }
+end
+
+function Parser:consumeIfBody()
+	local stmts = {}
+	while true do
+		self:assert(self.i <= self.len, "expected block terminator")
+		local t = self.tokens[self.i]
+		if t and (t.type == "end" or t.type == "elseif" or t.type == "else") then
+			return { type = "block", body = stmts }
+		end
+		local stmt = self:consumeStmt()
+		if stmt then stmts[#stmts + 1] = stmt end
+	end
+end
+
+function Parser:consumeStmt()
+	while self:consume(";") do end
+	if self:consume("if") then
+		local cond = self:assert(self:consumeExpr(), "expected expression")
+		self:assert(self:consume("then"), "expected 'then'")
+		local body = self:consumeIfBody()
+		local elseifs = {}
+		while self:consume("elseif") do
+			local econd = self:assert(self:consumeExpr(), "expected expression")
+			self:assert(self:consume("then"), "expected 'then'")
+			local ebody = self:consumeIfBody()
+			elseifs[#elseifs + 1] = { cond = econd, body = ebody }
+		end
+		if self:consume("else") then
+			local ebody = self:consumeIfBody()
+			elseifs[#elseifs + 1] = { cond = nil, body = ebody }
+		end
+		self:assert(self:consume("end"), "expected 'end'")
+		return { type = "if", cond = cond, body = body, elseifs = elseifs }
+	end
+
+	if self:consume("while") then
+		local e = self:assert(self:consumeExpr(), "expected expression")
+		local b = self:assert(self:consumeBlock("do", "end"), "expected 'do'")
+		return { type = "while", cond = e, body = b }
+	end
+
+	if self:consume("local") then
+		if self:consume("function") then
+			local name = self:assert(self:ident(), "expected function name")
+			local funcNode = self:parseFuncBody()
+			return { type = "local", vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
+		end
+		local vars = self:separated("identParser")
+		if self:consume("=") then
+			local exprs = self:separated("exprParser")
+			return { type = "local", vars = vars, exprs = exprs }
+		end
+		return { type = "local", vars = vars, exprs = {} }
+	end
+
+	if self:peek("ident") or self:peek("(") then
+		local saved = self.i
+		local node = self:consumePrefix()
+		if node.type == "call" then return node end
+		self.i = saved
+	end
+
+	if self:peek("ident") then
+		local vars = {}
+		while true do
+			vars[#vars + 1] = self:consumePrefix()
+			if not self:consume(",") then break end
+		end
+		self:assert(self:consume("="), "expected '='")
+		local exprs = self:separated("exprParser")
+		return { type = "assign", vars = vars, exprs = exprs }
+	end
+
+	if self:consume("function") then
+		local name = self:assert(self:ident(), "expected function name")
+		local vars = { { type = "ident", value = name.value } }
+		local selfParam = false
+		while true do
+			if self:consume(".") then
+				local field = self:assert(self:ident(), "expected field name")
+				vars[#vars] = { type = "dot", prefix = vars[#vars], field = field.value }
+			elseif self:consume(":") then
+				local method = self:assert(self:ident(), "expected method name")
+				vars[#vars] = { type = "dot", prefix = vars[#vars], field = method.value }
+				selfParam = true
+				break
+			else
+				break
+			end
+		end
+		local funcNode = self:parseFuncBody()
+		if selfParam then table.insert(funcNode.params, 1, "self") end
+		return { type = "assign", vars = vars, exprs = { funcNode } }
+	end
+
+	if self:consume("do") then
+		return self:assert(self:consumeBlock(nil, "end"), "expected 'end'")
+	end
+
+	if self:consume("break") then
+		return { type = "break" }
+	end
+
+	if self:consume("goto") then
+		local label = self:assert(self:ident(), "expected label after 'goto'")
+		return { type = "goto", label = label.value }
+	end
+
+	if self:consume("return") then
+		local exprs = self:separated("optExprParser")
+		return { type = "return", exprs = exprs }
+	end
+
+	if self:consume("repeat") then
+		local b = self:assert(self:consumeBlock(nil, "until"), "expected 'until'")
+		local cond = self:assert(self:consumeExpr(), "expected expression")
+		return { type = "repeat", cond = cond, body = b }
+	end
+
+	if self:consume("for") then
+		local first = self:assert(self:ident(), "expected identifier")
+		if self:consume("=") then
+			local start = self:assert(self:consumeExpr(), "expected expression")
+			self:assert(self:consume(","), "expected ','")
+			local finishVal = self:assert(self:consumeExpr(), "expected expression")
+			local step = nil
+			if self:consume(",") then step = self:assert(self:consumeExpr(), "expected expression") end
+			local body = self:assert(self:consumeBlock("do", "end"), "expected 'do'")
+			return { type = "ifor", idents = { first.value }, start = start, finish = finishVal, step = step, body = body }
+		else
+			local idents = { first.value }
+			while self:consume(",") do
+				idents[#idents + 1] = self:assert(self:ident(), "expected identifier").value
+			end
+			self:assert(self:consume("in"), "expected 'in'")
+			local exprs = self:separated("exprParser")
+			local body = self:assert(self:consumeBlock("do", "end"), "expected 'do'")
+			return { type = "tfor", idents = idents, exprs = exprs, body = body }
+		end
+	end
+
+	if self.i <= self.len then
+		self:_error("unexpected token: " .. self.tokens[self.i].type)
+	end
+end
+
+function Parser:parse()
+	local stmts = {}
+	while self.i <= self.len do
+		local stmt = self:consumeStmt()
+		if stmt then stmts[#stmts + 1] = stmt end
+	end
+	return { type = "block", body = stmts }
+end
+
 ---@param tokens Token[]
 ---@param src string
 local function parse(tokens, src)
-	local i, len = 1, #tokens
-
-	local function formatMessage(message)
-		local token = tokens[i - 1]
-		local pos = span.resolve(token.span, src).start
-		return string.format("%s at line %d, col %d", message, pos.line, pos.col)
-	end
-
-	-- Wrapping error rather than dealing with pcall overhead
-	local _error = error
-
-	---@param message string
-	---@param level integer?
-	local function error(message, level)
-		_error(formatMessage(message), level)
-	end
-
-	---@generic T
-	---@param cond T
-	---@param message string
-	local function assert(cond, message)
-		if not cond then
-			_error(formatMessage(message), 0)
-		end
-
-		return cond
-	end
-
-	---@param t string
-	local function consume(t)
-		local token = tokens[i]
-		if token and token.type == t then
-			i = i + 1
-			return token
-		end
-	end
-
-	---@param t string
-	local function peek(t)
-		local token = tokens[i]
-		return token and token.type == t
-	end
-
-	--- Parse comma-separated items: parser, {',' parser}
-	---@param parser fun(): T?
-	---@return T[]
-	local function separated(parser)
-		local items = {}
-		while true do
-			local item = parser()
-			if not item then break end
-			items[#items + 1] = item
-			if not consume(",") then break end
-		end
-		return items
-	end
-
-	--- Parse content ')' — open-paren already consumed by caller
-	---@param parser fun(): T?
-	---@return T[]
-	local function delimited(parser)
-		local items = {}
-		if not consume(")") then
-			items = separated(parser)
-			assert(consume(")"), "expected ')'")
-		end
-		return items
-	end
-
-	local ident = function()
-		return consume("ident") --[[@as Token.Ident]]
-	end
-
-	local number = function()
-		return consume("number") --[[@as Token.Number]]
-	end
-
-	local string = function()
-		return consume("string") --[[@as Token.String]]
-	end
-
-	---@return Node?
-	local consumeExpr
-	local exprParser, optExprParser, identParser
-
-	local consumeAtom
-
-	---@return Node?
-	local function parseUnary()
-		if consume("-") then return { type = "unm", rhs = parseUnary() } end
-		if consume("not") then return { type = "not", rhs = parseUnary() } end
-		if consume("#") then return { type = "len", rhs = parseUnary() } end
-		return consumeAtom()
-	end
-
-	---@return Node
-	local consumePrefix
-
-	---@return Node.Func
-	local parseFuncBody
-
-	consumeAtom = function()
-		if consume("true") then return { type = "bool", value = true } end
-		if consume("false") then return { type = "bool", value = false } end
-		if consume("nil") then return { type = "nil" } end
-		if consume("...") then return { type = "vararg" } end
-
-		if consume("(") then
-			local e = consumeExpr()
-			assert(consume(")"), "expected ')'")
-			return e
-		end
-
-		if consume("{") then
-			local fields = {}
-			while not consume("}") do
-				if consume("[") then
-					local key = assert(consumeExpr(), "expected expression")
-					assert(consume("]"), "expected ']'")
-					assert(consume("="), "expected '='")
-					local value = assert(consumeExpr(), "expected expression")
-					fields[#fields + 1] = { key = key, value = value }
-				elseif peek("ident") then
-					local saved = i
-					local name = assert(ident(), "expected identifier")
-					if consume("=") then
-						local value = assert(consumeExpr(), "expected expression")
-						fields[#fields + 1] = { name = name.value, value = value }
-					else
-						i = saved
-						local value = assert(consumeExpr(), "expected expression")
-						fields[#fields + 1] = { value = value }
-					end
-				else
-					local value = assert(consumeExpr(), "expected expression")
-					fields[#fields + 1] = { value = value }
-				end
-				if not consume(",") and not consume(";") then
-					assert(consume("}"), "expected '}' or separator")
-					break
-				end
-			end
-			return { type = "table", fields = fields }
-		end
-
-		if consume("function") then
-			return parseFuncBody()
-		end
-
-		return ident() or number() or string() --[[@as Node?]]
-	end
-
-	consumePrefix = function()
-		local node = parseUnary()
-		if not node then return nil end
-		while true do
-			if consume(".") then
-				local field = assert(ident(), "expected field name")
-				node = { type = "dot", prefix = node, field = field.value }
-			elseif consume("[") then
-				local key = assert(consumeExpr(), "expected expression")
-				assert(consume("]"), "expected ']'")
-				node = { type = "index", prefix = node, key = key }
-			elseif consume("(") then
-				local args = delimited(exprParser)
-				node = { type = "call", prefix = node, args = args }
-			elseif consume(":") then
-				local method = assert(ident(), "expected method name")
-				assert(consume("("), "expected '('")
-				local args = delimited(exprParser)
-				node = { type = "call", prefix = node, method = method.value, args = args }
-			else
-				break
-			end
-		end
-		return node
-	end
-
-	---@param minPrec integer?
-	---@return Node?
-	local function parseExpr(minPrec)
-		minPrec = minPrec or 0
-
-		local lhs = consumePrefix()
-		if not lhs then return nil end
-		while true do
-			local tok = tokens[i]
-			local op = tok and operators[tok.type]
-			if not op or op.prec < minPrec then break end
-
-			i = i + 1
-
-			lhs = {
-				type = tok.type,
-				lhs = lhs,
-				rhs = parseExpr(op.right and op.prec or (op.prec + 1)),
-			}
-		end
-
-		return lhs
-	end
-
-	consumeExpr = function()
-		return parseExpr()
-	end
-
-	-- Pre-defined parsers for `separated`/`delimited` to avoid runtime closures
-	exprParser = function() return assert(consumeExpr(), "expected expression") end
-	optExprParser = function() return consumeExpr() end
-	identParser = function() return { type = "ident", value = assert(ident(), "expected identifier").value } end
-
-	local consumeStmt
-	local consumeBlock
-
-	---@param start "then" | "repeat" | "do" | nil
-	---@param finish "end" | "until"
-	---@return Node.Block?
-	local function consumeBlock(start, finish)
-		if start and not consume(start) then
-			return
-		end
-
-		local stmts = {}
-		while true do
-			assert(i <= len, "expected '" .. finish .. "'")
-			if consume(finish) then break end
-			local stmt = consumeStmt()
-			if stmt then
-				stmts[#stmts + 1] = stmt
-			end
-		end
-
-		return { type = "block", body = stmts }
-	end
-
-	local function consumeIfBody()
-		local stmts = {}
-		while true do
-			assert(i <= len, "expected block terminator")
-			local t = tokens[i]
-			if t and (t.type == "end" or t.type == "elseif" or t.type == "else") then
-				return { type = "block", body = stmts }
-			end
-			local stmt = consumeStmt()
-			if stmt then
-				stmts[#stmts + 1] = stmt
-			end
-		end
-	end
-
-	parseFuncBody = function()
-		assert(consume("("), "expected '('")
-		local params = {}
-		local vararg = false
-		while not consume(")") do
-			if consume("...") then
-				vararg = true
-				assert(consume(")"), "expected ')' after '...'")
-				break
-			end
-			local p = assert(ident(), "expected parameter name")
-			params[#params + 1] = p.value
-			if not consume(",") then
-				assert(consume(")"), "expected ')'")
-				break
-			end
-		end
-		local body = assert(consumeBlock(nil, "end"), "expected function body")
-		return { type = "func", params = params, vararg = vararg, body = body }
-	end
-
-	---@return Node?
-	function consumeStmt()
-		while consume(";") do end
-		if consume("if") then
-			local cond = assert(consumeExpr(), "expected expression")
-			assert(consume("then"), "expected 'then'")
-			local body = consumeIfBody()
-			local elseifs = {}
-			while consume("elseif") do
-				local econd = assert(consumeExpr(), "expected expression")
-				assert(consume("then"), "expected 'then'")
-				local ebody = consumeIfBody()
-				elseifs[#elseifs + 1] = { cond = econd, body = ebody }
-			end
-			if consume("else") then
-				local ebody = consumeIfBody()
-				elseifs[#elseifs + 1] = { cond = nil, body = ebody }
-			end
-			assert(consume("end"), "expected 'end'")
-			return { type = "if", cond = cond, body = body, elseifs = elseifs }
-		end
-
-		if consume("while") then
-			local e = assert(consumeExpr(), "expected expression")
-			local b = assert(consumeBlock("do", "end"), "expected 'do'")
-			return { type = "while", cond = e, body = b }
-		end
-
-		if consume("local") then
-			if consume("function") then
-				local name = assert(ident(), "expected function name")
-				local funcNode = parseFuncBody()
-				return { type = "local", vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
-			end
-			local vars = separated(identParser)
-
-			if consume("=") then
-				local exprs = separated(exprParser)
-				return { type = "local", vars = vars, exprs = exprs }
-			end
-
-			return { type = "local", vars = vars, exprs = {} }
-		end
-
-		-- Function call as statement (must be checked before assignment)
-		if peek("ident") or peek("(") then
-			local saved = i
-			local node = consumePrefix()
-			if node.type == "call" then
-				return node
-			end
-			i = saved
-		end
-
-		if peek("ident") then
-			local vars = separated(function() return consumePrefix() end)
-
-			assert(consume("="), "expected '='")
-
-			local exprs = separated(exprParser)
-
-			return { type = "assign", vars = vars, exprs = exprs }
-		end
-
-		if consume("function") then
-			local name = assert(ident(), "expected function name")
-			local vars = { { type = "ident", value = name.value } }
-			local selfParam = false
-			while true do
-				if consume(".") then
-					local field = assert(ident(), "expected field name")
-					vars[#vars] = { type = "dot", prefix = vars[#vars], field = field.value }
-				elseif consume(":") then
-					local method = assert(ident(), "expected method name")
-					vars[#vars] = { type = "dot", prefix = vars[#vars], field = method.value }
-					selfParam = true
-					break
-				else
-					break
-				end
-			end
-			local funcNode = parseFuncBody()
-			if selfParam then
-				table.insert(funcNode.params, 1, "self")
-			end
-			return { type = "assign", vars = vars, exprs = { funcNode } }
-		end
-
-		if consume("do") then
-			return assert(consumeBlock(nil, "end"), "expected 'end'")
-		end
-
-		if consume("break") then
-			return { type = "break" }
-		end
-
-		if consume("goto") then
-			local label = assert(ident(), "expected label after 'goto'")
-			return { type = "goto", label = label.value }
-		end
-
-		if consume("return") then
-			local exprs = separated(optExprParser)
-			return { type = "return", exprs = exprs }
-		end
-
-		if consume("repeat") then
-			local b = assert(consumeBlock(nil, "until"), "expected 'until'")
-			local cond = assert(consumeExpr(), "expected expression")
-			return { type = "repeat", cond = cond, body = b }
-		end
-
-		if consume("for") then
-			local first = assert(ident(), "expected identifier")
-			if consume("=") then
-				-- numeric for: name = start, finish[, step]
-				local start = assert(consumeExpr(), "expected expression")
-				assert(consume(","), "expected ','")
-				local finishVal = assert(consumeExpr(), "expected expression")
-				local step = nil
-				if consume(",") then
-					step = assert(consumeExpr(), "expected expression")
-				end
-				local body = assert(consumeBlock("do", "end"), "expected 'do'")
-				return {
-					type = "ifor",
-					idents = { first.value },
-					start = start,
-					finish = finishVal,
-					step = step,
-					body =
-						body
-				}
-			else
-				-- generic for: namelist in explist
-				local idents = { first.value }
-				while consume(",") do
-					idents[#idents + 1] = assert(ident(), "expected identifier").value
-				end
-				assert(consume("in"), "expected 'in'")
-				local exprs = separated(exprParser)
-				local body = assert(consumeBlock("do", "end"), "expected 'do'")
-				return { type = "tfor", idents = idents, exprs = exprs, body = body }
-			end
-		end
-
-		if i <= len then
-			error("unexpected token: " .. tokens[i].type)
-		end
-	end
-
-	local stmts = {}
-	while i <= len do
-		local stmt = consumeStmt()
-		if stmt then
-			stmts[#stmts + 1] = stmt
-		end
-	end
-
-	return { type = "block", body = stmts }
+	return Parser:new(tokens, src):parse()
 end
 
 return parse
