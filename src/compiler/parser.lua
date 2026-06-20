@@ -127,6 +127,21 @@
 ---@class Node.Pow: Node.Binary
 ---@field type "^"
 
+---@class Node.Nil: Node.Base
+---@field type "nil"
+
+---@class Node.Vararg: Node.Base
+---@field type "vararg"
+
+---@class Node.Return: Node.Base
+---@field type "return"
+---@field exprs Node[]
+
+---@class Node.Repeat: Node.Base
+---@field type "repeat"
+---@field cond Node
+---@field body Node
+
 ---@alias Node
 --- | Node.Ident
 --- | Node.Number
@@ -159,6 +174,12 @@
 --- | Node.Div
 --- | Node.Mod
 --- | Node.Pow
+--- | Node.ForRange
+--- | Node.ForIter
+--- | Node.Nil
+--- | Node.Vararg
+--- | Node.Return
+--- | Node.Repeat
 
 local span = require("lj.compiler.span")
 
@@ -240,6 +261,8 @@ local function parse(tokens, src)
 	local consumeAtom = function()
 		if consume("true") then return { type = "bool", value = true } end
 		if consume("false") then return { type = "bool", value = false } end
+		if consume("nil") then return { type = "nil" } end
+		if consume("...") then return { type = "vararg" } end
 
 		if consume("(") then
 			local e = consumeExpr()
@@ -390,6 +413,55 @@ local function parse(tokens, src)
 		if consume("goto") then
 			local label = assert(ident(), "expected label after 'goto'")
 			return { type = "goto", label = label.value }
+		end
+
+		if consume("return") then
+			local exprs = {}
+			while true do
+				local e = consumeExpr()
+				if not e then break end
+				exprs[#exprs + 1] = e
+				if not consume(",") then break end
+			end
+			return { type = "return", exprs = exprs }
+		end
+
+		if consume("repeat") then
+			local b = assert(consumeBlock(nil, "until"), "expected 'until'")
+			local cond = assert(consumeExpr(), "expected expression")
+			return { type = "repeat", cond = cond, body = b }
+		end
+
+		if consume("for") then
+			local first = assert(ident(), "expected identifier")
+			if consume("=") then
+				-- numeric for: name = start, finish[, step]
+				local start = assert(consumeExpr(), "expected expression")
+				assert(consume(","), "expected ','")
+				local finishVal = assert(consumeExpr(), "expected expression")
+				local step = nil
+				if consume(",") then
+					step = assert(consumeExpr(), "expected expression")
+				end
+				local body = assert(consumeBlock("do", "end"), "expected 'do'")
+				return { type = "ifor", idents = { first.value }, start = start, finish = finishVal, step = step, body =
+				body }
+			else
+				-- generic for: namelist in explist
+				local idents = { first.value }
+				while consume(",") do
+					idents[#idents + 1] = assert(ident(), "expected identifier").value
+				end
+				assert(consume("in"), "expected 'in'")
+				local exprs = {}
+				while true do
+					local e = assert(consumeExpr(), "expected expression")
+					exprs[#exprs + 1] = e
+					if not consume(",") then break end
+				end
+				local body = assert(consumeBlock("do", "end"), "expected 'do'")
+				return { type = "tfor", idents = idents, exprs = exprs, body = body }
+			end
 		end
 
 		if i <= len then

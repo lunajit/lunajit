@@ -357,7 +357,154 @@ end)
 -- Unexpected token handling
 
 test.it("errors on unsupported statement", function()
-	local ok = pcall(function() p("return 1") end)
+	local ok = pcall(function() p("do end") end)
+	test.falsy(ok)
+end)
+
+-- Nil and vararg literals
+
+test.it("parses nil literal in expression", function()
+	local node = p("local x = nil")
+	local stmt = node.body[1]
+	test.equal(stmt.exprs[1].type, "nil")
+end)
+
+test.it("parses vararg expression", function()
+	local node = p("local x = ...")
+	local stmt = node.body[1]
+	test.equal(stmt.exprs[1].type, "vararg")
+end)
+
+-- Return statement
+
+test.it("parses return with no expressions", function()
+	local node = p("return")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "return")
+	test.deepEqual(stmt.exprs, {})
+end)
+
+test.it("parses return with single expression", function()
+	local node = p("return 1")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "return")
+	test.equal(#stmt.exprs, 1)
+	test.equal(stmt.exprs[1].type, "number")
+	test.equal(stmt.exprs[1].value, 1)
+end)
+
+test.it("parses return with multiple expressions", function()
+	local node = p("return 1, true, nil")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "return")
+	test.equal(#stmt.exprs, 3)
+	test.equal(stmt.exprs[1].value, 1)
+	test.equal(stmt.exprs[2].type, "bool")
+	test.equal(stmt.exprs[3].type, "nil")
+end)
+
+-- Repeat/until loop
+
+test.it("parses repeat until loop", function()
+	local node = p("repeat x = 1 until true")
+	local r = node.body[1]
+	test.equal(r.type, "repeat")
+	test.equal(r.cond.type, "bool")
+	test.equal(r.cond.value, true)
+	test.equal(#r.body.body, 1)
+	test.equal(r.body.body[1].type, "assign")
+end)
+
+test.it("parses repeat until with multiple body statements", function()
+	local node = p("repeat x = 1 y = 2 until x")
+	local r = node.body[1]
+	test.equal(#r.body.body, 2)
+	test.equal(r.body.body[1].type, "assign")
+	test.equal(r.body.body[2].type, "assign")
+	test.equal(r.cond.type, "ident")
+end)
+
+test.it("parses nested repeat inside while", function()
+	local node = p("while true do repeat break until false end")
+	local w = node.body[1]
+	test.equal(w.type, "while")
+	local r = w.body.body[1]
+	test.equal(r.type, "repeat")
+	test.equal(#r.body.body, 1)
+	test.equal(r.body.body[1].type, "break")
+end)
+
+test.it("errors on repeat without until", function()
+	local ok = pcall(function() p("repeat break end") end)
+	test.falsy(ok)
+end)
+
+-- Numeric for loop
+
+test.it("parses numeric for loop", function()
+	local node = p("for i = 1, 10 do x = i end")
+	local f = node.body[1]
+	test.equal(f.type, "ifor")
+	test.deepEqual(f.idents, { "i" })
+	test.equal(f.start.value, 1)
+	test.equal(f.finish.value, 10)
+	test.equal(f.step, nil)
+	test.equal(#f.body.body, 1)
+end)
+
+test.it("parses numeric for with step", function()
+	local node = p("for i = 1, 10, 2 do x = i end")
+	local f = node.body[1]
+	test.equal(f.step.value, 2)
+end)
+
+test.it("parses numeric for with expression bounds", function()
+	local node = p("for i = a + 1, b * 2 do end")
+	local f = node.body[1]
+	test.equal(f.start.type, "+")
+	test.equal(f.finish.type, "*")
+end)
+
+test.it("errors on numeric for without do", function()
+	local ok = pcall(function() p("for i = 1, 10 end") end)
+	test.falsy(ok)
+end)
+
+test.it("errors on numeric for without end", function()
+	local ok = pcall(function() p("for i = 1, 10 do break") end)
+	test.falsy(ok)
+end)
+
+-- Generic for loop
+
+test.it("parses generic for loop with single var", function()
+	local node = p("for k in ipairs do x = k end")
+	local f = node.body[1]
+	test.equal(f.type, "tfor")
+	test.deepEqual(f.idents, { "k" })
+	test.equal(#f.exprs, 1)
+	test.equal(f.exprs[1].type, "ident")
+	test.equal(f.exprs[1].value, "ipairs")
+	test.equal(#f.body.body, 1)
+end)
+
+test.it("parses generic for with multiple vars and exprs", function()
+	local node = p("for k, v in a, b, c do end")
+	local f = node.body[1]
+	test.deepEqual(f.idents, { "k", "v" })
+	test.equal(#f.exprs, 3)
+	test.equal(f.exprs[1].value, "a")
+	test.equal(f.exprs[2].value, "b")
+	test.equal(f.exprs[3].value, "c")
+end)
+
+test.it("errors on generic for without in", function()
+	local ok = pcall(function() p("for k do end") end)
+	test.falsy(ok)
+end)
+
+test.it("errors on generic for without do", function()
+	local ok = pcall(function() p("for k in v end") end)
 	test.falsy(ok)
 end)
 

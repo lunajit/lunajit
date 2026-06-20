@@ -42,6 +42,31 @@ local function display(node)
 	elseif node.type == "assign" then
 		local exprs = util.map(node.exprs, display)
 		return string.format("%s = %s", table.concat(node.idents, ", "), table.concat(exprs, ", "))
+	elseif node.type == "nil" then
+		return "nil"
+	elseif node.type == "vararg" then
+		return "..."
+	elseif node.type == "return" then
+		if #node.exprs == 0 then
+			return "return"
+		end
+		local exprs = util.map(node.exprs, display)
+		return "return " .. table.concat(exprs, ", ")
+	elseif node.type == "repeat" then
+		local body = display(node.body):gsub("\n", "\n\t")
+		return string.format("repeat\n\t%s\nuntil %s", body, display(node.cond))
+	elseif node.type == "ifor" then
+		local body = display(node.body):gsub("\n", "\n\t")
+		local header = string.format("for %s = %s, %s", node.idents[1], display(node.start), display(node.finish))
+		if node.step then
+			header = header .. ", " .. display(node.step)
+		end
+		return string.format("%s do\n\t%s\nend", header, body)
+	elseif node.type == "tfor" then
+		local body = display(node.body):gsub("\n", "\n\t")
+		local exprs = util.map(node.exprs, display)
+		local header = string.format("for %s in %s", table.concat(node.idents, ", "), table.concat(exprs, ", "))
+		return string.format("%s do\n\t%s\nend", header, body)
 	end
 
 	error("unexpected node type: " .. node.type)

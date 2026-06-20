@@ -160,6 +160,90 @@ test.it("displays a string value", function()
 	test.equal(result, 'local x = "hello"')
 end)
 
+-- Nil and vararg
+
+test.it("displays nil", function()
+	test.equal(display({ type = "nil" }), "nil")
+end)
+
+test.it("displays vararg", function()
+	test.equal(display({ type = "vararg" }), "...")
+end)
+
+test.it("displays nil in expression context", function()
+	local result = d("local x = nil")
+	test.equal(result, "local x = nil")
+end)
+
+test.it("displays vararg in expression context", function()
+	local result = d("local x = ...")
+	test.equal(result, "local x = ...")
+end)
+
+-- Return statement
+
+test.it("displays return with no expressions", function()
+	test.equal(display({ type = "return", exprs = {} }), "return")
+end)
+
+test.it("displays return with single expression", function()
+	local node = { type = "return", exprs = { { type = "number", value = 1 } } }
+	test.equal(display(node), "return 1")
+end)
+
+test.it("displays return with multiple expressions", function()
+	local node = { type = "return", exprs = { { type = "number", value = 1 }, { type = "bool", value = true } } }
+	test.equal(display(node), "return 1, true")
+end)
+
+test.it("round-trip: bare return", function()
+	test.equal(d("return"), "return")
+end)
+
+test.it("round-trip: return with expression", function()
+	test.equal(d("return 1"), "return 1")
+end)
+
+-- Repeat/until
+
+test.it("displays repeat until", function()
+	local result = d("repeat x = 1 until true")
+	test.equal(result, "repeat\n\tx = 1\nuntil true")
+end)
+
+test.it("displays repeat until with multiple body statements", function()
+	local result = d("repeat x = 1 y = 2 until true")
+	test.equal(result, "repeat\n\tx = 1\n\ty = 2\nuntil true")
+end)
+
+-- Numeric for
+
+test.it("displays numeric for loop", function()
+	local result = d("for i = 1, 10 do x = i end")
+	test.equal(result, "for i = 1, 10 do\n\tx = i\nend")
+end)
+
+test.it("displays numeric for with step", function()
+	local result = d("for i = 1, 10, 2 do x = i end")
+	test.equal(result, "for i = 1, 10, 2 do\n\tx = i\nend")
+end)
+
+test.it("round-trip: numeric for without body", function()
+	test.equal(d("for i = 1, 10 do end"), "for i = 1, 10 do\n\t\nend")
+end)
+
+-- Generic for
+
+test.it("displays generic for loop", function()
+	local result = d("for k in ipairs do x = k end")
+	test.equal(result, "for k in ipairs do\n\tx = k\nend")
+end)
+
+test.it("displays generic for with multiple vars and exprs", function()
+	local result = d("for k, v in a, b do end")
+	test.equal(result, "for k, v in a, b do\n\t\nend")
+end)
+
 -- Error handling
 
 test.it("errors on unknown node type", function()
