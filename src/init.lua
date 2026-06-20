@@ -1,5 +1,3 @@
----@alias Span { [1]: integer, [2]: integer }
-
 local util = require("lj.util")
 
 local lex = require("lj.compiler.lexer")
