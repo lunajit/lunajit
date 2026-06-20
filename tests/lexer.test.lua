@@ -275,6 +275,43 @@ test.it("lexes hex number with lowercase", function()
 	})
 end)
 
+-- Scientific notation and leading-dot numbers
+
+test.it("lexes scientific notation", function()
+	local tokens = lex("1e10")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 1e10 },
+	})
+end)
+
+test.it("lexes scientific notation with sign", function()
+	local tokens = lex("1.5e-3")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 0.0015 },
+	})
+end)
+
+test.it("lexes leading-dot decimal", function()
+	local tokens = lex(".5")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 0.5 },
+	})
+end)
+
+test.it("lexes leading-dot with exponent", function()
+	local tokens = lex(".5e-3")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 0.0005 },
+	})
+end)
+
+test.it("lexes decimal ending with dot", function()
+	local tokens = lex("1.")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 1 },
+	})
+end)
+
 -- String escapes
 
 test.it("lexes string with escape sequences", function()

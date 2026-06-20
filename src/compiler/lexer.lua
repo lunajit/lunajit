@@ -109,15 +109,13 @@ local function lex(src)
 			goto continue
 		end
 
-		local decimal = consume("^(%d+%.%d+)")
-		if decimal then
-			tokens[#tokens + 1] = { type = "number", value = tonumber(decimal), span = { start, ptr } }
-			goto continue
-		end
-
-		local integer = consume("^(%d+)")
-		if integer then
-			tokens[#tokens + 1] = { type = "number", value = tonumber(integer), span = { start, ptr } }
+		local num = consume("^(%d+%.?%d*[eE][%+%-]?%d+)") -- with exponent
+			or consume("^(%.%d+[eE][%+%-]?%d+)")    -- .5e10
+			or consume("^(%d+%.%d*)")               -- 1.5, 1.
+			or consume("^(%.%d+)")                  -- .5
+			or consume("^(%d+)")                    -- 123
+		if num then
+			tokens[#tokens + 1] = { type = "number", value = tonumber(num), span = { start, ptr } }
 			goto continue
 		end
 
