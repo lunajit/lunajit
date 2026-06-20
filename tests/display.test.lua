@@ -435,3 +435,71 @@ test.it("errors on unknown node type", function()
 	end)
 	test.falsy(ok)
 end)
+
+-- Binary operators
+
+test.it("displays addition", function()
+	test.equal(d("local x = a + b"), "local x = a + b")
+end)
+
+test.it("displays subtraction", function()
+	test.equal(d("local x = a - b"), "local x = a - b")
+end)
+
+test.it("displays multiplication", function()
+	test.equal(d("local x = a * b"), "local x = a * b")
+end)
+
+test.it("displays division", function()
+	test.equal(d("local x = a / b"), "local x = a / b")
+end)
+
+test.it("displays modulo", function()
+	test.equal(d("local x = a % b"), "local x = a % b")
+end)
+
+test.it("displays exponentiation", function()
+	test.equal(d("local x = a ^ b"), "local x = a ^ b")
+end)
+
+test.it("displays concatenation", function()
+	test.equal(d("local x = a .. b"), "local x = a .. b")
+end)
+
+test.it("displays equality", function()
+	test.equal(d("local x = a == b"), "local x = a == b")
+end)
+
+test.it("displays less than", function()
+	test.equal(d("local x = a < b"), "local x = a < b")
+end)
+
+test.it("displays logical and", function()
+	test.equal(d("local x = a and b"), "local x = a and b")
+end)
+
+test.it("displays logical or", function()
+	test.equal(d("local x = a or b"), "local x = a or b")
+end)
+
+-- Bitwise operators
+
+test.it("displays bitwise or", function()
+	test.equal(d("local x = a | b"), "local x = a | b")
+end)
+
+test.it("displays bitwise and", function()
+	test.equal(d("local x = a & b"), "local x = a & b")
+end)
+
+test.it("displays bitwise xor", function()
+	test.equal(d("local x = a ~ b"), "local x = a ~ b")
+end)
+
+test.it("displays left shift", function()
+	test.equal(d("local x = a << b"), "local x = a << b")
+end)
+
+test.it("displays right shift", function()
+	test.equal(d("local x = a >> b"), "local x = a >> b")
+end)

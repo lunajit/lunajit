@@ -61,6 +61,11 @@ local Op = {
 	LEN      = 22,
 	MOD      = 23,
 	POW      = 24,
+	BOR      = 25,
+	BAND     = 26,
+	BXOR     = 27,
+	SHL      = 28,
+	SHR      = 29,
 }
 
 ---@class lj.Chunk
@@ -298,6 +303,51 @@ end
 ---@param b number
 function Chunk:pow(dst, a, b)
 	self:_emit({ op = Op.POW, dst = dst, a = a, b = b })
+	return self
+end
+
+--- R[dst] = R[a] | R[b]
+---@param dst number
+---@param a number
+---@param b number
+function Chunk:bor(dst, a, b)
+	self:_emit({ op = Op.BOR, dst = dst, a = a, b = b })
+	return self
+end
+
+--- R[dst] = R[a] & R[b]
+---@param dst number
+---@param a number
+---@param b number
+function Chunk:band(dst, a, b)
+	self:_emit({ op = Op.BAND, dst = dst, a = a, b = b })
+	return self
+end
+
+--- R[dst] = R[a] ~ R[b]
+---@param dst number
+---@param a number
+---@param b number
+function Chunk:bxor(dst, a, b)
+	self:_emit({ op = Op.BXOR, dst = dst, a = a, b = b })
+	return self
+end
+
+--- R[dst] = R[a] << R[b]
+---@param dst number
+---@param a number
+---@param b number
+function Chunk:shl(dst, a, b)
+	self:_emit({ op = Op.SHL, dst = dst, a = a, b = b })
+	return self
+end
+
+--- R[dst] = R[a] >> R[b]
+---@param dst number
+---@param a number
+---@param b number
+function Chunk:shr(dst, a, b)
+	self:_emit({ op = Op.SHR, dst = dst, a = a, b = b })
 	return self
 end
 

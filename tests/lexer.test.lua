@@ -500,3 +500,39 @@ test.it("lexes label with underscores and digits", function()
 		{ type = "label", value = "my_label_123" },
 	})
 end)
+
+-- Bitwise operators
+
+test.it("lexes bitwise or", function()
+	local tokens = lex("|")
+	test.deepEqual(strip(tokens), { { type = "|" } })
+end)
+
+test.it("lexes bitwise and", function()
+	local tokens = lex("&")
+	test.deepEqual(strip(tokens), { { type = "&" } })
+end)
+
+test.it("lexes bitwise xor", function()
+	local tokens = lex("~")
+	test.deepEqual(strip(tokens), { { type = "~" } })
+end)
+
+test.it("lexes left shift", function()
+	local tokens = lex("<<")
+	test.deepEqual(strip(tokens), { { type = "<<" } })
+end)
+
+test.it("lexes right shift", function()
+	local tokens = lex(">>")
+	test.deepEqual(strip(tokens), { { type = ">>" } })
+end)
+
+test.it("lexes bitwise operators in expression", function()
+	local tokens = lex("a | b")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "|" },
+		{ type = "ident", value = "b" },
+	})
+end)

@@ -118,6 +118,8 @@ local function display(node)
 		return "-" .. display(node.rhs)
 	elseif node.type == "len" then
 		return "#" .. display(node.rhs)
+	elseif node.lhs and node.rhs then
+		return display(node.lhs) .. " " .. node.type .. " " .. display(node.rhs)
 	end
 
 	error("unexpected node type: " .. node.type)

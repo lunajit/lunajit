@@ -251,6 +251,31 @@ compileExpr = function(ctx, node, dst)
 		local bReg = allocReg(ctx)
 		compileExpr(ctx, node.rhs, bReg)
 		ctx.chunk:pow(dst, dst, bReg)
+	elseif t == "|" then
+		compileExpr(ctx, node.lhs, dst)
+		local bReg = allocReg(ctx)
+		compileExpr(ctx, node.rhs, bReg)
+		ctx.chunk:bor(dst, dst, bReg)
+	elseif t == "~" then
+		compileExpr(ctx, node.lhs, dst)
+		local bReg = allocReg(ctx)
+		compileExpr(ctx, node.rhs, bReg)
+		ctx.chunk:bxor(dst, dst, bReg)
+	elseif t == "&" then
+		compileExpr(ctx, node.lhs, dst)
+		local bReg = allocReg(ctx)
+		compileExpr(ctx, node.rhs, bReg)
+		ctx.chunk:band(dst, dst, bReg)
+	elseif t == "<<" then
+		compileExpr(ctx, node.lhs, dst)
+		local bReg = allocReg(ctx)
+		compileExpr(ctx, node.rhs, bReg)
+		ctx.chunk:shl(dst, dst, bReg)
+	elseif t == ">>" then
+		compileExpr(ctx, node.lhs, dst)
+		local bReg = allocReg(ctx)
+		compileExpr(ctx, node.rhs, bReg)
+		ctx.chunk:shr(dst, dst, bReg)
 	elseif t == ".." then
 		local segments = {}
 		flattenConcat(node, segments)

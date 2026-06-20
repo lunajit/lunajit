@@ -510,3 +510,39 @@ end)
 test.it("handles an empty return", function()
 	test.equal(eval("return"), nil)
 end)
+
+-- ============================================================================
+-- Bitwise operators
+-- ============================================================================
+
+test.it("bitwise or", function()
+	test.equal(eval("return 1 | 2"), 3)
+end)
+
+test.it("bitwise and", function()
+	test.equal(eval("return 3 & 2"), 2)
+end)
+
+test.it("bitwise xor", function()
+	test.equal(eval("return 3 ~ 1"), 2)
+end)
+
+test.it("bitwise left shift", function()
+	test.equal(eval("return 1 << 3"), 8)
+end)
+
+test.it("bitwise right shift", function()
+	test.equal(eval("return 8 >> 2"), 2)
+end)
+
+test.it("bitwise with variables", function()
+	test.equal(eval("local a, b = 5, 3; return a | b"), 7)
+end)
+
+test.it("bitwise precedence — and above or", function()
+	test.equal(eval("return 1 | 2 & 4"), 1)
+end)
+
+test.it("bitwise comparison", function()
+	test.equal(eval("return (1 | 2) == 3"), true)
+end)

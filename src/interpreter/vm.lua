@@ -1,5 +1,6 @@
 local Chunk = require("lj.compiler.opcode")
 local Op = Chunk.Op
+local bit = require("bit")
 
 ---@class lj.VM
 ---@field env table
@@ -152,6 +153,16 @@ function VM:_step()
 		R[dst] = R[a] % R[b]
 	elseif ins.op == Op.POW then
 		R[dst] = R[a] ^ R[b]
+	elseif ins.op == Op.BOR then
+		R[dst] = bit.bor(R[a], R[b])
+	elseif ins.op == Op.BAND then
+		R[dst] = bit.band(R[a], R[b])
+	elseif ins.op == Op.BXOR then
+		R[dst] = bit.bxor(R[a], R[b])
+	elseif ins.op == Op.SHL then
+		R[dst] = bit.lshift(R[a], R[b])
+	elseif ins.op == Op.SHR then
+		R[dst] = bit.rshift(R[a], R[b])
 	end
 
 	self._pc = self._pc + 1

@@ -1069,3 +1069,40 @@ test.it("parses deeply nested binary expression", function()
 		num(5)
 	)
 end)
+
+-- Bitwise operators
+
+test.it("parses bitwise or", function()
+	local expr = p("local x = a | b").body[1].exprs[1]
+	bin(expr, "|", id("a"), id("b"))
+end)
+
+test.it("parses bitwise and", function()
+	local expr = p("local x = a & b").body[1].exprs[1]
+	bin(expr, "&", id("a"), id("b"))
+end)
+
+test.it("parses bitwise xor", function()
+	local expr = p("local x = a ~ b").body[1].exprs[1]
+	bin(expr, "~", id("a"), id("b"))
+end)
+
+test.it("parses left shift", function()
+	local expr = p("local x = a << b").body[1].exprs[1]
+	bin(expr, "<<", id("a"), id("b"))
+end)
+
+test.it("parses right shift", function()
+	local expr = p("local x = a >> b").body[1].exprs[1]
+	bin(expr, ">>", id("a"), id("b"))
+end)
+
+test.it("bitwise precedence: and above or", function()
+	local expr = p("local x = a | b & c").body[1].exprs[1]
+	bin(expr, "|", id("a"), function(n) bin(n, "&", id("b"), id("c")) end)
+end)
+
+test.it("bitwise precedence: shifts above and", function()
+	local expr = p("local x = a & b << c").body[1].exprs[1]
+	bin(expr, "&", id("a"), function(n) bin(n, "<<", id("b"), id("c")) end)
+end)
