@@ -244,6 +244,77 @@ test.it("displays generic for with multiple vars and exprs", function()
 	test.equal(result, "for k, v in a, b do\n\t\nend")
 end)
 
+-- Table constructors
+
+test.it("displays empty table", function()
+	test.equal(display({ type = "table", fields = {} }), "{}")
+end)
+
+test.it("displays array-like table", function()
+	local result = d("local x = {1, 2, 3}")
+	test.equal(result, "local x = {1, 2, 3}")
+end)
+
+test.it("displays record-like table", function()
+	local result = d("local x = {a = 1, b = 2}")
+	test.equal(result, "local x = {a = 1, b = 2}")
+end)
+
+test.it("displays keyed table field", function()
+	local result = d("local x = {[k] = v}")
+	test.equal(result, "local x = {[k] = v}")
+end)
+
+test.it("displays mixed table", function()
+	local result = d("local x = {1, a = 2, [k] = 3}")
+	test.equal(result, "local x = {1, a = 2, [k] = 3}")
+end)
+
+test.it("round-trip: empty table", function()
+	test.equal(d("local x = {}"), "local x = {}")
+end)
+
+test.it("round-trip: nested tables", function()
+	test.equal(d("local x = {{1}, {2}}"), "local x = {{1}, {2}}")
+end)
+
+-- Functions
+
+test.it("displays anonymous function", function()
+	local result = d("local x = function() return 1 end")
+	test.equal(result, "local x = function()\n\treturn 1\nend")
+end)
+
+test.it("displays anonymous function with params", function()
+	local result = d("local x = function(a, b) end")
+	test.equal(result, "local x = function(a, b)\n\t\nend")
+end)
+
+test.it("displays global function definition", function()
+	local result = d("function f() end")
+	test.equal(result, "function f()\n\t\nend")
+end)
+
+test.it("displays global function with body", function()
+	local result = d("function f() x = 1 return x end")
+	test.equal(result, "function f()\n\tx = 1\n\treturn x\nend")
+end)
+
+test.it("displays local function definition", function()
+	local result = d("local function f() end")
+	test.equal(result, "local f = function()\n\t\nend")
+end)
+
+test.it("displays function with params and vararg", function()
+	local result = d("function f(a, ...) end")
+	test.equal(result, "function f(a, ...)\n\t\nend")
+end)
+
+test.it("round-trip: nested functions", function()
+	local result = d("function f() local function g() end end")
+	test.equal(result, "function f()\n\tlocal g = function()\n\t\t\n\tend\nend")
+end)
+
 -- Error handling
 
 test.it("errors on unknown node type", function()

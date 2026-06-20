@@ -40,6 +40,14 @@ local function display(node)
 		local exprs = util.map(node.exprs, display)
 		return string.format("local %s = %s", table.concat(node.idents, ", "), table.concat(exprs, ", "))
 	elseif node.type == "assign" then
+		if #node.exprs == 1 and node.exprs[1].type == "func" and #node.idents == 1 then
+			local f = node.exprs[1]
+			local parts = {}
+			for _, p in ipairs(f.params) do parts[#parts + 1] = p end
+			if f.vararg then parts[#parts + 1] = "..." end
+			local body = display(f.body):gsub("\n", "\n\t")
+			return string.format("function %s(%s)\n\t%s\nend", node.idents[1], table.concat(parts, ", "), body)
+		end
 		local exprs = util.map(node.exprs, display)
 		return string.format("%s = %s", table.concat(node.idents, ", "), table.concat(exprs, ", "))
 	elseif node.type == "nil" then
@@ -67,6 +75,24 @@ local function display(node)
 		local exprs = util.map(node.exprs, display)
 		local header = string.format("for %s in %s", table.concat(node.idents, ", "), table.concat(exprs, ", "))
 		return string.format("%s do\n\t%s\nend", header, body)
+	elseif node.type == "table" then
+		local out = {}
+		for _, f in ipairs(node.fields) do
+			if f.key then
+				out[#out + 1] = string.format("[%s] = %s", display(f.key), display(f.value))
+			elseif f.name then
+				out[#out + 1] = string.format("%s = %s", f.name, display(f.value))
+			else
+				out[#out + 1] = display(f.value)
+			end
+		end
+		return "{" .. table.concat(out, ", ") .. "}"
+	elseif node.type == "func" then
+		local parts = {}
+		for _, p in ipairs(node.params) do parts[#parts + 1] = p end
+		if node.vararg then parts[#parts + 1] = "..." end
+		local body = display(node.body):gsub("\n", "\n\t")
+		return string.format("function(%s)\n\t%s\nend", table.concat(parts, ", "), body)
 	end
 
 	error("unexpected node type: " .. node.type)

@@ -142,6 +142,21 @@
 ---@field cond Node
 ---@field body Node
 
+---@class Node.Field
+---@field key Node?               -- for [expr] = value
+---@field value Node
+---@field name string?             -- for name = value
+
+---@class Node.Table: Node.Base
+---@field type "table"
+---@field fields Node.Field[]
+
+---@class Node.Func: Node.Base
+---@field type "func"
+---@field params string[]
+---@field vararg boolean
+---@field body Node
+
 ---@alias Node
 --- | Node.Ident
 --- | Node.Number
@@ -180,6 +195,8 @@
 --- | Node.Vararg
 --- | Node.Return
 --- | Node.Repeat
+--- | Node.Table
+--- | Node.Func
 
 local span = require("lj.compiler.span")
 
@@ -258,6 +275,9 @@ local function parse(tokens, src)
 	---@return Node?
 	local consumeExpr
 
+	---@return Node.Func
+	local parseFuncBody
+
 	local consumeAtom = function()
 		if consume("true") then return { type = "bool", value = true } end
 		if consume("false") then return { type = "bool", value = false } end
@@ -268,6 +288,43 @@ local function parse(tokens, src)
 			local e = consumeExpr()
 			assert(consume(")"), "expected ')'")
 			return e
+		end
+
+		if consume("{") then
+			local fields = {}
+			while not consume("}") do
+				-- Parse one field
+				if consume("[") then
+					local key = assert(consumeExpr(), "expected expression")
+					assert(consume("]"), "expected ']'")
+					assert(consume("="), "expected '='")
+					local value = assert(consumeExpr(), "expected expression")
+					fields[#fields + 1] = { key = key, value = value }
+				elseif peek("ident") then
+					local saved = i
+					local name = assert(ident(), "expected identifier")
+					if consume("=") then
+						local value = assert(consumeExpr(), "expected expression")
+						fields[#fields + 1] = { name = name.value, value = value }
+					else
+						i = saved
+						local value = assert(consumeExpr(), "expected expression")
+						fields[#fields + 1] = { value = value }
+					end
+				else
+					local value = assert(consumeExpr(), "expected expression")
+					fields[#fields + 1] = { value = value }
+				end
+				if not consume(",") and not consume(";") then
+					assert(consume("}"), "expected '}' or separator")
+					break
+				end
+			end
+			return { type = "table", fields = fields }
+		end
+
+		if consume("function") then
+			return parseFuncBody()
 		end
 
 		return ident() or number() or string() --[[@as Node?]]
@@ -339,6 +396,27 @@ local function parse(tokens, src)
 		end
 	end
 
+	parseFuncBody = function()
+		assert(consume("("), "expected '('")
+		local params = {}
+		local vararg = false
+		while not consume(")") do
+			if consume("...") then
+				vararg = true
+				assert(consume(")"), "expected ')' after '...'")
+				break
+			end
+			local p = assert(ident(), "expected parameter name")
+			params[#params + 1] = p.value
+			if not consume(",") then
+				assert(consume(")"), "expected ')'")
+				break
+			end
+		end
+		local body = assert(consumeBlock(nil, "end"), "expected function body")
+		return { type = "func", params = params, vararg = vararg, body = body }
+	end
+
 	---@return Node?
 	function consumeStmt()
 		while consume(";") do end
@@ -368,6 +446,11 @@ local function parse(tokens, src)
 		end
 
 		if consume("local") then
+			if consume("function") then
+				local name = assert(ident(), "expected function name")
+				local funcNode = parseFuncBody()
+				return { type = "local", idents = { name.value }, exprs = { funcNode } }
+			end
 			local idents = {}
 			while true do
 				local i = assert(ident(), "expected identifier")
@@ -404,6 +487,12 @@ local function parse(tokens, src)
 			end
 
 			return { type = "assign", idents = idents, exprs = exprs }
+		end
+
+		if consume("function") then
+			local name = assert(ident(), "expected function name")
+			local funcNode = parseFuncBody()
+			return { type = "assign", idents = { name.value }, exprs = { funcNode } }
 		end
 
 		if consume("break") then
@@ -444,8 +533,15 @@ local function parse(tokens, src)
 					step = assert(consumeExpr(), "expected expression")
 				end
 				local body = assert(consumeBlock("do", "end"), "expected 'do'")
-				return { type = "ifor", idents = { first.value }, start = start, finish = finishVal, step = step, body =
-				body }
+				return {
+					type = "ifor",
+					idents = { first.value },
+					start = start,
+					finish = finishVal,
+					step = step,
+					body =
+						body
+				}
 			else
 				-- generic for: namelist in explist
 				local idents = { first.value }

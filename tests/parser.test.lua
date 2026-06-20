@@ -508,6 +508,157 @@ test.it("errors on generic for without do", function()
 	test.falsy(ok)
 end)
 
+-- Table constructors
+
+test.it("parses empty table", function()
+	local node = p("local x = {}")
+	local stmt = node.body[1]
+	test.equal(stmt.exprs[1].type, "table")
+	test.deepEqual(stmt.exprs[1].fields, {})
+end)
+
+test.it("parses array-like table", function()
+	local node = p("local x = {1, 2, 3}")
+	local t = node.body[1].exprs[1]
+	test.equal(#t.fields, 3)
+	test.equal(t.fields[1].value.value, 1)
+	test.equal(t.fields[2].value.value, 2)
+	test.equal(t.fields[3].value.value, 3)
+end)
+
+test.it("parses record-like table", function()
+	local node = p("local x = {a = 1, b = 2}")
+	local t = node.body[1].exprs[1]
+	test.equal(#t.fields, 2)
+	test.equal(t.fields[1].name, "a")
+	test.equal(t.fields[1].value.value, 1)
+	test.equal(t.fields[2].name, "b")
+	test.equal(t.fields[2].value.value, 2)
+end)
+
+test.it("parses keyed table field", function()
+	local node = p("local x = {[k] = v}")
+	local t = node.body[1].exprs[1]
+	test.equal(#t.fields, 1)
+	test.equal(t.fields[1].key.type, "ident")
+	test.equal(t.fields[1].key.value, "k")
+	test.equal(t.fields[1].value.value, "v")
+end)
+
+test.it("parses mixed table", function()
+	local node = p("local x = {1, a = 2, [k] = 3}")
+	local t = node.body[1].exprs[1]
+	test.equal(#t.fields, 3)
+	test.equal(t.fields[1].value.value, 1)
+	test.equal(t.fields[2].name, "a")
+	test.equal(t.fields[3].key.value, "k")
+end)
+
+test.it("parses table with trailing separator", function()
+	local node = p("local x = {1, 2,}")
+	local t = node.body[1].exprs[1]
+	test.equal(#t.fields, 2)
+end)
+
+test.it("parses table with semicolon separators", function()
+	local node = p("local x = {1; 2; 3}")
+	local t = node.body[1].exprs[1]
+	test.equal(#t.fields, 3)
+end)
+
+test.it("parses nested tables", function()
+	local node = p("local x = {{1}, {a = {2}}}")
+	local t = node.body[1].exprs[1]
+	test.equal(#t.fields, 2)
+	test.equal(t.fields[1].value.type, "table")
+	test.equal(t.fields[2].value.type, "table")
+end)
+
+test.it("errors on table without closing brace", function()
+	local ok = pcall(function() p("{1, 2") end)
+	test.falsy(ok)
+end)
+
+-- Function definitions
+
+test.it("parses global function definition", function()
+	local node = p("function f() end")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "assign")
+	test.deepEqual(stmt.idents, { "f" })
+	test.equal(stmt.exprs[1].type, "func")
+end)
+
+test.it("parses local function definition", function()
+	local node = p("local function f() end")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "local")
+	test.deepEqual(stmt.idents, { "f" })
+	test.equal(stmt.exprs[1].type, "func")
+end)
+
+test.it("parses function with parameters", function()
+	local node = p("function f(a, b, c) end")
+	local func = node.body[1].exprs[1]
+	test.deepEqual(func.params, { "a", "b", "c" })
+	test.equal(func.vararg, false)
+end)
+
+test.it("parses function with vararg", function()
+	local node = p("function f(...) end")
+	local func = node.body[1].exprs[1]
+	test.deepEqual(func.params, {})
+	test.equal(func.vararg, true)
+end)
+
+test.it("parses function with params and vararg", function()
+	local node = p("function f(a, ...) end")
+	local func = node.body[1].exprs[1]
+	test.deepEqual(func.params, { "a" })
+	test.equal(func.vararg, true)
+end)
+
+test.it("parses function with body statements", function()
+	local node = p("function f() x = 1 return x end")
+	local func = node.body[1].exprs[1]
+	test.equal(#func.body.body, 2)
+	test.equal(func.body.body[1].type, "assign")
+	test.equal(func.body.body[2].type, "return")
+end)
+
+test.it("parses anonymous function in expression", function()
+	local node = p("local x = function() return 1 end")
+	local func = node.body[1].exprs[1]
+	test.equal(func.type, "func")
+	test.equal(#func.body.body, 1)
+	test.equal(func.body.body[1].type, "return")
+end)
+
+test.it("parses nested functions", function()
+	local node = p("function f() local function g() end end")
+	local func = node.body[1].exprs[1]
+	test.equal(#func.body.body, 1)
+	test.equal(func.body.body[1].type, "local")
+	test.equal(func.body.body[1].exprs[1].type, "func")
+end)
+
+test.it("parses function in table", function()
+	local node = p("local x = {f = function() end}")
+	local t = node.body[1].exprs[1]
+	test.equal(t.fields[1].name, "f")
+	test.equal(t.fields[1].value.type, "func")
+end)
+
+test.it("errors on function without name", function()
+	local ok = pcall(function() p("function () end") end)
+	test.falsy(ok)
+end)
+
+test.it("errors on function without end", function()
+	local ok = pcall(function() p("function f() local x = 1") end)
+	test.falsy(ok)
+end)
+
 -- Binary operators
 
 ---@param node Node
