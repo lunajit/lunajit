@@ -16,7 +16,12 @@ VM.__index = VM
 ---@param globals? table
 ---@return lj.VM
 function VM.new(globals)
-	local self = setmetatable({ env = globals or {}, _callResultCount = 0, _lastCallDst = 0 }, VM)
+	local self = setmetatable({
+		env = globals or {},
+		_callResultCount = 0,
+		_lastCallDst = 0,
+		_openUpvalues = {}, -- reg -> list of upvalue objects
+	}, VM)
 	return self
 end
 
@@ -46,6 +51,13 @@ function VM:run(chunk)
 	end
 
 	return self._result
+end
+
+---Create an upvalue object pointing to a register in the current frame.
+---@param reg number
+---@return table
+local function makeUpvalue(reg)
+	return { open = true, reg = reg, R = nil, value = nil }
 end
 
 ---@private
@@ -89,9 +101,6 @@ function VM:_step()
 		end
 	elseif ins.op == Op.RETURN then
 		local count = ins.src
-		-- If this RETURN immediately follows a CALL to the same register,
-		-- use the actual call result count so multi-return calls propagate.
-		-- Also use _callResultCount if set by VARARG for multi-return.
 		if count == -1 and (self._lastCallDst == dst or self._callResultCount > 0) then
 			count = self._callResultCount
 		elseif count == -1 then
@@ -125,11 +134,88 @@ function VM:_step()
 				R[dst + i] = results[i + 1]
 			end
 			self._callResultCount = nresults
+		elseif type(f) == "table" and f.chunk then
+			-- Closure call
+			self:_callClosure(f, dst, nargs)
 		elseif type(f) == "table" and f.ops then
-			-- Sub-chunk call: push a new frame and execute it.
-			self:_callChunk(f, dst, nargs)
+			-- Raw chunk call (top-level)
+			self:_callChunk(f, dst, nargs, nil)
 		else
 			error("attempt to call a " .. type(f) .. " value")
+		end
+	elseif ins.op == Op.CLOSURE then
+		-- Create a closure from chunk constant and capture upvalues
+		local subChunk = K[ins.idx]
+		local upvalues = {}
+		if subChunk.upvalues then
+			for i, desc in ipairs(subChunk.upvalues) do
+				if desc < 0 then
+					-- Negative: reference outer closure's upvalue by index
+					local outerUvIdx = -desc
+					upvalues[i] = self._upvalues[outerUvIdx]
+				else
+					-- Positive: capture register from current frame
+					local outerReg = desc
+					-- Find existing open upvalue for this (frame, register) pair,
+					-- or create a new one.
+					local uv = nil
+					local byFrame = self._openUpvalues[R]
+					if byFrame then
+						local list = byFrame[outerReg]
+						if list then
+							for _, u in ipairs(list) do
+								if u.open then
+									uv = u; break
+								end
+							end
+						end
+					end
+					if not uv then
+						uv = makeUpvalue(outerReg)
+						uv.R = R
+						if not self._openUpvalues[R] then
+							self._openUpvalues[R] = {}
+						end
+						if not self._openUpvalues[R][outerReg] then
+							self._openUpvalues[R][outerReg] = {}
+						end
+						self._openUpvalues[R][outerReg][#self._openUpvalues[R][outerReg] + 1] = uv
+					end
+					upvalues[i] = uv
+				end
+			end
+		end
+		R[dst] = { chunk = subChunk, upvalues = upvalues }
+	elseif ins.op == Op.GETUPVAL then
+		local uv = self._upvalues[ins.src]
+		if uv.open then
+			R[dst] = uv.R[uv.reg]
+		else
+			R[dst] = uv.value
+		end
+	elseif ins.op == Op.SETUPVAL then
+		local uv = self._upvalues[ins.dst]
+		if uv.open then
+			uv.R[uv.reg] = R[ins.src]
+		else
+			uv.value = R[ins.src]
+		end
+	elseif ins.op == Op.CLOSE then
+		-- Close all open upvalues at or above the given register in the current frame
+		local reg = ins.dst
+		local byFrame = self._openUpvalues[R]
+		if byFrame then
+			for r, list in pairs(byFrame) do
+				if r >= reg then
+					for _, uv in ipairs(list) do
+						if uv.open then
+							uv.value = uv.R[uv.reg]
+							uv.open = false
+							uv.R = nil
+						end
+					end
+				end
+			end
 		end
 	elseif ins.op == Op.NEWTABLE then
 		R[dst] = {}
@@ -169,9 +255,9 @@ function VM:_step()
 		local base = self._varargBase or 1
 		local count = self._varargCount or 0
 		local n = ins.a
-		if n == 0 then n = count end -- 0 means copy all
+		if n == 0 then n = count end
 		local fixed = ins.b or 0
-		self._callResultCount = fixed + n -- let RETURN know the total count
+		self._callResultCount = fixed + n
 		for i = 0, n - 1 do
 			if i < count then
 				R[dst + i] = R[base + i]
@@ -179,27 +265,20 @@ function VM:_step()
 				R[dst + i] = nil
 			end
 		end
-	elseif ins.op == Op.GETUPVAL then
-		local chunk = self._chunk
-		local outerReg = chunk.upvalues and chunk.upvalues[ins.src]
-		if outerReg and self._outerR then
-			R[dst] = self._outerR[outerReg]
-		else
-			R[dst] = nil
-		end
-	elseif ins.op == Op.SETUPVAL then
-		local chunk = self._chunk
-		local outerReg = chunk.upvalues and chunk.upvalues[ins.dst]
-		if outerReg and self._outerR then
-			self._outerR[outerReg] = R[ins.src]
-		end
 	end
 
 	self._pc = self._pc + 1
 end
 
+---Call a closure (table with .chunk and .upvalues).
 ---@private
-function VM:_callChunk(chunk, base, nargs)
+function VM:_callClosure(closure, base, nargs)
+	local chunk = closure.chunk
+	self:_callChunk(chunk, base, nargs, closure.upvalues)
+end
+
+---@private
+function VM:_callChunk(chunk, base, nargs, upvalues)
 	local savedOps = self._ops
 	local savedLen = self._len
 	local savedPc = self._pc
@@ -208,15 +287,14 @@ function VM:_callChunk(chunk, base, nargs)
 	local savedK = self._K
 	local savedVarargBase = self._varargBase
 	local savedVarargCount = self._varargCount
-	local savedOuterR = self._outerR
-	local savedChunk = self._chunk
+	local savedUpvalues = self._upvalues
 
 	local R = { [0] = self.env }
 	for i = 1, nargs do
 		R[i] = savedR[base + i]
 	end
 
-	-- Compute vararg info: extra arguments beyond named params
+	-- Compute vararg info
 	local numParams = chunk.numParams or 0
 	if chunk.hasVararg then
 		self._varargBase = numParams + 1
@@ -231,14 +309,16 @@ function VM:_callChunk(chunk, base, nargs)
 	self._pc = 1
 	self._R = R
 	self._K = chunk.constants
-	self._chunk = chunk
-	self._outerR = savedR
+	self._upvalues = upvalues or {}
 
 	while self._pc <= self._len do
 		self:_step()
 	end
 
-	-- Write return values to consecutive result registers.
+	-- Close any still-open upvalues that reference this frame before it's destroyed.
+	self:_closeFrameUpvalues(R)
+
+	-- Write return values
 	local result = self._result
 	if type(result) == "table" and result.n then
 		self._callResultCount = result.n
@@ -258,8 +338,25 @@ function VM:_callChunk(chunk, base, nargs)
 	self._K = savedK
 	self._varargBase = savedVarargBase
 	self._varargCount = savedVarargCount
-	self._outerR = savedOuterR
-	self._chunk = savedChunk
+	self._upvalues = savedUpvalues
+end
+
+---Close all open upvalues that reference the given register frame.
+---@private
+function VM:_closeFrameUpvalues(R)
+	local byFrame = self._openUpvalues[R]
+	if byFrame then
+		for reg, list in pairs(byFrame) do
+			for _, uv in ipairs(list) do
+				if uv.open then
+					uv.value = uv.R[uv.reg]
+					uv.open = false
+					uv.R = nil
+				end
+			end
+		end
+		self._openUpvalues[R] = nil
+	end
 end
 
 ---Compile and run source code in one call.

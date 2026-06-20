@@ -69,6 +69,8 @@ local Op = {
 	VARARG   = 30,
 	GETUPVAL = 31,
 	SETUPVAL = 32,
+	CLOSURE  = 33,
+	CLOSE    = 34,
 }
 
 ---@class lj.Chunk
@@ -77,7 +79,7 @@ local Op = {
 ---@field opCount number
 ---@field numParams number
 ---@field hasVararg boolean
----@field upvalues table<number, number>
+---@field upvalues number[]  list of outer register numbers for captured upvalues
 local Chunk = {}
 Chunk.__index = Chunk
 
@@ -366,19 +368,34 @@ function Chunk:vararg(dst, count, fixed)
 	return self
 end
 
---- R[dst] = outerR[upvalues[idx]]
+--- R[dst] = upvalues[idx].value (or outerR[reg] if open)
 ---@param dst number
----@param idx number
+---@param idx number  upvalue index into closure's upvalues list
 function Chunk:getUpval(dst, idx)
 	self:_emit({ op = Op.GETUPVAL, dst = dst, src = idx })
 	return self
 end
 
---- outerR[upvalues[idx]] = R[src]
----@param idx number
+--- upvalues[idx].value = R[src] (or outerR[reg] = R[src] if open)
+---@param idx number  upvalue index into closure's upvalues list
 ---@param src number
 function Chunk:setUpval(idx, src)
 	self:_emit({ op = Op.SETUPVAL, dst = idx, src = src })
+	return self
+end
+
+--- Create a closure from chunk constant[idx], capturing upvalues
+---@param dst number  destination register
+---@param idx number   constant index of the sub-chunk
+function Chunk:closure(dst, idx)
+	self:_emit({ op = Op.CLOSURE, dst = dst, idx = idx })
+	return self
+end
+
+--- Close the upvalue at upvalues[idx] (copy value from register, mark closed)
+---@param idx number  upvalue index into closure's upvalues list
+function Chunk:closeUpval(idx)
+	self:_emit({ op = Op.CLOSE, dst = idx, src = 0 })
 	return self
 end
 

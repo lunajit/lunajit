@@ -40,6 +40,17 @@ end
 local function exitScope(ctx)
 	local frame = ctx.scopeStack[#ctx.scopeStack]
 	ctx.scopeStack[#ctx.scopeStack] = nil
+	-- Close any upvalues that reference locals in this scope.
+	-- The scope's regCount marks the first register of this scope.
+	-- Any captured registers >= frame.regCount are in this scope.
+	if ctx.capturedRegs then
+		for reg, _ in pairs(ctx.capturedRegs) do
+			if reg >= frame.regCount then
+				ctx.chunk:closeUpval(reg)
+				ctx.capturedRegs[reg] = nil
+			end
+		end
+	end
 	-- Restore shadowed outer locals before clearing this scope's declarations.
 	for name, prevReg in pairs(frame.prev) do
 		ctx.locals[name] = prevReg
@@ -93,15 +104,40 @@ local function resolveLocal(ctx, name)
 	return ctx.locals[name]
 end
 
+---Mark that a register has been captured by an inner function (for scope close).
+---@param ctx lj.Codegen.Context
+---@param reg number
+local function markCaptured(ctx, reg)
+	if ctx then
+		ctx.capturedRegs = ctx.capturedRegs or {}
+		ctx.capturedRegs[reg] = true
+	end
+end
+
 ---Resolve a name in enclosing scopes (for upvalue capture).
+---Returns the register number in the immediately enclosing context,
+---creating intermediate upvalues in any contexts between.
 ---@param ctx lj.Codegen.Context
 ---@param name string
----@return number?
+---@return number? outerReg in ctx.outerCtx.locals (or nil)
 local function resolveOuter(ctx, name)
-	local reg = ctx.locals[name]
+	if not ctx.outerCtx then return nil end
+	local reg = ctx.outerCtx.locals[name]
 	if reg then return reg end
-	if ctx.outerCtx then return resolveOuter(ctx.outerCtx, name) end
-	return nil
+	-- Not in immediate outer — recursively resolve and create an intermediate upvalue
+	local innerReg = resolveOuter(ctx.outerCtx, name)
+	if not innerReg then return nil end
+	-- Create an upvalue in the outer context to forward this capture
+	local outerCtx = ctx.outerCtx
+	local uvIdx = #outerCtx.chunk.upvalues + 1
+	outerCtx.chunk.upvalues[uvIdx] = innerReg
+	outerCtx.uvMap[name] = uvIdx
+	markCaptured(outerCtx.outerCtx, innerReg)
+	-- Now this context can capture the outer's upvalue
+	local myUvIdx = #ctx.chunk.upvalues + 1
+	ctx.chunk.upvalues[myUvIdx] = -uvIdx -- ref outer's upvalue
+	ctx.uvMap[name] = myUvIdx
+	return nil                        -- signal that it's captured as an outer uv ref, not a raw reg
 end
 
 ---@param ctx lj.Codegen.Context
@@ -168,28 +204,44 @@ local function compileIdent(ctx, node, dst)
 			ctx.chunk:move(dst, reg)
 		end
 	elseif ctx.outerCtx then
-		-- Look up in enclosing scope
-		local outerReg = resolveOuter(ctx.outerCtx, name)
+		-- First check if this name is an upvalue in the outer closure
+		local outerUv = ctx.outerCtx.uvMap and ctx.outerCtx.uvMap[name]
+		if outerUv then
+			-- Capture the outer closure's upvalue (negative index)
+			local uvIdx = #ctx.chunk.upvalues + 1
+			ctx.chunk.upvalues[uvIdx] = -outerUv -- negative = outer uv ref
+			ctx.uvMap[name] = uvIdx
+			ctx.chunk:getUpval(dst, uvIdx)
+			return
+		end
+		-- Look up in enclosing scope for a raw register
+		local outerReg = resolveOuter(ctx, name)
 		if outerReg then
 			-- Find or create upvalue index for this outer register
 			local uvIdx = nil
-			for k, v in pairs(ctx.chunk.upvalues) do
-				if v == outerReg then
-					uvIdx = k; break
+			for i, r in ipairs(ctx.chunk.upvalues) do
+				if r == outerReg then
+					uvIdx = i; break
 				end
 			end
 			if not uvIdx then
-				ctx.constCount = ctx.constCount + 1
-				uvIdx = ctx.constCount
-				ctx.chunk.constants[uvIdx] = outerReg
-				ctx.chunk.upvalues[uvIdx] = outerReg
+				ctx.chunk.upvalues[#ctx.chunk.upvalues + 1] = outerReg
+				uvIdx = #ctx.chunk.upvalues
+				-- Mark this register as captured in the outer context
+				markCaptured(ctx.outerCtx, outerReg)
+				-- Record the upvalue index for nested closures to reference
+				ctx.uvMap[name] = uvIdx
 			end
 			ctx.chunk:getUpval(dst, uvIdx)
+			return
+		elseif ctx.uvMap[name] then
+			-- resolveOuter already created intermediate upvalues; emit the getupval
+			ctx.chunk:getUpval(dst, ctx.uvMap[name])
 			return
 		end
 		-- Fall through to global lookup
 	end
-	if not reg and not (ctx.outerCtx and resolveOuter(ctx.outerCtx, name)) then
+	if not reg and not (ctx.outerCtx and resolveOuter(ctx, name)) and not ctx.uvMap[name] then
 		local idx = ctx.ci[name]
 		if not idx then
 			ctx.constCount = ctx.constCount + 1
@@ -427,7 +479,7 @@ compileExpr = function(ctx, node, dst, nresults)
 		ctx.constCount = ctx.constCount + 1
 		local fidx = ctx.constCount
 		ctx.chunk.constants[fidx] = subChunk
-		ctx.chunk:loadConstant(dst, fidx)
+		ctx.chunk:closure(dst, fidx)
 	else
 		error("codegen: unsupported expression type: " .. tostring(t))
 	end
@@ -510,20 +562,20 @@ compileStmt = function(ctx, stmt)
 						ctx.chunk:loadNil(reg, 1)
 					end
 				elseif ctx.outerCtx then
-					local outerReg = resolveOuter(ctx.outerCtx, v.value)
+					local outerReg = resolveOuter(ctx, v.value)
 					if outerReg then
 						-- Upvalue write
 						local uvIdx = nil
-						for k, v2 in pairs(ctx.chunk.upvalues) do
-							if v2 == outerReg then
-								uvIdx = k; break
+						for i, r in ipairs(ctx.chunk.upvalues) do
+							if r == outerReg then
+								uvIdx = i; break
 							end
 						end
 						if not uvIdx then
-							ctx.constCount = ctx.constCount + 1
-							uvIdx = ctx.constCount
-							ctx.chunk.constants[uvIdx] = outerReg
-							ctx.chunk.upvalues[uvIdx] = outerReg
+							ctx.chunk.upvalues[#ctx.chunk.upvalues + 1] = outerReg
+							uvIdx = #ctx.chunk.upvalues
+							markCaptured(ctx.outerCtx, outerReg)
+							ctx.uvMap[v.value] = uvIdx
 						end
 						if valReg then
 							ctx.chunk:setUpval(uvIdx, valReg)
@@ -531,6 +583,15 @@ compileStmt = function(ctx, stmt)
 							local tmp = allocReg(ctx)
 							ctx.chunk:loadNil(tmp, 1)
 							ctx.chunk:setUpval(uvIdx, tmp)
+						end
+					elseif ctx.uvMap[v.value] then
+						-- resolveOuter already created the upvalue
+						if valReg then
+							ctx.chunk:setUpval(ctx.uvMap[v.value], valReg)
+						else
+							local tmp = allocReg(ctx)
+							ctx.chunk:loadNil(tmp, 1)
+							ctx.chunk:setUpval(ctx.uvMap[v.value], tmp)
 						end
 					else
 						-- Fall through to global
@@ -721,6 +782,10 @@ compileStmt = function(ctx, stmt)
 
 		compileStmt(ctx, stmt.body)
 
+		-- Close upvalues for the loop variable so the next iteration
+		-- creates fresh captures (closures see the per-iteration value).
+		ctx.chunk:closeUpval(iterReg)
+
 		ctx.chunk:add(iterReg, iterReg, stepReg)
 		jumpTo(ctx, labelStart)
 		defineLabel(ctx, labelEnd)
@@ -750,9 +815,11 @@ compileChunk = function(node, params, vararg, outerCtx)
 	local chunk = Chunk.new()
 	chunk.numParams = params and #params or 0
 	chunk.hasVararg = vararg or false
-	chunk.upvalues = {}
+	chunk.upvalues = {} -- list: positive=outer reg, negative=outer uv index
 	local ctx = makeContext(chunk)
 	ctx.outerCtx = outerCtx
+	ctx.capturedRegs = {} -- reg -> true for locals captured by inner functions
+	ctx.uvMap = {}     -- name -> uvIdx for locals captured as upvalues
 
 	if params then
 		for i, name in ipairs(params) do
