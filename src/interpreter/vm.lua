@@ -60,6 +60,51 @@ local function makeUpvalue(reg)
 	return { open = true, reg = reg, R = nil, value = nil }
 end
 
+---Find or create an open upvalue for (frame, register).
+---@param R table  current register frame
+---@param reg number
+---@return table upvalue
+local function captureUpvalue(self, R, reg)
+	local byFrame = self._openUpvalues[R]
+	if byFrame then
+		local list = byFrame[reg]
+		if list then
+			for _, u in ipairs(list) do
+				if u.open then return u end
+			end
+		end
+	else
+		byFrame = {}
+		self._openUpvalues[R] = byFrame
+	end
+	local uv = makeUpvalue(reg)
+	uv.R = R
+	if not byFrame[reg] then byFrame[reg] = {} end
+	byFrame[reg][#byFrame[reg] + 1] = uv
+	return uv
+end
+
+---Close upvalues in `R` at or above `fromReg`. If `fromReg` is nil, close all.
+---@private
+function VM:_closeUpvalues(R, fromReg)
+	local byFrame = self._openUpvalues[R]
+	if not byFrame then return end
+	for reg, list in pairs(byFrame) do
+		if fromReg == nil or reg >= fromReg then
+			for _, uv in ipairs(list) do
+				if uv.open then
+					uv.value = uv.R[uv.reg]
+					uv.open = false
+					uv.R = nil
+				end
+			end
+		end
+	end
+	if fromReg == nil then
+		self._openUpvalues[R] = nil
+	end
+end
+
 ---@private
 function VM:_step()
 	local ins = self._ops[self._pc]
@@ -151,37 +196,10 @@ function VM:_step()
 			for i, desc in ipairs(subChunk.upvalues) do
 				if desc < 0 then
 					-- Negative: reference outer closure's upvalue by index
-					local outerUvIdx = -desc
-					upvalues[i] = self._upvalues[outerUvIdx]
+					upvalues[i] = self._upvalues[-desc]
 				else
 					-- Positive: capture register from current frame
-					local outerReg = desc
-					-- Find existing open upvalue for this (frame, register) pair,
-					-- or create a new one.
-					local uv = nil
-					local byFrame = self._openUpvalues[R]
-					if byFrame then
-						local list = byFrame[outerReg]
-						if list then
-							for _, u in ipairs(list) do
-								if u.open then
-									uv = u; break
-								end
-							end
-						end
-					end
-					if not uv then
-						uv = makeUpvalue(outerReg)
-						uv.R = R
-						if not self._openUpvalues[R] then
-							self._openUpvalues[R] = {}
-						end
-						if not self._openUpvalues[R][outerReg] then
-							self._openUpvalues[R][outerReg] = {}
-						end
-						self._openUpvalues[R][outerReg][#self._openUpvalues[R][outerReg] + 1] = uv
-					end
-					upvalues[i] = uv
+					upvalues[i] = captureUpvalue(self, R, desc)
 				end
 			end
 		end
@@ -202,21 +220,7 @@ function VM:_step()
 		end
 	elseif ins.op == Op.CLOSE then
 		-- Close all open upvalues at or above the given register in the current frame
-		local reg = ins.dst
-		local byFrame = self._openUpvalues[R]
-		if byFrame then
-			for r, list in pairs(byFrame) do
-				if r >= reg then
-					for _, uv in ipairs(list) do
-						if uv.open then
-							uv.value = uv.R[uv.reg]
-							uv.open = false
-							uv.R = nil
-						end
-					end
-				end
-			end
-		end
+		self:_closeUpvalues(R, ins.dst)
 	elseif ins.op == Op.NEWTABLE then
 		R[dst] = {}
 	elseif ins.op == Op.SETFIELD then
@@ -316,7 +320,7 @@ function VM:_callChunk(chunk, base, nargs, upvalues)
 	end
 
 	-- Close any still-open upvalues that reference this frame before it's destroyed.
-	self:_closeFrameUpvalues(R)
+	self:_closeUpvalues(R)
 
 	-- Write return values
 	local result = self._result
@@ -339,24 +343,6 @@ function VM:_callChunk(chunk, base, nargs, upvalues)
 	self._varargBase = savedVarargBase
 	self._varargCount = savedVarargCount
 	self._upvalues = savedUpvalues
-end
-
----Close all open upvalues that reference the given register frame.
----@private
-function VM:_closeFrameUpvalues(R)
-	local byFrame = self._openUpvalues[R]
-	if byFrame then
-		for reg, list in pairs(byFrame) do
-			for _, uv in ipairs(list) do
-				if uv.open then
-					uv.value = uv.R[uv.reg]
-					uv.open = false
-					uv.R = nil
-				end
-			end
-		end
-		self._openUpvalues[R] = nil
-	end
 end
 
 ---Compile and run source code in one call.

@@ -115,29 +115,51 @@ local function markCaptured(ctx, reg)
 end
 
 ---Resolve a name in enclosing scopes (for upvalue capture).
----Returns the register number in the immediately enclosing context,
----creating intermediate upvalues in any contexts between.
+---Always returns a uvIdx (into ctx.chunk.upvalues) or nil.
+---Side effect: creates upvalue entries and sets ctx.uvMap[name].
 ---@param ctx lj.Codegen.Context
 ---@param name string
----@return number? outerReg in ctx.outerCtx.locals (or nil)
+---@return number? uvIdx
 local function resolveOuter(ctx, name)
 	if not ctx.outerCtx then return nil end
-	local reg = ctx.outerCtx.locals[name]
-	if reg then return reg end
-	-- Not in immediate outer — recursively resolve and create an intermediate upvalue
-	local innerReg = resolveOuter(ctx.outerCtx, name)
-	if not innerReg then return nil end
-	-- Create an upvalue in the outer context to forward this capture
-	local outerCtx = ctx.outerCtx
-	local uvIdx = #outerCtx.chunk.upvalues + 1
-	outerCtx.chunk.upvalues[uvIdx] = innerReg
-	outerCtx.uvMap[name] = uvIdx
-	markCaptured(outerCtx.outerCtx, innerReg)
-	-- Now this context can capture the outer's upvalue
-	local myUvIdx = #ctx.chunk.upvalues + 1
-	ctx.chunk.upvalues[myUvIdx] = -uvIdx -- ref outer's upvalue
-	ctx.uvMap[name] = myUvIdx
-	return nil                        -- signal that it's captured as an outer uv ref, not a raw reg
+	if ctx.uvMap[name] then return ctx.uvMap[name] end
+
+	-- Direct local in the immediately enclosing context?
+	local outerReg = ctx.outerCtx.locals[name]
+	if outerReg then
+		-- Reuse existing upvalue slot for this register if one exists
+		for i, r in ipairs(ctx.chunk.upvalues) do
+			if r == outerReg then
+				ctx.uvMap[name] = i
+				return i
+			end
+		end
+		local uvIdx = #ctx.chunk.upvalues + 1
+		ctx.chunk.upvalues[uvIdx] = outerReg
+		ctx.uvMap[name] = uvIdx
+		markCaptured(ctx.outerCtx, outerReg)
+		return uvIdx
+	end
+
+	-- The outer context has already resolved this as an upvalue?
+	local outerUvIdx = ctx.outerCtx.uvMap[name]
+	if outerUvIdx then
+		local uvIdx = #ctx.chunk.upvalues + 1
+		ctx.chunk.upvalues[uvIdx] = -outerUvIdx
+		ctx.uvMap[name] = uvIdx
+		return uvIdx
+	end
+
+	-- Not in immediate outer — recursively resolve through intermediate contexts.
+	local innerUvIdx = resolveOuter(ctx.outerCtx, name)
+	if innerUvIdx then
+		local uvIdx = #ctx.chunk.upvalues + 1
+		ctx.chunk.upvalues[uvIdx] = -innerUvIdx
+		ctx.uvMap[name] = uvIdx
+		return uvIdx
+	end
+
+	return nil
 end
 
 ---@param ctx lj.Codegen.Context
@@ -192,6 +214,7 @@ end
 
 local compileExpr
 local compileChunk
+local constIdx
 
 ---@param ctx lj.Codegen.Context
 ---@param node Node
@@ -200,57 +223,17 @@ local function compileIdent(ctx, node, dst)
 	local name = node.value
 	local reg = resolveLocal(ctx, name)
 	if reg then
-		if dst ~= reg then
-			ctx.chunk:move(dst, reg)
-		end
-	elseif ctx.outerCtx then
-		-- First check if this name is an upvalue in the outer closure
-		local outerUv = ctx.outerCtx.uvMap and ctx.outerCtx.uvMap[name]
-		if outerUv then
-			-- Capture the outer closure's upvalue (negative index)
-			local uvIdx = #ctx.chunk.upvalues + 1
-			ctx.chunk.upvalues[uvIdx] = -outerUv -- negative = outer uv ref
-			ctx.uvMap[name] = uvIdx
-			ctx.chunk:getUpval(dst, uvIdx)
-			return
-		end
-		-- Look up in enclosing scope for a raw register
-		local outerReg = resolveOuter(ctx, name)
-		if outerReg then
-			-- Find or create upvalue index for this outer register
-			local uvIdx = nil
-			for i, r in ipairs(ctx.chunk.upvalues) do
-				if r == outerReg then
-					uvIdx = i; break
-				end
-			end
-			if not uvIdx then
-				ctx.chunk.upvalues[#ctx.chunk.upvalues + 1] = outerReg
-				uvIdx = #ctx.chunk.upvalues
-				-- Mark this register as captured in the outer context
-				markCaptured(ctx.outerCtx, outerReg)
-				-- Record the upvalue index for nested closures to reference
-				ctx.uvMap[name] = uvIdx
-			end
-			ctx.chunk:getUpval(dst, uvIdx)
-			return
-		elseif ctx.uvMap[name] then
-			-- resolveOuter already created intermediate upvalues; emit the getupval
-			ctx.chunk:getUpval(dst, ctx.uvMap[name])
-			return
-		end
-		-- Fall through to global lookup
+		if dst ~= reg then ctx.chunk:move(dst, reg) end
+		return
 	end
-	if not reg and not (ctx.outerCtx and resolveOuter(ctx, name)) and not ctx.uvMap[name] then
-		local idx = ctx.ci[name]
-		if not idx then
-			ctx.constCount = ctx.constCount + 1
-			idx = ctx.constCount
-			ctx.chunk.constants[idx] = name
-			ctx.ci[name] = idx
-		end
-		ctx.chunk:getField(dst, ENV_REG, idx)
+	-- Try upvalue resolution (creates upvalue entries as a side effect)
+	local uvIdx = resolveOuter(ctx, name)
+	if uvIdx then
+		ctx.chunk:getUpval(dst, uvIdx)
+		return
 	end
+	-- Global lookup
+	ctx.chunk:getField(dst, ENV_REG, constIdx(ctx, name))
 end
 
 ---Flatten a concat chain into a list of segments, left to right.
@@ -268,7 +251,7 @@ end
 ---@param ctx lj.Codegen.Context
 ---@param value any
 ---@return number
-local function constIdx(ctx, value)
+function constIdx(ctx, value)
 	local idx = ctx.ci[value]
 	if not idx then
 		ctx.constCount = ctx.constCount + 1
@@ -282,13 +265,45 @@ end
 ---@param ctx lj.Codegen.Context
 ---@param node Node
 ---@param dst number
+---Map of binary-op AST types to { fn = Chunk method, flip = swap a/b, invert = add NOT }.
+local BINOPS = {
+	["+"]  = { fn = "add" },
+	["-"]  = { fn = "sub" },
+	["*"]  = { fn = "mul" },
+	["/"]  = { fn = "div" },
+	["%"]  = { fn = "mod" },
+	["^"]  = { fn = "pow" },
+	["|"]  = { fn = "bor" },
+	["~"]  = { fn = "bxor" },
+	["&"]  = { fn = "band" },
+	["<<"] = { fn = "shl" },
+	[">>"] = { fn = "shr" },
+	["=="] = { fn = "equals" },
+	["~="] = { fn = "equals", invert = true },
+	["<"]  = { fn = "lessThan" },
+	[">"]  = { fn = "lessThan", flip = true },
+	["<="] = { fn = "lessThan", flip = true, invert = true },
+	[">="] = { fn = "lessThan", invert = true },
+}
+
+---Emit a binary-op expression into `dst`.
+---@param ctx lj.Codegen.Context
+---@param bo table  BINOPS entry
+local function compileBinaryOp(ctx, node, dst, bo)
+	compileExpr(ctx, node.lhs, dst)
+	local bReg = allocReg(ctx)
+	compileExpr(ctx, node.rhs, bReg)
+	local a, b = dst, bReg
+	if bo.flip then a, b = b, dst end
+	ctx.chunk[bo.fn](ctx.chunk, dst, a, b)
+	if bo.invert then ctx.chunk:logicalNot(dst, dst) end
+end
+
 compileExpr = function(ctx, node, dst, nresults)
 	nresults = nresults or 1
 	local t = node.type
 
-	if t == "number" then
-		ctx.chunk:loadConstant(dst, constIdx(ctx, node.value))
-	elseif t == "string" then
+	if t == "number" or t == "string" then
 		ctx.chunk:loadConstant(dst, constIdx(ctx, node.value))
 	elseif t == "bool" then
 		ctx.chunk:loadBool(dst, node.value and 1 or 0)
@@ -298,6 +313,8 @@ compileExpr = function(ctx, node, dst, nresults)
 		ctx.chunk:vararg(dst, 1)
 	elseif t == "ident" then
 		compileIdent(ctx, node, dst)
+	elseif BINOPS[t] then
+		compileBinaryOp(ctx, node, dst, BINOPS[t])
 	elseif t == "not" then
 		compileExpr(ctx, node.rhs, dst)
 		ctx.chunk:logicalNot(dst, dst)
@@ -307,61 +324,6 @@ compileExpr = function(ctx, node, dst, nresults)
 	elseif t == "len" then
 		compileExpr(ctx, node.rhs, dst)
 		ctx.chunk:length(dst, dst)
-	elseif t == "+" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:add(dst, dst, bReg)
-	elseif t == "-" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:sub(dst, dst, bReg)
-	elseif t == "*" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:mul(dst, dst, bReg)
-	elseif t == "/" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:div(dst, dst, bReg)
-	elseif t == "%" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:mod(dst, dst, bReg)
-	elseif t == "^" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:pow(dst, dst, bReg)
-	elseif t == "|" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:bor(dst, dst, bReg)
-	elseif t == "~" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:bxor(dst, dst, bReg)
-	elseif t == "&" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:band(dst, dst, bReg)
-	elseif t == "<<" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:shl(dst, dst, bReg)
-	elseif t == ">>" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:shr(dst, dst, bReg)
 	elseif t == ".." then
 		local segments = {}
 		flattenConcat(node, segments)
@@ -374,39 +336,6 @@ compileExpr = function(ctx, node, dst, nresults)
 			ctx.regCount = startReg + #segments
 		end
 		ctx.chunk:concat(dst, startReg, startReg + #segments - 1)
-	elseif t == "==" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:equals(dst, dst, bReg)
-	elseif t == "~=" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:equals(dst, dst, bReg)
-		ctx.chunk:logicalNot(dst, dst)
-	elseif t == "<" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:lessThan(dst, dst, bReg)
-	elseif t == ">" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:lessThan(dst, bReg, dst)
-	elseif t == "<=" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:lessThan(dst, bReg, dst)
-		ctx.chunk:logicalNot(dst, dst)
-	elseif t == ">=" then
-		compileExpr(ctx, node.lhs, dst)
-		local bReg = allocReg(ctx)
-		compileExpr(ctx, node.rhs, bReg)
-		ctx.chunk:lessThan(dst, dst, bReg)
-		ctx.chunk:logicalNot(dst, dst)
 	elseif t == "and" then
 		compileExpr(ctx, node.lhs, dst)
 		local labelDone = "and_done_" .. tostring(dst) .. "_" .. tostring(#ctx.chunk.ops)
@@ -565,27 +494,10 @@ compileStmt = function(ctx, stmt)
 			if v.type == "ident" then
 				local reg = resolveLocal(ctx, v.value)
 				if reg then
-					if valReg then
-						ctx.chunk:move(reg, valReg)
-					else
-						ctx.chunk:loadNil(reg, 1)
-					end
-				elseif ctx.outerCtx then
-					local outerReg = resolveOuter(ctx, v.value)
-					if outerReg then
-						-- Upvalue write
-						local uvIdx = nil
-						for i, r in ipairs(ctx.chunk.upvalues) do
-							if r == outerReg then
-								uvIdx = i; break
-							end
-						end
-						if not uvIdx then
-							ctx.chunk.upvalues[#ctx.chunk.upvalues + 1] = outerReg
-							uvIdx = #ctx.chunk.upvalues
-							markCaptured(ctx.outerCtx, outerReg)
-							ctx.uvMap[v.value] = uvIdx
-						end
+					if valReg then ctx.chunk:move(reg, valReg) else ctx.chunk:loadNil(reg, 1) end
+				else
+					local uvIdx = resolveOuter(ctx, v.value)
+					if uvIdx then
 						if valReg then
 							ctx.chunk:setUpval(uvIdx, valReg)
 						else
@@ -593,17 +505,8 @@ compileStmt = function(ctx, stmt)
 							ctx.chunk:loadNil(tmp, 1)
 							ctx.chunk:setUpval(uvIdx, tmp)
 						end
-					elseif ctx.uvMap[v.value] then
-						-- resolveOuter already created the upvalue
-						if valReg then
-							ctx.chunk:setUpval(ctx.uvMap[v.value], valReg)
-						else
-							local tmp = allocReg(ctx)
-							ctx.chunk:loadNil(tmp, 1)
-							ctx.chunk:setUpval(ctx.uvMap[v.value], tmp)
-						end
 					else
-						-- Fall through to global
+						-- Global
 						local keyIdx = constIdx(ctx, v.value)
 						if valReg then
 							ctx.chunk:setField(ENV_REG, keyIdx, valReg)
@@ -612,15 +515,6 @@ compileStmt = function(ctx, stmt)
 							ctx.chunk:loadNil(tmp, 1)
 							ctx.chunk:setField(ENV_REG, keyIdx, tmp)
 						end
-					end
-				else
-					local keyIdx = constIdx(ctx, v.value)
-					if valReg then
-						ctx.chunk:setField(ENV_REG, keyIdx, valReg)
-					else
-						local tmp = allocReg(ctx)
-						ctx.chunk:loadNil(tmp, 1)
-						ctx.chunk:setField(ENV_REG, keyIdx, tmp)
 					end
 				end
 			elseif v.type == "dot" then
