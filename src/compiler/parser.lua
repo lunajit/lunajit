@@ -114,6 +114,12 @@ local function parse(tokens)
 		end
 	end
 
+	---@param t string
+	local function peek(t)
+		local token = tokens[i]
+		return token and token.type == t
+	end
+
 	local ident = function()
 		return consume("ident") --[[@as Token.Ident]]
 	end
@@ -224,28 +230,23 @@ local function parse(tokens)
 			return { type = "local", idents = idents, exprs = exprs }
 		end
 
-		-- Assignment (non-local): peek at ident before consuming
-		local current = tokens[i]
-		if current and current.type == "ident" then
-			local next = tokens[i + 1]
-			if next and (next.type == "=" or next.type == ",") then
-				local idents = { assert(ident(), "expected identifier").value }
-				while consume(",") do
-					local id = assert(ident(), "expected identifier")
-					idents[#idents + 1] = id.value
-				end
-
-				assert(consume("="), "expected '='")
-
-				local exprs = {}
-				while true do
-					local expr = assert(consumeExpr(), "expected expression")
-					exprs[#exprs + 1] = expr
-					if not consume(",") then break end
-				end
-
-				return { type = "assign", idents = idents, exprs = exprs }
+		if peek("ident") then
+			local idents = {}
+			while true do
+				idents[#idents + 1] = assert(ident(), "expected identifier").value
+				if not consume(",") then break end
 			end
+
+			assert(consume("="), "expected '='")
+
+			local exprs = {}
+			while true do
+				local expr = assert(consumeExpr(), "expected expression")
+				exprs[#exprs + 1] = expr
+				if not consume(",") then break end
+			end
+
+			return { type = "assign", idents = idents, exprs = exprs }
 		end
 
 		if consume("break") then
