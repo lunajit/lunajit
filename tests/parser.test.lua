@@ -4,7 +4,7 @@ local parse = require("lj.compiler.parser")
 
 -- Helper: lex then parse
 local function p(src)
-	return parse(lex(src))
+	return parse(lex(src), src)
 end
 
 -- Empty input
@@ -225,7 +225,7 @@ end)
 
 test.it("block spans cover all children", function()
 	local tokens = lex("local x = 1")
-	local node = parse(tokens)
+	local node = parse(tokens, "local x = 1")
 	test.equal(node.type, "block")
 	test.greater(#node.body, 0)
 end)

@@ -5,7 +5,7 @@ local display = require("lj.compiler.display")
 
 -- Helper: lex → parse → display
 local function d(src)
-	return display(parse(lex(src)))
+	return display(parse(lex(src), src))
 end
 
 -- Atoms

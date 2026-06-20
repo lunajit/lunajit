@@ -31,6 +31,8 @@ for _, k in ipairs(special) do
 	special[k] = true
 end
 
+local span = require("lj.compiler.span")
+
 ---@param src string
 ---@return Token[]
 local function lex(src)
@@ -114,7 +116,9 @@ local function lex(src)
 			goto continue
 		end
 
-		error("unexpected character: " .. string.sub(src, ptr, ptr + 1))
+		local pos = span.resolve(span.new(ptr, ptr), src).start
+		error(string.format("unexpected character: %s at line %d, col %d", string.sub(src, ptr, ptr + 1), pos.line,
+			pos.col))
 
 		::continue::
 	end

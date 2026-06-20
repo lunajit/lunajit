@@ -160,6 +160,8 @@
 --- | Node.Mod
 --- | Node.Pow
 
+local span = require("lj.compiler.span")
+
 ---@format disable-next
 local operators = {
 	["or"]  = { prec = 1 }, ["and"] = { prec = 2 },
@@ -175,12 +177,14 @@ local operators = {
 }
 
 ---@param tokens Token[]
-local function parse(tokens)
+---@param src string
+local function parse(tokens, src)
 	local i, len = 1, #tokens
 
 	local function formatMessage(message)
 		local token = tokens[i - 1]
-		return message .. " at (" .. token.span[1] .. ", " .. token.span[2] .. ")"
+		local pos = span.resolve(token.span, src).start
+		return string.format("%s at line %d, col %d", message, pos.line, pos.col)
 	end
 
 	-- Wrapping error rather than dealing with pcall overhead

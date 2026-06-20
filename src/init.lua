@@ -4,4 +4,5 @@ local lex = require("lj.compiler.lexer")
 local parse = require("lj.compiler.parser")
 local display = require("lj.compiler.display")
 
-print(display(parse(lex("local x = 1; local y = 2"))))
+local src = "local x = 1; local y = 2"
+print(display(parse(lex(src), src)))
