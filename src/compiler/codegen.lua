@@ -579,7 +579,8 @@ local function compileChunk(node)
 	compileBlock(ctx, node)
 
 	-- Ensure every chunk ends with a RETURN so the VM terminates.
-	chunk:ret(0)
+	chunk:loadNil(1, 1)
+	chunk:ret(1)
 
 	applyPatches(ctx)
 

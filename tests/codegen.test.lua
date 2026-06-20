@@ -2,11 +2,13 @@ local test = require("lde-test")
 local lex = require("lj.compiler.lexer")
 local parse = require("lj.compiler.parser")
 local compile = require("lj.compiler.codegen")
-local run = require("lj.interpreter.vm")
+local VM = require("lj.interpreter.vm")
+
+local vm = VM.new()
 
 -- Helper: lex → parse → compile → run
 local function eval(src)
-	return run(compile(parse(lex(src), src)))
+	return vm:run(compile(parse(lex(src), src)))
 end
 
 -- ============================================================================
