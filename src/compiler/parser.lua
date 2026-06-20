@@ -63,6 +63,70 @@
 ---@field idents string[]
 ---@field exprs Node[]
 
+---@class Node.Binary: Node.Base
+---@field lhs Node
+---@field rhs Node
+
+---@class Node.Or: Node.Binary
+---@field type "or"
+
+---@class Node.And: Node.Binary
+---@field type "and"
+
+---@class Node.Lt: Node.Binary
+---@field type "<"
+
+---@class Node.Gt: Node.Binary
+---@field type ">"
+
+---@class Node.Le: Node.Binary
+---@field type "<="
+
+---@class Node.Ge: Node.Binary
+---@field type ">="
+
+---@class Node.Ne: Node.Binary
+---@field type "~="
+
+---@class Node.Eq: Node.Binary
+---@field type "=="
+
+---@class Node.Bor: Node.Binary
+---@field type "|"
+
+---@class Node.Bxor: Node.Binary
+---@field type "~"
+
+---@class Node.Band: Node.Binary
+---@field type "&"
+
+---@class Node.Shl: Node.Binary
+---@field type "<<"
+
+---@class Node.Shr: Node.Binary
+---@field type ">>"
+
+---@class Node.Concat: Node.Binary
+---@field type ".."
+
+---@class Node.Add: Node.Binary
+---@field type "+"
+
+---@class Node.Sub: Node.Binary
+---@field type "-"
+
+---@class Node.Mul: Node.Binary
+---@field type "*"
+
+---@class Node.Div: Node.Binary
+---@field type "/"
+
+---@class Node.Mod: Node.Binary
+---@field type "%"
+
+---@class Node.Pow: Node.Binary
+---@field type "^"
+
 ---@alias Node
 --- | Node.Ident
 --- | Node.Number
@@ -75,6 +139,40 @@
 --- | Node.Break
 --- | Node.Goto
 --- | Node.Assign
+--- | Node.Or
+--- | Node.And
+--- | Node.Lt
+--- | Node.Gt
+--- | Node.Le
+--- | Node.Ge
+--- | Node.Ne
+--- | Node.Eq
+--- | Node.Bor
+--- | Node.Bxor
+--- | Node.Band
+--- | Node.Shl
+--- | Node.Shr
+--- | Node.Concat
+--- | Node.Add
+--- | Node.Sub
+--- | Node.Mul
+--- | Node.Div
+--- | Node.Mod
+--- | Node.Pow
+
+---@format disable-next
+local operators = {
+	["or"]  = { prec = 1 }, ["and"] = { prec = 2 },
+	["<"]   = { prec = 3 }, [">"]   = { prec = 3 }, ["<="]  = { prec = 3 }, [">="]  = { prec = 3 }, ["~="]  = { prec = 3 }, ["=="]  = { prec = 3 },
+	["|"] = { prec = 4 },
+	["~"]  = { prec = 5 },
+	["&"]   = { prec = 6 },
+	["<<"]  = { prec = 7 }, [">>"]  = { prec = 7 },
+	[".."]  = { prec = 8, right = true },
+	["+"]   = { prec = 9 }, ["-"]   = { prec = 9 },
+	["*"]   = { prec = 10 }, ["/"]   = { prec = 10 }, ["//"]  = { prec = 10 }, ["%"]   = { prec = 10 },
+	["^"]   = { prec = 12, right = true },
+}
 
 ---@param tokens Token[]
 local function parse(tokens)
@@ -132,15 +230,47 @@ local function parse(tokens)
 		return consume("string") --[[@as Token.String]]
 	end
 
+	---@return Node?
+	local consumeExpr
+
 	local consumeAtom = function()
 		if consume("true") then return { type = "bool", value = true } end
 		if consume("false") then return { type = "bool", value = false } end
+
+		if consume("(") then
+			local e = consumeExpr()
+			assert(consume(")"), "expected ')'")
+			return e
+		end
+
 		return ident() or number() or string() --[[@as Node?]]
 	end
 
+	---@param minPrec integer?
 	---@return Node?
-	local consumeExpr = function()
-		return consumeAtom()
+	local function parseExpr(minPrec)
+		minPrec = minPrec or 0
+
+		local lhs = consumeAtom()
+		while true do
+			local tok = tokens[i]
+			local op = tok and operators[tok.type]
+			if not op or op.prec < minPrec then break end
+
+			i = i + 1
+
+			lhs = {
+				type = tok.type,
+				lhs = lhs,
+				rhs = parseExpr(op.right and op.prec or (op.prec + 1)),
+			}
+		end
+
+		return lhs
+	end
+
+	consumeExpr = function()
+		return parseExpr()
 	end
 
 	local consumeStmt
