@@ -315,6 +315,86 @@ test.it("round-trip: nested functions", function()
 	test.equal(result, "function f()\n\tlocal g = function()\n\t\t\n\tend\nend")
 end)
 
+-- Prefix expressions
+
+test.it("displays field access", function()
+	local result = d("local x = a.b")
+	test.equal(result, "local x = a.b")
+end)
+
+test.it("displays index expression", function()
+	local result = d("local x = a[k]")
+	test.equal(result, "local x = a[k]")
+end)
+
+test.it("displays chained field access", function()
+	local result = d("local x = a.b.c")
+	test.equal(result, "local x = a.b.c")
+end)
+
+test.it("displays function call expression", function()
+	local result = d("local x = f(1, 2)")
+	test.equal(result, "local x = f(1, 2)")
+end)
+
+test.it("displays method call expression", function()
+	local result = d("local x = obj:m(1)")
+	test.equal(result, "local x = obj:m(1)")
+end)
+
+test.it("displays call with no arguments", function()
+	local result = d("f()")
+	test.equal(result, "f()")
+end)
+
+test.it("displays call as statement", function()
+	local result = d("print(1)")
+	test.equal(result, "print(1)")
+end)
+
+-- Indexed assignments
+
+test.it("displays assignment to field", function()
+	local result = d("t.x = 1")
+	test.equal(result, "t.x = 1")
+end)
+
+test.it("displays assignment to index", function()
+	local result = d("t[k] = 1")
+	test.equal(result, "t[k] = 1")
+end)
+
+-- Do block
+
+test.it("displays do block", function()
+	local result = d("do x = 1 end")
+	test.equal(result, "x = 1")
+end)
+
+-- Unary operators
+
+test.it("displays unary minus", function()
+	local result = d("local x = -a")
+	test.equal(result, "local x = -a")
+end)
+
+test.it("displays unary not", function()
+	local result = d("local x = not a")
+	test.equal(result, "local x = not a")
+end)
+
+test.it("displays length operator", function()
+	local result = d("local x = #t")
+	test.equal(result, "local x = #t")
+end)
+
+-- Method-style function names
+
+test.it("displays function with dotted name", function()
+	local result = d("function t.f() end")
+	test.equal(result, "t.f = function()\n\t\nend")
+end)
+
 -- Error handling
 
 test.it("errors on unknown node type", function()

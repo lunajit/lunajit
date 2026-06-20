@@ -44,7 +44,7 @@
 
 ---@class Node.Local: Node.Base
 ---@field type "local"
----@field idents string[]
+---@field vars Node[]
 ---@field exprs Node[]
 
 ---@class Node.Bool: Node.Base
@@ -60,7 +60,7 @@
 
 ---@class Node.Assign: Node.Base
 ---@field type "assign"
----@field idents string[]
+---@field vars Node[]
 ---@field exprs Node[]
 
 ---@class Node.Binary: Node.Base
@@ -157,6 +157,34 @@
 ---@field vararg boolean
 ---@field body Node
 
+---@class Node.Dot: Node.Base
+---@field type "dot"
+---@field prefix Node
+---@field field string
+
+---@class Node.Index: Node.Base
+---@field type "index"
+---@field prefix Node
+---@field key Node
+
+---@class Node.Call: Node.Base
+---@field type "call"
+---@field prefix Node
+---@field args Node[]
+---@field method string?
+
+---@class Node.Not: Node.Base
+---@field type "not"
+---@field rhs Node
+
+---@class Node.Unm: Node.Base
+---@field type "unm"
+---@field rhs Node
+
+---@class Node.Len: Node.Base
+---@field type "len"
+---@field rhs Node
+
 ---@alias Node
 --- | Node.Ident
 --- | Node.Number
@@ -197,6 +225,12 @@
 --- | Node.Repeat
 --- | Node.Table
 --- | Node.Func
+--- | Node.Dot
+--- | Node.Index
+--- | Node.Call
+--- | Node.Not
+--- | Node.Unm
+--- | Node.Len
 
 local span = require("lj.compiler.span")
 
@@ -275,10 +309,23 @@ local function parse(tokens, src)
 	---@return Node?
 	local consumeExpr
 
+	local consumeAtom
+
+	---@return Node?
+	local function parseUnary()
+		if consume("-") then return { type = "unm", rhs = parseUnary() } end
+		if consume("not") then return { type = "not", rhs = parseUnary() } end
+		if consume("#") then return { type = "len", rhs = parseUnary() } end
+		return consumeAtom()
+	end
+
+	---@return Node
+	local consumePrefix
+
 	---@return Node.Func
 	local parseFuncBody
 
-	local consumeAtom = function()
+	consumeAtom = function()
 		if consume("true") then return { type = "bool", value = true } end
 		if consume("false") then return { type = "bool", value = false } end
 		if consume("nil") then return { type = "nil" } end
@@ -293,7 +340,6 @@ local function parse(tokens, src)
 		if consume("{") then
 			local fields = {}
 			while not consume("}") do
-				-- Parse one field
 				if consume("[") then
 					local key = assert(consumeExpr(), "expected expression")
 					assert(consume("]"), "expected ']'")
@@ -330,12 +376,53 @@ local function parse(tokens, src)
 		return ident() or number() or string() --[[@as Node?]]
 	end
 
+	consumePrefix = function()
+		local node = parseUnary()
+		if not node then return nil end
+		while true do
+			if consume(".") then
+				local field = assert(ident(), "expected field name")
+				node = { type = "dot", prefix = node, field = field.value }
+			elseif consume("[") then
+				local key = assert(consumeExpr(), "expected expression")
+				assert(consume("]"), "expected ']'")
+				node = { type = "index", prefix = node, key = key }
+			elseif consume("(") then
+				local args = {}
+				if not consume(")") then
+					while true do
+						args[#args + 1] = assert(consumeExpr(), "expected expression")
+						if not consume(",") then break end
+					end
+					assert(consume(")"), "expected ')'")
+				end
+				node = { type = "call", prefix = node, args = args }
+			elseif consume(":") then
+				local method = assert(ident(), "expected method name")
+				assert(consume("("), "expected '('")
+				local args = {}
+				if not consume(")") then
+					while true do
+						args[#args + 1] = assert(consumeExpr(), "expected expression")
+						if not consume(",") then break end
+					end
+					assert(consume(")"), "expected ')'")
+				end
+				node = { type = "call", prefix = node, method = method.value, args = args }
+			else
+				break
+			end
+		end
+		return node
+	end
+
 	---@param minPrec integer?
 	---@return Node?
 	local function parseExpr(minPrec)
 		minPrec = minPrec or 0
 
-		local lhs = consumeAtom()
+		local lhs = consumePrefix()
+		if not lhs then return nil end
 		while true do
 			local tok = tokens[i]
 			local op = tok and operators[tok.type]
@@ -449,12 +536,12 @@ local function parse(tokens, src)
 			if consume("function") then
 				local name = assert(ident(), "expected function name")
 				local funcNode = parseFuncBody()
-				return { type = "local", idents = { name.value }, exprs = { funcNode } }
+				return { type = "local", vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
 			end
-			local idents = {}
+			local vars = {}
 			while true do
-				local i = assert(ident(), "expected identifier")
-				idents[#idents + 1] = i.value
+				local id = assert(ident(), "expected identifier")
+				vars[#vars + 1] = { type = "ident", value = id.value }
 				if not consume(",") then break end
 			end
 
@@ -467,13 +554,23 @@ local function parse(tokens, src)
 				if not consume(",") then break end
 			end
 
-			return { type = "local", idents = idents, exprs = exprs }
+			return { type = "local", vars = vars, exprs = exprs }
+		end
+
+		-- Function call as statement (must be checked before assignment)
+		if peek("ident") or peek("(") then
+			local saved = i
+			local node = consumePrefix()
+			if node.type == "call" then
+				return node
+			end
+			i = saved
 		end
 
 		if peek("ident") then
-			local idents = {}
+			local vars = {}
 			while true do
-				idents[#idents + 1] = assert(ident(), "expected identifier").value
+				vars[#vars + 1] = consumePrefix()
 				if not consume(",") then break end
 			end
 
@@ -486,13 +583,35 @@ local function parse(tokens, src)
 				if not consume(",") then break end
 			end
 
-			return { type = "assign", idents = idents, exprs = exprs }
+			return { type = "assign", vars = vars, exprs = exprs }
 		end
 
 		if consume("function") then
 			local name = assert(ident(), "expected function name")
+			local vars = { { type = "ident", value = name.value } }
+			local selfParam = false
+			while true do
+				if consume(".") then
+					local field = assert(ident(), "expected field name")
+					vars[#vars] = { type = "dot", prefix = vars[#vars], field = field.value }
+				elseif consume(":") then
+					local method = assert(ident(), "expected method name")
+					vars[#vars] = { type = "dot", prefix = vars[#vars], field = method.value }
+					selfParam = true
+					break
+				else
+					break
+				end
+			end
 			local funcNode = parseFuncBody()
-			return { type = "assign", idents = { name.value }, exprs = { funcNode } }
+			if selfParam then
+				table.insert(funcNode.params, 1, "self")
+			end
+			return { type = "assign", vars = vars, exprs = { funcNode } }
+		end
+
+		if consume("do") then
+			return assert(consumeBlock(nil, "end"), "expected 'end'")
 		end
 
 		if consume("break") then

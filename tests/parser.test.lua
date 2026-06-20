@@ -36,7 +36,9 @@ test.it("parses a simple local declaration", function()
 
 	local stmt = node.body[1]
 	test.equal(stmt.type, "local")
-	test.deepEqual(stmt.idents, { "x" })
+	test.equal(#stmt.vars, 1)
+	test.equal(stmt.vars[1].type, "ident")
+	test.equal(stmt.vars[1].value, "x")
 	test.equal(#stmt.exprs, 1)
 	test.equal(stmt.exprs[1].type, "number")
 	test.equal(stmt.exprs[1].value, 1)
@@ -47,7 +49,11 @@ test.it("parses local with multiple idents", function()
 	test.equal(#node.body, 1)
 	local stmt = node.body[1]
 	test.equal(stmt.type, "local")
-	test.deepEqual(stmt.idents, { "a", "b" })
+	test.equal(#stmt.vars, 2)
+	test.equal(stmt.vars[1].type, "ident")
+	test.equal(stmt.vars[1].value, "a")
+	test.equal(stmt.vars[2].type, "ident")
+	test.equal(stmt.vars[2].value, "b")
 	test.equal(#stmt.exprs, 2)
 	test.equal(stmt.exprs[1].value, 1)
 	test.equal(stmt.exprs[2].value, 2)
@@ -298,7 +304,9 @@ test.it("parses a simple assignment", function()
 	test.equal(#node.body, 1)
 	local stmt = node.body[1]
 	test.equal(stmt.type, "assign")
-	test.deepEqual(stmt.idents, { "x" })
+	test.equal(#stmt.vars, 1)
+	test.equal(stmt.vars[1].type, "ident")
+	test.equal(stmt.vars[1].value, "x")
 	test.equal(#stmt.exprs, 1)
 	test.equal(stmt.exprs[1].type, "number")
 	test.equal(stmt.exprs[1].value, 1)
@@ -308,7 +316,11 @@ test.it("parses multi-variable assignment", function()
 	local node = p("a, b = 1, 2")
 	local stmt = node.body[1]
 	test.equal(stmt.type, "assign")
-	test.deepEqual(stmt.idents, { "a", "b" })
+	test.equal(#stmt.vars, 2)
+	test.equal(stmt.vars[1].type, "ident")
+	test.equal(stmt.vars[1].value, "a")
+	test.equal(stmt.vars[2].type, "ident")
+	test.equal(stmt.vars[2].value, "b")
 	test.equal(#stmt.exprs, 2)
 end)
 
@@ -357,7 +369,7 @@ end)
 -- Unexpected token handling
 
 test.it("errors on unsupported statement", function()
-	local ok = pcall(function() p("do end") end)
+	local ok = pcall(function() p("::label::") end)
 	test.falsy(ok)
 end)
 
@@ -585,7 +597,9 @@ test.it("parses global function definition", function()
 	local node = p("function f() end")
 	local stmt = node.body[1]
 	test.equal(stmt.type, "assign")
-	test.deepEqual(stmt.idents, { "f" })
+	test.equal(#stmt.vars, 1)
+	test.equal(stmt.vars[1].type, "ident")
+	test.equal(stmt.vars[1].value, "f")
 	test.equal(stmt.exprs[1].type, "func")
 end)
 
@@ -593,7 +607,9 @@ test.it("parses local function definition", function()
 	local node = p("local function f() end")
 	local stmt = node.body[1]
 	test.equal(stmt.type, "local")
-	test.deepEqual(stmt.idents, { "f" })
+	test.equal(#stmt.vars, 1)
+	test.equal(stmt.vars[1].type, "ident")
+	test.equal(stmt.vars[1].value, "f")
 	test.equal(stmt.exprs[1].type, "func")
 end)
 
@@ -657,6 +673,197 @@ end)
 test.it("errors on function without end", function()
 	local ok = pcall(function() p("function f() local x = 1") end)
 	test.falsy(ok)
+end)
+
+-- Prefix expressions
+
+test.it("parses field access", function()
+	local node = p("local x = a.b")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "dot")
+	test.equal(expr.prefix.type, "ident")
+	test.equal(expr.prefix.value, "a")
+	test.equal(expr.field, "b")
+end)
+
+test.it("parses chained field access", function()
+	local node = p("local x = a.b.c")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "dot")
+	test.equal(expr.prefix.type, "dot")
+	test.equal(expr.prefix.prefix.value, "a")
+	test.equal(expr.prefix.field, "b")
+	test.equal(expr.field, "c")
+end)
+
+test.it("parses index expression", function()
+	local node = p("local x = a[k]")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "index")
+	test.equal(expr.prefix.value, "a")
+	test.equal(expr.key.value, "k")
+end)
+
+test.it("parses mixed dot and index chain", function()
+	local node = p("local x = a.b[k]")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "index")
+	test.equal(expr.prefix.type, "dot")
+	test.equal(expr.prefix.prefix.value, "a")
+	test.equal(expr.prefix.field, "b")
+	test.equal(expr.key.value, "k")
+end)
+
+test.it("parses function call expression", function()
+	local node = p("local x = f(1, 2)")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "call")
+	test.equal(expr.prefix.value, "f")
+	test.equal(#expr.args, 2)
+	test.equal(expr.args[1].value, 1)
+	test.equal(expr.args[2].value, 2)
+end)
+
+test.it("parses method call expression", function()
+	local node = p("local x = obj:m(1)")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "call")
+	test.equal(expr.method, "m")
+	test.equal(expr.prefix.value, "obj")
+	test.equal(#expr.args, 1)
+end)
+
+test.it("parses call with no arguments", function()
+	local node = p("f()")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "call")
+	test.equal(stmt.prefix.value, "f")
+	test.deepEqual(stmt.args, {})
+end)
+
+-- Indexed assignments
+
+test.it("parses assignment to field", function()
+	local node = p("t.x = 1")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "assign")
+	test.equal(#stmt.vars, 1)
+	test.equal(stmt.vars[1].type, "dot")
+	test.equal(stmt.vars[1].prefix.value, "t")
+	test.equal(stmt.vars[1].field, "x")
+	test.equal(stmt.exprs[1].value, 1)
+end)
+
+test.it("parses assignment to index", function()
+	local node = p("t[k] = 1")
+	local stmt = node.body[1]
+	test.equal(stmt.vars[1].type, "index")
+	test.equal(stmt.vars[1].prefix.value, "t")
+	test.equal(stmt.vars[1].key.value, "k")
+end)
+
+test.it("parses multi-var assignment with indexed targets", function()
+	local node = p("a, t.x = 1, 2")
+	local stmt = node.body[1]
+	test.equal(#stmt.vars, 2)
+	test.equal(stmt.vars[1].type, "ident")
+	test.equal(stmt.vars[1].value, "a")
+	test.equal(stmt.vars[2].type, "dot")
+	test.equal(stmt.vars[2].field, "x")
+	test.equal(#stmt.exprs, 2)
+end)
+
+-- Function call as statement
+
+test.it("parses function call as statement", function()
+	local node = p("print(1, 2)")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "call")
+	test.equal(stmt.prefix.value, "print")
+	test.equal(#stmt.args, 2)
+end)
+
+test.it("parses method call as statement", function()
+	local node = p("obj:method()")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "call")
+	test.equal(stmt.method, "method")
+end)
+
+-- Do block
+
+test.it("parses do block", function()
+	local node = p("do x = 1 end")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "block")
+	test.equal(#stmt.body, 1)
+	test.equal(stmt.body[1].type, "assign")
+end)
+
+test.it("parses empty do block", function()
+	local node = p("do end")
+	test.equal(#node.body, 1)
+	test.equal(node.body[1].type, "block")
+	test.deepEqual(node.body[1].body, {})
+end)
+
+test.it("errors on do without end", function()
+	local ok = pcall(function() p("do x = 1") end)
+	test.falsy(ok)
+end)
+
+-- Unary operators
+
+test.it("parses unary minus", function()
+	local node = p("local x = -a")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "unm")
+	test.equal(expr.rhs.type, "ident")
+	test.equal(expr.rhs.value, "a")
+end)
+
+test.it("parses unary not", function()
+	local node = p("local x = not a")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "not")
+	test.equal(expr.rhs.value, "a")
+end)
+
+test.it("parses length operator", function()
+	local node = p("local x = #t")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "len")
+	test.equal(expr.rhs.value, "t")
+end)
+
+test.it("parses unary minus with precedence", function()
+	local node = p("local x = -a + b")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "+")
+	test.equal(expr.lhs.type, "unm")
+	test.equal(expr.lhs.rhs.value, "a")
+	test.equal(expr.rhs.value, "b")
+end)
+
+-- Method-style function names
+
+test.it("parses function with dotted name", function()
+	local node = p("function t.f() end")
+	local stmt = node.body[1]
+	test.equal(stmt.vars[1].type, "dot")
+	test.equal(stmt.vars[1].prefix.value, "t")
+	test.equal(stmt.vars[1].field, "f")
+	test.equal(stmt.exprs[1].type, "func")
+end)
+
+test.it("parses function with colon name adds self param", function()
+	local node = p("function t:f(x) end")
+	local stmt = node.body[1]
+	test.equal(stmt.vars[1].type, "dot")
+	test.equal(stmt.vars[1].prefix.value, "t")
+	test.equal(stmt.vars[1].field, "f")
+	local func = stmt.exprs[1]
+	test.deepEqual(func.params, { "self", "x" })
 end)
 
 -- Binary operators

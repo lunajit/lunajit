@@ -37,19 +37,22 @@ local function display(node)
 		local body = display(node.body):gsub("\n", "\n\t")
 		return string.format("while %s do\n\t%s\nend", display(node.cond), body)
 	elseif node.type == "local" then
+		local names = {}
+		for _, v in ipairs(node.vars) do names[#names + 1] = v.value end
 		local exprs = util.map(node.exprs, display)
-		return string.format("local %s = %s", table.concat(node.idents, ", "), table.concat(exprs, ", "))
+		return string.format("local %s = %s", table.concat(names, ", "), table.concat(exprs, ", "))
 	elseif node.type == "assign" then
-		if #node.exprs == 1 and node.exprs[1].type == "func" and #node.idents == 1 then
+		if #node.exprs == 1 and node.exprs[1].type == "func" and #node.vars == 1 and node.vars[1].type == "ident" then
 			local f = node.exprs[1]
 			local parts = {}
 			for _, p in ipairs(f.params) do parts[#parts + 1] = p end
 			if f.vararg then parts[#parts + 1] = "..." end
 			local body = display(f.body):gsub("\n", "\n\t")
-			return string.format("function %s(%s)\n\t%s\nend", node.idents[1], table.concat(parts, ", "), body)
+			return string.format("function %s(%s)\n\t%s\nend", node.vars[1].value, table.concat(parts, ", "), body)
 		end
+		local vars = util.map(node.vars, display)
 		local exprs = util.map(node.exprs, display)
-		return string.format("%s = %s", table.concat(node.idents, ", "), table.concat(exprs, ", "))
+		return string.format("%s = %s", table.concat(vars, ", "), table.concat(exprs, ", "))
 	elseif node.type == "nil" then
 		return "nil"
 	elseif node.type == "vararg" then
@@ -93,6 +96,22 @@ local function display(node)
 		if node.vararg then parts[#parts + 1] = "..." end
 		local body = display(node.body):gsub("\n", "\n\t")
 		return string.format("function(%s)\n\t%s\nend", table.concat(parts, ", "), body)
+	elseif node.type == "dot" then
+		return display(node.prefix) .. "." .. node.field
+	elseif node.type == "index" then
+		return display(node.prefix) .. "[" .. display(node.key) .. "]"
+	elseif node.type == "call" then
+		local args = util.map(node.args, display)
+		if node.method then
+			return display(node.prefix) .. ":" .. node.method .. "(" .. table.concat(args, ", ") .. ")"
+		end
+		return display(node.prefix) .. "(" .. table.concat(args, ", ") .. ")"
+	elseif node.type == "not" then
+		return "not " .. display(node.rhs)
+	elseif node.type == "unm" then
+		return "-" .. display(node.rhs)
+	elseif node.type == "len" then
+		return "#" .. display(node.rhs)
 	end
 
 	error("unexpected node type: " .. node.type)
