@@ -637,13 +637,19 @@ function Parser:parse()
 		local stmt = self:consumeStmt()
 		if stmt then stmts[#stmts + 1] = stmt end
 	end
-	return { type = "block", body = stmts }
+	local block = { type = "block", body = stmts }
+	return block
 end
+
+local validate
 
 ---@param tokens Token[]
 ---@param src string
 local function parse(tokens, src)
-	return Parser:new(tokens, src):parse()
+	local block = Parser:new(tokens, src):parse()
+	validate = validate or require("lj.compiler.validate")
+	validate(block)
+	return block
 end
 
 return parse

@@ -304,10 +304,12 @@ test.it("parses break statement", function()
 end)
 
 test.it("parses goto statement", function()
-	local node = p("goto label")
-	test.equal(#node.body, 1)
-	test.equal(node.body[1].type, "goto")
+	local node = p("::label:: goto label")
+	test.equal(#node.body, 2)
+	test.equal(node.body[1].type, "label")
 	test.equal(node.body[1].label, "label")
+	test.equal(node.body[2].type, "goto")
+	test.equal(node.body[2].label, "label")
 end)
 
 test.it("errors on goto without label", function()
@@ -331,6 +333,63 @@ test.it("parses label with goto", function()
 	test.equal(node.body[1].label, "lbl")
 	test.equal(node.body[2].type, "goto")
 	test.equal(node.body[2].label, "lbl")
+end)
+
+-- Goto/label validation
+
+test.it("validates backward goto", function()
+	local node = p("::x:: local a = 1 goto x")
+	test.equal(#node.body, 3)
+end)
+
+test.it("validates forward goto", function()
+	local node = p("goto x ::x::")
+	test.equal(#node.body, 2)
+end)
+
+test.it("validates goto to enclosing label", function()
+	local node = p("::x:: while true do goto x end")
+	test.equal(#node.body, 2)
+end)
+
+test.it("errors on goto to label in nested block", function()
+	local ok = pcall(function() p("goto x while true do ::x:: end") end)
+	test.falsy(ok)
+end)
+
+test.it("errors on no visible label", function()
+	local ok = pcall(function() p("goto nowhere") end)
+	test.falsy(ok)
+end)
+
+test.it("errors on duplicate label", function()
+	local ok = pcall(function() p("::x:: ::x::") end)
+	test.falsy(ok)
+end)
+
+test.it("errors on goto jumping into local scope", function()
+	local ok = pcall(function() p("goto x local a = 1 ::x::") end)
+	test.falsy(ok)
+end)
+
+test.it("errors on goto jumping over multiple locals", function()
+	local ok = pcall(function() p("goto x local a = 1 local b = 2 ::x::") end)
+	test.falsy(ok)
+end)
+
+test.it("allows goto when locals are in different scope", function()
+	local node = p("goto x do local a = 1 end ::x::")
+	test.equal(#node.body, 3)
+end)
+
+test.it("allows backward goto over locals", function()
+	local node = p("::x:: local a = 1 goto x")
+	test.equal(#node.body, 3)
+end)
+
+test.it("errors on goto jumping into function param scope", function()
+	local ok = pcall(function() p("function f(a) goto x ::x:: end") end)
+	test.falsy(ok)
 end)
 
 -- Assignments (non-local)
