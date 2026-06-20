@@ -33,7 +33,7 @@ end
 
 local span = require("lj.compiler.span")
 
-local match, rep, find, sub, char = string.match, string.rep, string.find, string.sub, string.char
+local match, rep, find, sub, char, byte = string.match, string.rep, string.find, string.sub, string.char, string.byte
 local concat = table.concat
 local tonumber = tonumber
 
@@ -53,7 +53,15 @@ local function lex(src)
 	end
 
 	local consumeWhitespace = function()
-		return consume("^%s+")
+		while ptr <= len do
+			local b = byte(src, ptr)
+			if b == 32 or b == 9 or b == 10 or b == 13 then -- space, tab, lf, cr
+				ptr = ptr + 1
+			else
+				break
+			end
+		end
+		return true
 	end
 
 	local consumeComment = function()
@@ -81,14 +89,14 @@ local function lex(src)
 
 	local tokens = {}
 	while ptr <= len do
-		-- Skip whitespace, comments, line continuations (first-char fast path)
+		-- Skip whitespace, comments, line continuations (byte-based fast path)
 		while ptr <= len do
-			local c = sub(src, ptr, ptr)
-			if c == ' ' or c == '\t' or c == '\n' or c == '\r' then
+			local b = byte(src, ptr)
+			if b == 32 or b == 9 or b == 10 or b == 13 then            -- space, tab, lf, cr
 				consumeWhitespace()
-			elseif c == '-' and ptr + 1 <= len and sub(src, ptr + 1, ptr + 1) == '-' then
+			elseif b == 45 and ptr + 1 <= len and byte(src, ptr + 1) == 45 then -- '--'
 				consumeComment()
-			elseif c == '\\' and ptr + 1 <= len and sub(src, ptr + 1, ptr + 1) == '\n' then
+			elseif b == 92 and ptr + 1 <= len and byte(src, ptr + 1) == 10 then -- '\' + lf
 				ptr = ptr + 2
 			else
 				break
@@ -96,11 +104,11 @@ local function lex(src)
 		end
 		if ptr > len then break end
 		local start = ptr
-		local c = sub(src, ptr, ptr)
+		local b = byte(src, ptr)
 
-		repeat -- token dispatch (break exits, no goto)
-			-- Dispatch by first character
-			if c == '[' then
+		repeat     -- token dispatch (break exits, no goto)
+			-- Dispatch by first byte
+			if b == 91 then -- '['
 				local lb_str = match(src, "^%[(=*)%[", ptr)
 				if lb_str then
 					local level = #lb_str
@@ -111,23 +119,22 @@ local function lex(src)
 						error("unfinished long string")
 					end
 					local content = sub(src, body_start, close_start - 1)
-					if sub(content, 1, 1) == "\n" then
+					if byte(content, 1) == 10 then -- \n
 						content = sub(content, 2)
 					end
 					ptr = close_finish + 1
 					tokens[#tokens + 1] = { type = "string", value = content, span = { start, ptr } }
 					break
 				end
-				-- Fall through to operator handling below
 			end
 
-			if c == '0' and ptr + 1 <= len and (sub(src, ptr + 1, ptr + 1) == 'x' or sub(src, ptr + 1, ptr + 1) == 'X') then
+			if b == 48 and ptr + 1 <= len and (byte(src, ptr + 1) == 120 or byte(src, ptr + 1) == 88) then -- 0x/0X
 				local hex = consume("^(0[xX][0-9a-fA-F]+)")
 				if hex then
 					tokens[#tokens + 1] = { type = "number", value = tonumber(hex), span = { start, ptr } }
 					break
 				end
-			elseif c == '.' or (c >= '0' and c <= '9') then
+			elseif b == 46 or (b >= 48 and b <= 57) then -- '.' or '0'-'9'
 				local num = consume("^(%d+%.?%d*[eE][%+%-]?%d+)")
 					or consume("^(%.%d+[eE][%+%-]?%d+)")
 					or consume("^(%d+%.%d*)")
@@ -139,16 +146,16 @@ local function lex(src)
 				end
 			end
 
-			if c == '"' then
+			if b == 34 then -- '"'
 				local sstart = ptr
 				ptr = ptr + 1
 				local chars = {}
 				while ptr <= len do
-					local ch = sub(src, ptr, ptr)
-					if ch == '"' then
+					local cb = byte(src, ptr)
+					if cb == 34 then -- '"'
 						ptr = ptr + 1
 						break
-					elseif ch == '\\' then
+					elseif cb == 92 then -- '\\'
 						ptr = ptr + 1
 						local esc = sub(src, ptr, ptr)
 						if esc == 'n' then
@@ -172,8 +179,13 @@ local function lex(src)
 						elseif esc == 'v' then
 							chars[#chars + 1] = '\v'
 						elseif esc == 'z' then
-							while ptr <= len and find(sub(src, ptr, ptr), "^%s$") do
-								ptr = ptr + 1
+							while ptr <= len do
+								local zb = byte(src, ptr)
+								if zb == 32 or zb == 9 or zb == 10 or zb == 13 then
+									ptr = ptr + 1
+								else
+									break
+								end
 							end
 							ptr = ptr - 1
 						elseif esc:match("^%d$") then
@@ -188,10 +200,10 @@ local function lex(src)
 							chars[#chars + 1] = esc
 						end
 						ptr = ptr + 1
-					elseif ch == '\n' then
+					elseif cb == 10 then -- '\n'
 						error("unfinished string")
 					else
-						chars[#chars + 1] = ch
+						chars[#chars + 1] = sub(src, ptr, ptr)
 						ptr = ptr + 1
 					end
 				end
@@ -199,7 +211,7 @@ local function lex(src)
 				break
 			end
 
-			if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' then
+			if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 then -- A-Z, a-z, _
 				local ident = consume("^([%w_]+)")
 				if ident then
 					if special[ident] then
