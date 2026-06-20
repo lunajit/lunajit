@@ -123,22 +123,58 @@ function Lexer:lex()
 			if b == 48 and self.ptr + 1 <= self.len and (byte(self.src, self.ptr + 1) == 120 or byte(self.src, self.ptr + 1) == 88) then
 				self.ptr = self.ptr + 2
 				local hex_start = self.ptr
+				local has_digits = false
 				while self.ptr <= self.len do
 					local hb = byte(self.src, self.ptr)
 					if (hb >= 48 and hb <= 57) or (hb >= 65 and hb <= 70) or (hb >= 97 and hb <= 102) then
+						self.ptr = self.ptr + 1
+						has_digits = true
+					elseif hb == 95 then
 						self.ptr = self.ptr + 1
 					else
 						break
 					end
 				end
-				if self.ptr > hex_start then
-					self.tokens[#self.tokens + 1] = {
-						type = "number",
-						value = tonumber(sub(self.src, start, self.ptr - 1)),
-						s =
-							start,
-						e = self.ptr
-					}
+				if self.ptr <= self.len and byte(self.src, self.ptr) == 46 then
+					self.ptr = self.ptr + 1
+					while self.ptr <= self.len do
+						local hb = byte(self.src, self.ptr)
+						if (hb >= 48 and hb <= 57) or (hb >= 65 and hb <= 70) or (hb >= 97 and hb <= 102) then
+							self.ptr = self.ptr + 1
+							has_digits = true
+						elseif hb == 95 then
+							self.ptr = self.ptr + 1
+						else
+							break
+						end
+					end
+				end
+				if has_digits and self.ptr <= self.len then
+					local pb = byte(self.src, self.ptr)
+					if pb == 112 or pb == 80 then
+						self.ptr = self.ptr + 1
+						if self.ptr <= self.len then
+							local sb = byte(self.src, self.ptr)
+							if sb == 43 or sb == 45 then self.ptr = self.ptr + 1 end
+						end
+						local es = self.ptr
+						while self.ptr <= self.len do
+							local db = byte(self.src, self.ptr)
+							if db >= 48 and db <= 57 then
+								self.ptr = self.ptr + 1
+							elseif db == 95 then
+								self.ptr = self.ptr + 1
+							else
+								break
+							end
+						end
+						if self.ptr == es then self.ptr = es end
+					end
+				end
+				if has_digits then
+					local raw = sub(self.src, start, self.ptr - 1)
+					local val = tonumber(find(raw, "_", 1, true) and raw:gsub("_", "") or raw)
+					self.tokens[#self.tokens + 1] = { type = "number", value = val, s = start, e = self.ptr }
 					break
 				end
 				self.ptr = start
@@ -151,17 +187,16 @@ function Lexer:lex()
 					local bb = byte(self.src, self.ptr)
 					if bb == 48 or bb == 49 then
 						self.ptr = self.ptr + 1
+					elseif bb == 95 then
+						self.ptr = self.ptr + 1
 					else
 						break
 					end
 				end
 				if self.ptr > bin_start then
-					self.tokens[#self.tokens + 1] = {
-						type = "number",
-						value = tonumber(sub(self.src, bin_start, self.ptr - 1), 2),
-						s = start,
-						e = self.ptr
-					}
+					local raw = sub(self.src, bin_start, self.ptr - 1)
+					local val = tonumber(find(raw, "_", 1, true) and raw:gsub("_", "") or raw, 2)
+					self.tokens[#self.tokens + 1] = { type = "number", value = val, s = start, e = self.ptr }
 					break
 				end
 				self.ptr = start
@@ -169,15 +204,27 @@ function Lexer:lex()
 
 			if b == 46 or (b >= 48 and b <= 57) then
 				local ns = self.ptr
-				while self.ptr <= self.len and byte(self.src, self.ptr) >= 48 and byte(self.src, self.ptr) <= 57 do
-					self.ptr =
-						self.ptr + 1
+				while self.ptr <= self.len do
+					local db = byte(self.src, self.ptr)
+					if db >= 48 and db <= 57 then
+						self.ptr = self.ptr + 1
+					elseif db == 95 then
+						self.ptr = self.ptr + 1
+					else
+						break
+					end
 				end
 				if self.ptr <= self.len and byte(self.src, self.ptr) == 46 then
 					self.ptr = self.ptr + 1
-					while self.ptr <= self.len and byte(self.src, self.ptr) >= 48 and byte(self.src, self.ptr) <= 57 do
-						self.ptr =
-							self.ptr + 1
+					while self.ptr <= self.len do
+						local db = byte(self.src, self.ptr)
+						if db >= 48 and db <= 57 then
+							self.ptr = self.ptr + 1
+						elseif db == 95 then
+							self.ptr = self.ptr + 1
+						else
+							break
+						end
 					end
 				end
 				if self.ptr <= self.len then
@@ -189,15 +236,22 @@ function Lexer:lex()
 							if eb == 43 or eb == 45 then self.ptr = self.ptr + 1 end
 						end
 						local es = self.ptr
-						while self.ptr <= self.len and byte(self.src, self.ptr) >= 48 and byte(self.src, self.ptr) <= 57 do
-							self.ptr =
-								self.ptr + 1
+						while self.ptr <= self.len do
+							local db = byte(self.src, self.ptr)
+							if db >= 48 and db <= 57 then
+								self.ptr = self.ptr + 1
+							elseif db == 95 then
+								self.ptr = self.ptr + 1
+							else
+								break
+							end
 						end
-						if self.ptr == es then self.ptr = es - 1 end
+						if self.ptr == es then self.ptr = es end
 					end
 				end
 				if self.ptr > ns then
-					local val = tonumber(sub(self.src, ns, self.ptr - 1))
+					local raw = sub(self.src, ns, self.ptr - 1)
+					local val = tonumber(find(raw, "_", 1, true) and raw:gsub("_", "") or raw)
 					if val then
 						self.tokens[#self.tokens + 1] = { type = "number", value = val, s = start, e = self.ptr }
 						break
@@ -206,13 +260,14 @@ function Lexer:lex()
 				self.ptr = start
 			end
 
-			if b == 34 then -- '"'
+			if b == 34 or b == 39 then
+				local q = b
 				local sstart = self.ptr
 				self.ptr = self.ptr + 1
 				local chars = {}
 				while self.ptr <= self.len do
 					local cb = byte(self.src, self.ptr)
-					if cb == 34 then
+					if cb == q then
 						self.ptr = self.ptr + 1
 						break
 					elseif cb == 92 then -- '\\'

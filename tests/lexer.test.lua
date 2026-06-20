@@ -149,6 +149,21 @@ test.it("lexes empty string", function()
 	test.equal(s[1].type, "string")
 end)
 
+test.it("lexes single-quoted strings", function()
+	local tokens = lex("'hello'")
+	local s = strip(tokens)
+	test.equal(#s, 1)
+	test.equal(s[1].type, "string")
+	test.includes(s[1].value, "hello")
+end)
+
+test.it("lexes single-quoted empty string", function()
+	local tokens = lex("''")
+	local s = strip(tokens)
+	test.equal(#s, 1)
+	test.equal(s[1].type, "string")
+end)
+
 -- Operators and special tokens
 
 test.it("lexes single-character operators", function()
@@ -295,6 +310,57 @@ test.it("lexes binary single digit", function()
 	local tokens = lex("0b1")
 	test.deepEqual(strip(tokens), {
 		{ type = "number", value = 1 },
+	})
+end)
+
+test.it("lexes hex float", function()
+	local tokens = lex("0x1.2p3")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 9 },
+	})
+end)
+
+test.it("lexes hex float with uppercase", function()
+	local tokens = lex("0xA.BP+3")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 85.5 },
+	})
+end)
+
+test.it("lexes hex float negative exponent", function()
+	local tokens = lex("0xFFp-4")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 15.9375 },
+	})
+end)
+
+-- Underscores in numbers
+
+test.it("lexes integer with underscores", function()
+	local tokens = lex("1_000")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 1000 },
+	})
+end)
+
+test.it("lexes decimal with underscores", function()
+	local tokens = lex("1_000.5_5")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 1000.55 },
+	})
+end)
+
+test.it("lexes hex with underscores", function()
+	local tokens = lex("0xFF_EE")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 65518 },
+	})
+end)
+
+test.it("lexes binary with underscores", function()
+	local tokens = lex("0b11_00")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 12 },
 	})
 end)
 
