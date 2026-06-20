@@ -43,6 +43,12 @@ local function isHex(b)
 	return (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
 end
 
+---@param raw string
+---@return string
+local function cleanNumber(raw)
+	return find(raw, "_", 1, true) and raw:gsub("_", "") or raw
+end
+
 local Lexer = {}
 Lexer.__index = Lexer
 
@@ -122,7 +128,6 @@ function Lexer:lex()
 
 			if b == 48 and self.ptr + 1 <= self.len and (byte(self.src, self.ptr + 1) == 120 or byte(self.src, self.ptr + 1) == 88) then
 				self.ptr = self.ptr + 2
-				local hex_start = self.ptr
 				local has_digits = false
 				while self.ptr <= self.len do
 					local hb = byte(self.src, self.ptr)
@@ -173,7 +178,7 @@ function Lexer:lex()
 				end
 				if has_digits then
 					local raw = sub(self.src, start, self.ptr - 1)
-					local val = tonumber(find(raw, "_", 1, true) and raw:gsub("_", "") or raw)
+					local val = tonumber(cleanNumber(raw))
 					self.tokens[#self.tokens + 1] = { type = "number", value = val, s = start, e = self.ptr }
 					break
 				end
@@ -195,7 +200,7 @@ function Lexer:lex()
 				end
 				if self.ptr > bin_start then
 					local raw = sub(self.src, bin_start, self.ptr - 1)
-					local val = tonumber(find(raw, "_", 1, true) and raw:gsub("_", "") or raw, 2)
+					local val = tonumber(cleanNumber(raw), 2)
 					self.tokens[#self.tokens + 1] = { type = "number", value = val, s = start, e = self.ptr }
 					break
 				end
@@ -251,7 +256,7 @@ function Lexer:lex()
 				end
 				if self.ptr > ns then
 					local raw = sub(self.src, ns, self.ptr - 1)
-					local val = tonumber(find(raw, "_", 1, true) and raw:gsub("_", "") or raw)
+					local val = tonumber(cleanNumber(raw))
 					if val then
 						self.tokens[#self.tokens + 1] = { type = "number", value = val, s = start, e = self.ptr }
 						break
