@@ -294,6 +294,32 @@ local function parse(tokens, src)
 		return token and token.type == t
 	end
 
+	--- Parse comma-separated items: parser, {',' parser}
+	---@param parser fun(): T?
+	---@return T[]
+	local function separated(parser)
+		local items = {}
+		while true do
+			local item = parser()
+			if not item then break end
+			items[#items + 1] = item
+			if not consume(",") then break end
+		end
+		return items
+	end
+
+	--- Parse content ')' — open-paren already consumed by caller
+	---@param parser fun(): T?
+	---@return T[]
+	local function delimited(parser)
+		local items = {}
+		if not consume(")") then
+			items = separated(parser)
+			assert(consume(")"), "expected ')'")
+		end
+		return items
+	end
+
 	local ident = function()
 		return consume("ident") --[[@as Token.Ident]]
 	end
@@ -308,6 +334,7 @@ local function parse(tokens, src)
 
 	---@return Node?
 	local consumeExpr
+	local exprParser, optExprParser, identParser
 
 	local consumeAtom
 
@@ -388,26 +415,12 @@ local function parse(tokens, src)
 				assert(consume("]"), "expected ']'")
 				node = { type = "index", prefix = node, key = key }
 			elseif consume("(") then
-				local args = {}
-				if not consume(")") then
-					while true do
-						args[#args + 1] = assert(consumeExpr(), "expected expression")
-						if not consume(",") then break end
-					end
-					assert(consume(")"), "expected ')'")
-				end
+				local args = delimited(exprParser)
 				node = { type = "call", prefix = node, args = args }
 			elseif consume(":") then
 				local method = assert(ident(), "expected method name")
 				assert(consume("("), "expected '('")
-				local args = {}
-				if not consume(")") then
-					while true do
-						args[#args + 1] = assert(consumeExpr(), "expected expression")
-						if not consume(",") then break end
-					end
-					assert(consume(")"), "expected ')'")
-				end
+				local args = delimited(exprParser)
 				node = { type = "call", prefix = node, method = method.value, args = args }
 			else
 				break
@@ -443,6 +456,11 @@ local function parse(tokens, src)
 	consumeExpr = function()
 		return parseExpr()
 	end
+
+	-- Pre-defined parsers for `separated`/`delimited` to avoid runtime closures
+	exprParser = function() return assert(consumeExpr(), "expected expression") end
+	optExprParser = function() return consumeExpr() end
+	identParser = function() return { type = "ident", value = assert(ident(), "expected identifier").value } end
 
 	local consumeStmt
 	local consumeBlock
@@ -538,20 +556,10 @@ local function parse(tokens, src)
 				local funcNode = parseFuncBody()
 				return { type = "local", vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
 			end
-			local vars = {}
-			while true do
-				local id = assert(ident(), "expected identifier")
-				vars[#vars + 1] = { type = "ident", value = id.value }
-				if not consume(",") then break end
-			end
+			local vars = separated(identParser)
 
 			if consume("=") then
-				local exprs = {}
-				while true do
-					local expr = assert(consumeExpr(), "expected expression")
-					exprs[#exprs + 1] = expr
-					if not consume(",") then break end
-				end
+				local exprs = separated(exprParser)
 				return { type = "local", vars = vars, exprs = exprs }
 			end
 
@@ -569,20 +577,11 @@ local function parse(tokens, src)
 		end
 
 		if peek("ident") then
-			local vars = {}
-			while true do
-				vars[#vars + 1] = consumePrefix()
-				if not consume(",") then break end
-			end
+			local vars = separated(function() return consumePrefix() end)
 
 			assert(consume("="), "expected '='")
 
-			local exprs = {}
-			while true do
-				local expr = assert(consumeExpr(), "expected expression")
-				exprs[#exprs + 1] = expr
-				if not consume(",") then break end
-			end
+			local exprs = separated(exprParser)
 
 			return { type = "assign", vars = vars, exprs = exprs }
 		end
@@ -625,13 +624,7 @@ local function parse(tokens, src)
 		end
 
 		if consume("return") then
-			local exprs = {}
-			while true do
-				local e = consumeExpr()
-				if not e then break end
-				exprs[#exprs + 1] = e
-				if not consume(",") then break end
-			end
+			local exprs = separated(optExprParser)
 			return { type = "return", exprs = exprs }
 		end
 
@@ -669,12 +662,7 @@ local function parse(tokens, src)
 					idents[#idents + 1] = assert(ident(), "expected identifier").value
 				end
 				assert(consume("in"), "expected 'in'")
-				local exprs = {}
-				while true do
-					local e = assert(consumeExpr(), "expected expression")
-					exprs[#exprs + 1] = e
-					if not consume(",") then break end
-				end
+				local exprs = separated(exprParser)
 				local body = assert(consumeBlock("do", "end"), "expected 'do'")
 				return { type = "tfor", idents = idents, exprs = exprs, body = body }
 			end

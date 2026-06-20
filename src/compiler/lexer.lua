@@ -33,6 +33,10 @@ end
 
 local span = require("lj.compiler.span")
 
+local match, rep, find, sub, char = string.match, string.rep, string.find, string.sub, string.char
+local concat = table.concat
+local tonumber = tonumber
+
 ---@param src string
 ---@return Token[]
 local function lex(src)
@@ -41,7 +45,7 @@ local function lex(src)
 	---@param pattern string
 	---@return string?
 	local function consume(pattern)
-		local start, finish, m = string.find(src, pattern, ptr)
+		local start, finish, m = find(src, pattern, ptr)
 		if start then
 			ptr = finish + 1
 			return m or true
@@ -53,175 +57,190 @@ local function lex(src)
 	end
 
 	local consumeComment = function()
+		-- Fast-path: skip if not a comment
+		if ptr + 1 > len then return end
+		if sub(src, ptr, ptr + 1) ~= "--" then return end
+
 		-- Long comment --[[...]] or --[=[...]=]
-		local lb = string.match(src, "^%-%-%[(=*)%[", ptr)
-		if lb then
-			local level = #lb
-			local body_start = ptr + level + 4
-			local close_pat = "%]" .. string.rep("=", level) .. "%]"
-			local close_start, close_finish = string.find(src, close_pat, body_start)
-			if close_start then
-				ptr = close_finish + 1
-				return true
+		if ptr + 2 <= len and sub(src, ptr + 2, ptr + 2) == "[" then
+			local lb = match(src, "^%-%-%[(=*)%[", ptr)
+			if lb then
+				local level = #lb
+				local body_start = ptr + level + 4
+				local close_pat = "%]" .. rep("=", level) .. "%]"
+				local close_start, close_finish = find(src, close_pat, body_start)
+				if close_start then
+					ptr = close_finish + 1
+					return true
+				end
+				error("unfinished long comment")
 			end
-			error("unfinished long comment")
 		end
-		-- Single-line comment
 		return consume("^%-%-[^\n]*")
 	end
 
 	local tokens = {}
 	while ptr <= len do
-		while true do
-			if consumeWhitespace() or consumeComment() then
-				-- continue
-			elseif consume("^\\\n") then
-				-- line continuation, skip
+		-- Skip whitespace, comments, line continuations (first-char fast path)
+		while ptr <= len do
+			local c = sub(src, ptr, ptr)
+			if c == ' ' or c == '\t' or c == '\n' or c == '\r' then
+				consumeWhitespace()
+			elseif c == '-' and ptr + 1 <= len and sub(src, ptr + 1, ptr + 1) == '-' then
+				consumeComment()
+			elseif c == '\\' and ptr + 1 <= len and sub(src, ptr + 1, ptr + 1) == '\n' then
+				ptr = ptr + 2
 			else
 				break
 			end
 		end
 		if ptr > len then break end
 		local start = ptr
+		local c = sub(src, ptr, ptr)
 
-		-- Long bracket (string)
-		local lb_str = string.match(src, "^%[(=*)%[", ptr)
-		if lb_str then
-			local level = #lb_str
-			local body_start = ptr + level + 2
-			local close_pat = "%]" .. string.rep("=", level) .. "%]"
-			local close_start, close_finish = string.find(src, close_pat, body_start)
-			if not close_start then
-				error("unfinished long string")
-			end
-			local content = string.sub(src, body_start, close_start - 1)
-			if string.sub(content, 1, 1) == "\n" then
-				content = string.sub(content, 2)
-			end
-			ptr = close_finish + 1
-			tokens[#tokens + 1] = { type = "string", value = content, span = { start, ptr } }
-			goto continue
-		end
-
-		local hex = consume("^(0[xX][0-9a-fA-F]+)")
-		if hex then
-			tokens[#tokens + 1] = { type = "number", value = tonumber(hex), span = { start, ptr } }
-			goto continue
-		end
-
-		local num = consume("^(%d+%.?%d*[eE][%+%-]?%d+)") -- with exponent
-			or consume("^(%.%d+[eE][%+%-]?%d+)")    -- .5e10
-			or consume("^(%d+%.%d*)")               -- 1.5, 1.
-			or consume("^(%.%d+)")                  -- .5
-			or consume("^(%d+)")                    -- 123
-		if num then
-			tokens[#tokens + 1] = { type = "number", value = tonumber(num), span = { start, ptr } }
-			goto continue
-		end
-
-		if string.sub(src, ptr, ptr) == '"' then
-			local sstart = ptr
-			ptr = ptr + 1
-			local chars = {}
-			while ptr <= len do
-				local c = string.sub(src, ptr, ptr)
-				if c == '"' then
-					ptr = ptr + 1
+		repeat -- token dispatch (break exits, no goto)
+			-- Dispatch by first character
+			if c == '[' then
+				local lb_str = match(src, "^%[(=*)%[", ptr)
+				if lb_str then
+					local level = #lb_str
+					local body_start = ptr + level + 2
+					local close_pat = "%]" .. rep("=", level) .. "%]"
+					local close_start, close_finish = find(src, close_pat, body_start)
+					if not close_start then
+						error("unfinished long string")
+					end
+					local content = sub(src, body_start, close_start - 1)
+					if sub(content, 1, 1) == "\n" then
+						content = sub(content, 2)
+					end
+					ptr = close_finish + 1
+					tokens[#tokens + 1] = { type = "string", value = content, span = { start, ptr } }
 					break
-				elseif c == '\\' then
-					ptr = ptr + 1
-					local esc = string.sub(src, ptr, ptr)
-					if esc == 'n' then
-						chars[#chars + 1] = '\n'
-					elseif esc == 't' then
-						chars[#chars + 1] = '\t'
-					elseif esc == 'r' then
-						chars[#chars + 1] = '\r'
-					elseif esc == '\\' then
-						chars[#chars + 1] = '\\'
-					elseif esc == '"' then
-						chars[#chars + 1] = '"'
-					elseif esc == "'" then
-						chars[#chars + 1] = "'"
-					elseif esc == 'a' then
-						chars[#chars + 1] = '\a'
-					elseif esc == 'b' then
-						chars[#chars + 1] = '\b'
-					elseif esc == 'f' then
-						chars[#chars + 1] = '\f'
-					elseif esc == 'v' then
-						chars[#chars + 1] = '\v'
-					elseif esc == 'z' then
-						-- skip whitespace after \z
-						while ptr <= len and string.find(string.sub(src, ptr, ptr), "^%s$") do
-							ptr = ptr + 1
-						end
-						ptr = ptr - 1 -- will be incremented below
-					elseif esc:match("^%d$") then
-						-- decimal escape \ddd
-						local digits = string.match(src, "^(%d%d?%d?)", ptr)
-						if digits then
-							chars[#chars + 1] = string.char(tonumber(digits))
-							ptr = ptr + #digits - 1
+				end
+				-- Fall through to operator handling below
+			end
+
+			if c == '0' and ptr + 1 <= len and (sub(src, ptr + 1, ptr + 1) == 'x' or sub(src, ptr + 1, ptr + 1) == 'X') then
+				local hex = consume("^(0[xX][0-9a-fA-F]+)")
+				if hex then
+					tokens[#tokens + 1] = { type = "number", value = tonumber(hex), span = { start, ptr } }
+					break
+				end
+			elseif c == '.' or (c >= '0' and c <= '9') then
+				local num = consume("^(%d+%.?%d*[eE][%+%-]?%d+)")
+					or consume("^(%.%d+[eE][%+%-]?%d+)")
+					or consume("^(%d+%.%d*)")
+					or consume("^(%.%d+)")
+					or consume("^(%d+)")
+				if num then
+					tokens[#tokens + 1] = { type = "number", value = tonumber(num), span = { start, ptr } }
+					break
+				end
+			end
+
+			if c == '"' then
+				local sstart = ptr
+				ptr = ptr + 1
+				local chars = {}
+				while ptr <= len do
+					local ch = sub(src, ptr, ptr)
+					if ch == '"' then
+						ptr = ptr + 1
+						break
+					elseif ch == '\\' then
+						ptr = ptr + 1
+						local esc = sub(src, ptr, ptr)
+						if esc == 'n' then
+							chars[#chars + 1] = '\n'
+						elseif esc == 't' then
+							chars[#chars + 1] = '\t'
+						elseif esc == 'r' then
+							chars[#chars + 1] = '\r'
+						elseif esc == '\\' then
+							chars[#chars + 1] = '\\'
+						elseif esc == '"' then
+							chars[#chars + 1] = '"'
+						elseif esc == "'" then
+							chars[#chars + 1] = "'"
+						elseif esc == 'a' then
+							chars[#chars + 1] = '\a'
+						elseif esc == 'b' then
+							chars[#chars + 1] = '\b'
+						elseif esc == 'f' then
+							chars[#chars + 1] = '\f'
+						elseif esc == 'v' then
+							chars[#chars + 1] = '\v'
+						elseif esc == 'z' then
+							while ptr <= len and find(sub(src, ptr, ptr), "^%s$") do
+								ptr = ptr + 1
+							end
+							ptr = ptr - 1
+						elseif esc:match("^%d$") then
+							local digits = match(src, "^(%d%d?%d?)", ptr)
+							if digits then
+								chars[#chars + 1] = char(tonumber(digits))
+								ptr = ptr + #digits - 1
+							else
+								chars[#chars + 1] = esc
+							end
 						else
 							chars[#chars + 1] = esc
 						end
+						ptr = ptr + 1
+					elseif ch == '\n' then
+						error("unfinished string")
 					else
-						chars[#chars + 1] = esc
+						chars[#chars + 1] = ch
+						ptr = ptr + 1
 					end
-					ptr = ptr + 1
-				elseif c == '\n' then
-					error("unfinished string")
-				else
-					chars[#chars + 1] = c
-					ptr = ptr + 1
+				end
+				tokens[#tokens + 1] = { type = "string", value = concat(chars), span = { sstart, ptr } }
+				break
+			end
+
+			if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' then
+				local ident = consume("^([%w_]+)")
+				if ident then
+					if special[ident] then
+						tokens[#tokens + 1] = { type = ident, span = { start, ptr } }
+					else
+						tokens[#tokens + 1] = { type = "ident", value = ident, span = { start, ptr } }
+					end
+					break
 				end
 			end
-			tokens[#tokens + 1] = { type = "string", value = table.concat(chars), span = { sstart, ptr } }
-			goto continue
-		end
 
-		local ident = consume("^([%w_]+)")
-		if ident then
-			if special[ident] then
-				tokens[#tokens + 1] = { type = ident, span = { start, ptr } }
-			else
-				tokens[#tokens + 1] = { type = "ident", value = ident, span = { start, ptr } }
+			-- Operators (any remaining character)
+			if ptr + 2 <= len then
+				local three = sub(src, ptr, ptr + 2)
+				if special[three] then
+					tokens[#tokens + 1] = { type = three, span = { start, ptr + 3 } }
+					ptr = ptr + 3
+					break
+				end
 			end
 
-			goto continue
-		end
-
-		if ptr + 2 <= len then
-			local three = string.sub(src, ptr, ptr + 2)
-			if special[three] then
-				tokens[#tokens + 1] = { type = three, span = { start, ptr + 3 } }
-				ptr = ptr + 3
-				goto continue
+			if ptr + 1 <= len then
+				local two = sub(src, ptr, ptr + 1)
+				if special[two] then
+					tokens[#tokens + 1] = { type = two, span = { start, ptr + 2 } }
+					ptr = ptr + 2
+					break
+				end
 			end
-		end
 
-		if ptr + 1 <= len then
-			local two = string.sub(src, ptr, ptr + 1)
-			if special[two] then
-				tokens[#tokens + 1] = { type = two, span = { start, ptr + 2 } }
-				ptr = ptr + 2
-				goto continue
+			local one = sub(src, ptr, ptr)
+			if special[one] then
+				tokens[#tokens + 1] = { type = one, span = { start, ptr + 2 } }
+				ptr = ptr + 1
+				break
 			end
-		end
 
-		local one = string.sub(src, ptr, ptr)
-		if special[one] then
-			tokens[#tokens + 1] = { type = one, span = { start, ptr + 2 } }
-			ptr = ptr + 1
-			goto continue
-		end
-
-		local pos = span.resolve(span.new(ptr, ptr), src).start
-		error(string.format("unexpected character: %s at line %d, col %d", string.sub(src, ptr, ptr + 1), pos.line,
-			pos.col))
-
-		::continue::
+			local pos = span.resolve(span.new(ptr, ptr), src).start
+			error(string.format("unexpected character: %s at line %d, col %d", sub(src, ptr, ptr + 1),
+				pos.line, pos.col))
+		until true
 	end
 
 	return tokens
