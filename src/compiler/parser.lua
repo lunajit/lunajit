@@ -545,16 +545,17 @@ local function parse(tokens, src)
 				if not consume(",") then break end
 			end
 
-			assert(consume("="), "expected '='")
-
-			local exprs = {}
-			while true do
-				local expr = assert(consumeExpr(), "expected expression")
-				exprs[#exprs + 1] = expr
-				if not consume(",") then break end
+			if consume("=") then
+				local exprs = {}
+				while true do
+					local expr = assert(consumeExpr(), "expected expression")
+					exprs[#exprs + 1] = expr
+					if not consume(",") then break end
+				end
+				return { type = "local", vars = vars, exprs = exprs }
 			end
 
-			return { type = "local", vars = vars, exprs = exprs }
+			return { type = "local", vars = vars, exprs = {} }
 		end
 
 		-- Function call as statement (must be checked before assignment)

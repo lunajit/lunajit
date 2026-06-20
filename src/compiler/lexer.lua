@@ -53,14 +53,61 @@ local function lex(src)
 	end
 
 	local consumeComment = function()
+		-- Long comment --[[...]] or --[=[...]=]
+		local lb = string.match(src, "^%-%-%[(=*)%[", ptr)
+		if lb then
+			local level = #lb
+			local body_start = ptr + level + 4
+			local close_pat = "%]" .. string.rep("=", level) .. "%]"
+			local close_start, close_finish = string.find(src, close_pat, body_start)
+			if close_start then
+				ptr = close_finish + 1
+				return true
+			end
+			error("unfinished long comment")
+		end
+		-- Single-line comment
 		return consume("^%-%-[^\n]*")
 	end
 
 	local tokens = {}
 	while ptr <= len do
-		while consumeWhitespace() or consumeComment() do end
+		while true do
+			if consumeWhitespace() or consumeComment() then
+				-- continue
+			elseif consume("^\\\n") then
+				-- line continuation, skip
+			else
+				break
+			end
+		end
 		if ptr > len then break end
 		local start = ptr
+
+		-- Long bracket (string)
+		local lb_str = string.match(src, "^%[(=*)%[", ptr)
+		if lb_str then
+			local level = #lb_str
+			local body_start = ptr + level + 2
+			local close_pat = "%]" .. string.rep("=", level) .. "%]"
+			local close_start, close_finish = string.find(src, close_pat, body_start)
+			if not close_start then
+				error("unfinished long string")
+			end
+			local content = string.sub(src, body_start, close_start - 1)
+			if string.sub(content, 1, 1) == "\n" then
+				content = string.sub(content, 2)
+			end
+			ptr = close_finish + 1
+			tokens[#tokens + 1] = { type = "string", value = content, span = { start, ptr } }
+			goto continue
+		end
+
+		local hex = consume("^(0[xX][0-9a-fA-F]+)")
+		if hex then
+			tokens[#tokens + 1] = { type = "number", value = tonumber(hex), span = { start, ptr } }
+			goto continue
+		end
 
 		local decimal = consume("^(%d+%.%d+)")
 		if decimal then
@@ -74,9 +121,65 @@ local function lex(src)
 			goto continue
 		end
 
-		local str = consume("^(\"[^\"]*\")")
-		if str then
-			tokens[#tokens + 1] = { type = "string", value = str, span = { start, ptr } }
+		if string.sub(src, ptr, ptr) == '"' then
+			local sstart = ptr
+			ptr = ptr + 1
+			local chars = {}
+			while ptr <= len do
+				local c = string.sub(src, ptr, ptr)
+				if c == '"' then
+					ptr = ptr + 1
+					break
+				elseif c == '\\' then
+					ptr = ptr + 1
+					local esc = string.sub(src, ptr, ptr)
+					if esc == 'n' then
+						chars[#chars + 1] = '\n'
+					elseif esc == 't' then
+						chars[#chars + 1] = '\t'
+					elseif esc == 'r' then
+						chars[#chars + 1] = '\r'
+					elseif esc == '\\' then
+						chars[#chars + 1] = '\\'
+					elseif esc == '"' then
+						chars[#chars + 1] = '"'
+					elseif esc == "'" then
+						chars[#chars + 1] = "'"
+					elseif esc == 'a' then
+						chars[#chars + 1] = '\a'
+					elseif esc == 'b' then
+						chars[#chars + 1] = '\b'
+					elseif esc == 'f' then
+						chars[#chars + 1] = '\f'
+					elseif esc == 'v' then
+						chars[#chars + 1] = '\v'
+					elseif esc == 'z' then
+						-- skip whitespace after \z
+						while ptr <= len and string.find(string.sub(src, ptr, ptr), "^%s$") do
+							ptr = ptr + 1
+						end
+						ptr = ptr - 1 -- will be incremented below
+					elseif esc:match("^%d$") then
+						-- decimal escape \ddd
+						local digits = string.match(src, "^(%d%d?%d?)", ptr)
+						if digits then
+							chars[#chars + 1] = string.char(tonumber(digits))
+							ptr = ptr + #digits - 1
+						else
+							chars[#chars + 1] = esc
+						end
+					else
+						chars[#chars + 1] = esc
+					end
+					ptr = ptr + 1
+				elseif c == '\n' then
+					error("unfinished string")
+				else
+					chars[#chars + 1] = c
+					ptr = ptr + 1
+				end
+			end
+			tokens[#tokens + 1] = { type = "string", value = table.concat(chars), span = { sstart, ptr } }
 			goto continue
 		end
 

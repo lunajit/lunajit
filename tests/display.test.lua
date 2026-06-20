@@ -395,6 +395,30 @@ test.it("displays function with dotted name", function()
 	test.equal(result, "t.f = function()\n\t\nend")
 end)
 
+-- Local without initializer
+
+test.it("displays local without initializer", function()
+	local result = d("local x")
+	test.equal(result, "local x")
+end)
+
+test.it("displays multiple local without initializer", function()
+	local result = d("local a, b")
+	test.equal(result, "local a, b")
+end)
+
+-- Strings with escapes
+
+test.it("round-trip: string with embedded quote", function()
+	local result = d('local x = "he said \\"hi\\""')
+	test.equal(result, 'local x = "he said \\"hi\\""')
+end)
+
+test.it("round-trip: string with backslash", function()
+	local result = d('local x = "a\\\\b"')
+	test.equal(result, 'local x = "a\\\\b"')
+end)
+
 -- Error handling
 
 test.it("errors on unknown node type", function()

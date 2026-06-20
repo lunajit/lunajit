@@ -7,7 +7,8 @@ local function display(node)
 	elseif node.type == "bool" or node.type == "number" then
 		return tostring(node.value)
 	elseif node.type == "string" then
-		return node.value
+		local esc = node.value:gsub("\\", "\\\\"):gsub("\n", "\\n"):gsub("\t", "\\t"):gsub("\r", "\\r"):gsub('"', '\\"')
+		return '"' .. esc .. '"'
 	elseif node.type == "break" then
 		return "break"
 	elseif node.type == "goto" then
@@ -39,6 +40,9 @@ local function display(node)
 	elseif node.type == "local" then
 		local names = {}
 		for _, v in ipairs(node.vars) do names[#names + 1] = v.value end
+		if #node.exprs == 0 then
+			return "local " .. table.concat(names, ", ")
+		end
 		local exprs = util.map(node.exprs, display)
 		return string.format("local %s = %s", table.concat(names, ", "), table.concat(exprs, ", "))
 	elseif node.type == "assign" then

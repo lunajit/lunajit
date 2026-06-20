@@ -275,6 +275,24 @@ test.it("errors on local without =", function()
 	test.falsy(ok)
 end)
 
+test.it("parses local without initializer", function()
+	local node = p("local x")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "local")
+	test.equal(#stmt.vars, 1)
+	test.equal(stmt.vars[1].value, "x")
+	test.deepEqual(stmt.exprs, {})
+end)
+
+test.it("parses multiple local without initializer", function()
+	local node = p("local a, b")
+	local stmt = node.body[1]
+	test.equal(#stmt.vars, 2)
+	test.equal(stmt.vars[1].value, "a")
+	test.equal(stmt.vars[2].value, "b")
+	test.deepEqual(stmt.exprs, {})
+end)
+
 -- Break and goto
 
 test.it("parses break statement", function()

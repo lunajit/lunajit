@@ -258,3 +258,91 @@ test.it("lexes decimal following integer", function()
 		{ type = "number", value = 3.14 },
 	})
 end)
+
+-- Hex numbers
+
+test.it("lexes hex number", function()
+	local tokens = lex("0xFF")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 255 },
+	})
+end)
+
+test.it("lexes hex number with lowercase", function()
+	local tokens = lex("0x1a")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 26 },
+	})
+end)
+
+-- String escapes
+
+test.it("lexes string with escape sequences", function()
+	local tokens = lex('"hello\\nworld"')
+	local s = strip(tokens)
+	test.equal(s[1].type, "string")
+	test.equal(s[1].value, "hello\nworld")
+end)
+
+test.it("lexes string with embedded quote", function()
+	local tokens = lex('"he said \\"hi\\""')
+	local s = strip(tokens)
+	test.equal(s[1].value, 'he said "hi"')
+end)
+
+test.it("lexes string with tab and return", function()
+	local tokens = lex('"a\\tb\\rc"')
+	local s = strip(tokens)
+	test.equal(s[1].value, "a\tb\rc")
+end)
+
+-- Long strings
+
+test.it("lexes long string", function()
+	local tokens = lex("[[hello world]]")
+	local s = strip(tokens)
+	test.equal(s[1].type, "string")
+	test.equal(s[1].value, "hello world")
+end)
+
+test.it("lexes long string with newlines", function()
+	local tokens = lex("[[hello\nworld]]")
+	local s = strip(tokens)
+	test.equal(s[1].value, "hello\nworld")
+end)
+
+test.it("lexes nested long string", function()
+	local tokens = lex("[=[hello [[world]]]=]")
+	local s = strip(tokens)
+	test.equal(s[1].value, "hello [[world]]")
+end)
+
+-- Long comments
+
+test.it("skips long comment", function()
+	local tokens = lex("--[[ block comment ]] x")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+	})
+end)
+
+test.it("skips nested long comment", function()
+	local tokens = lex("--[=[ block --[[nested]] comment ]=] x")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+	})
+end)
+
+-- Line continuation
+
+test.it("handles line continuation", function()
+	local tokens = lex("local x = 1 \\\n + 2")
+	test.deepEqual(strip(tokens), {
+		{ type = "local" },
+		{ type = "ident",  value = "x" },
+		{ type = "=" },
+		{ type = "number", value = 1 },
+		{ type = "+" },
+		{ type = "number", value = 2 },
+	})
+end)
