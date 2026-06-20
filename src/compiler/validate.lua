@@ -66,13 +66,9 @@ local function validateStmts(stmts, enclosingLabels, params)
 			for j = 1, #stmt.elseifs do
 				validateStmts(stmt.elseifs[j].body.body, merged)
 			end
-		elseif stmt.type == "while" then
+		elseif stmt.type == "while" or stmt.type == "repeat" then
 			validateStmts(stmt.body.body, mergeLabels(enclosingLabels, labels))
-		elseif stmt.type == "repeat" then
-			validateStmts(stmt.body.body, mergeLabels(enclosingLabels, labels))
-		elseif stmt.type == "ifor" then
-			validateStmts(stmt.body.body, mergeLabels(enclosingLabels, labels), stmt.idents)
-		elseif stmt.type == "tfor" then
+		elseif stmt.type == "ifor" or stmt.type == "tfor" then
 			validateStmts(stmt.body.body, mergeLabels(enclosingLabels, labels), stmt.idents)
 		elseif stmt.type == "func" then
 			validateStmts(stmt.body.body, mergeLabels(enclosingLabels, labels), stmt.params)

@@ -52,6 +52,8 @@ end
 local Lexer = {}
 Lexer.__index = Lexer
 
+---@param src string
+---@return Lexer
 function Lexer:new(src)
 	return setmetatable({
 		src = src,
@@ -61,6 +63,7 @@ function Lexer:new(src)
 	}, Lexer)
 end
 
+---@return boolean
 function Lexer:consumeComment()
 	-- Already confirmed starts with --
 	if self.ptr + 3 <= self.len and byte(self.src, self.ptr + 2) == 91 then
@@ -85,6 +88,7 @@ function Lexer:consumeComment()
 	return true
 end
 
+---@return Token[]
 function Lexer:lex()
 	while self.ptr <= self.len do
 		-- Skip whitespace, comments, line continuations
