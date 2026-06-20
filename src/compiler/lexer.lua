@@ -45,33 +45,17 @@ local function lex(src)
 	---@param pattern string
 	---@return string?
 	local function consume(pattern)
-		local start, finish, m = find(src, pattern, ptr)
-		if start then
-			ptr = finish + 1
-			return m or true
+		local s, f, m = find(src, pattern, ptr)
+		if s then
+			ptr = f + 1; return m or true
 		end
-	end
-
-	local consumeWhitespace = function()
-		while ptr <= len do
-			local b = byte(src, ptr)
-			if b == 32 or b == 9 or b == 10 or b == 13 then -- space, tab, lf, cr
-				ptr = ptr + 1
-			else
-				break
-			end
-		end
-		return true
 	end
 
 	local consumeComment = function()
-		-- Fast-path: skip if not a comment
-		if ptr + 1 > len then return end
-		if sub(src, ptr, ptr + 1) ~= "--" then return end
-
+		-- Already confirmed starts with --
 		-- Long comment --[[...]] or --[=[...]=]
-		if ptr + 2 <= len and sub(src, ptr + 2, ptr + 2) == "[" then
-			local lb = match(src, "^%-%-%[(=*)%[", ptr)
+		if ptr + 3 <= len and byte(src, ptr + 2) == 91 then
+			local lb = match(src, "^%[(=*)%[", ptr + 2)
 			if lb then
 				local level = #lb
 				local body_start = ptr + level + 4
@@ -84,19 +68,31 @@ local function lex(src)
 				error("unfinished long comment")
 			end
 		end
-		return consume("^%-%-[^\n]*")
+		-- Single-line: scan to newline
+		ptr = ptr + 2
+		while ptr <= len do
+			if byte(src, ptr) == 10 then break end
+			ptr = ptr + 1
+		end
+		return true
 	end
 
 	local tokens = {}
 	while ptr <= len do
-		-- Skip whitespace, comments, line continuations (byte-based fast path)
+		-- Skip whitespace, comments, line continuations
 		while ptr <= len do
 			local b = byte(src, ptr)
-			if b == 32 or b == 9 or b == 10 or b == 13 then            -- space, tab, lf, cr
-				consumeWhitespace()
-			elseif b == 45 and ptr + 1 <= len and byte(src, ptr + 1) == 45 then -- '--'
+			if b == 32 or b == 9 or b == 10 or b == 13 then
+				-- Scan all contiguous whitespace
+				while true do
+					ptr = ptr + 1
+					if ptr > len then break end
+					local nb = byte(src, ptr)
+					if nb ~= 32 and nb ~= 9 and nb ~= 10 and nb ~= 13 then break end
+				end
+			elseif b == 45 and ptr + 1 <= len and byte(src, ptr + 1) == 45 then
 				consumeComment()
-			elseif b == 92 and ptr + 1 <= len and byte(src, ptr + 1) == 10 then -- '\' + lf
+			elseif b == 92 and ptr + 1 <= len and byte(src, ptr + 1) == 10 then
 				ptr = ptr + 2
 			else
 				break
@@ -212,15 +208,22 @@ local function lex(src)
 			end
 
 			if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 then -- A-Z, a-z, _
-				local ident = consume("^([%w_]+)")
-				if ident then
-					if special[ident] then
-						tokens[#tokens + 1] = { type = ident, span = { start, ptr } }
-					else
-						tokens[#tokens + 1] = { type = "ident", value = ident, span = { start, ptr } }
+				local id_start = ptr
+				while true do
+					ptr = ptr + 1
+					if ptr > len then break end
+					local nb = byte(src, ptr)
+					if not ((nb >= 48 and nb <= 57) or (nb >= 65 and nb <= 90) or (nb >= 97 and nb <= 122) or nb == 95) then
+						break
 					end
-					break
 				end
+				local ident = sub(src, id_start, ptr - 1)
+				if special[ident] then
+					tokens[#tokens + 1] = { type = ident, span = { start, ptr } }
+				else
+					tokens[#tokens + 1] = { type = "ident", value = ident, span = { start, ptr } }
+				end
+				break
 			end
 
 			-- Operators (any remaining character)
