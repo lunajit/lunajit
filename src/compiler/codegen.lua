@@ -13,6 +13,7 @@ local ENV_REG = 0
 ---@field labels table<string, number>
 ---@field patches table<string, {pos:number, kind:string, cond:number?}[]>
 ---@field scopeStack {regCount:number, decls:string[][], prev:table<string,number>}[]
+---@field loopStack string[]
 
 ---@param chunk lj.Chunk
 ---@return lj.Codegen.Context
@@ -26,6 +27,7 @@ local function makeContext(chunk)
 		labels = {},
 		patches = {},
 		scopeStack = {},
+		loopStack = {},
 	}
 end
 
@@ -142,6 +144,7 @@ local function applyPatches(ctx)
 end
 
 local compileExpr
+local compileChunk
 
 ---@param ctx lj.Codegen.Context
 ---@param node Node
@@ -365,7 +368,7 @@ compileExpr = function(ctx, node, dst)
 			ctx.chunk:call(funcReg, #node.args, 1)
 		end
 	elseif t == "func" then
-		local subChunk = compileChunk(node.body)
+		local subChunk = compileChunk(node.body, node.params)
 		ctx.constCount = ctx.constCount + 1
 		local fidx = ctx.constCount
 		ctx.chunk.constants[fidx] = subChunk
@@ -494,6 +497,7 @@ compileStmt = function(ctx, stmt)
 		local labelStart = "while_start_" .. tostring(#ctx.chunk.ops)
 		local labelEnd = "while_end_" .. tostring(#ctx.chunk.ops)
 
+		ctx.loopStack[#ctx.loopStack + 1] = labelEnd
 		defineLabel(ctx, labelStart)
 		local condReg = allocReg(ctx)
 		compileExpr(ctx, stmt.cond, condReg)
@@ -501,25 +505,39 @@ compileStmt = function(ctx, stmt)
 		compileStmt(ctx, stmt.body)
 		jumpTo(ctx, labelStart)
 		defineLabel(ctx, labelEnd)
+		ctx.loopStack[#ctx.loopStack] = nil
 	elseif t == "repeat" then
 		local labelStart = "repeat_start_" .. tostring(#ctx.chunk.ops)
+		local labelEnd = "repeat_end_" .. tostring(#ctx.chunk.ops)
 
+		ctx.loopStack[#ctx.loopStack + 1] = labelEnd
 		defineLabel(ctx, labelStart)
 		compileStmt(ctx, stmt.body)
 		local condReg = allocReg(ctx)
 		compileExpr(ctx, stmt.cond, condReg)
 		jumpIfFalseTo(ctx, condReg, labelStart)
+		defineLabel(ctx, labelEnd)
+		ctx.loopStack[#ctx.loopStack] = nil
 	elseif t == "return" then
 		if #stmt.exprs == 0 then
 			ctx.chunk:loadNil(1, 1)
-			ctx.chunk:ret(1)
+			ctx.chunk:ret(1, 1)
+		elseif #stmt.exprs == 1 and stmt.exprs[1].type == "call" then
+			-- return call() — propagate the call's multi-return
+			local baseReg = allocReg(ctx)
+			compileExpr(ctx, stmt.exprs[1], baseReg)
+			ctx.chunk:ret(baseReg, -1)
 		else
-			local reg = allocReg(ctx)
-			compileExpr(ctx, stmt.exprs[1], reg)
-			ctx.chunk:ret(reg)
+			local baseReg = allocReg(ctx)
+			for i, e in ipairs(stmt.exprs) do
+				local reg = baseReg + i - 1
+				if reg >= ctx.regCount then ctx.regCount = reg + 1 end
+				compileExpr(ctx, e, reg)
+			end
+			ctx.chunk:ret(baseReg, #stmt.exprs)
 		end
 	elseif t == "break" then
-		local labelEnd = "while_end_" .. tostring(#ctx.chunk.ops)
+		local labelEnd = ctx.loopStack[#ctx.loopStack]
 		jumpTo(ctx, labelEnd)
 	elseif t == "goto" then
 		jumpTo(ctx, stmt.label)
@@ -528,6 +546,8 @@ compileStmt = function(ctx, stmt)
 	elseif t == "ifor" then
 		local labelStart = "for_start_" .. tostring(#ctx.chunk.ops)
 		local labelEnd = "for_end_" .. tostring(#ctx.chunk.ops)
+
+		ctx.loopStack[#ctx.loopStack + 1] = labelEnd
 
 		local iterRegs = allocLocals(ctx, stmt.idents)
 		local iterReg = iterRegs[1]
@@ -555,6 +575,7 @@ compileStmt = function(ctx, stmt)
 		ctx.chunk:add(iterReg, iterReg, stepReg)
 		jumpTo(ctx, labelStart)
 		defineLabel(ctx, labelEnd)
+		ctx.loopStack[#ctx.loopStack] = nil
 	elseif t == "tfor" then
 		-- Generic for not yet supported.
 	elseif t == "call" then
@@ -566,8 +587,9 @@ end
 ---Compile a block AST node into a Chunk.
 ---Returns nil for empty blocks.
 ---@param node Node
+---@param params? string[]  function parameter names (allocated to R[1], R[2], ...)
 ---@return lj.Chunk?
-local function compileChunk(node)
+compileChunk = function(node, params)
 	assert(node.type == "block", "codegen root must be a block")
 	if #node.body == 0 then
 		return nil
@@ -576,11 +598,18 @@ local function compileChunk(node)
 	local chunk = Chunk.new()
 	local ctx = makeContext(chunk)
 
+	if params then
+		for i, name in ipairs(params) do
+			ctx.locals[name] = i
+		end
+		ctx.regCount = #params + 1
+	end
+
 	compileBlock(ctx, node)
 
 	-- Ensure every chunk ends with a RETURN so the VM terminates.
 	chunk:loadNil(1, 1)
-	chunk:ret(1)
+	chunk:ret(1, 1)
 
 	applyPatches(ctx)
 

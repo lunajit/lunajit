@@ -15,7 +15,8 @@ VM.__index = VM
 ---@param globals? table
 ---@return lj.VM
 function VM.new(globals)
-	return setmetatable({ env = globals or {} }, VM)
+	local self = setmetatable({ env = globals or {}, _callResultCount = 0, _lastCallDst = 0 }, VM)
+	return self
 end
 
 ---Register a value into the global table.
@@ -85,22 +86,42 @@ function VM:_step()
 			self._pc = self._pc + ins.off
 		end
 	elseif ins.op == Op.RETURN then
-		self._result = R[dst]
+		local count = ins.src
+		-- If this RETURN immediately follows a CALL to the same register,
+		-- use the actual call result count so multi-return calls propagate.
+		if count == -1 and self._lastCallDst == dst then
+			count = self._callResultCount
+		elseif count == -1 then
+			count = 1
+		end
+		if count <= 1 then
+			self._result = R[dst]
+		else
+			local results = {}
+			for i = 0, count - 1 do
+				results[i + 1] = R[dst + i]
+			end
+			results.n = count
+			self._result = results
+		end
 		self._pc = self._len + 1
 	elseif ins.op == Op.CALL then
 		local f = R[dst]
 		local nargs = ins.n
 		local nresults = b
+		self._lastCallDst = dst
 		if type(f) == "function" then
 			local args = {}
 			for i = 1, nargs do
 				args[i] = R[dst + i]
 			end
 			local results = { f(table.unpack(args, 1, nargs)) }
+			if nresults < 0 then nresults = #results end
 			nresults = math.min(nresults, #results)
 			for i = 0, nresults - 1 do
 				R[dst + i] = results[i + 1]
 			end
+			self._callResultCount = nresults
 		elseif type(f) == "table" and f.ops then
 			-- Sub-chunk call: push a new frame and execute it.
 			self:_callChunk(f, dst, nargs)
@@ -143,6 +164,7 @@ function VM:_callChunk(chunk, base, nargs)
 	local savedPc = self._pc
 	local savedR = self._R
 	local savedResult = self._result
+	local savedK = self._K
 
 	local R = { [0] = self.env }
 	for i = 1, nargs do
@@ -153,18 +175,30 @@ function VM:_callChunk(chunk, base, nargs)
 	self._len = chunk.opCount
 	self._pc = 1
 	self._R = R
+	self._K = chunk.constants
 
 	while self._pc <= self._len do
 		self:_step()
 	end
 
-	savedR[base] = self._result
+	-- Write return values to consecutive result registers.
+	local result = self._result
+	if type(result) == "table" and result.n then
+		self._callResultCount = result.n
+		for i = 1, result.n do
+			savedR[base + i - 1] = result[i]
+		end
+	else
+		self._callResultCount = 1
+		savedR[base] = result
+	end
 
 	self._ops = savedOps
 	self._len = savedLen
-	self._pc = savedPc + 1
+	self._pc = savedPc
 	self._R = savedR
 	self._result = savedResult
+	self._K = savedK
 end
 
 ---Compile and run source code in one call.
@@ -176,6 +210,17 @@ function VM:doString(src)
 	local compile = require("lj.compiler.codegen")
 	local chunk = compile(parse(lex(src), src))
 	return self:run(chunk)
+end
+
+---Run a chunk and return all results unpacked (for multi-return).
+---@param chunk lj.Chunk
+---@return ...
+function VM:runUnpacked(chunk)
+	local result = self:run(chunk)
+	if type(result) == "table" and result.n then
+		return table.unpack(result, 1, result.n)
+	end
+	return result
 end
 
 return VM

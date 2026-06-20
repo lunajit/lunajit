@@ -198,10 +198,11 @@ function Chunk:jmpIfFalse(cond, offset)
 	return self
 end
 
---- return R[val]
----@param val number
-function Chunk:ret(val)
-	self:_emit({ op = Op.RETURN, dst = val, src = 0 })
+--- return R[val], ..., R[val+count-1]
+---@param val number  first return register
+---@param count number  number of values
+function Chunk:ret(val, count)
+	self:_emit({ op = Op.RETURN, dst = val, src = count or 1 })
 	return self
 end
 

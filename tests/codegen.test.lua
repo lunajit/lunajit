@@ -402,6 +402,93 @@ test.it("goto jumps backward (loop)", function()
 	test.equal(eval("local x = 0; ::again:: if x == 3 then return x end; x = x + 1; goto again"), 3)
 end)
 
+test.it("break inside if inside while", function()
+	local src = "local x = 0; while x < 10 do x = x + 1; if x == 3 then break end end; return x"
+	test.equal(eval(src), 3)
+end)
+
+test.it("break inside nested if inside while", function()
+	local src = "local x = 0; while x < 10 do x = x + 1; if x < 5 then if x == 3 then break end end end; return x"
+	test.equal(eval(src), 3)
+end)
+
+test.it("break from repeat-until", function()
+	local src = "local x = 0; repeat x = x + 1; if x == 3 then break end until false; return x"
+	test.equal(eval(src), 3)
+end)
+
+test.it("break from numeric for", function()
+	local src = "local x = 0; for i = 1, 10 do x = x + 1; if i == 3 then break end end; return x"
+	test.equal(eval(src), 3)
+end)
+
+-- ============================================================================
+-- Multiple return values
+-- ============================================================================
+
+test.it("returns multiple values", function()
+	local src = "return 1, 2, 3"
+	local chunk = compile(parse(lex(src), src))
+	local result = vm:run(chunk)
+	test.equal(result.n, 3)
+	test.equal(result[1], 1)
+	test.equal(result[2], 2)
+	test.equal(result[3], 3)
+end)
+
+test.it("returns two values from locals", function()
+	local src = "local a, b = 10, 20; return a, b"
+	local chunk = compile(parse(lex(src), src))
+	local result = vm:run(chunk)
+	test.equal(result.n, 2)
+	test.equal(result[1], 10)
+	test.equal(result[2], 20)
+end)
+
+test.it("returns single value normally", function()
+	local src = "return 42"
+	local chunk = compile(parse(lex(src), src))
+	test.equal(vm:run(chunk), 42)
+end)
+
+-- ============================================================================
+-- Function definitions and calls
+-- ============================================================================
+
+test.it("defines and calls a function", function()
+	local src = "function f() return 42 end; return f()"
+	test.equal(eval(src), 42)
+end)
+
+test.it("function with parameters", function()
+	local src = "function add(a, b) return a + b end; return add(3, 4)"
+	test.equal(eval(src), 7)
+end)
+
+test.it("function with multiple params", function()
+	local src = "function sum(a, b, c) return a + b + c end; return sum(1, 2, 3)"
+	test.equal(eval(src), 6)
+end)
+
+test.it("function returning multiple values", function()
+	local src = "function f() return 1, 2 end; return f()"
+	local chunk = compile(parse(lex(src), src))
+	local result = vm:run(chunk)
+	test.equal(result.n, 2)
+	test.equal(result[1], 1)
+	test.equal(result[2], 2)
+end)
+
+test.it("nested function calls", function()
+	local src = "function add(a, b) return a + b end; return add(add(1, 2), 3)"
+	test.equal(eval(src), 6)
+end)
+
+test.it("factorial via recursive-looking call", function()
+	local src = "function fact(n) local r = 1; while n > 1 do r = r * n; n = n - 1 end; return r end; return fact(5)"
+	test.equal(eval(src), 120)
+end)
+
 -- ============================================================================
 -- Combined / edge cases
 -- ============================================================================
