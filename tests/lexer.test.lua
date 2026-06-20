@@ -275,6 +275,29 @@ test.it("lexes hex number with lowercase", function()
 	})
 end)
 
+-- Binary numbers
+
+test.it("lexes binary number", function()
+	local tokens = lex("0b1010")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 10 },
+	})
+end)
+
+test.it("lexes binary with uppercase B", function()
+	local tokens = lex("0B1111")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 15 },
+	})
+end)
+
+test.it("lexes binary single digit", function()
+	local tokens = lex("0b1")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 1 },
+	})
+end)
+
 -- Scientific notation and leading-dot numbers
 
 test.it("lexes scientific notation", function()
@@ -381,5 +404,21 @@ test.it("handles line continuation", function()
 		{ type = "number", value = 1 },
 		{ type = "+" },
 		{ type = "number", value = 2 },
+	})
+end)
+
+-- Labels
+
+test.it("lexes label token", function()
+	local tokens = lex("::foo::")
+	test.deepEqual(strip(tokens), {
+		{ type = "label", value = "foo" },
+	})
+end)
+
+test.it("lexes label with underscores and digits", function()
+	local tokens = lex("::my_label_123::")
+	test.deepEqual(strip(tokens), {
+		{ type = "label", value = "my_label_123" },
 	})
 end)

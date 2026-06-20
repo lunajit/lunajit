@@ -141,6 +141,14 @@ test.it("displays goto", function()
 	test.equal(display({ type = "goto", label = "lbl" }), "goto lbl")
 end)
 
+test.it("displays label", function()
+	test.equal(display({ type = "label", label = "lbl" }), "::lbl::")
+end)
+
+test.it("round-trip: label", function()
+	test.equal(d("::lbl::"), "::lbl::")
+end)
+
 -- Assignments
 
 test.it("displays a simple assignment", function()

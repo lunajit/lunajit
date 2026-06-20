@@ -126,8 +126,32 @@ function Lexer:lex()
 					end
 				end
 				if self.ptr > hex_start then
-					self.tokens[#self.tokens + 1] = { type = "number", value = tonumber(sub(self.src, start, self.ptr - 1)), s =
-					start, e = self.ptr }
+					self.tokens[#self.tokens + 1] = {
+						type = "number",
+						value = tonumber(sub(self.src, start, self.ptr - 1)),
+						s =
+							start,
+						e = self.ptr
+					}
+					break
+				end
+				self.ptr = start
+			end
+
+			if b == 48 and self.ptr + 1 <= self.len and (byte(self.src, self.ptr + 1) == 98 or byte(self.src, self.ptr + 1) == 66) then
+				self.ptr = self.ptr + 2
+				local bin_start = self.ptr
+				while self.ptr <= self.len do
+					local bb = byte(self.src, self.ptr)
+					if bb == 48 or bb == 49 then
+						self.ptr = self.ptr + 1
+					else
+						break
+					end
+				end
+				if self.ptr > bin_start then
+					self.tokens[#self.tokens + 1] = { type = "number", value = tonumber(
+					sub(self.src, bin_start, self.ptr - 1), 2), s = start, e = self.ptr }
 					break
 				end
 				self.ptr = start
@@ -249,6 +273,35 @@ function Lexer:lex()
 				else
 					self.tokens[#self.tokens + 1] = { type = "ident", value = ident, s = start, e = self.ptr }
 				end
+				break
+			end
+
+			-- Label: ::name::
+			if b == 58 and self.ptr + 1 <= self.len and byte(self.src, self.ptr + 1) == 58 then
+				self.ptr = self.ptr + 2
+				if self.ptr > self.len then
+					local pos = span.resolve(self.ptr, self.ptr, self.src).start
+					error(string.format("unfinished label at line %d, col %d", pos.line, pos.col))
+				end
+				local lb = byte(self.src, self.ptr)
+				if not ((lb >= 65 and lb <= 90) or (lb >= 97 and lb <= 122) or lb == 95) then
+					local pos = span.resolve(self.ptr, self.ptr, self.src).start
+					error(string.format("invalid label at line %d, col %d", pos.line, pos.col))
+				end
+				local label_start = self.ptr
+				while true do
+					self.ptr = self.ptr + 1
+					if self.ptr > self.len then break end
+					local nb = byte(self.src, self.ptr)
+					if not ((nb >= 48 and nb <= 57) or (nb >= 65 and nb <= 90) or (nb >= 97 and nb <= 122) or nb == 95) then break end
+				end
+				local label = sub(self.src, label_start, self.ptr - 1)
+				if self.ptr + 1 > self.len or byte(self.src, self.ptr) ~= 58 or byte(self.src, self.ptr + 1) ~= 58 then
+					local pos = span.resolve(self.ptr, self.ptr, self.src).start
+					error(string.format("expected '::' after label at line %d, col %d", pos.line, pos.col))
+				end
+				self.ptr = self.ptr + 2
+				self.tokens[#self.tokens + 1] = { type = "label", value = label, s = start, e = self.ptr }
 				break
 			end
 

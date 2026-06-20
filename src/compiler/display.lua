@@ -13,6 +13,8 @@ local function display(node)
 		return "break"
 	elseif node.type == "goto" then
 		return "goto " .. node.label
+	elseif node.type == "label" then
+		return "::" .. node.label .. "::"
 	elseif node.type == "block" then
 		local out = {}
 		for _, stmt in ipairs(node.body) do

@@ -315,6 +315,24 @@ test.it("errors on goto without label", function()
 	test.falsy(ok)
 end)
 
+-- Labels
+
+test.it("parses label statement", function()
+	local node = p("::lbl::")
+	test.equal(#node.body, 1)
+	test.equal(node.body[1].type, "label")
+	test.equal(node.body[1].label, "lbl")
+end)
+
+test.it("parses label with goto", function()
+	local node = p("::lbl:: goto lbl")
+	test.equal(#node.body, 2)
+	test.equal(node.body[1].type, "label")
+	test.equal(node.body[1].label, "lbl")
+	test.equal(node.body[2].type, "goto")
+	test.equal(node.body[2].label, "lbl")
+end)
+
 -- Assignments (non-local)
 
 test.it("parses a simple assignment", function()
@@ -387,7 +405,7 @@ end)
 -- Unexpected token handling
 
 test.it("errors on unsupported statement", function()
-	local ok = pcall(function() p("::label::") end)
+	local ok = pcall(function() p("$invalid") end)
 	test.falsy(ok)
 end)
 

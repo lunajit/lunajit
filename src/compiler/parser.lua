@@ -58,6 +58,10 @@
 ---@field type "goto"
 ---@field label string
 
+---@class Node.Label: Node.Base
+---@field type "label"
+---@field label string
+
 ---@class Node.Assign: Node.Base
 ---@field type "assign"
 ---@field vars Node[]
@@ -196,6 +200,7 @@
 --- | Node.Block
 --- | Node.Break
 --- | Node.Goto
+--- | Node.Label
 --- | Node.Assign
 --- | Node.Or
 --- | Node.And
@@ -581,6 +586,11 @@ function Parser:consumeStmt()
 	if self:consume("goto") then
 		local label = self:assert(self:ident(), "expected label after 'goto'")
 		return { type = "goto", label = label.value }
+	end
+
+	local labelTok = self:consume("label")
+	if labelTok then
+		return { type = "label", label = labelTok.value }
 	end
 
 	if self:consume("return") then
