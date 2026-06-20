@@ -15,7 +15,8 @@ local validateWithParams
 ---@return table<string, boolean>
 local function validateStmts(stmts, enclosingLabels)
 	local labelNames = {}
-	for _, stmt in ipairs(stmts) do
+	for i = 1, #stmts do
+		local stmt = stmts[i]
 		if stmt.type == "label" then
 			labelNames[stmt.label] = true
 		end
@@ -24,7 +25,8 @@ local function validateStmts(stmts, enclosingLabels)
 	local labels = {}
 	local pending = {}
 
-	for _, stmt in ipairs(stmts) do
+	for i = 1, #stmts do
+		local stmt = stmts[i]
 		if stmt.type == "label" then
 			local name = stmt.label
 			if labels[name] then
@@ -48,7 +50,8 @@ local function validateStmts(stmts, enclosingLabels)
 				end
 			end
 		elseif stmt.type == "local" then
-			for _, var in ipairs(stmt.vars) do
+			for j = 1, #stmt.vars do
+				local var = stmt.vars[j]
 				local vName = var.value
 				for _, p in pairs(pending) do
 					p.localsSeen[vName] = true
@@ -57,8 +60,8 @@ local function validateStmts(stmts, enclosingLabels)
 		elseif stmt.type == "if" then
 			local merged = mergeLabels(enclosingLabels, labels)
 			validateStmts(stmt.body.body, merged)
-			for _, eif in ipairs(stmt.elseifs) do
-				validateStmts(eif.body.body, merged)
+			for j = 1, #stmt.elseifs do
+				validateStmts(stmt.elseifs[j].body.body, merged)
 			end
 		elseif stmt.type == "while" then
 			validateStmts(stmt.body.body, mergeLabels(enclosingLabels, labels))
@@ -76,7 +79,8 @@ local function validateStmts(stmts, enclosingLabels)
 		elseif stmt.type == "block" then
 			validateStmts(stmt.body, mergeLabels(enclosingLabels, labels))
 		elseif stmt.type == "assign" then
-			for _, expr in ipairs(stmt.exprs) do
+			for j = 1, #stmt.exprs do
+				local expr = stmt.exprs[j]
 				if expr.type == "func" then
 					local merged = mergeLabels(enclosingLabels, labels)
 					validateWithParams(expr.body.body, merged, expr.params)
@@ -101,7 +105,8 @@ end
 ---@param params string[]
 function validateWithParams(stmts, enclosingLabels, params)
 	local labelNames = {}
-	for _, stmt in ipairs(stmts) do
+	for i = 1, #stmts do
+		local stmt = stmts[i]
 		if stmt.type == "label" then
 			labelNames[stmt.label] = true
 		end
@@ -110,7 +115,8 @@ function validateWithParams(stmts, enclosingLabels, params)
 	local labels = {}
 	local pending = {}
 
-	for _, stmt in ipairs(stmts) do
+	for i = 1, #stmts do
+		local stmt = stmts[i]
 		if stmt.type == "label" then
 			local name = stmt.label
 			if labels[name] then
@@ -131,13 +137,14 @@ function validateWithParams(stmts, enclosingLabels, params)
 			if not labels[name] and not (enclosingLabels[name] and not labelNames[name]) then
 				if not pending[name] then
 					pending[name] = { localsSeen = {} }
-					for _, pName in ipairs(params) do
-						pending[name].localsSeen[pName] = true
+					for j = 1, #params do
+						pending[name].localsSeen[params[j]] = true
 					end
 				end
 			end
 		elseif stmt.type == "local" then
-			for _, var in ipairs(stmt.vars) do
+			for j = 1, #stmt.vars do
+				local var = stmt.vars[j]
 				local vName = var.value
 				for _, p in pairs(pending) do
 					p.localsSeen[vName] = true
@@ -146,8 +153,8 @@ function validateWithParams(stmts, enclosingLabels, params)
 		elseif stmt.type == "if" then
 			local merged = mergeLabels(enclosingLabels, labels)
 			validateStmts(stmt.body.body, merged)
-			for _, eif in ipairs(stmt.elseifs) do
-				validateStmts(eif.body.body, merged)
+			for j = 1, #stmt.elseifs do
+				validateStmts(stmt.elseifs[j].body.body, merged)
 			end
 		elseif stmt.type == "while" then
 			validateStmts(stmt.body.body, mergeLabels(enclosingLabels, labels))
@@ -165,7 +172,8 @@ function validateWithParams(stmts, enclosingLabels, params)
 		elseif stmt.type == "block" then
 			validateStmts(stmt.body, mergeLabels(enclosingLabels, labels))
 		elseif stmt.type == "assign" then
-			for _, expr in ipairs(stmt.exprs) do
+			for j = 1, #stmt.exprs do
+				local expr = stmt.exprs[j]
 				if expr.type == "func" then
 					local merged = mergeLabels(enclosingLabels, labels)
 					validateWithParams(expr.body.body, merged, expr.params)
