@@ -1,6 +1,9 @@
-local Chunk = require("lj.compiler.opcode")
-local Op = Chunk.Op
-local bit = require("bit")
+local Chunk      = require("lj.compiler.opcode")
+local Op         = Chunk.Op
+
+-- Sentinel values for special opcode arguments.
+local MULTIRET   = -1 -- return/call count: adjust to actual count
+local VARARG_ALL = 0  -- vararg copy count: copy all
 
 ---@class lj.VM
 ---@field env table
@@ -10,8 +13,8 @@ local bit = require("bit")
 ---@field _pc number
 ---@field _len number
 ---@field _result any
-local VM = {}
-VM.__index = VM
+local VM         = {}
+VM.__index       = VM
 
 ---@param globals? table
 ---@return lj.VM
@@ -146,9 +149,9 @@ function VM:_step()
 		end
 	elseif ins.op == Op.RETURN then
 		local count = ins.src
-		if count == -1 and (self._lastCallDst == dst or self._callResultCount > 0) then
+		if count == MULTIRET and (self._lastCallDst == dst or self._callResultCount > 0) then
 			count = self._callResultCount
-		elseif count == -1 then
+		elseif count == MULTIRET then
 			count = 1
 		end
 		if count <= 1 then
@@ -173,7 +176,7 @@ function VM:_step()
 				args[i] = R[dst + i]
 			end
 			local results = { f(table.unpack(args, 1, nargs)) }
-			if nresults < 0 then nresults = #results end
+			if nresults == MULTIRET then nresults = #results end
 			nresults = math.min(nresults, #results)
 			for i = 0, nresults - 1 do
 				R[dst + i] = results[i + 1]
@@ -259,7 +262,7 @@ function VM:_step()
 		local base = self._varargBase or 1
 		local count = self._varargCount or 0
 		local n = ins.a
-		if n == 0 then n = count end
+		if n == VARARG_ALL then n = count end
 		local fixed = ins.b or 0
 		self._callResultCount = fixed + n
 		for i = 0, n - 1 do

@@ -1,8 +1,22 @@
-local Chunk = require("lj.compiler.opcode")
-local Op = Chunk.Op
+local Chunk       = require("lj.compiler.opcode")
+local Op          = Chunk.Op
 
 -- Register 0 is reserved for the environment table (globals).
-local ENV_REG = 0
+local ENV_REG     = 0
+
+-- Sentinel values for special opcode arguments.
+local MULTIRET    = -1  -- ret() / call() count: adjust to actual return count
+local VARARG_ALL  = 0   -- vararg() count: copy all varargs
+local VARARG_RESA = 256 -- register space reserved for varargs in functions
+
+---True if this expression node should produce multiple results (last expr is a call with remaining slots).
+---@param i number  1-based expression index
+---@param n number   number of expressions
+---@param remaining number  number of unfilled target slots
+---@param e Node
+local function isMultiCall(i, n, remaining, e)
+	return i == n and remaining > 1 and e.type == "call"
+end
 
 ---@class lj.Codegen.Context
 ---@field chunk lj.Chunk
@@ -11,7 +25,7 @@ local ENV_REG = 0
 ---@field locals table<string, number>
 ---@field regCount number
 ---@field labels table<string, number>
----@field patches table<string, {pos:number, kind:string, cond:number?}[]>
+---@field patches table<string, {pos:number}[]>
 ---@field scopeStack {regCount:number, decls:string[][], prev:table<string,number>}[]
 ---@field loopStack string[]
 
@@ -180,7 +194,7 @@ local function jumpTo(ctx, name)
 	ctx.chunk:jmp(0)
 	local pos = patchPos(ctx)
 	ctx.patches[name] = ctx.patches[name] or {}
-	ctx.patches[name][#ctx.patches[name] + 1] = { pos = pos, kind = "jmp" }
+	ctx.patches[name][#ctx.patches[name] + 1] = { pos = pos }
 end
 
 ---@param ctx lj.Codegen.Context
@@ -190,7 +204,7 @@ local function jumpIfFalseTo(ctx, cond, name)
 	ctx.chunk:jmpIfFalse(cond, 0)
 	local pos = patchPos(ctx)
 	ctx.patches[name] = ctx.patches[name] or {}
-	ctx.patches[name][#ctx.patches[name] + 1] = { pos = pos, kind = "jf", cond = cond }
+	ctx.patches[name][#ctx.patches[name] + 1] = { pos = pos }
 end
 
 ---@param ctx lj.Codegen.Context
@@ -431,18 +445,15 @@ compileStmt = function(ctx, stmt)
 		local regs = allocLocals(ctx, names)
 		if #stmt.exprs > 0 then
 			local remaining = #regs - #stmt.exprs + 1
+			local n = #stmt.exprs
 			local lastWasMulti = false
 			for i, e in ipairs(stmt.exprs) do
 				if i <= #regs then
-					local nresults = 1
-					if i == #stmt.exprs and remaining > 1 and e.type == "call" then
-						nresults = remaining
-						lastWasMulti = true
-					end
+					local nresults = isMultiCall(i, n, remaining, e) and remaining or 1
+					if nresults > 1 then lastWasMulti = true end
 					compileExpr(ctx, e, regs[i], nresults)
 				else
-					local tmp = allocReg(ctx)
-					compileExpr(ctx, e, tmp)
+					compileExpr(ctx, e, allocReg(ctx))
 				end
 			end
 			if not lastWasMulti then
@@ -453,19 +464,14 @@ compileStmt = function(ctx, stmt)
 		end
 	elseif t == "assign" then
 		local remaining = #stmt.vars - #stmt.exprs + 1
+		local n = #stmt.exprs
 		local rhsRegs = {}
 		for i, e in ipairs(stmt.exprs) do
 			local tmp = allocReg(ctx)
-			local nresults = 1
-			if i == #stmt.exprs and remaining > 1 and e.type == "call" then
-				nresults = remaining
-			end
+			local nresults = isMultiCall(i, n, remaining, e) and remaining or 1
 			compileExpr(ctx, e, tmp, nresults)
-			if i == #stmt.exprs and remaining > 1 and e.type == "call" then
-				-- Push extra result slots for multi-return call
-				for j = 1, nresults do
-					rhsRegs[#rhsRegs + 1] = tmp + j - 1
-				end
+			if nresults > 1 then
+				for j = 1, nresults do rhsRegs[#rhsRegs + 1] = tmp + j - 1 end
 			else
 				rhsRegs[#rhsRegs + 1] = tmp
 			end
@@ -578,38 +584,36 @@ compileStmt = function(ctx, stmt)
 		defineLabel(ctx, labelEnd)
 		ctx.loopStack[#ctx.loopStack] = nil
 	elseif t == "return" then
-		if #stmt.exprs == 0 then
+		local n = #stmt.exprs
+		if n == 0 then
 			ctx.chunk:loadNil(1, 1)
 			ctx.chunk:ret(1, 1)
-		elseif #stmt.exprs == 1 and stmt.exprs[1].type == "call" then
-			-- return call() — propagate the call's multi-return
-			local baseReg = allocReg(ctx)
-			compileExpr(ctx, stmt.exprs[1], baseReg)
-			ctx.chunk:ret(baseReg, -1)
-		elseif #stmt.exprs == 1 and stmt.exprs[1].type == "vararg" then
-			-- return ... — copy all varargs and multi-return
-			local baseReg = allocReg(ctx)
-			ctx.chunk:vararg(baseReg, 0) -- 0 means copy all
-			ctx.chunk:ret(baseReg, -1)
-		elseif #stmt.exprs > 0 and stmt.exprs[#stmt.exprs].type == "vararg" then
-			-- return a, b, ... — fixed exprs + trailing vararg expansion
-			local baseReg = allocReg(ctx)
-			local fixedCount = #stmt.exprs - 1
-			for i = 1, fixedCount do
-				local reg = baseReg + i - 1
+		elseif n == 1 and stmt.exprs[1].type == "call" then
+			local base = allocReg(ctx)
+			compileExpr(ctx, stmt.exprs[1], base)
+			ctx.chunk:ret(base, MULTIRET)
+		elseif n == 1 and stmt.exprs[1].type == "vararg" then
+			local base = allocReg(ctx)
+			ctx.chunk:vararg(base, VARARG_ALL)
+			ctx.chunk:ret(base, MULTIRET)
+		elseif n > 0 and stmt.exprs[n].type == "vararg" then
+			local base = allocReg(ctx)
+			local fixed = n - 1
+			for i = 1, fixed do
+				local reg = base + i - 1
 				ctx.regCount = math.max(ctx.regCount, reg + 1)
 				compileExpr(ctx, stmt.exprs[i], reg)
 			end
-			ctx.chunk:vararg(baseReg + fixedCount, 0, fixedCount) -- copy all varargs after fixed exprs
-			ctx.chunk:ret(baseReg, -1)
+			ctx.chunk:vararg(base + fixed, VARARG_ALL, fixed)
+			ctx.chunk:ret(base, MULTIRET)
 		else
-			local baseReg = allocReg(ctx)
+			local base = allocReg(ctx)
 			for i, e in ipairs(stmt.exprs) do
-				local reg = baseReg + i - 1
+				local reg = base + i - 1
 				if reg >= ctx.regCount then ctx.regCount = reg + 1 end
 				compileExpr(ctx, e, reg)
 			end
-			ctx.chunk:ret(baseReg, #stmt.exprs)
+			ctx.chunk:ret(base, n)
 		end
 	elseif t == "break" then
 		-- Close upvalues before exiting the loop
@@ -717,9 +721,7 @@ compileChunk = function(node, params, vararg, outerCtx)
 		end
 		ctx.regCount = #params + 1
 		if vararg then
-			-- Reserve register space so temps don't clobber the vararg area.
-			-- Varargs sit at R[#params+1..] in _callChunk.
-			ctx.regCount = math.max(ctx.regCount, 256)
+			ctx.regCount = math.max(ctx.regCount, VARARG_RESA)
 		end
 	end
 
