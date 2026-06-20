@@ -37,144 +37,152 @@ local match, rep, find, sub, char, byte = string.match, string.rep, string.find,
 local concat = table.concat
 local tonumber = tonumber
 
----@param src string
----@return Token[]
-local function lex(src)
-	local ptr, len = 1, #src
+local Lexer = {}
+Lexer.__index = Lexer
 
-	local consumeComment = function()
-		-- Already confirmed starts with --
-		-- Long comment --[[...]] or --[=[...]=]
-		if ptr + 3 <= len and byte(src, ptr + 2) == 91 then
-			local lb = match(src, "^%[(=*)%[", ptr + 2)
-			if lb then
-				local level = #lb
-				local body_start = ptr + level + 4
-				local close_pat = "%]" .. rep("=", level) .. "%]"
-				local close_start, close_finish = find(src, close_pat, body_start)
-				if close_start then
-					ptr = close_finish + 1
-					return true
-				end
-				error("unfinished long comment")
+function Lexer:new(src)
+	return setmetatable({
+		src = src,
+		ptr = 1,
+		len = #src,
+		tokens = {},
+	}, Lexer)
+end
+
+function Lexer:consumeComment()
+	-- Already confirmed starts with --
+	if self.ptr + 3 <= self.len and byte(self.src, self.ptr + 2) == 91 then
+		local lb = match(self.src, "^%[(=*)%[", self.ptr + 2)
+		if lb then
+			local level = #lb
+			local body_start = self.ptr + level + 4
+			local close_pat = "%]" .. rep("=", level) .. "%]"
+			local close_start, close_finish = find(self.src, close_pat, body_start)
+			if close_start then
+				self.ptr = close_finish + 1
+				return true
 			end
+			error("unfinished long comment")
 		end
-		-- Single-line: scan to newline
-		ptr = ptr + 2
-		while ptr <= len do
-			if byte(src, ptr) == 10 then break end
-			ptr = ptr + 1
-		end
-		return true
 	end
+	self.ptr = self.ptr + 2
+	while self.ptr <= self.len do
+		if byte(self.src, self.ptr) == 10 then break end
+		self.ptr = self.ptr + 1
+	end
+	return true
+end
 
-	local tokens = {}
-	while ptr <= len do
+function Lexer:lex()
+	while self.ptr <= self.len do
 		-- Skip whitespace, comments, line continuations
-		while ptr <= len do
-			local b = byte(src, ptr)
+		while self.ptr <= self.len do
+			local b = byte(self.src, self.ptr)
 			if b == 32 or b == 9 or b == 10 or b == 13 then
-				-- Scan all contiguous whitespace
 				while true do
-					ptr = ptr + 1
-					if ptr > len then break end
-					local nb = byte(src, ptr)
+					self.ptr = self.ptr + 1
+					if self.ptr > self.len then break end
+					local nb = byte(self.src, self.ptr)
 					if nb ~= 32 and nb ~= 9 and nb ~= 10 and nb ~= 13 then break end
 				end
-			elseif b == 45 and ptr + 1 <= len and byte(src, ptr + 1) == 45 then
-				consumeComment()
-			elseif b == 92 and ptr + 1 <= len and byte(src, ptr + 1) == 10 then
-				ptr = ptr + 2
+			elseif b == 45 and self.ptr + 1 <= self.len and byte(self.src, self.ptr + 1) == 45 then
+				self:consumeComment()
+			elseif b == 92 and self.ptr + 1 <= self.len and byte(self.src, self.ptr + 1) == 10 then
+				self.ptr = self.ptr + 2
 			else
 				break
 			end
 		end
-		if ptr > len then break end
-		local start = ptr
-		local b = byte(src, ptr)
+		if self.ptr > self.len then break end
+		local start = self.ptr
+		local b = byte(self.src, self.ptr)
 
-		repeat     -- token dispatch (break exits, no goto)
-			-- Dispatch by first byte
+		repeat
 			if b == 91 then -- '['
-				local lb_str = match(src, "^%[(=*)%[", ptr)
+				local lb_str = match(self.src, "^%[(=*)%[", self.ptr)
 				if lb_str then
 					local level = #lb_str
-					local body_start = ptr + level + 2
+					local body_start = self.ptr + level + 2
 					local close_pat = "%]" .. rep("=", level) .. "%]"
-					local close_start, close_finish = find(src, close_pat, body_start)
-					if not close_start then
-						error("unfinished long string")
-					end
-					local content = sub(src, body_start, close_start - 1)
-					if byte(content, 1) == 10 then -- \n
-						content = sub(content, 2)
-					end
-					ptr = close_finish + 1
-					tokens[#tokens + 1] = { type = "string", value = content, span = { start, ptr } }
+					local close_start, close_finish = find(self.src, close_pat, body_start)
+					if not close_start then error("unfinished long string") end
+					local content = sub(self.src, body_start, close_start - 1)
+					if byte(content, 1) == 10 then content = sub(content, 2) end
+					self.ptr = close_finish + 1
+					self.tokens[#self.tokens + 1] = { type = "string", value = content, span = { start, self.ptr } }
 					break
 				end
 			end
 
-			if b == 48 and ptr + 1 <= len and (byte(src, ptr + 1) == 120 or byte(src, ptr + 1) == 88) then -- 0x/0X
-				ptr = ptr + 2
-				local hex_start = ptr
-				while ptr <= len do
-					local hb = byte(src, ptr)
+			if b == 48 and self.ptr + 1 <= self.len and (byte(self.src, self.ptr + 1) == 120 or byte(self.src, self.ptr + 1) == 88) then
+				self.ptr = self.ptr + 2
+				local hex_start = self.ptr
+				while self.ptr <= self.len do
+					local hb = byte(self.src, self.ptr)
 					if (hb >= 48 and hb <= 57) or (hb >= 65 and hb <= 70) or (hb >= 97 and hb <= 102) then
-						ptr = ptr + 1
+						self.ptr = self.ptr + 1
 					else
 						break
 					end
 				end
-				if ptr > hex_start then
-					tokens[#tokens + 1] = { type = "number", value = tonumber(sub(src, start, ptr - 1)), span = { start, ptr } }
+				if self.ptr > hex_start then
+					self.tokens[#self.tokens + 1] = { type = "number", value = tonumber(sub(self.src, start, self.ptr - 1)), span = { start, self.ptr } }
 					break
 				end
-				ptr = start
+				self.ptr = start
 			end
 
-			if b == 46 or (b >= 48 and b <= 57) then -- '.' or '0'-'9'
-				local ns = ptr
-				while ptr <= len and byte(src, ptr) >= 48 and byte(src, ptr) <= 57 do ptr = ptr + 1 end
-				if ptr <= len and byte(src, ptr) == 46 then
-					ptr = ptr + 1
-					while ptr <= len and byte(src, ptr) >= 48 and byte(src, ptr) <= 57 do ptr = ptr + 1 end
+			if b == 46 or (b >= 48 and b <= 57) then
+				local ns = self.ptr
+				while self.ptr <= self.len and byte(self.src, self.ptr) >= 48 and byte(self.src, self.ptr) <= 57 do
+					self.ptr =
+						self.ptr + 1
 				end
-				if ptr <= len then
-					local eb = byte(src, ptr)
-					if eb == 101 or eb == 69 then
-						ptr = ptr + 1
-						if ptr <= len then
-							eb = byte(src, ptr)
-							if eb == 43 or eb == 45 then ptr = ptr + 1 end
-						end
-						local es = ptr
-						while ptr <= len and byte(src, ptr) >= 48 and byte(src, ptr) <= 57 do ptr = ptr + 1 end
-						if ptr == es then ptr = es - 1 end
+				if self.ptr <= self.len and byte(self.src, self.ptr) == 46 then
+					self.ptr = self.ptr + 1
+					while self.ptr <= self.len and byte(self.src, self.ptr) >= 48 and byte(self.src, self.ptr) <= 57 do
+						self.ptr =
+							self.ptr + 1
 					end
 				end
-				if ptr > ns then
-					local val = tonumber(sub(src, ns, ptr - 1))
+				if self.ptr <= self.len then
+					local eb = byte(self.src, self.ptr)
+					if eb == 101 or eb == 69 then
+						self.ptr = self.ptr + 1
+						if self.ptr <= self.len then
+							eb = byte(self.src, self.ptr)
+							if eb == 43 or eb == 45 then self.ptr = self.ptr + 1 end
+						end
+						local es = self.ptr
+						while self.ptr <= self.len and byte(self.src, self.ptr) >= 48 and byte(self.src, self.ptr) <= 57 do
+							self.ptr =
+								self.ptr + 1
+						end
+						if self.ptr == es then self.ptr = es - 1 end
+					end
+				end
+				if self.ptr > ns then
+					local val = tonumber(sub(self.src, ns, self.ptr - 1))
 					if val then
-						tokens[#tokens + 1] = { type = "number", value = val, span = { start, ptr } }
+						self.tokens[#self.tokens + 1] = { type = "number", value = val, span = { start, self.ptr } }
 						break
 					end
 				end
-				ptr = start
+				self.ptr = start
 			end
 
 			if b == 34 then -- '"'
-				local sstart = ptr
-				ptr = ptr + 1
+				local sstart = self.ptr
+				self.ptr = self.ptr + 1
 				local chars = {}
-				while ptr <= len do
-					local cb = byte(src, ptr)
-					if cb == 34 then -- '"'
-						ptr = ptr + 1
+				while self.ptr <= self.len do
+					local cb = byte(self.src, self.ptr)
+					if cb == 34 then
+						self.ptr = self.ptr + 1
 						break
 					elseif cb == 92 then -- '\\'
-						ptr = ptr + 1
-						local esc = sub(src, ptr, ptr)
+						self.ptr = self.ptr + 1
+						local esc = sub(self.src, self.ptr, self.ptr)
 						if esc == 'n' then
 							chars[#chars + 1] = '\n'
 						elseif esc == 't' then
@@ -196,90 +204,90 @@ local function lex(src)
 						elseif esc == 'v' then
 							chars[#chars + 1] = '\v'
 						elseif esc == 'z' then
-							while ptr <= len do
-								local zb = byte(src, ptr)
+							while self.ptr <= self.len do
+								local zb = byte(self.src, self.ptr)
 								if zb == 32 or zb == 9 or zb == 10 or zb == 13 then
-									ptr = ptr + 1
+									self.ptr = self.ptr + 1
 								else
 									break
 								end
 							end
-							ptr = ptr - 1
+							self.ptr = self.ptr - 1
 						elseif esc:match("^%d$") then
-							local digits = match(src, "^(%d%d?%d?)", ptr)
+							local digits = match(self.src, "^(%d%d?%d?)", self.ptr)
 							if digits then
-								chars[#chars + 1] = char(tonumber(digits))
-								ptr = ptr + #digits - 1
+								chars[#chars + 1] = char(tonumber(digits)); self.ptr = self.ptr + #digits - 1
 							else
 								chars[#chars + 1] = esc
 							end
 						else
 							chars[#chars + 1] = esc
 						end
-						ptr = ptr + 1
-					elseif cb == 10 then -- '\n'
+						self.ptr = self.ptr + 1
+					elseif cb == 10 then
 						error("unfinished string")
 					else
-						chars[#chars + 1] = sub(src, ptr, ptr)
-						ptr = ptr + 1
+						chars[#chars + 1] = sub(self.src, self.ptr, self.ptr); self.ptr = self.ptr + 1
 					end
 				end
-				tokens[#tokens + 1] = { type = "string", value = concat(chars), span = { sstart, ptr } }
+				self.tokens[#self.tokens + 1] = { type = "string", value = concat(chars), span = { sstart, self.ptr } }
 				break
 			end
 
-			if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 then -- A-Z, a-z, _
-				local id_start = ptr
+			if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 then
+				local id_start = self.ptr
 				while true do
-					ptr = ptr + 1
-					if ptr > len then break end
-					local nb = byte(src, ptr)
-					if not ((nb >= 48 and nb <= 57) or (nb >= 65 and nb <= 90) or (nb >= 97 and nb <= 122) or nb == 95) then
-						break
-					end
+					self.ptr = self.ptr + 1
+					if self.ptr > self.len then break end
+					local nb = byte(self.src, self.ptr)
+					if not ((nb >= 48 and nb <= 57) or (nb >= 65 and nb <= 90) or (nb >= 97 and nb <= 122) or nb == 95) then break end
 				end
-				local ident = sub(src, id_start, ptr - 1)
+				local ident = sub(self.src, id_start, self.ptr - 1)
 				if special[ident] then
-					tokens[#tokens + 1] = { type = ident, span = { start, ptr } }
+					self.tokens[#self.tokens + 1] = { type = ident, span = { start, self.ptr } }
 				else
-					tokens[#tokens + 1] = { type = "ident", value = ident, span = { start, ptr } }
+					self.tokens[#self.tokens + 1] = { type = "ident", value = ident, span = { start, self.ptr } }
 				end
 				break
 			end
 
-			-- Operators (any remaining character)
-			if ptr + 2 <= len then
-				local three = sub(src, ptr, ptr + 2)
+			if self.ptr + 2 <= self.len then
+				local three = sub(self.src, self.ptr, self.ptr + 2)
 				if special[three] then
-					tokens[#tokens + 1] = { type = three, span = { start, ptr + 3 } }
-					ptr = ptr + 3
+					self.tokens[#self.tokens + 1] = { type = three, span = { start, self.ptr + 3 } }
+					self.ptr = self.ptr + 3
 					break
 				end
 			end
 
-			if ptr + 1 <= len then
-				local two = sub(src, ptr, ptr + 1)
+			if self.ptr + 1 <= self.len then
+				local two = sub(self.src, self.ptr, self.ptr + 1)
 				if special[two] then
-					tokens[#tokens + 1] = { type = two, span = { start, ptr + 2 } }
-					ptr = ptr + 2
+					self.tokens[#self.tokens + 1] = { type = two, span = { start, self.ptr + 2 } }
+					self.ptr = self.ptr + 2
 					break
 				end
 			end
 
-			local one = sub(src, ptr, ptr)
+			local one = sub(self.src, self.ptr, self.ptr)
 			if special[one] then
-				tokens[#tokens + 1] = { type = one, span = { start, ptr + 2 } }
-				ptr = ptr + 1
+				self.tokens[#self.tokens + 1] = { type = one, span = { start, self.ptr + 2 } }
+				self.ptr = self.ptr + 1
 				break
 			end
 
-			local pos = span.resolve(span.new(ptr, ptr), src).start
-			error(string.format("unexpected character: %s at line %d, col %d", sub(src, ptr, ptr + 1),
+			local pos = span.resolve(span.new(self.ptr, self.ptr), self.src).start
+			error(string.format("unexpected character: %s at line %d, col %d", sub(self.src, self.ptr, self.ptr + 1),
 				pos.line, pos.col))
 		until true
 	end
+	return self.tokens
+end
 
-	return tokens
+---@param src string
+---@return Token[]
+local function lex(src)
+	return Lexer:new(src):lex()
 end
 
 return lex
