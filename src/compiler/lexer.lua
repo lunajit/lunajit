@@ -37,6 +37,12 @@ local match, rep, find, sub, char, byte = string.match, string.rep, string.find,
 local concat = table.concat
 local tonumber = tonumber
 
+---@param b integer
+---@return boolean
+local function isHex(b)
+	return (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+end
+
 local Lexer = {}
 Lexer.__index = Lexer
 
@@ -150,8 +156,12 @@ function Lexer:lex()
 					end
 				end
 				if self.ptr > bin_start then
-					self.tokens[#self.tokens + 1] = { type = "number", value = tonumber(
-					sub(self.src, bin_start, self.ptr - 1), 2), s = start, e = self.ptr }
+					self.tokens[#self.tokens + 1] = {
+						type = "number",
+						value = tonumber(sub(self.src, bin_start, self.ptr - 1), 2),
+						s = start,
+						e = self.ptr
+					}
 					break
 				end
 				self.ptr = start
@@ -228,6 +238,17 @@ function Lexer:lex()
 							chars[#chars + 1] = '\f'
 						elseif esc == 'v' then
 							chars[#chars + 1] = '\v'
+						elseif esc == 'x' then
+							if self.ptr + 2 > self.len then
+								error("invalid hex escape")
+							end
+							local h1 = byte(self.src, self.ptr + 1)
+							local h2 = byte(self.src, self.ptr + 2)
+							if not isHex(h1) or not isHex(h2) then
+								error("invalid hex escape")
+							end
+							chars[#chars + 1] = char(tonumber(sub(self.src, self.ptr + 1, self.ptr + 2), 16))
+							self.ptr = self.ptr + 2
 						elseif esc == 'z' then
 							while self.ptr <= self.len do
 								local zb = byte(self.src, self.ptr)

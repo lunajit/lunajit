@@ -356,6 +356,18 @@ test.it("lexes string with tab and return", function()
 	test.equal(s[1].value, "a\tb\rc")
 end)
 
+test.it("lexes string with hex escape", function()
+	local tokens = lex('"\\x41"')
+	local s = strip(tokens)
+	test.equal(s[1].value, "A")
+end)
+
+test.it("lexes string with hex escape and uppercase digits", function()
+	local tokens = lex('"\\x2B"')
+	local s = strip(tokens)
+	test.equal(s[1].value, "+")
+end)
+
 -- Long strings
 
 test.it("lexes long string", function()
