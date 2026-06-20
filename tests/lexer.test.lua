@@ -1,0 +1,260 @@
+local test = require("lde-test")
+local lex = require("lj.compiler.lexer")
+
+-- Helper: extract just type and value from tokens for easier assertions
+local function strip(tokens)
+	local out = {}
+	for i, t in ipairs(tokens) do
+		out[i] = { type = t.type, value = t.value }
+	end
+	return out
+end
+
+-- Empty / whitespace / comments
+
+test.it("returns empty for empty source", function()
+	local tokens = lex("")
+	test.deepEqual(tokens, {})
+end)
+
+test.it("skips whitespace", function()
+	local tokens = lex("   \t  \n  ")
+	test.deepEqual(tokens, {})
+end)
+
+test.it("skips comments", function()
+	local tokens = lex("-- this is a comment")
+	test.deepEqual(tokens, {})
+end)
+
+test.it("skips comments with whitespace", function()
+	local tokens = lex("-- comment\n-- another comment")
+	test.deepEqual(tokens, {})
+end)
+
+-- Identifiers
+
+test.it("lexes a simple identifier", function()
+	local tokens = lex("hello")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "hello" }
+	})
+end)
+
+test.it("lexes identifiers with underscores and digits", function()
+	local tokens = lex("foo_bar_123")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "foo_bar_123" }
+	})
+end)
+
+test.it("lexes multiple identifiers separated by whitespace", function()
+	local tokens = lex("a b c")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "ident", value = "b" },
+		{ type = "ident", value = "c" },
+	})
+end)
+
+-- Keywords
+
+test.it("lexes keywords as their own type", function()
+	local tokens = lex("if then else end")
+	test.deepEqual(strip(tokens), {
+		{ type = "if" },
+		{ type = "then" },
+		{ type = "else" },
+		{ type = "end" },
+	})
+end)
+
+test.it("lexes nil and boolean keywords", function()
+	local tokens = lex("true false nil")
+	test.deepEqual(strip(tokens), {
+		{ type = "true" },
+		{ type = "false" },
+		{ type = "nil" },
+	})
+end)
+
+test.it("lexes keywords without confusing them with identifiers", function()
+	local tokens = lex("local x")
+	test.deepEqual(strip(tokens), {
+		{ type = "local" },
+		{ type = "ident", value = "x" },
+	})
+end)
+
+-- Numbers
+
+test.it("lexes integer numbers", function()
+	local tokens = lex("42")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 42 }
+	})
+end)
+
+test.it("lexes zero", function()
+	local tokens = lex("0")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 0 }
+	})
+end)
+
+test.it("lexes multi-digit integers", function()
+	local tokens = lex("12345")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 12345 }
+	})
+end)
+
+test.it("lexes decimal numbers", function()
+	local tokens = lex("3.14")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 3.14 }
+	})
+end)
+
+test.it("lexes decimal numbers with leading zero", function()
+	local tokens = lex("0.5")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 0.5 }
+	})
+end)
+
+test.it("distinguishes integers from decimals", function()
+	local tokens = lex("42 3.14")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 42 },
+		{ type = "number", value = 3.14 },
+	})
+end)
+
+-- Strings
+
+test.it("lexes double-quoted strings", function()
+	local tokens = lex('"hello"')
+	local s = strip(tokens)
+	test.equal(#s, 1)
+	test.equal(s[1].type, "string")
+	-- value includes the quotes
+	test.includes(s[1].value, "hello")
+end)
+
+test.it("lexes empty string", function()
+	local tokens = lex('""')
+	local s = strip(tokens)
+	test.equal(#s, 1)
+	test.equal(s[1].type, "string")
+end)
+
+-- Operators and special tokens
+
+test.it("lexes single-character operators", function()
+	local tokens = lex("+ - * / = < >")
+	test.deepEqual(strip(tokens), {
+		{ type = "+" },
+		{ type = "-" },
+		{ type = "*" },
+		{ type = "/" },
+		{ type = "=" },
+		{ type = "<" },
+		{ type = ">" },
+	})
+end)
+
+test.it("lexes multi-character operators", function()
+	local tokens = lex("== >= <= ~= .. ...")
+	test.deepEqual(strip(tokens), {
+		{ type = "==" },
+		{ type = ">=" },
+		{ type = "<=" },
+		{ type = "~=" },
+		{ type = ".." },
+		{ type = "..." },
+	})
+end)
+
+test.it("lexes parentheses and brackets", function()
+	local tokens = lex("() [] {}")
+	test.deepEqual(strip(tokens), {
+		{ type = "(" },
+		{ type = ")" },
+		{ type = "[" },
+		{ type = "]" },
+		{ type = "{" },
+		{ type = "}" },
+	})
+end)
+
+test.it("lexes dots and commas", function()
+	local tokens = lex(". , ;")
+	test.deepEqual(strip(tokens), {
+		{ type = "." },
+		{ type = "," },
+		{ type = ";" },
+	})
+end)
+
+-- Spans (source positions)
+
+test.it("records correct spans for tokens", function()
+	local tokens = lex("local x = 1")
+	test.equal(tokens[1].span[1], 1) -- "local" starts at 1
+	test.equal(tokens[2].span[1], 7) -- "x" starts at 7
+	test.equal(tokens[3].span[1], 9) -- "=" starts at 9
+	test.equal(tokens[4].span[1], 11) -- "1" starts at 11
+end)
+
+-- Mixed sequences
+
+test.it("lexes a typical local declaration", function()
+	local tokens = lex("local x = 42")
+	test.deepEqual(strip(tokens), {
+		{ type = "local" },
+		{ type = "ident",  value = "x" },
+		{ type = "=" },
+		{ type = "number", value = 42 },
+	})
+end)
+
+test.it("lexes a complete if statement", function()
+	local tokens = lex("if true then x = 1 end")
+	test.deepEqual(strip(tokens), {
+		{ type = "if" },
+		{ type = "true" },
+		{ type = "then" },
+		{ type = "ident",  value = "x" },
+		{ type = "=" },
+		{ type = "number", value = 1 },
+		{ type = "end" },
+	})
+end)
+
+test.it("lexes a while loop", function()
+	local tokens = lex("while true do break end")
+	test.deepEqual(strip(tokens), {
+		{ type = "while" },
+		{ type = "true" },
+		{ type = "do" },
+		{ type = "break" },
+		{ type = "end" },
+	})
+end)
+
+test.it("lexes identifiers with comments mixed in", function()
+	local tokens = lex("a -- comment\n b")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "ident", value = "b" },
+	})
+end)
+
+test.it("lexes decimal following integer", function()
+	local tokens = lex("42 3.14")
+	test.deepEqual(strip(tokens), {
+		{ type = "number", value = 42 },
+		{ type = "number", value = 3.14 },
+	})
+end)
