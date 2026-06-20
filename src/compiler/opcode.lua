@@ -50,6 +50,17 @@ local Op = {
 	JMP      = 11,
 	JF       = 12,
 	RETURN   = 13,
+	CALL     = 14,
+	NEWTABLE = 15,
+	SETFIELD = 16,
+	GETFIELD = 17,
+	SETTABLE = 18,
+	GETTABLE = 19,
+	CONCAT   = 20,
+	UNM      = 21,
+	LEN      = 22,
+	MOD      = 23,
+	POW      = 24,
 }
 
 ---@class lj.Chunk
@@ -183,6 +194,101 @@ end
 ---@param val number
 function Chunk:ret(val)
 	self.ops[#self.ops + 1] = { op = Op.RETURN, dst = val, src = 0 }
+	return self
+end
+
+--- R[dst], ..., R[dst + b - 1] = R[dst](R[dst + 1], ..., R[dst + n - 1])
+---@param dst number  function register (also first result)
+---@param n number    number of arguments
+---@param b number    number of results
+function Chunk:call(dst, n, b)
+	self.ops[#self.ops + 1] = { op = Op.CALL, dst = dst, n = n, b = b }
+	return self
+end
+
+--- R[dst] = {}
+---@param dst number
+function Chunk:newTable(dst)
+	self.ops[#self.ops + 1] = { op = Op.NEWTABLE, dst = dst, src = 0 }
+	return self
+end
+
+--- R[dst][K[a]] = R[b]
+---@param dst number  table register
+---@param a number     constant index for field name
+---@param b number     value register
+function Chunk:setField(dst, a, b)
+	self.ops[#self.ops + 1] = { op = Op.SETFIELD, dst = dst, a = a, b = b }
+	return self
+end
+
+--- R[dst] = R[a][K[b]]
+---@param dst number  result register
+---@param a number     table register
+---@param b number     constant index for field name
+function Chunk:getField(dst, a, b)
+	self.ops[#self.ops + 1] = { op = Op.GETFIELD, dst = dst, a = a, b = b }
+	return self
+end
+
+--- R[dst][R[a]] = R[b]
+---@param dst number  table register
+---@param a number     key register
+---@param b number     value register
+function Chunk:setTable(dst, a, b)
+	self.ops[#self.ops + 1] = { op = Op.SETTABLE, dst = dst, a = a, b = b }
+	return self
+end
+
+--- R[dst] = R[a][R[b]]
+---@param dst number  result register
+---@param a number     table register
+---@param b number     key register
+function Chunk:getTable(dst, a, b)
+	self.ops[#self.ops + 1] = { op = Op.GETTABLE, dst = dst, a = a, b = b }
+	return self
+end
+
+--- R[dst] = R[a] .. R[a + 1] .. ... .. R[b]
+---@param dst number  result register
+---@param a number     first source register
+---@param b number     last source register
+function Chunk:concat(dst, a, b)
+	self.ops[#self.ops + 1] = { op = Op.CONCAT, dst = dst, a = a, b = b }
+	return self
+end
+
+--- R[dst] = -R[src]
+---@param dst number
+---@param src number
+function Chunk:unm(dst, src)
+	self.ops[#self.ops + 1] = { op = Op.UNM, dst = dst, src = src }
+	return self
+end
+
+--- R[dst] = #R[src]
+---@param dst number
+---@param src number
+function Chunk:length(dst, src)
+	self.ops[#self.ops + 1] = { op = Op.LEN, dst = dst, src = src }
+	return self
+end
+
+--- R[dst] = R[a] % R[b]
+---@param dst number
+---@param a number
+---@param b number
+function Chunk:mod(dst, a, b)
+	self.ops[#self.ops + 1] = { op = Op.MOD, dst = dst, a = a, b = b }
+	return self
+end
+
+--- R[dst] = R[a] ^ R[b]
+---@param dst number
+---@param a number
+---@param b number
+function Chunk:pow(dst, a, b)
+	self.ops[#self.ops + 1] = { op = Op.POW, dst = dst, a = a, b = b }
 	return self
 end
 
