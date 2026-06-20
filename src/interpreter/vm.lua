@@ -179,12 +179,12 @@ function VM:_step()
 				R[dst + i] = results[i + 1]
 			end
 			self._callResultCount = nresults
-		elseif type(f) == "table" and f.chunk then
-			-- Closure call
-			self:_callClosure(f, dst, nargs)
-		elseif type(f) == "table" and f.ops then
-			-- Raw chunk call (top-level)
-			self:_callChunk(f, dst, nargs, nil)
+		elseif type(f) == "table" then
+			if f.chunk then
+				self:_callChunk(f.chunk, dst, nargs, f.upvalues)
+			elseif f.ops then
+				self:_callChunk(f, dst, nargs, nil)
+			end
 		else
 			error("attempt to call a " .. type(f) .. " value")
 		end
@@ -272,13 +272,6 @@ function VM:_step()
 	end
 
 	self._pc = self._pc + 1
-end
-
----Call a closure (table with .chunk and .upvalues).
----@private
-function VM:_callClosure(closure, base, nargs)
-	local chunk = closure.chunk
-	self:_callChunk(chunk, base, nargs, closure.upvalues)
 end
 
 ---@private

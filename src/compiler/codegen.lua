@@ -199,12 +199,7 @@ local function applyPatches(ctx)
 		local target = ctx.labels[name]
 		if target then
 			for _, p in ipairs(patches) do
-				local offset = target - p.pos - 1
-				if p.kind == "jmp" then
-					ctx.chunk.ops[p.pos].off = offset
-				elseif p.kind == "jf" then
-					ctx.chunk.ops[p.pos].off = offset
-				end
+				ctx.chunk.ops[p.pos].off = target - p.pos - 1
 			end
 		end
 	end
@@ -214,7 +209,32 @@ end
 
 local compileExpr
 local compileChunk
-local constIdx
+
+---Flatten a concat chain into a list of segments, left to right.
+---@param node Node
+---@param out Node[]
+local function flattenConcat(node, out)
+	if node.type == ".." then
+		flattenConcat(node.lhs, out)
+		flattenConcat(node.rhs, out)
+	else
+		out[#out + 1] = node
+	end
+end
+
+---@param ctx lj.Codegen.Context
+---@param value any
+---@return number
+local function constIdx(ctx, value)
+	local idx = ctx.ci[value]
+	if not idx then
+		ctx.constCount = ctx.constCount + 1
+		idx = ctx.constCount
+		ctx.chunk.constants[idx] = value
+		ctx.ci[value] = idx
+	end
+	return idx
+end
 
 ---@param ctx lj.Codegen.Context
 ---@param node Node
@@ -234,32 +254,6 @@ local function compileIdent(ctx, node, dst)
 	end
 	-- Global lookup
 	ctx.chunk:getField(dst, ENV_REG, constIdx(ctx, name))
-end
-
----Flatten a concat chain into a list of segments, left to right.
----@param node Node
----@param out Node[]
-local function flattenConcat(node, out)
-	if node.type == ".." then
-		flattenConcat(node.lhs, out)
-		flattenConcat(node.rhs, out)
-	else
-		out[#out + 1] = node
-	end
-end
-
----@param ctx lj.Codegen.Context
----@param value any
----@return number
-function constIdx(ctx, value)
-	local idx = ctx.ci[value]
-	if not idx then
-		ctx.constCount = ctx.constCount + 1
-		idx = ctx.constCount
-		ctx.chunk.constants[idx] = value
-		ctx.ci[value] = idx
-	end
-	return idx
 end
 
 ---@param ctx lj.Codegen.Context
@@ -381,28 +375,15 @@ compileExpr = function(ctx, node, dst, nresults)
 		compileExpr(ctx, node.key, keyReg)
 		ctx.chunk:getTable(dst, tblReg, keyReg)
 	elseif t == "call" then
-		local funcReg = dst
-		if node.method then
-			compileExpr(ctx, node.prefix, funcReg)
-			local argBase = funcReg + 1
-			for i, a in ipairs(node.args) do
-				local aReg = argBase + i - 1
-				ctx.regCount = math.max(ctx.regCount, aReg + 1)
-				compileExpr(ctx, a, aReg)
-			end
-			ctx.regCount = math.max(ctx.regCount, argBase + #node.args)
-			ctx.chunk:call(funcReg, #node.args, nresults)
-		else
-			compileExpr(ctx, node.prefix, funcReg)
-			local argBase = funcReg + 1
-			for i, a in ipairs(node.args) do
-				local aReg = argBase + i - 1
-				ctx.regCount = math.max(ctx.regCount, aReg + 1)
-				compileExpr(ctx, a, aReg)
-			end
-			ctx.regCount = math.max(ctx.regCount, argBase + #node.args)
-			ctx.chunk:call(funcReg, #node.args, nresults)
+		compileExpr(ctx, node.prefix, dst)
+		local argBase = dst + 1
+		for i, a in ipairs(node.args) do
+			local aReg = argBase + i - 1
+			ctx.regCount = math.max(ctx.regCount, aReg + 1)
+			compileExpr(ctx, a, aReg)
 		end
+		ctx.regCount = math.max(ctx.regCount, argBase + #node.args)
+		ctx.chunk:call(dst, #node.args, nresults)
 	elseif t == "func" then
 		local subChunk = compileChunk(node.body, node.params, node.vararg, ctx)
 		ctx.constCount = ctx.constCount + 1
