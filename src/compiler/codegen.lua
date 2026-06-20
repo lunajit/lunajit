@@ -4,120 +4,6 @@ local Op = Chunk.Op
 -- Register 0 is reserved for the environment table (globals).
 local ENV_REG = 0
 
----Collect all number and string literals from the AST.
----Returns a deduplicated constants table.
----@param node Node
----@return any[]
-local function collectConstants(node)
-	local out = {}
-	local seen = {}
-
-	---@param n Node
-	local function walk(n)
-		if not n then return end
-		local t = n.type
-
-		if t == "number" or t == "string" then
-			local k = t == "string" and ("\0" .. n.value) or tostring(n.value)
-			if not seen[k] then
-				seen[k] = #out + 1
-				out[#out + 1] = n.value
-			end
-		elseif t == "block" then
-			for _, s in ipairs(n.body) do
-				walk(s)
-			end
-		elseif t == "local" then
-			for _, e in ipairs(n.exprs) do
-				walk(e)
-			end
-		elseif t == "assign" then
-			for _, e in ipairs(n.exprs) do
-				walk(e)
-			end
-		elseif t == "if" then
-			walk(n.cond)
-			walk(n.body)
-			for _, eif in ipairs(n.elseifs) do
-				if eif.cond then walk(eif.cond) end
-				walk(eif.body)
-			end
-		elseif t == "while" then
-			walk(n.cond)
-			walk(n.body)
-		elseif t == "repeat" then
-			walk(n.body)
-			walk(n.cond)
-		elseif t == "return" then
-			for _, e in ipairs(n.exprs) do
-				walk(e)
-			end
-		elseif t == "ifor" then
-			walk(n.start)
-			walk(n.finish)
-			if n.step then walk(n.step) end
-			walk(n.body)
-		elseif t == "tfor" then
-			for _, e in ipairs(n.exprs) do
-				walk(e)
-			end
-			walk(n.body)
-		elseif t == "table" then
-			for _, f in ipairs(n.fields) do
-				if f.key then walk(f.key) end
-				walk(f.value)
-				if f.name then
-					local k = "\0" .. f.name
-					if not seen[k] then
-						seen[k] = #out + 1
-						out[#out + 1] = f.name
-					end
-				end
-			end
-		elseif t == "func" then
-			walk(n.body)
-		elseif t == "binary" or t == "+" or t == "-" or t == "*" or t == "/" or t == "%" or t == "^"
-			or t == ".." or t == "==" or t == "~=" or t == "<" or t == ">" or t == "<=" or t == ">="
-			or t == "and" or t == "or" or t == "<<" or t == ">>" or t == "|" or t == "~" or t == "&" then
-			walk(n.lhs)
-			walk(n.rhs)
-		elseif t == "not" or t == "unm" or t == "len" then
-			walk(n.rhs)
-		elseif t == "dot" or t == "index" then
-			walk(n.prefix)
-			if t == "dot" then
-				local k = "\0" .. n.field
-				if not seen[k] then
-					seen[k] = #out + 1
-					out[#out + 1] = n.field
-				end
-			else
-				walk(n.key)
-			end
-		elseif t == "call" then
-			walk(n.prefix)
-			for _, a in ipairs(n.args) do
-				walk(a)
-			end
-		end
-	end
-
-	walk(node)
-	return out
-end
-
----Build a lookup table value → index (1-based) from the constants array.
----@param constants any[]
----@return table
-local function constantIndex(constants)
-	local idx = {}
-	for i, v in ipairs(constants) do
-		local k = type(v) == "string" and ("\0" .. v) or tostring(v)
-		idx[k] = i
-	end
-	return idx
-end
-
 ---@class lj.Codegen.Context
 ---@field chunk lj.Chunk
 ---@field ci table
@@ -128,12 +14,11 @@ end
 ---@field scopeStack {regCount:number, decls:string[][], prev:table<string,number>}[]
 
 ---@param chunk lj.Chunk
----@param ci table
 ---@return lj.Codegen.Context
-local function makeContext(chunk, ci)
+local function makeContext(chunk)
 	return {
 		chunk = chunk,
-		ci = ci,
+		ci = {},
 		locals = {},
 		regCount = ENV_REG + 1,
 		labels = {},
@@ -685,10 +570,8 @@ local function compileChunk(node)
 		return nil
 	end
 
-	local constants = collectConstants(node)
-	local chunk = Chunk.new(constants)
-	local ci = constantIndex(constants)
-	local ctx = makeContext(chunk, ci)
+	local chunk = Chunk.new()
+	local ctx = makeContext(chunk)
 
 	compileBlock(ctx, node)
 
