@@ -7,6 +7,7 @@ local ENV_REG = 0
 ---@class lj.Codegen.Context
 ---@field chunk lj.Chunk
 ---@field ci table
+---@field constCount number
 ---@field locals table<string, number>
 ---@field regCount number
 ---@field labels table<string, number>
@@ -19,6 +20,7 @@ local function makeContext(chunk)
 	return {
 		chunk = chunk,
 		ci = {},
+		constCount = 0,
 		locals = {},
 		regCount = ENV_REG + 1,
 		labels = {},
@@ -92,7 +94,7 @@ end
 ---@param ctx lj.Codegen.Context
 ---@return number
 local function patchPos(ctx)
-	return #ctx.chunk.ops
+	return ctx.chunk.opCount
 end
 
 ---@param ctx lj.Codegen.Context
@@ -145,18 +147,19 @@ local compileExpr
 ---@param node Node
 ---@param dst number
 local function compileIdent(ctx, node, dst)
-	local reg = resolveLocal(ctx, node.value)
+	local name = node.value
+	local reg = resolveLocal(ctx, name)
 	if reg then
 		if dst ~= reg then
 			ctx.chunk:move(dst, reg)
 		end
 	else
-		local constKey = "\0" .. node.value
-		local idx = ctx.ci[constKey]
+		local idx = ctx.ci[name]
 		if not idx then
-			idx = #ctx.chunk.constants + 1
-			ctx.chunk.constants[#ctx.chunk.constants + 1] = node.value
-			ctx.ci[constKey] = idx
+			ctx.constCount = ctx.constCount + 1
+			idx = ctx.constCount
+			ctx.chunk.constants[idx] = name
+			ctx.ci[name] = idx
 		end
 		ctx.chunk:getField(dst, ENV_REG, idx)
 	end
@@ -176,15 +179,14 @@ end
 
 ---@param ctx lj.Codegen.Context
 ---@param value any
----@param kind string
 ---@return number
-local function constIdx(ctx, value, kind)
-	local k = kind == "string" and ("\0" .. value) or tostring(value)
-	local idx = ctx.ci[k]
+local function constIdx(ctx, value)
+	local idx = ctx.ci[value]
 	if not idx then
-		idx = #ctx.chunk.constants + 1
-		ctx.chunk.constants[#ctx.chunk.constants + 1] = value
-		ctx.ci[k] = idx
+		ctx.constCount = ctx.constCount + 1
+		idx = ctx.constCount
+		ctx.chunk.constants[idx] = value
+		ctx.ci[value] = idx
 	end
 	return idx
 end
@@ -196,9 +198,9 @@ compileExpr = function(ctx, node, dst)
 	local t = node.type
 
 	if t == "number" then
-		ctx.chunk:loadConstant(dst, constIdx(ctx, node.value, "number"))
+		ctx.chunk:loadConstant(dst, constIdx(ctx, node.value))
 	elseif t == "string" then
-		ctx.chunk:loadConstant(dst, constIdx(ctx, node.value, "string"))
+		ctx.chunk:loadConstant(dst, constIdx(ctx, node.value))
 	elseif t == "bool" then
 		ctx.chunk:loadBool(dst, node.value and 1 or 0)
 	elseif t == "nil" then
@@ -310,7 +312,7 @@ compileExpr = function(ctx, node, dst)
 		ctx.chunk:newTable(dst)
 		for _, f in ipairs(node.fields) do
 			if f.name then
-				local keyIdx = constIdx(ctx, f.name, "string")
+				local keyIdx = constIdx(ctx, f.name)
 				local vReg = allocReg(ctx)
 				compileExpr(ctx, f.value, vReg)
 				ctx.chunk:setField(dst, keyIdx, vReg)
@@ -327,7 +329,7 @@ compileExpr = function(ctx, node, dst)
 	elseif t == "dot" then
 		local tblReg = allocReg(ctx)
 		compileExpr(ctx, node.prefix, tblReg)
-		local keyIdx = constIdx(ctx, node.field, "string")
+		local keyIdx = constIdx(ctx, node.field)
 		ctx.chunk:getField(dst, tblReg, keyIdx)
 	elseif t == "index" then
 		local tblReg = allocReg(ctx)
@@ -364,7 +366,8 @@ compileExpr = function(ctx, node, dst)
 		end
 	elseif t == "func" then
 		local subChunk = compileChunk(node.body)
-		local fidx = #ctx.chunk.constants + 1
+		ctx.constCount = ctx.constCount + 1
+		local fidx = ctx.constCount
 		ctx.chunk.constants[fidx] = subChunk
 		ctx.chunk:loadConstant(dst, fidx)
 	else
@@ -428,7 +431,7 @@ compileStmt = function(ctx, stmt)
 						ctx.chunk:loadNil(reg, 1)
 					end
 				else
-					local keyIdx = constIdx(ctx, v.value, "string")
+					local keyIdx = constIdx(ctx, v.value)
 					if valReg then
 						ctx.chunk:setField(ENV_REG, keyIdx, valReg)
 					else
@@ -440,7 +443,7 @@ compileStmt = function(ctx, stmt)
 			elseif v.type == "dot" then
 				local tblReg = allocReg(ctx)
 				compileExpr(ctx, v.prefix, tblReg)
-				local keyIdx = constIdx(ctx, v.field, "string")
+				local keyIdx = constIdx(ctx, v.field)
 				if valReg then
 					ctx.chunk:setField(tblReg, keyIdx, valReg)
 				else
@@ -536,7 +539,7 @@ compileStmt = function(ctx, stmt)
 		if stmt.step then
 			compileExpr(ctx, stmt.step, stepReg)
 		else
-			local oneIdx = constIdx(ctx, 1, "number")
+			local oneIdx = constIdx(ctx, 1)
 			ctx.chunk:loadConstant(stepReg, oneIdx)
 		end
 

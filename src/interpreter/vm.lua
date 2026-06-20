@@ -9,7 +9,7 @@ local function run(chunk)
 	local K = chunk.constants
 
 	local ops = chunk.ops
-	local pc, len = 1, #ops
+	local pc, len = 1, chunk.opCount
 
 	while pc <= len do
 		local ins = ops[pc]
