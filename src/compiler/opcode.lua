@@ -53,14 +53,16 @@ local Op = {
 }
 
 ---@class lj.Chunk
+---@field constants any[]
 ---@field ops lj.Instruction[]
 local Chunk = {}
 Chunk.__index = Chunk
 
 Chunk.Op = Op
 
-function Chunk.new()
-	return setmetatable({ ops = {} }, Chunk)
+---@param constants? any[]
+function Chunk.new(constants)
+	return setmetatable({ ops = {}, constants = constants or {} }, Chunk)
 end
 
 ---@private
@@ -162,23 +164,23 @@ function Chunk:logicalNot(dst, src)
 	return self
 end
 
---- unconditional jump: pc += off
----@param off number  signed offset in instructions
-function Chunk:jmp(off)
-	self.ops[#self.ops + 1] = { op = Op.JMP, dst = 0, off = off }
+--- pc += off
+---@param offset number
+function Chunk:jmp(offset)
+	self.ops[#self.ops + 1] = { op = Op.JMP, dst = 0, off = offset }
 	return self
 end
 
---- conditional jump: if falsy R[cond] then pc += off
----@param cond number  condition register
----@param off number  signed offset in instructions
-function Chunk:jmpIfFalse(cond, off)
-	self.ops[#self.ops + 1] = { op = Op.JF, cond = cond, off = off }
+--- if falsy R[cond] then pc += off
+---@param cond number
+---@param offset number
+function Chunk:jmpIfFalse(cond, offset)
+	self.ops[#self.ops + 1] = { op = Op.JF, cond = cond, off = offset }
 	return self
 end
 
 --- return R[val]
----@param val number  register to return
+---@param val number
 function Chunk:ret(val)
 	self.ops[#self.ops + 1] = { op = Op.RETURN, dst = val, src = 0 }
 	return self
