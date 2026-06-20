@@ -163,6 +163,43 @@ test.it("closure captures loop variable correctly", function()
 	]]), 6)
 end)
 
+test.it("closure in while loop captures per-iteration value", function()
+	test.equal(eval([[
+		local t = {}
+		local i = 1
+		while i <= 3 do
+			t[i] = function() return i end
+			i = i + 1
+		end
+		return t[1]() + t[2]() + t[3]()
+	]]), 6)
+end)
+
+test.it("closure in repeat loop captures per-iteration value", function()
+	test.equal(eval([[
+		local t = {}
+		local i = 1
+		repeat
+			t[i] = function() return i end
+			i = i + 1
+		until i > 3
+		return t[1]() + t[2]() + t[3]()
+	]]), 6)
+end)
+
+test.it("break closes upvalues before exiting loop", function()
+	test.equal(eval([[
+		local x = 1
+		local f
+		while true do
+			local y = 10
+			f = function() return x + y end
+			break
+		end
+		return f()
+	]]), 11)
+end)
+
 -- ============================================================================
 -- Bitwise operators
 -- ============================================================================

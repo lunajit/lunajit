@@ -480,6 +480,15 @@ compileExpr = function(ctx, node, dst, nresults)
 		local fidx = ctx.constCount
 		ctx.chunk.constants[fidx] = subChunk
 		ctx.chunk:closure(dst, fidx)
+		-- If inside a loop, close captured upvalues immediately so each
+		-- iteration's closure snapshots the current value, not a shared ref.
+		if #ctx.loopStack > 0 then
+			for _, desc in ipairs(subChunk.upvalues) do
+				if desc > 0 then
+					ctx.chunk:closeUpval(desc)
+				end
+			end
+		end
 	else
 		error("codegen: unsupported expression type: " .. tostring(t))
 	end
@@ -673,6 +682,8 @@ compileStmt = function(ctx, stmt)
 		local condReg = allocReg(ctx)
 		compileExpr(ctx, stmt.cond, condReg)
 		jumpIfFalseTo(ctx, condReg, labelEnd)
+		-- Close upvalues from previous iteration before running body
+		ctx.chunk:closeUpval(1)
 		compileStmt(ctx, stmt.body)
 		jumpTo(ctx, labelStart)
 		defineLabel(ctx, labelEnd)
@@ -683,6 +694,8 @@ compileStmt = function(ctx, stmt)
 
 		ctx.loopStack[#ctx.loopStack + 1] = labelEnd
 		defineLabel(ctx, labelStart)
+		-- Close upvalues from previous iteration before running body
+		ctx.chunk:closeUpval(1)
 		compileStmt(ctx, stmt.body)
 		local condReg = allocReg(ctx)
 		compileExpr(ctx, stmt.cond, condReg)
@@ -724,6 +737,8 @@ compileStmt = function(ctx, stmt)
 			ctx.chunk:ret(baseReg, #stmt.exprs)
 		end
 	elseif t == "break" then
+		-- Close upvalues before exiting the loop
+		ctx.chunk:closeUpval(1)
 		local labelEnd = ctx.loopStack[#ctx.loopStack]
 		jumpTo(ctx, labelEnd)
 	elseif t == "goto" then
