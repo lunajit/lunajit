@@ -36,6 +36,7 @@ function VM:run(chunk)
 	self._pc = 1
 	self._len = chunk.opCount
 	self._result = nil
+	self._chunk = chunk
 
 	-- R[0] is the environment table.
 	self._R = { [0] = self.env }
@@ -90,7 +91,8 @@ function VM:_step()
 		local count = ins.src
 		-- If this RETURN immediately follows a CALL to the same register,
 		-- use the actual call result count so multi-return calls propagate.
-		if count == -1 and self._lastCallDst == dst then
+		-- Also use _callResultCount if set by VARARG for multi-return.
+		if count == -1 and (self._lastCallDst == dst or self._callResultCount > 0) then
 			count = self._callResultCount
 		elseif count == -1 then
 			count = 1
@@ -163,6 +165,34 @@ function VM:_step()
 		R[dst] = bit.lshift(R[a], R[b])
 	elseif ins.op == Op.SHR then
 		R[dst] = bit.rshift(R[a], R[b])
+	elseif ins.op == Op.VARARG then
+		local base = self._varargBase or 1
+		local count = self._varargCount or 0
+		local n = ins.a
+		if n == 0 then n = count end -- 0 means copy all
+		local fixed = ins.b or 0
+		self._callResultCount = fixed + n -- let RETURN know the total count
+		for i = 0, n - 1 do
+			if i < count then
+				R[dst + i] = R[base + i]
+			else
+				R[dst + i] = nil
+			end
+		end
+	elseif ins.op == Op.GETUPVAL then
+		local chunk = self._chunk
+		local outerReg = chunk.upvalues and chunk.upvalues[ins.src]
+		if outerReg and self._outerR then
+			R[dst] = self._outerR[outerReg]
+		else
+			R[dst] = nil
+		end
+	elseif ins.op == Op.SETUPVAL then
+		local chunk = self._chunk
+		local outerReg = chunk.upvalues and chunk.upvalues[ins.dst]
+		if outerReg and self._outerR then
+			self._outerR[outerReg] = R[ins.src]
+		end
 	end
 
 	self._pc = self._pc + 1
@@ -176,10 +206,24 @@ function VM:_callChunk(chunk, base, nargs)
 	local savedR = self._R
 	local savedResult = self._result
 	local savedK = self._K
+	local savedVarargBase = self._varargBase
+	local savedVarargCount = self._varargCount
+	local savedOuterR = self._outerR
+	local savedChunk = self._chunk
 
 	local R = { [0] = self.env }
 	for i = 1, nargs do
 		R[i] = savedR[base + i]
+	end
+
+	-- Compute vararg info: extra arguments beyond named params
+	local numParams = chunk.numParams or 0
+	if chunk.hasVararg then
+		self._varargBase = numParams + 1
+		self._varargCount = math.max(0, nargs - numParams)
+	else
+		self._varargBase = 1
+		self._varargCount = 0
 	end
 
 	self._ops = chunk.ops
@@ -187,6 +231,8 @@ function VM:_callChunk(chunk, base, nargs)
 	self._pc = 1
 	self._R = R
 	self._K = chunk.constants
+	self._chunk = chunk
+	self._outerR = savedR
 
 	while self._pc <= self._len do
 		self:_step()
@@ -210,6 +256,10 @@ function VM:_callChunk(chunk, base, nargs)
 	self._R = savedR
 	self._result = savedResult
 	self._K = savedK
+	self._varargBase = savedVarargBase
+	self._varargCount = savedVarargCount
+	self._outerR = savedOuterR
+	self._chunk = savedChunk
 end
 
 ---Compile and run source code in one call.

@@ -9,13 +9,13 @@ local vm = VM.new()
 local function eval(src)
 	local chunk = compile(parse(lex(src), src))
 	if not chunk then error("compilation returned nil for: " .. src) end
-	return vm:run(chunk)
+	return VM.new():run(chunk)
 end
 
 local function multiEval(src)
 	local chunk = compile(parse(lex(src), src))
 	if not chunk then error("compilation returned nil") end
-	return vm:run(chunk)
+	return VM.new():run(chunk)
 end
 
 -- Helper to check if a value is NaN

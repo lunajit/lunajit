@@ -10,9 +10,10 @@ end
 
 ---@param stmts Node[]
 ---@param enclosingLabels table<string, boolean>
+---@param enclosingLabelNames table<string, boolean>
 ---@param params string[]|nil
 ---@return table<string, boolean>
-local function validateStmts(stmts, enclosingLabels, params)
+local function validateStmts(stmts, enclosingLabels, enclosingLabelNames, params)
 	local labelNames = {}
 	for i = 1, #stmts do
 		local stmt = stmts[i]
@@ -43,7 +44,21 @@ local function validateStmts(stmts, enclosingLabels, params)
 			end
 		elseif stmt.type == "goto" then
 			local name = stmt.label
-			if not labels[name] and not (enclosingLabels[name] and not labelNames[name]) then
+			-- Valid if: already defined in current scope, OR defined in enclosing scope
+			-- (past or future), OR will be defined later in current scope.
+			local inEnclosing = enclosingLabels[name] or (enclosingLabelNames and enclosingLabelNames[name])
+			if not labels[name] and not inEnclosing and not labelNames[name] then
+				-- Label not visible anywhere — track as pending error
+				if not pending[name] then
+					pending[name] = { localsSeen = {} }
+					if params then
+						for j = 1, #params do
+							pending[name].localsSeen[params[j]] = true
+						end
+					end
+				end
+			elseif not labels[name] and not inEnclosing and labelNames[name] then
+				-- Forward goto within same scope — track for local-jump check
 				if not pending[name] then
 					pending[name] = { localsSeen = {} }
 					if params then
@@ -61,32 +76,47 @@ local function validateStmts(stmts, enclosingLabels, params)
 				end
 			end
 		elseif stmt.type == "if" then
-			local merged = mergeLabels(enclosingLabels, labels)
-			validateStmts(stmt.body.body, merged)
+			local mergedLabels = mergeLabels(enclosingLabels, labels)
+			local mergedNames = enclosingLabelNames and mergeLabels(enclosingLabelNames, labelNames) or labelNames
+			validateStmts(stmt.body.body, mergedLabels, mergedNames)
 			for j = 1, #stmt.elseifs do
-				validateStmts(stmt.elseifs[j].body.body, merged)
+				validateStmts(stmt.elseifs[j].body.body, mergedLabels, mergedNames)
 			end
 		elseif stmt.type == "while" or stmt.type == "repeat" then
-			validateStmts(stmt.body.body, mergeLabels(enclosingLabels, labels))
+			local mergedLabels = mergeLabels(enclosingLabels, labels)
+			local mergedNames = enclosingLabelNames and mergeLabels(enclosingLabelNames, labelNames) or labelNames
+			validateStmts(stmt.body.body, mergedLabels, mergedNames)
 		elseif stmt.type == "ifor" or stmt.type == "tfor" then
-			validateStmts(stmt.body.body, mergeLabels(enclosingLabels, labels), stmt.idents)
+			local mergedLabels = mergeLabels(enclosingLabels, labels)
+			local mergedNames = enclosingLabelNames and mergeLabels(enclosingLabelNames, labelNames) or labelNames
+			validateStmts(stmt.body.body, mergedLabels, mergedNames, stmt.idents)
 		elseif stmt.type == "func" then
-			validateStmts(stmt.body.body, mergeLabels(enclosingLabels, labels), stmt.params)
+			local mergedLabels = mergeLabels(enclosingLabels, labels)
+			local mergedNames = enclosingLabelNames and mergeLabels(enclosingLabelNames, labelNames) or labelNames
+			validateStmts(stmt.body.body, mergedLabels, mergedNames, stmt.params)
 		elseif stmt.type == "block" then
-			validateStmts(stmt.body, mergeLabels(enclosingLabels, labels))
+			local mergedLabels = mergeLabels(enclosingLabels, labels)
+			local mergedNames = enclosingLabelNames and mergeLabels(enclosingLabelNames, labelNames) or labelNames
+			validateStmts(stmt.body, mergedLabels, mergedNames)
 		elseif stmt.type == "assign" then
 			for j = 1, #stmt.exprs do
 				local expr = stmt.exprs[j]
 				if expr.type == "func" then
-					validateStmts(expr.body.body, mergeLabels(enclosingLabels, labels), expr.params)
+					local mergedLabels = mergeLabels(enclosingLabels, labels)
+					local mergedNames = enclosingLabelNames and mergeLabels(enclosingLabelNames, labelNames) or
+						labelNames
+					validateStmts(expr.body.body, mergedLabels, mergedNames, expr.params)
 				end
 			end
 		end
 	end
 
 	for name, _ in pairs(pending) do
-		if labels[name] then
-			error(string.format("'goto %s' jumps into the scope of a local", name))
+		if labels[name] or enclosingLabels[name] or (enclosingLabelNames and enclosingLabelNames[name]) then
+			if labels[name] then
+				error(string.format("'goto %s' jumps into the scope of a local", name))
+			end
+			-- else: label exists in enclosing scope, valid forward goto — handled by caller
 		else
 			error(string.format("no visible label '%s'", name))
 		end
@@ -99,7 +129,7 @@ end
 ---@return Node
 local function validate(node)
 	assert(node.type == "block", "validation root must be a block")
-	validateStmts(node.body, {})
+	validateStmts(node.body, {}, {})
 	return node
 end
 

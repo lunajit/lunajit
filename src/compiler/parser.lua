@@ -473,6 +473,7 @@ function Parser:consumeBlock(start, finish)
 	if start and not self:consume(start) then return end
 	local stmts = {}
 	while true do
+		while self:consume(";") do end
 		self:assert(self.i <= self.len, "expected '" .. finish .. "'")
 		if self:consume(finish) then break end
 		local stmt = self:consumeStmt()
@@ -484,6 +485,7 @@ end
 function Parser:consumeIfBody()
 	local stmts = {}
 	while true do
+		while self:consume(";") do end
 		self:assert(self.i <= self.len, "expected block terminator")
 		local t = self.tokens[self.i]
 		if t and (t.type == "end" or t.type == "elseif" or t.type == "else") then

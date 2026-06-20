@@ -66,12 +66,18 @@ local Op = {
 	BXOR     = 27,
 	SHL      = 28,
 	SHR      = 29,
+	VARARG   = 30,
+	GETUPVAL = 31,
+	SETUPVAL = 32,
 }
 
 ---@class lj.Chunk
 ---@field constants any[]
 ---@field ops lj.Instruction[]
 ---@field opCount number
+---@field numParams number
+---@field hasVararg boolean
+---@field upvalues table<number, number>
 local Chunk = {}
 Chunk.__index = Chunk
 
@@ -348,6 +354,31 @@ end
 ---@param b number
 function Chunk:shr(dst, a, b)
 	self:_emit({ op = Op.SHR, dst = dst, a = a, b = b })
+	return self
+end
+
+--- Copy varargs to R[dst] through R[dst + count - 1]
+---@param dst number  first destination register
+---@param count number  number of varargs to copy (0 = all)
+---@param fixed number  number of fixed expressions before varargs
+function Chunk:vararg(dst, count, fixed)
+	self:_emit({ op = Op.VARARG, dst = dst, a = count, b = fixed or 0 })
+	return self
+end
+
+--- R[dst] = outerR[upvalues[idx]]
+---@param dst number
+---@param idx number
+function Chunk:getUpval(dst, idx)
+	self:_emit({ op = Op.GETUPVAL, dst = dst, src = idx })
+	return self
+end
+
+--- outerR[upvalues[idx]] = R[src]
+---@param idx number
+---@param src number
+function Chunk:setUpval(idx, src)
+	self:_emit({ op = Op.SETUPVAL, dst = idx, src = src })
 	return self
 end
 

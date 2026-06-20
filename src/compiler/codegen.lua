@@ -93,6 +93,17 @@ local function resolveLocal(ctx, name)
 	return ctx.locals[name]
 end
 
+---Resolve a name in enclosing scopes (for upvalue capture).
+---@param ctx lj.Codegen.Context
+---@param name string
+---@return number?
+local function resolveOuter(ctx, name)
+	local reg = ctx.locals[name]
+	if reg then return reg end
+	if ctx.outerCtx then return resolveOuter(ctx.outerCtx, name) end
+	return nil
+end
+
 ---@param ctx lj.Codegen.Context
 ---@return number
 local function patchPos(ctx)
@@ -156,7 +167,29 @@ local function compileIdent(ctx, node, dst)
 		if dst ~= reg then
 			ctx.chunk:move(dst, reg)
 		end
-	else
+	elseif ctx.outerCtx then
+		-- Look up in enclosing scope
+		local outerReg = resolveOuter(ctx.outerCtx, name)
+		if outerReg then
+			-- Find or create upvalue index for this outer register
+			local uvIdx = nil
+			for k, v in pairs(ctx.chunk.upvalues) do
+				if v == outerReg then
+					uvIdx = k; break
+				end
+			end
+			if not uvIdx then
+				ctx.constCount = ctx.constCount + 1
+				uvIdx = ctx.constCount
+				ctx.chunk.constants[uvIdx] = outerReg
+				ctx.chunk.upvalues[uvIdx] = outerReg
+			end
+			ctx.chunk:getUpval(dst, uvIdx)
+			return
+		end
+		-- Fall through to global lookup
+	end
+	if not reg and not (ctx.outerCtx and resolveOuter(ctx.outerCtx, name)) then
 		local idx = ctx.ci[name]
 		if not idx then
 			ctx.constCount = ctx.constCount + 1
@@ -197,7 +230,8 @@ end
 ---@param ctx lj.Codegen.Context
 ---@param node Node
 ---@param dst number
-compileExpr = function(ctx, node, dst)
+compileExpr = function(ctx, node, dst, nresults)
+	nresults = nresults or 1
 	local t = node.type
 
 	if t == "number" then
@@ -209,7 +243,7 @@ compileExpr = function(ctx, node, dst)
 	elseif t == "nil" then
 		ctx.chunk:loadNil(dst, 1)
 	elseif t == "vararg" then
-		ctx.chunk:loadNil(dst, 1)
+		ctx.chunk:vararg(dst, 1)
 	elseif t == "ident" then
 		compileIdent(ctx, node, dst)
 	elseif t == "not" then
@@ -372,28 +406,24 @@ compileExpr = function(ctx, node, dst)
 			local argBase = funcReg + 1
 			for i, a in ipairs(node.args) do
 				local aReg = argBase + i - 1
-				if aReg >= ctx.regCount then ctx.regCount = aReg + 1 end
+				ctx.regCount = math.max(ctx.regCount, aReg + 1)
 				compileExpr(ctx, a, aReg)
 			end
-			if argBase + #node.args >= ctx.regCount then
-				ctx.regCount = argBase + #node.args
-			end
-			ctx.chunk:call(funcReg, #node.args, 1)
+			ctx.regCount = math.max(ctx.regCount, argBase + #node.args)
+			ctx.chunk:call(funcReg, #node.args, nresults)
 		else
 			compileExpr(ctx, node.prefix, funcReg)
 			local argBase = funcReg + 1
 			for i, a in ipairs(node.args) do
 				local aReg = argBase + i - 1
-				if aReg >= ctx.regCount then ctx.regCount = aReg + 1 end
+				ctx.regCount = math.max(ctx.regCount, aReg + 1)
 				compileExpr(ctx, a, aReg)
 			end
-			if argBase + #node.args >= ctx.regCount then
-				ctx.regCount = argBase + #node.args
-			end
-			ctx.chunk:call(funcReg, #node.args, 1)
+			ctx.regCount = math.max(ctx.regCount, argBase + #node.args)
+			ctx.chunk:call(funcReg, #node.args, nresults)
 		end
 	elseif t == "func" then
-		local subChunk = compileChunk(node.body, node.params)
+		local subChunk = compileChunk(node.body, node.params, node.vararg, ctx)
 		ctx.constCount = ctx.constCount + 1
 		local fidx = ctx.constCount
 		ctx.chunk.constants[fidx] = subChunk
@@ -429,24 +459,45 @@ compileStmt = function(ctx, stmt)
 		end
 		local regs = allocLocals(ctx, names)
 		if #stmt.exprs > 0 then
+			local remaining = #regs - #stmt.exprs + 1
+			local lastWasMulti = false
 			for i, e in ipairs(stmt.exprs) do
 				if i <= #regs then
-					compileExpr(ctx, e, regs[i])
+					local nresults = 1
+					if i == #stmt.exprs and remaining > 1 and e.type == "call" then
+						nresults = remaining
+						lastWasMulti = true
+					end
+					compileExpr(ctx, e, regs[i], nresults)
 				else
 					local tmp = allocReg(ctx)
 					compileExpr(ctx, e, tmp)
 				end
 			end
-		end
-		for i = #stmt.exprs + 1, #regs do
-			ctx.chunk:loadNil(regs[i], 1)
+			if not lastWasMulti then
+				for i = #stmt.exprs + 1, #regs do
+					ctx.chunk:loadNil(regs[i], 1)
+				end
+			end
 		end
 	elseif t == "assign" then
+		local remaining = #stmt.vars - #stmt.exprs + 1
 		local rhsRegs = {}
-		for _, e in ipairs(stmt.exprs) do
+		for i, e in ipairs(stmt.exprs) do
 			local tmp = allocReg(ctx)
-			compileExpr(ctx, e, tmp)
-			rhsRegs[#rhsRegs + 1] = tmp
+			local nresults = 1
+			if i == #stmt.exprs and remaining > 1 and e.type == "call" then
+				nresults = remaining
+			end
+			compileExpr(ctx, e, tmp, nresults)
+			if i == #stmt.exprs and remaining > 1 and e.type == "call" then
+				-- Push extra result slots for multi-return call
+				for j = 1, nresults do
+					rhsRegs[#rhsRegs + 1] = tmp + j - 1
+				end
+			else
+				rhsRegs[#rhsRegs + 1] = tmp
+			end
 		end
 		for i, v in ipairs(stmt.vars) do
 			local valReg = i <= #rhsRegs and rhsRegs[i]
@@ -457,6 +508,40 @@ compileStmt = function(ctx, stmt)
 						ctx.chunk:move(reg, valReg)
 					else
 						ctx.chunk:loadNil(reg, 1)
+					end
+				elseif ctx.outerCtx then
+					local outerReg = resolveOuter(ctx.outerCtx, v.value)
+					if outerReg then
+						-- Upvalue write
+						local uvIdx = nil
+						for k, v2 in pairs(ctx.chunk.upvalues) do
+							if v2 == outerReg then
+								uvIdx = k; break
+							end
+						end
+						if not uvIdx then
+							ctx.constCount = ctx.constCount + 1
+							uvIdx = ctx.constCount
+							ctx.chunk.constants[uvIdx] = outerReg
+							ctx.chunk.upvalues[uvIdx] = outerReg
+						end
+						if valReg then
+							ctx.chunk:setUpval(uvIdx, valReg)
+						else
+							local tmp = allocReg(ctx)
+							ctx.chunk:loadNil(tmp, 1)
+							ctx.chunk:setUpval(uvIdx, tmp)
+						end
+					else
+						-- Fall through to global
+						local keyIdx = constIdx(ctx, v.value)
+						if valReg then
+							ctx.chunk:setField(ENV_REG, keyIdx, valReg)
+						else
+							local tmp = allocReg(ctx)
+							ctx.chunk:loadNil(tmp, 1)
+							ctx.chunk:setField(ENV_REG, keyIdx, tmp)
+						end
 					end
 				else
 					local keyIdx = constIdx(ctx, v.value)
@@ -552,6 +637,22 @@ compileStmt = function(ctx, stmt)
 			local baseReg = allocReg(ctx)
 			compileExpr(ctx, stmt.exprs[1], baseReg)
 			ctx.chunk:ret(baseReg, -1)
+		elseif #stmt.exprs == 1 and stmt.exprs[1].type == "vararg" then
+			-- return ... — copy all varargs and multi-return
+			local baseReg = allocReg(ctx)
+			ctx.chunk:vararg(baseReg, 0) -- 0 means copy all
+			ctx.chunk:ret(baseReg, -1)
+		elseif #stmt.exprs > 0 and stmt.exprs[#stmt.exprs].type == "vararg" then
+			-- return a, b, ... — fixed exprs + trailing vararg expansion
+			local baseReg = allocReg(ctx)
+			local fixedCount = #stmt.exprs - 1
+			for i = 1, fixedCount do
+				local reg = baseReg + i - 1
+				ctx.regCount = math.max(ctx.regCount, reg + 1)
+				compileExpr(ctx, stmt.exprs[i], reg)
+			end
+			ctx.chunk:vararg(baseReg + fixedCount, 0, fixedCount) -- copy all varargs after fixed exprs
+			ctx.chunk:ret(baseReg, -1)
 		else
 			local baseReg = allocReg(ctx)
 			for i, e in ipairs(stmt.exprs) do
@@ -590,10 +691,33 @@ compileStmt = function(ctx, stmt)
 
 		defineLabel(ctx, labelStart)
 		local cmpReg = allocReg(ctx)
-		-- i <= fin  is  not (fin < i); JF exits when i > fin.
-		ctx.chunk:lessThan(cmpReg, finReg, iterReg)
-		ctx.chunk:logicalNot(cmpReg, cmpReg)
+
+		-- Handle both positive and negative step at runtime.
+		-- For positive step: continue while i <= fin, exit when i > fin (fin < i).
+		-- For negative step: continue while i >= fin, exit when i < fin.
+		local zeroIdx = constIdx(ctx, 0)
+		local zeroReg = allocReg(ctx)
+		ctx.chunk:loadConstant(zeroReg, zeroIdx)
+		local stepNegReg = allocReg(ctx)
+		ctx.chunk:lessThan(stepNegReg, stepReg, zeroReg) -- step < 0 ?
+
+		local labelPosCheck = "for_pos_" .. tostring(#ctx.chunk.ops)
+		local labelBody = "for_body_" .. tostring(#ctx.chunk.ops + 1)
+		jumpIfFalseTo(ctx, stepNegReg, labelPosCheck)
+
+		-- Negative step branch: exit when i < fin
+		ctx.chunk:lessThan(cmpReg, iterReg, finReg) -- i < fin
+		ctx.chunk:logicalNot(cmpReg, cmpReg)  -- not (i < fin) = i >= fin
 		jumpIfFalseTo(ctx, cmpReg, labelEnd)
+		jumpTo(ctx, labelBody)
+
+		-- Positive step branch: exit when i > fin
+		defineLabel(ctx, labelPosCheck)
+		ctx.chunk:lessThan(cmpReg, finReg, iterReg) -- fin < i = i > fin
+		ctx.chunk:logicalNot(cmpReg, cmpReg)  -- not (fin < i) = i <= fin
+		jumpIfFalseTo(ctx, cmpReg, labelEnd)
+
+		defineLabel(ctx, labelBody)
 
 		compileStmt(ctx, stmt.body)
 
@@ -613,21 +737,33 @@ end
 ---Returns nil for empty blocks.
 ---@param node Node
 ---@param params? string[]  function parameter names (allocated to R[1], R[2], ...)
+---@param vararg? boolean    whether the function accepts varargs
+---@param outerCtx? lj.Codegen.Context  enclosing scope for upvalue resolution
 ---@return lj.Chunk?
-compileChunk = function(node, params)
+compileChunk = function(node, params, vararg, outerCtx)
 	assert(node.type == "block", "codegen root must be a block")
-	if #node.body == 0 then
+	-- Empty top-level programs return nil, but functions always produce a chunk.
+	if #node.body == 0 and params == nil then
 		return nil
 	end
 
 	local chunk = Chunk.new()
+	chunk.numParams = params and #params or 0
+	chunk.hasVararg = vararg or false
+	chunk.upvalues = {}
 	local ctx = makeContext(chunk)
+	ctx.outerCtx = outerCtx
 
 	if params then
 		for i, name in ipairs(params) do
 			ctx.locals[name] = i
 		end
 		ctx.regCount = #params + 1
+		if vararg then
+			-- Reserve register space so temps don't clobber the vararg area.
+			-- Varargs sit at R[#params+1..] in _callChunk.
+			ctx.regCount = math.max(ctx.regCount, 256)
+		end
 	end
 
 	compileBlock(ctx, node)
