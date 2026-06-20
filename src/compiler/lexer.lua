@@ -125,21 +125,51 @@ local function lex(src)
 			end
 
 			if b == 48 and ptr + 1 <= len and (byte(src, ptr + 1) == 120 or byte(src, ptr + 1) == 88) then -- 0x/0X
-				local hex = consume("^(0[xX][0-9a-fA-F]+)")
-				if hex then
-					tokens[#tokens + 1] = { type = "number", value = tonumber(hex), span = { start, ptr } }
+				ptr = ptr + 2
+				local hex_start = ptr
+				while ptr <= len do
+					local hb = byte(src, ptr)
+					if (hb >= 48 and hb <= 57) or (hb >= 65 and hb <= 70) or (hb >= 97 and hb <= 102) then
+						ptr = ptr + 1
+					else
+						break
+					end
+				end
+				if ptr > hex_start then
+					tokens[#tokens + 1] = { type = "number", value = tonumber(sub(src, start, ptr - 1)), span = { start, ptr } }
 					break
 				end
-			elseif b == 46 or (b >= 48 and b <= 57) then -- '.' or '0'-'9'
-				local num = consume("^(%d+%.?%d*[eE][%+%-]?%d+)")
-					or consume("^(%.%d+[eE][%+%-]?%d+)")
-					or consume("^(%d+%.%d*)")
-					or consume("^(%.%d+)")
-					or consume("^(%d+)")
-				if num then
-					tokens[#tokens + 1] = { type = "number", value = tonumber(num), span = { start, ptr } }
-					break
+				ptr = start
+			end
+
+			if b == 46 or (b >= 48 and b <= 57) then -- '.' or '0'-'9'
+				local ns = ptr
+				while ptr <= len and byte(src, ptr) >= 48 and byte(src, ptr) <= 57 do ptr = ptr + 1 end
+				if ptr <= len and byte(src, ptr) == 46 then
+					ptr = ptr + 1
+					while ptr <= len and byte(src, ptr) >= 48 and byte(src, ptr) <= 57 do ptr = ptr + 1 end
 				end
+				if ptr <= len then
+					local eb = byte(src, ptr)
+					if eb == 101 or eb == 69 then
+						ptr = ptr + 1
+						if ptr <= len then
+							eb = byte(src, ptr)
+							if eb == 43 or eb == 45 then ptr = ptr + 1 end
+						end
+						local es = ptr
+						while ptr <= len and byte(src, ptr) >= 48 and byte(src, ptr) <= 57 do ptr = ptr + 1 end
+						if ptr == es then ptr = es - 1 end
+					end
+				end
+				if ptr > ns then
+					local val = tonumber(sub(src, ns, ptr - 1))
+					if val then
+						tokens[#tokens + 1] = { type = "number", value = val, span = { start, ptr } }
+						break
+					end
+				end
+				ptr = start
 			end
 
 			if b == 34 then -- '"'
