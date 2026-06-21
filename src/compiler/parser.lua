@@ -343,9 +343,9 @@ function Parser:identParser()
 end
 
 function Parser:parseUnary()
-	if self:consume("-") then return { type = "unm", rhs = self:parseUnary() } end
-	if self:consume("not") then return { type = "not", rhs = self:parseUnary() } end
-	if self:consume("#") then return { type = "len", rhs = self:parseUnary() } end
+	if self:consume("-") then return { type = "unm", rhs = self:consumePrefix() } end
+	if self:consume("not") then return { type = "not", rhs = self:consumePrefix() } end
+	if self:consume("#") then return { type = "len", rhs = self:consumePrefix() } end
 	return self:consumeAtom()
 end
 

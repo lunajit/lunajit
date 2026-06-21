@@ -931,6 +931,24 @@ test.it("parses length operator", function()
 	test.equal(expr.rhs.value, "t")
 end)
 
+test.it("parses length with dot access as #(self.bar)", function()
+	local node = p("local x = #self.bar")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "len")
+	test.equal(expr.rhs.type, "dot")
+	test.equal(expr.rhs.prefix.value, "self")
+	test.equal(expr.rhs.field, "bar")
+end)
+
+test.it("parses length with index access as #(t[k])", function()
+	local node = p("local x = #t[k]")
+	local expr = node.body[1].exprs[1]
+	test.equal(expr.type, "len")
+	test.equal(expr.rhs.type, "index")
+	test.equal(expr.rhs.prefix.value, "t")
+	test.equal(expr.rhs.key.value, "k")
+end)
+
 test.it("parses unary minus with precedence", function()
 	local node = p("local x = -a + b")
 	local expr = node.body[1].exprs[1]
