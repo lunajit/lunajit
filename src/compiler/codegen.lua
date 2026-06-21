@@ -1,5 +1,5 @@
-local Chunk       = require("lj.compiler.opcode")
-local Op          = Chunk.Op
+local Proto       = require("lj.compiler.opcode")
+local Op          = Proto.Op
 
 local ENV_REG     = 0
 local MULTIRET    = -1
@@ -15,7 +15,7 @@ local function isMultiCall(i, n, remaining, e)
 end
 
 ---@class lj.Codegen.Context
----@field chunk lj.Chunk
+---@field chunk lj.Proto
 ---@field ci table<any, number>
 ---@field constCount number
 ---@field locals table<string, number>
@@ -28,7 +28,7 @@ end
 ---@field capturedRegs? table<number, boolean>
 ---@field uvMap? table<string, number>
 
----@param chunk lj.Chunk
+---@param chunk lj.Proto
 ---@return lj.Codegen.Context
 local function makeContext(chunk)
 	return {
@@ -264,7 +264,7 @@ end
 ---@param ctx lj.Codegen.Context
 ---@param node Node
 ---@param dst number
----Map of binary-op AST types to { fn = Chunk method, flip = swap a/b, invert = add NOT }.
+---Map of binary-op AST types to { fn = Proto method, flip = swap a/b, invert = add NOT }.
 local BINOPS = {
 	["+"]  = { fn = "add" },
 	["-"]  = { fn = "sub" },
@@ -709,7 +709,7 @@ end
 ---@param params? string[]  function parameter names
 ---@param vararg? boolean    whether the function accepts varargs
 ---@param outerCtx? lj.Codegen.Context  enclosing scope for upvalue resolution
----@return lj.Chunk?
+---@return lj.Proto?
 compileChunk = function(node, params, vararg, outerCtx)
 	assert(node.type == "block", "codegen root must be a block")
 	-- Empty top-level programs return nil, but functions always produce a chunk.
@@ -717,7 +717,7 @@ compileChunk = function(node, params, vararg, outerCtx)
 		return nil
 	end
 
-	local chunk = Chunk.new()
+	local chunk = Proto.new()
 	chunk.numParams = params and #params or 0
 	chunk.hasVararg = vararg or false
 	chunk.upvalues = {} -- list: positive=outer reg, negative=outer uv index

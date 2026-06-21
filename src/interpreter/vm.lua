@@ -1,6 +1,7 @@
-local Chunk      = require("lj.compiler.opcode")
-local Op         = Chunk.Op
+local Proto      = require("lj.compiler.opcode")
+local Op         = Proto.Op
 local bit        = require("bit")
+local unpack     = unpack or table.unpack
 
 local MULTIRET   = -1
 local VARARG_ALL = 0
@@ -21,7 +22,7 @@ local VARARG_ALL = 0
 ---@field _result any
 ---@field _callResultCount number
 ---@field _lastCallDst number
----@field _chunk lj.Chunk
+---@field _chunk lj.Proto
 ---@field _openUpvalues table<table<number,any>, table<number, lj.VM.Upvalue[]>>
 ---@field _upvalues lj.VM.Upvalue[]
 ---@field _varargBase number
@@ -47,7 +48,7 @@ function VM:setGlobal(name, value)
 	self.env[name] = value
 end
 
----@param chunk lj.Chunk
+---@param chunk lj.Proto
 ---@return any?
 function VM:run(chunk)
 	self._K = chunk.constants
@@ -185,7 +186,7 @@ function VM:_step()
 			for i = 1, nargs do
 				args[i] = R[dst + i]
 			end
-			local results = { f(table.unpack(args, 1, nargs)) }
+			local results = { f(unpack(args, 1, nargs)) }
 			if nresults == MULTIRET then nresults = #results end
 			nresults = math.min(nresults, #results)
 			for i = 0, nresults - 1 do
@@ -360,12 +361,12 @@ function VM:doString(src)
 	return self:run(chunk)
 end
 
----@param chunk lj.Chunk
+---@param chunk lj.Proto
 ---@return ...
 function VM:runUnpacked(chunk)
 	local result = self:run(chunk)
 	if type(result) == "table" and result.n then
-		return table.unpack(result, 1, result.n)
+		return unpack(result, 1, result.n)
 	end
 	return result
 end

@@ -48,32 +48,32 @@ local Op = {
 	CLOSE    = 34,
 }
 
----@class lj.Chunk
+---@class lj.Proto  compiled bytecode for a function or top-level chunk
 ---@field constants any[]
 ---@field ops lj.Instruction[]
 ---@field opCount number
 ---@field numParams number
 ---@field hasVararg boolean
 ---@field upvalues number[]  list of outer register numbers for captured upvalues
-local Chunk = {}
-Chunk.__index = Chunk
+local Proto = {}
+Proto.__index = Proto
 
-Chunk.Op = Op
+Proto.Op = Op
 
 ---@param constants? any[]
-function Chunk.new(constants)
-	return setmetatable({ ops = {}, constants = constants or {}, opCount = 0 }, Chunk)
+function Proto.new(constants)
+	return setmetatable({ ops = {}, constants = constants or {}, opCount = 0 }, Proto)
 end
 
 ---@private
-function Chunk:emit()
+function Proto:emit()
 	return self
 end
 
 --- R[dst] = R[src]
 ---@param dst number
 ---@param src number
-function Chunk:move(dst, src)
+function Proto:move(dst, src)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.MOVE, dst, src, 0 }
@@ -83,7 +83,7 @@ end
 --- R[dst] = CONST[idx]
 ---@param dst number
 ---@param idx number
-function Chunk:loadConstant(dst, idx)
+function Proto:loadConstant(dst, idx)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.LOADK, dst, idx, 0 }
@@ -93,7 +93,7 @@ end
 --- R[dst] = val ~= 0
 ---@param dst number  register
 ---@param val number  0 for false, 1 for true
-function Chunk:loadBool(dst, val)
+function Proto:loadBool(dst, val)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.LOADBOOL, dst, val, 0 }
@@ -103,7 +103,7 @@ end
 --- R[dst] through R[dst + n - 1] = nil
 ---@param dst number  first register
 ---@param n number  count
-function Chunk:loadNil(dst, n)
+function Proto:loadNil(dst, n)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.LOADNIL, dst, n, 0 }
@@ -114,7 +114,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:add(dst, a, b)
+function Proto:add(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.ADD, dst, a, b }
@@ -125,7 +125,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:sub(dst, a, b)
+function Proto:sub(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.SUB, dst, a, b }
@@ -136,7 +136,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:mul(dst, a, b)
+function Proto:mul(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.MUL, dst, a, b }
@@ -147,7 +147,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:div(dst, a, b)
+function Proto:div(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.DIV, dst, a, b }
@@ -158,7 +158,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:equals(dst, a, b)
+function Proto:equals(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.EQ, dst, a, b }
@@ -169,7 +169,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:lessThan(dst, a, b)
+function Proto:lessThan(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.LT, dst, a, b }
@@ -179,7 +179,7 @@ end
 --- R[dst] = not R[src]
 ---@param dst number
 ---@param src number
-function Chunk:logicalNot(dst, src)
+function Proto:logicalNot(dst, src)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.NOT, dst, src, 0 }
@@ -188,7 +188,7 @@ end
 
 --- pc += off
 ---@param offset number
-function Chunk:jmp(offset)
+function Proto:jmp(offset)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.JMP, 0, offset, 0 }
@@ -198,7 +198,7 @@ end
 --- if falsy R[cond] then pc += off
 ---@param cond number
 ---@param offset number
-function Chunk:jmpIfFalse(cond, offset)
+function Proto:jmpIfFalse(cond, offset)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.JF, cond, offset, 0 }
@@ -208,7 +208,7 @@ end
 --- return R[val], ..., R[val+count-1]
 ---@param val number  first return register
 ---@param count number  number of values
-function Chunk:ret(val, count)
+function Proto:ret(val, count)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.RETURN, val, count or 1, 0 }
@@ -219,7 +219,7 @@ end
 ---@param dst number  function register (also first result)
 ---@param n number    number of arguments
 ---@param b number    number of results
-function Chunk:call(dst, n, b)
+function Proto:call(dst, n, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.CALL, dst, n, b }
@@ -228,7 +228,7 @@ end
 
 --- R[dst] = {}
 ---@param dst number
-function Chunk:newTable(dst)
+function Proto:newTable(dst)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.NEWTABLE, dst, 0, 0 }
@@ -239,7 +239,7 @@ end
 ---@param dst number  table register
 ---@param a number     constant index for field name
 ---@param b number     value register
-function Chunk:setField(dst, a, b)
+function Proto:setField(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.SETFIELD, dst, a, b }
@@ -250,7 +250,7 @@ end
 ---@param dst number  result register
 ---@param a number     table register
 ---@param b number     constant index for field name
-function Chunk:getField(dst, a, b)
+function Proto:getField(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.GETFIELD, dst, a, b }
@@ -261,7 +261,7 @@ end
 ---@param dst number  table register
 ---@param a number     key register
 ---@param b number     value register
-function Chunk:setTable(dst, a, b)
+function Proto:setTable(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.SETTABLE, dst, a, b }
@@ -272,7 +272,7 @@ end
 ---@param dst number  result register
 ---@param a number     table register
 ---@param b number     key register
-function Chunk:getTable(dst, a, b)
+function Proto:getTable(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.GETTABLE, dst, a, b }
@@ -283,7 +283,7 @@ end
 ---@param dst number  result register
 ---@param a number     first source register
 ---@param b number     last source register
-function Chunk:concat(dst, a, b)
+function Proto:concat(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.CONCAT, dst, a, b }
@@ -293,7 +293,7 @@ end
 --- R[dst] = -R[src]
 ---@param dst number
 ---@param src number
-function Chunk:unm(dst, src)
+function Proto:unm(dst, src)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.UNM, dst, src, 0 }
@@ -303,7 +303,7 @@ end
 --- R[dst] = #R[src]
 ---@param dst number
 ---@param src number
-function Chunk:length(dst, src)
+function Proto:length(dst, src)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.LEN, dst, src, 0 }
@@ -314,7 +314,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:mod(dst, a, b)
+function Proto:mod(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.MOD, dst, a, b }
@@ -325,7 +325,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:pow(dst, a, b)
+function Proto:pow(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.POW, dst, a, b }
@@ -336,7 +336,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:bor(dst, a, b)
+function Proto:bor(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.BOR, dst, a, b }
@@ -347,7 +347,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:band(dst, a, b)
+function Proto:band(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.BAND, dst, a, b }
@@ -358,7 +358,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:bxor(dst, a, b)
+function Proto:bxor(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.BXOR, dst, a, b }
@@ -369,7 +369,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:shl(dst, a, b)
+function Proto:shl(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.SHL, dst, a, b }
@@ -380,7 +380,7 @@ end
 ---@param dst number
 ---@param a number
 ---@param b number
-function Chunk:shr(dst, a, b)
+function Proto:shr(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.SHR, dst, a, b }
@@ -391,7 +391,7 @@ end
 ---@param dst number  first destination register
 ---@param count number  number of varargs to copy (0 = all)
 ---@param fixed number  number of fixed expressions before varargs
-function Chunk:vararg(dst, count, fixed)
+function Proto:vararg(dst, count, fixed)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.VARARG, dst, count, fixed or 0 }
@@ -401,7 +401,7 @@ end
 --- R[dst] = upvalues[idx].value (or outerR[reg] if open)
 ---@param dst number
 ---@param idx number  upvalue index into closure's upvalues list
-function Chunk:getUpval(dst, idx)
+function Proto:getUpval(dst, idx)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.GETUPVAL, dst, idx, 0 }
@@ -411,17 +411,17 @@ end
 --- upvalues[idx].value = R[src] (or outerR[reg] = R[src] if open)
 ---@param idx number  upvalue index into closure's upvalues list
 ---@param src number
-function Chunk:setUpval(idx, src)
+function Proto:setUpval(idx, src)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.SETUPVAL, idx, src, 0 }
 	return self
 end
 
---- Create a closure from chunk constant[idx], capturing upvalues
+--- Create a closure from constant[idx], capturing upvalues
 ---@param dst number  destination register
----@param idx number   constant index of the sub-chunk
-function Chunk:closure(dst, idx)
+---@param idx number   constant index of the sub-Proto
+function Proto:closure(dst, idx)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.CLOSURE, dst, idx, 0 }
@@ -430,11 +430,11 @@ end
 
 --- Close the upvalue at upvalues[idx] (copy value from register, mark closed)
 ---@param idx number  upvalue index into closure's upvalues list
-function Chunk:closeUpval(idx)
+function Proto:closeUpval(idx)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.CLOSE, idx, 0, 0 }
 	return self
 end
 
-return Chunk
+return Proto
