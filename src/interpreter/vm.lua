@@ -120,44 +120,45 @@ end
 ---@private
 function VM:_step()
 	local ins = self._ops[self._pc]
-	local dst = ins.dst
-	local a = ins.a
-	local b = ins.b
+	local op = ins[1]
+	local dst = ins[2]
+	local a = ins[3]
+	local b = ins[4]
 	local R = self._R
 	local K = self._K
 
-	if ins.op == Op.MOVE then
-		R[dst] = R[ins.src]
-	elseif ins.op == Op.LOADK then
-		R[dst] = K[ins.idx]
-	elseif ins.op == Op.LOADBOOL then
-		R[dst] = ins.idx ~= 0
-	elseif ins.op == Op.LOADNIL then
-		for i = 0, ins.n - 1 do
+	if op == Op.MOVE then
+		R[dst] = R[a]
+	elseif op == Op.LOADK then
+		R[dst] = K[a]
+	elseif op == Op.LOADBOOL then
+		R[dst] = a ~= 0
+	elseif op == Op.LOADNIL then
+		for i = 0, a - 1 do
 			R[dst + i] = nil
 		end
-	elseif ins.op == Op.ADD then
+	elseif op == Op.ADD then
 		R[dst] = R[a] + R[b]
-	elseif ins.op == Op.SUB then
+	elseif op == Op.SUB then
 		R[dst] = R[a] - R[b]
-	elseif ins.op == Op.MUL then
+	elseif op == Op.MUL then
 		R[dst] = R[a] * R[b]
-	elseif ins.op == Op.DIV then
+	elseif op == Op.DIV then
 		R[dst] = R[a] / R[b]
-	elseif ins.op == Op.EQ then
+	elseif op == Op.EQ then
 		R[dst] = R[a] == R[b]
-	elseif ins.op == Op.LT then
+	elseif op == Op.LT then
 		R[dst] = R[a] < R[b]
-	elseif ins.op == Op.NOT then
-		R[dst] = not R[ins.src]
-	elseif ins.op == Op.JMP then
-		self._pc = self._pc + ins.off
-	elseif ins.op == Op.JF then
-		if not R[ins.cond] then
-			self._pc = self._pc + ins.off
+	elseif op == Op.NOT then
+		R[dst] = not R[a]
+	elseif op == Op.JMP then
+		self._pc = self._pc + a
+	elseif op == Op.JF then
+		if not R[dst] then
+			self._pc = self._pc + a
 		end
-	elseif ins.op == Op.RETURN then
-		local count = ins.src
+	elseif op == Op.RETURN then
+		local count = a
 		if count == MULTIRET and (self._lastCallDst == dst or self._callResultCount > 0) then
 			count = self._callResultCount
 		elseif count == MULTIRET then
@@ -174,9 +175,9 @@ function VM:_step()
 			self._result = results
 		end
 		self._pc = self._len + 1
-	elseif ins.op == Op.CALL then
+	elseif op == Op.CALL then
 		local f = R[dst]
-		local nargs = ins.n
+		local nargs = a
 		local nresults = b
 		self._lastCallDst = dst
 		if type(f) == "function" then
@@ -200,8 +201,8 @@ function VM:_step()
 		else
 			error("attempt to call a " .. type(f) .. " value")
 		end
-	elseif ins.op == Op.CLOSURE then
-		local subChunk = K[ins.idx]
+	elseif op == Op.CLOSURE then
+		local subChunk = K[a]
 		local upvalues = {}
 		if subChunk.upvalues then
 			for i, desc in ipairs(subChunk.upvalues) do
@@ -213,62 +214,62 @@ function VM:_step()
 			end
 		end
 		R[dst] = { chunk = subChunk, upvalues = upvalues }
-	elseif ins.op == Op.GETUPVAL then
-		local uv = self._upvalues[ins.src]
+	elseif op == Op.GETUPVAL then
+		local uv = self._upvalues[a]
 		if uv.open then
 			R[dst] = uv.R[uv.reg]
 		else
 			R[dst] = uv.value
 		end
-	elseif ins.op == Op.SETUPVAL then
-		local uv = self._upvalues[ins.dst]
+	elseif op == Op.SETUPVAL then
+		local uv = self._upvalues[dst]
 		if uv.open then
-			uv.R[uv.reg] = R[ins.src]
+			uv.R[uv.reg] = R[a]
 		else
-			uv.value = R[ins.src]
+			uv.value = R[a]
 		end
-	elseif ins.op == Op.CLOSE then
-		self:_closeUpvalues(R, ins.dst)
-	elseif ins.op == Op.NEWTABLE then
+	elseif op == Op.CLOSE then
+		self:_closeUpvalues(R, dst)
+	elseif op == Op.NEWTABLE then
 		R[dst] = {}
-	elseif ins.op == Op.SETFIELD then
+	elseif op == Op.SETFIELD then
 		R[dst][K[a]] = R[b]
-	elseif ins.op == Op.GETFIELD then
+	elseif op == Op.GETFIELD then
 		R[dst] = R[a][K[b]]
-	elseif ins.op == Op.SETTABLE then
+	elseif op == Op.SETTABLE then
 		R[dst][R[a]] = R[b]
-	elseif ins.op == Op.GETTABLE then
+	elseif op == Op.GETTABLE then
 		R[dst] = R[a][R[b]]
-	elseif ins.op == Op.CONCAT then
+	elseif op == Op.CONCAT then
 		local parts = {}
 		for i = a, b do
 			parts[#parts + 1] = tostring(R[i])
 		end
 		R[dst] = table.concat(parts)
-	elseif ins.op == Op.UNM then
-		R[dst] = -R[ins.src]
-	elseif ins.op == Op.LEN then
-		R[dst] = #R[ins.src]
-	elseif ins.op == Op.MOD then
+	elseif op == Op.UNM then
+		R[dst] = -R[a]
+	elseif op == Op.LEN then
+		R[dst] = #R[a]
+	elseif op == Op.MOD then
 		R[dst] = R[a] % R[b]
-	elseif ins.op == Op.POW then
+	elseif op == Op.POW then
 		R[dst] = R[a] ^ R[b]
-	elseif ins.op == Op.BOR then
+	elseif op == Op.BOR then
 		R[dst] = bit.bor(R[a], R[b])
-	elseif ins.op == Op.BAND then
+	elseif op == Op.BAND then
 		R[dst] = bit.band(R[a], R[b])
-	elseif ins.op == Op.BXOR then
+	elseif op == Op.BXOR then
 		R[dst] = bit.bxor(R[a], R[b])
-	elseif ins.op == Op.SHL then
+	elseif op == Op.SHL then
 		R[dst] = bit.lshift(R[a], R[b])
-	elseif ins.op == Op.SHR then
+	elseif op == Op.SHR then
 		R[dst] = bit.rshift(R[a], R[b])
-	elseif ins.op == Op.VARARG then
+	elseif op == Op.VARARG then
 		local base = self._varargBase or 1
 		local count = self._varargCount or 0
-		local n = ins.a
+		local n = a
 		if n == VARARG_ALL then n = count end
-		local fixed = ins.b or 0
+		local fixed = b or 0
 		self._callResultCount = fixed + n
 		for i = 0, n - 1 do
 			if i < count then

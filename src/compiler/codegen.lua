@@ -207,7 +207,7 @@ local function applyPatches(ctx)
 		local target = ctx.labels[name]
 		if target then
 			for _, p in ipairs(patches) do
-				ctx.chunk.ops[p.pos].off = target - p.pos - 1
+				ctx.chunk.ops[p.pos][3] = target - p.pos - 1
 			end
 		end
 	end
