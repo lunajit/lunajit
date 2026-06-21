@@ -54,7 +54,10 @@ local Op = {
 ---@field opCount number
 ---@field numParams number
 ---@field hasVararg boolean
----@field upvalues number[]  list of outer register numbers for captured upvalues
+---@field upvalues number[]  list of outer register numbers (neg = indirect)
+---@field maxRegisters number?  highest register slot used (set by analyzeProto)
+---@field childProtos lj.Proto[]?  nested protos referenced by CLOSURE
+---@field upvalueDescs {reg: number, indirect: boolean}[]?  classified upvalue metadata
 local Proto = {}
 Proto.__index = Proto
 
@@ -435,6 +438,61 @@ function Proto:closeUpval(idx)
 	self.opCount = i
 	self.ops[i] = { Op.CLOSE, idx, 0, 0 }
 	return self
+end
+
+---@param v any
+---@param out string[]
+local function write(v, out)
+	if v == nil then
+		out[#out + 1] = 'nil'
+	elseif type(v) == 'boolean' then
+		out[#out + 1] = v and 'true' or 'false'
+	elseif type(v) == 'number' then
+		out[#out + 1] = tostring(v)
+	elseif type(v) == 'string' then
+		out[#out + 1] = string.format('%q', v)
+	elseif v.ops then
+		local c = v.constants
+		out[#out + 1] = '{constants={'
+		for i = 1, #c do
+			if i > 1 then out[#out + 1] = ',' end
+			write(c[i], out)
+		end
+		out[#out + 1] = '},ops={'
+		for i, ins in ipairs(v.ops) do
+			if i > 1 then out[#out + 1] = ',' end
+			out[#out + 1] = '{' .. ins[1] .. ',' .. ins[2] .. ',' .. ins[3] .. ',' .. ins[4] .. '}'
+		end
+		out[#out + 1] = '},opCount=' .. v.opCount .. ',numParams=' .. (v.numParams or 0)
+		out[#out + 1] = ',hasVararg=' .. tostring(v.hasVararg or false)
+		if v.upvalues and #v.upvalues > 0 then
+			out[#out + 1] = ',upvalues={' .. table.concat(v.upvalues, ',') .. '}'
+		end
+		if v.maxRegisters then
+			out[#out + 1] = ',maxRegisters=' .. v.maxRegisters
+		end
+		out[#out + 1] = '}'
+	else
+		error('cannot serialize ' .. type(v))
+	end
+end
+
+---@return string
+function Proto:dump()
+	local out = { 'return ' }
+	write(self, out)
+	return table.concat(out)
+end
+
+---@param str string
+---@return lj.Proto?
+---@return string? err
+function Proto.load(str)
+	local fn, err = load(str, '=proto')
+	if not fn then return nil, err end
+	local ok, val = pcall(fn)
+	if not ok then return nil, val end
+	return setmetatable(val, Proto)
 end
 
 return Proto
