@@ -197,6 +197,8 @@ function VM:_step()
 				self:_callChunk(f.chunk, dst, nargs, f.upvalues)
 			elseif f.ops then
 				self:_callChunk(f, dst, nargs, nil)
+			else
+				error("attempt to call a table value")
 			end
 		else
 			error("attempt to call a " .. type(f) .. " value")
@@ -243,7 +245,11 @@ function VM:_step()
 	elseif op == Op.CONCAT then
 		local parts = {}
 		for i = a, b do
-			parts[#parts + 1] = tostring(R[i])
+			local v = R[i]
+			if v == nil then
+				error("attempt to concatenate a nil value")
+			end
+			parts[#parts + 1] = tostring(v)
 		end
 		R[dst] = table.concat(parts)
 	elseif op == Op.UNM then

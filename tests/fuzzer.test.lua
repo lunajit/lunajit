@@ -574,3 +574,170 @@ end)
 test.it("function keyword in identifier", function()
 	test.equal(eval("local _function = 42; return _function"), 42)
 end)
+
+-- ============================================================================
+-- Array table constructor (implicit integer keys)
+-- ============================================================================
+
+test.it("array table with values at indices 1..3", function()
+	test.equal(eval("local t = {10, 20, 30}; return t[1]"), 10)
+	test.equal(eval("local t = {10, 20, 30}; return t[2]"), 20)
+	test.equal(eval("local t = {10, 20, 30}; return t[3]"), 30)
+end)
+
+test.it("array table length", function()
+	test.equal(eval("return #{10, 20, 30}"), 3)
+end)
+
+test.it("array table with nil field", function()
+	test.equal(eval("local t = {1, nil, 3}; return t[2]"), nil)
+end)
+
+test.it("array table with expression values", function()
+	test.equal(eval("local t = {1 + 1, 2 + 2}; return t[1]"), 2)
+	test.equal(eval("local t = {1 + 1, 2 + 2}; return t[2]"), 4)
+end)
+
+test.it("array table with variable values", function()
+	test.equal(eval("local a, b = 1, 2; local t = {a, b}; return t[1]"), 1)
+	test.equal(eval("local a, b = 1, 2; local t = {a, b}; return t[2]"), 2)
+end)
+
+test.it("mixed array and keyed table", function()
+	test.equal(eval("local t = {1, 2, a = 3}; return t[1]"), 1)
+	test.equal(eval("local t = {1, 2, a = 3}; return t[2]"), 2)
+	test.equal(eval("local t = {1, 2, a = 3}; return t.a"), 3)
+end)
+
+test.it("keyed table with expressions", function()
+	test.equal(eval("local t = {[1 + 1] = 42}; return t[2]"), 42)
+end)
+
+test.it("keyed table with variable key", function()
+	test.equal(eval("local k = \"x\"; local t = {[k] = 99}; return t.x"), 99)
+end)
+
+test.it("empty table length", function()
+	test.equal(eval("return #{}"), 0)
+end)
+
+-- ============================================================================
+-- Method calls (colon syntax)
+-- ============================================================================
+
+test.it("method call passes self", function()
+	test.equal(eval("local t = {x = 42}; function t:f() return self.x end; return t:f()"), 42)
+end)
+
+test.it("method call with additional args", function()
+	test.equal(eval("local t = {}; function t:f(a) return a * 2 end; return t:f(10)"), 20)
+end)
+
+test.it("method call mutates self", function()
+	test.equal(eval([[local t = {x = 10}; function t:f() self.x = self.x + 1; return self.x end; t:f(); return t:f()]]),
+		12)
+end)
+
+test.it("method on nested table", function()
+	test.equal(eval("local t = {a = {x = 42}}; function t.a:f() return self.x end; return t.a:f()"), 42)
+end)
+
+test.it("method call with function assigned through dot", function()
+	test.equal(eval("local t = {x = 42}; t.f = function(s) return s.x end; return t:f()"), 42)
+end)
+
+test.it("method call returns self identity", function()
+	test.equal(eval("local t = {}; function t:f() return self end; return t:f() == t"), true)
+end)
+
+-- ============================================================================
+-- Calling non-callable values
+-- ============================================================================
+
+test.it("calling a plain table errors", function()
+	local ok, err = pcall(eval, "local t = {}; return t()")
+	test.truthy(ok == false)
+	test.truthy(err:find("call a table"))
+end)
+
+test.it("calling a nil value errors", function()
+	local ok, err = pcall(eval, "return nil()")
+	test.truthy(ok == false)
+end)
+
+test.it("calling a number errors", function()
+	local ok, err = pcall(eval, "return 42()")
+	test.truthy(ok == false)
+end)
+
+-- ============================================================================
+-- Generic for loop (iterators)
+-- NOTE: tfor not yet implemented in codegen
+-- ============================================================================
+
+test.skip("generic for iterates over array", function()
+	-- pairs on array table (requires tfor codegen support)
+	test.equal(eval("local s = 0; for k, v in pairs({10, 20, 30}) do s = s + v end; return s"), 60)
+end)
+
+test.skip("generic for iterates over keyed table", function()
+	test.equal(eval("local s = 0; for k, v in next, {a = 1, b = 2, c = 3}, nil do s = s + v end; return s"), 6)
+end)
+
+test.skip("generic for with multiple vars", function()
+	test.equal(eval("local a, b = 0, 0; for i, j in next, {10, 20, 30}, nil do a = a + i; b = b + j end; return a + b"),
+		66)
+end)
+
+-- ============================================================================
+-- Nested function edge cases
+-- ============================================================================
+
+test.it("function inside do block", function()
+	test.equal(eval("local f; do local x = 10; f = function() return x end end; return f()"), 10)
+end)
+
+test.it("function returns another function", function()
+	test.equal(eval("local f = function(x) return function() return x end end; return f(42)()"), 42)
+end)
+
+test.it("nested closures capture at different levels", function()
+	test.equal(eval([[
+		local a = 1
+		local f = function()
+			local b = 2
+			return function() return a + b end
+		end
+		return f()()
+	]]), 3)
+end)
+
+-- ============================================================================
+-- Expression edge cases in control flow
+-- ============================================================================
+
+test.it("comparison chain evaluates correctly", function()
+	test.equal(eval("return 1 < 2 and 2 < 3"), true)
+end)
+
+test.it("mixed comparison and equality", function()
+	test.equal(eval("return 1 < 2 == true"), true)
+end)
+
+test.it("not on comparison result", function()
+	test.equal(eval("return not (1 == 2)"), true)
+end)
+
+-- ============================================================================
+-- Concatenation edge cases
+-- ============================================================================
+
+test.it("concatenation of boolean via tostring", function()
+	test.equal(eval("return \"x\" .. true"), "xtrue")
+end)
+
+test.it("concatenation of nil errors", function()
+	local ok, err = pcall(eval, "return \"x\" .. nil")
+	test.truthy(ok == false)
+	test.truthy(err:find("concatenate a nil"))
+end)

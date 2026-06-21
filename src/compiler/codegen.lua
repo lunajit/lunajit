@@ -353,6 +353,7 @@ compileExpr = function(ctx, node, dst, nresults)
 		defineLabel(ctx, labelEnd)
 	elseif t == "table" then
 		ctx.chunk:newTable(dst)
+		local arrIdx = 1
 		for _, f in ipairs(node.fields) do
 			if f.name then
 				local keyIdx = constIdx(ctx, f.name)
@@ -366,7 +367,13 @@ compileExpr = function(ctx, node, dst, nresults)
 				compileExpr(ctx, f.value, vReg)
 				ctx.chunk:setTable(dst, kReg, vReg)
 			else
-				-- Array-like table fields not yet supported.
+				-- Array-like: assign to next integer key
+				local kReg = allocReg(ctx)
+				ctx.chunk:loadConstant(kReg, constIdx(ctx, arrIdx))
+				local vReg = allocReg(ctx)
+				compileExpr(ctx, f.value, vReg)
+				ctx.chunk:setTable(dst, kReg, vReg)
+				arrIdx = arrIdx + 1
 			end
 		end
 	elseif t == "dot" then
@@ -381,15 +388,33 @@ compileExpr = function(ctx, node, dst, nresults)
 		compileExpr(ctx, node.key, keyReg)
 		ctx.chunk:getTable(dst, tblReg, keyReg)
 	elseif t == "call" then
-		compileExpr(ctx, node.prefix, dst)
-		local argBase = dst + 1
-		for i, a in ipairs(node.args) do
-			local aReg = argBase + i - 1
-			ctx.regCount = math.max(ctx.regCount, aReg + 1)
-			compileExpr(ctx, a, aReg)
+		if node.method then
+			-- Method call t:f(args): compile t, get t.f, pass t as first arg
+			local recvReg = allocReg(ctx)
+			compileExpr(ctx, node.prefix, recvReg)
+			local keyIdx = constIdx(ctx, node.method)
+			ctx.chunk:getField(dst, recvReg, keyIdx)
+			local argBase = dst + 1
+			ctx.regCount = math.max(ctx.regCount, argBase + 1)
+			ctx.chunk:move(argBase, recvReg)
+			for i, a in ipairs(node.args) do
+				local aReg = argBase + i
+				ctx.regCount = math.max(ctx.regCount, aReg + 1)
+				compileExpr(ctx, a, aReg)
+			end
+			ctx.regCount = math.max(ctx.regCount, argBase + #node.args + 1)
+			ctx.chunk:call(dst, #node.args + 1, nresults)
+		else
+			compileExpr(ctx, node.prefix, dst)
+			local argBase = dst + 1
+			for i, a in ipairs(node.args) do
+				local aReg = argBase + i - 1
+				ctx.regCount = math.max(ctx.regCount, aReg + 1)
+				compileExpr(ctx, a, aReg)
+			end
+			ctx.regCount = math.max(ctx.regCount, argBase + #node.args)
+			ctx.chunk:call(dst, #node.args, nresults)
 		end
-		ctx.regCount = math.max(ctx.regCount, argBase + #node.args)
-		ctx.chunk:call(dst, #node.args, nresults)
 	elseif t == "func" then
 		local subChunk = compileChunk(node.body, node.params, node.vararg, ctx)
 		ctx.constCount = ctx.constCount + 1

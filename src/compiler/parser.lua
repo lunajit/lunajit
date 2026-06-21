@@ -268,8 +268,8 @@ function Parser:new(tokens, src)
 end
 
 function Parser:_formatMessage(message)
-	local token = self.tokens[self.i - 1]
-	local pos = span.resolve(token.s, token.e, self.src).start
+	local token = self.tokens[self.i - 1] or self.tokens[self.i]
+	local pos = token and span.resolve(token.s, token.e, self.src).start or { line = "?", col = "?" }
 	return string.format("%s at line %d, col %d", message, pos.line, pos.col)
 end
 
