@@ -1,9 +1,17 @@
 local util = require("lj.util")
+local sub = string.sub
+local concat = table.concat
 
 ---@param s string
 ---@return string
 local function indent(s)
-	return s:gsub("\n", "\n\t")
+	local out = {}
+	for i = 1, #s do
+		local c = sub(s, i, i)
+		out[#out + 1] = c
+		if c == "\n" then out[#out + 1] = "\t" end
+	end
+	return concat(out)
 end
 
 ---@param funcNode Node.Func
@@ -23,8 +31,24 @@ local function display(node)
 	elseif node.type == "bool" or node.type == "number" then
 		return tostring(node.value)
 	elseif node.type == "string" then
-		local esc = node.value:gsub("\\", "\\\\"):gsub("\n", "\\n"):gsub("\t", "\\t"):gsub("\r", "\\r"):gsub('"', '\\"')
-		return '"' .. esc .. '"'
+		local esc = {}
+		for i = 1, #node.value do
+			local c = sub(node.value, i, i)
+			if c == "\\" then
+				esc[#esc + 1] = "\\\\"
+			elseif c == "\n" then
+				esc[#esc + 1] = "\\n"
+			elseif c == "\t" then
+				esc[#esc + 1] = "\\t"
+			elseif c == "\r" then
+				esc[#esc + 1] = "\\r"
+			elseif c == '"' then
+				esc[#esc + 1] = '\\"'
+			else
+				esc[#esc + 1] = c
+			end
+		end
+		return '"' .. concat(esc) .. '"'
 	elseif node.type == "break" then
 		return "break"
 	elseif node.type == "goto" then

@@ -33,7 +33,9 @@ end
 
 local span = require("lj.compiler.span")
 
-local match, rep, find, sub, char, byte = string.match, string.rep, string.find, string.sub, string.char, string.byte
+local sub, char, byte = string.sub, string.char, string.byte
+local rep = string.rep
+local find = string.find
 local concat = table.concat
 local tonumber = tonumber
 
@@ -46,7 +48,36 @@ end
 ---@param raw string
 ---@return string
 local function cleanNumber(raw)
-	return find(raw, "_", 1, true) and raw:gsub("_", "") or raw
+	for i = 1, #raw do
+		if byte(raw, i) == 95 then
+			local out = {}
+			for j = 1, #raw do
+				local b = byte(raw, j)
+				if b ~= 95 then out[#out + 1] = char(b) end
+			end
+			return concat(out)
+		end
+	end
+	return raw
+end
+
+---Try to scan a long bracket at `pos`.  Returns level, closePos, bodyStart
+---or nothing if it's not a long bracket.
+local function scanLongBracket(src, len, pos)
+	if pos > len or byte(src, pos) ~= 91 then return end
+	local level = 0
+	local p = pos + 1
+	while p <= len and byte(src, p) == 61 do
+		level = level + 1
+		p = p + 1
+	end
+	if p > len or byte(src, p) ~= 91 then return end
+	local bodyStart = p + 1
+	local close = "]" .. rep("=", level) .. "]"
+	local _, closePos = find(src, close, bodyStart, true)
+	if closePos then
+		return level, closePos + 1, bodyStart
+	end
 end
 
 local Lexer = {}
@@ -67,17 +98,11 @@ end
 function Lexer:consumeComment()
 	-- Already confirmed starts with --
 	if self.ptr + 3 <= self.len and byte(self.src, self.ptr + 2) == 91 then
-		local lb = match(self.src, "^%[(=*)%[", self.ptr + 2)
-		if lb then
-			local level = #lb
-			local body_start = self.ptr + level + 4
-			local close_pat = "%]" .. rep("=", level) .. "%]"
-			local close_start, close_finish = find(self.src, close_pat, body_start)
-			if close_start then
-				self.ptr = close_finish + 1
-				return true
-			end
-			error("unfinished long comment")
+		local level, closePos = scanLongBracket(self.src, self.len, self.ptr + 2)
+		if level then
+			if not closePos then error("unfinished long comment") end
+			self.ptr = closePos
+			return true
 		end
 	end
 	self.ptr = self.ptr + 2
@@ -115,16 +140,12 @@ function Lexer:lex()
 
 		repeat
 			if b == 91 then -- '['
-				local lb_str = match(self.src, "^%[(=*)%[", self.ptr)
-				if lb_str then
-					local level = #lb_str
-					local body_start = self.ptr + level + 2
-					local close_pat = "%]" .. rep("=", level) .. "%]"
-					local close_start, close_finish = find(self.src, close_pat, body_start)
-					if not close_start then error("unfinished long string") end
-					local content = sub(self.src, body_start, close_start - 1)
+				local level, closePos, bodyStart = scanLongBracket(self.src, self.len, self.ptr)
+				if level then
+					if not closePos then error("unfinished long string") end
+					local content = sub(self.src, bodyStart, closePos - #rep("=", level) - 3)
 					if byte(content, 1) == 10 then content = sub(content, 2) end
-					self.ptr = close_finish + 1
+					self.ptr = closePos
 					self.tokens[#self.tokens + 1] = { type = "string", value = content, s = start, e = self.ptr }
 					break
 				end
@@ -323,15 +344,25 @@ function Lexer:lex()
 								end
 							end
 							self.ptr = self.ptr - 1
-						elseif esc:match("^%d$") then
-							local digits = match(self.src, "^(%d%d?%d?)", self.ptr)
-							if digits then
-								chars[#chars + 1] = char(tonumber(digits)); self.ptr = self.ptr + #digits - 1
+						else
+							local eb = byte(self.src, self.ptr)
+							if eb >= 48 and eb <= 57 then
+								local digits = { esc }
+								local n = 1
+								while n < 3 and self.ptr + n <= self.len do
+									local nb = byte(self.src, self.ptr + n)
+									if nb >= 48 and nb <= 57 then
+										digits[#digits + 1] = char(nb)
+										n = n + 1
+									else
+										break
+									end
+								end
+								chars[#chars + 1] = char(tonumber(concat(digits)))
+								self.ptr = self.ptr + n - 1
 							else
 								chars[#chars + 1] = esc
 							end
-						else
-							chars[#chars + 1] = esc
 						end
 						self.ptr = self.ptr + 1
 					elseif cb == 10 then
