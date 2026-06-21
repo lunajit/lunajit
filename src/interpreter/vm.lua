@@ -285,6 +285,25 @@ function VM:_step()
 				R[dst + i] = nil
 			end
 		end
+	elseif op == Op.TFORCALL then
+		-- R(dst+3)..R(dst+2+a) = R(dst)(R(dst+1), R(dst+2))
+		local f = R[dst]
+		if type(f) ~= "function" then
+			error("attempt to call a " .. type(f) .. " value")
+		end
+		local s = R[dst + 1]
+		local var = R[dst + 2]
+		local nvars = a
+		local results = { f(s, var) }
+		for i = 1, nvars do
+			R[dst + 2 + i] = results[i]
+		end
+	elseif op == Op.TFORLOOP then
+		-- if R(dst+3) ~= nil: R(dst+2) = R(dst+3); pc += offset
+		if R[dst + 3] ~= nil then
+			R[dst + 2] = R[dst + 3]
+			self._pc = self._pc + a
+		end
 	end
 
 	self._pc = self._pc + 1

@@ -698,7 +698,85 @@ compileStmt = function(ctx, stmt)
 		defineLabel(ctx, labelEnd)
 		ctx.loopStack[#ctx.loopStack] = nil
 	elseif t == "tfor" then
-		-- Generic for not yet supported.
+		local labelStart = "tfor_start_" .. tostring(#ctx.chunk.ops)
+		local labelBody = "tfor_body_" .. tostring(#ctx.chunk.ops)
+		local labelEnd = "tfor_end_" .. tostring(#ctx.chunk.ops)
+
+		ctx.loopStack[#ctx.loopStack + 1] = labelEnd
+
+		-- Evaluate expression list: for vars in f, s, var do ...
+		-- f=iterator, s=state, var=initial control variable
+		local nExprs = #stmt.exprs
+		local base = allocReg(ctx)
+		ctx.regCount = math.max(ctx.regCount, base + 3)
+
+		-- Pre-initialize the three iterator slots to nil so missing
+		-- expression-list values are nil.
+		ctx.chunk:loadNil(base, 3)
+
+		local remaining = 3 - nExprs + 1
+		for i, e in ipairs(stmt.exprs) do
+			local reg = base + i - 1
+			local nresults = isMultiCall(i, nExprs, remaining, e) and remaining or 1
+			ctx.regCount = math.max(ctx.regCount, reg + nresults)
+			compileExpr(ctx, e, reg, nresults)
+			if nresults > 1 then
+				remaining = remaining - (nresults - 1)
+			end
+		end
+
+		-- Loop variables as locals at base+3 .. base+2+nvars
+		local nvars = #stmt.idents
+		ctx.regCount = math.max(ctx.regCount, base + 3 + nvars)
+
+		local names = {}
+		for _, ident in ipairs(stmt.idents) do
+			names[#names + 1] = ident
+		end
+
+		enterScope(ctx)
+		for i, name in ipairs(names) do
+			local reg = base + 2 + i
+			if #ctx.scopeStack > 0 then
+				local frame = ctx.scopeStack[#ctx.scopeStack]
+				local old = ctx.locals[name]
+				if old and not frame.prev[name] then
+					frame.prev[name] = old
+				end
+			end
+			ctx.locals[name] = reg
+		end
+		if #ctx.scopeStack > 0 then
+			ctx.scopeStack[#ctx.scopeStack].decls[#ctx.scopeStack[#ctx.scopeStack].decls + 1] = names
+		end
+
+		-- Jump to TFORCALL (skip body on first entry)
+		jumpTo(ctx, labelBody)
+
+		-- labelStart: body re-entry point (after successful TFORLOOP)
+		defineLabel(ctx, labelStart)
+
+		-- Compile loop body
+		compileStmt(ctx, stmt.body)
+
+		-- Close loop variable upvalues so closures inside capture per-iteration values
+		for i = 1, nvars do
+			ctx.chunk:closeUpval(base + 2 + i)
+		end
+
+		-- labelBody: TFORCALL to request the next batch of values
+		defineLabel(ctx, labelBody)
+		ctx.chunk:tforCall(base, nvars)
+
+		-- TFORLOOP with direct offset: jump back to body if first result non-nil
+		local tforLoopPc = patchPos(ctx) + 1
+		local targetPc = ctx.labels[labelStart]
+		ctx.chunk:tforLoop(base, targetPc - tforLoopPc - 1)
+
+		exitScope(ctx)
+
+		defineLabel(ctx, labelEnd)
+		ctx.loopStack[#ctx.loopStack] = nil
 	elseif t == "call" then
 		local funcReg = allocReg(ctx)
 		compileExpr(ctx, stmt, funcReg)

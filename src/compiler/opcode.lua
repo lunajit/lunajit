@@ -46,6 +46,8 @@ local Op = {
 	SETUPVAL = 32,
 	CLOSURE  = 33,
 	CLOSE    = 34,
+	TFORCALL = 35,
+	TFORLOOP = 36,
 }
 
 ---@class lj.Proto  compiled bytecode for a function or top-level chunk
@@ -437,6 +439,26 @@ function Proto:closeUpval(idx)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.CLOSE, idx, 0, 0 }
+	return self
+end
+
+--- R(base+3)..R(base+2+nvars) = R(base)(R(base+1), R(base+2))
+---@param base number  register holding iterator function (state at base+1, var at base+2)
+---@param nvars number  number of loop variables
+function Proto:tforCall(base, nvars)
+	local i = self.opCount + 1
+	self.opCount = i
+	self.ops[i] = { Op.TFORCALL, base, nvars, 0 }
+	return self
+end
+
+--- if R(base+3) ~= nil then R(base+2) = R(base+3); pc += offset end
+---@param base number  same base as TFORCALL
+---@param offset number  jump offset (negative to loop back)
+function Proto:tforLoop(base, offset)
+	local i = self.opCount + 1
+	self.opCount = i
+	self.ops[i] = { Op.TFORLOOP, base, offset, 0 }
 	return self
 end
 

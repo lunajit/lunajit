@@ -4,7 +4,11 @@ local parse = require("lj.compiler.parser")
 local compile = require("lj.compiler.codegen")
 local VM = require("lj.interpreter.vm")
 
-local vm = VM.new()
+local vm = VM.new({
+	pairs = pairs,
+	ipairs = ipairs,
+	next = next,
+})
 
 -- Helper: lex → parse → compile → run
 local function eval(src)
@@ -368,6 +372,58 @@ end)
 
 test.it("numeric for — loop variable is local to body", function()
 	test.equal(eval("local x = 0; for i = 1, 3 do x = i end; return x"), 3)
+end)
+
+-- ============================================================================
+-- Generic for loops
+-- ============================================================================
+
+test.it("generic for iterates over pairs", function()
+	test.equal(eval("local s = 0; local t = {10, 20, 30}; for k, v in pairs(t) do s = s + v end; return s"), 60)
+end)
+
+test.it("generic for with single variable", function()
+	test.equal(eval("local s = 0; for v in pairs({10, 20}) do s = s + v end; return s"), 3)
+end)
+
+test.it("generic for over ipairs", function()
+	test.equal(eval("local s = 0; for i, v in ipairs({2, 4, 6}) do s = s + v end; return s"), 12)
+end)
+
+test.it("generic for over empty table", function()
+	test.equal(eval("local s = 0; for k, v in pairs({}) do s = s + 1 end; return s"), 0)
+end)
+
+test.it("generic for with three variables", function()
+	-- three loop vars, iterator returns only 2 values; extra vars get nil
+	test.equal(
+		eval("local s = 0; for x, y, z in next, {10, 20, 30}, nil do s = s + x + y + (z or 0) end; return s"),
+		66)
+end)
+
+test.it("generic for loop variable not visible outside", function()
+	test.equal(eval("for k, v in pairs({1, 2}) do end; return k"), nil)
+end)
+
+test.it("generic for break", function()
+	test.equal(
+		eval("local s = 0; for k, v in pairs({1, 2, 3, 4, 5}) do s = s + v; if k == 3 then break end end; return s"), 6)
+end)
+
+test.it("generic for with next", function()
+	test.equal(eval("local t = {a=1, b=2}; local s = 0; for k, v in next, t do s = s + v end; return s"), 3)
+end)
+
+test.it("generic for inside while", function()
+	test.equal(
+		eval(
+			"local x = 0; local i = 0; while i < 2 do for k, v in pairs({10, 20}) do x = x + v end; i = i + 1 end; return x"),
+		60)
+end)
+
+test.it("generic for nested", function()
+	test.equal(
+		eval("local s = 0; for a in pairs({1, 2}) do for b in pairs({10, 20}) do s = s + a + b end end; return s"), 12)
 end)
 
 -- ============================================================================

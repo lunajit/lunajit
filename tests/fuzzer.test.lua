@@ -4,12 +4,15 @@ local parse = require("lj.compiler.parser")
 local compile = require("lj.compiler.codegen")
 local VM = require("lj.interpreter.vm")
 
-local vm = VM.new()
+local baseEnv = { pairs = pairs, ipairs = ipairs, next = next }
 
 local function eval(src)
 	local chunk = compile(parse(lex(src), src))
 	if not chunk then error("compilation returned nil for: " .. src) end
-	return VM.new():run(chunk)
+	-- Copy baseEnv so tests don't share mutable global state.
+	local env = {}
+	for k, v in pairs(baseEnv) do env[k] = v end
+	return VM.new(env):run(chunk)
 end
 
 local function multiEval(src)
@@ -672,19 +675,17 @@ end)
 
 -- ============================================================================
 -- Generic for loop (iterators)
--- NOTE: tfor not yet implemented in codegen
 -- ============================================================================
 
-test.skip("generic for iterates over array", function()
-	-- pairs on array table (requires tfor codegen support)
+test.it("generic for iterates over array", function()
 	test.equal(eval("local s = 0; for k, v in pairs({10, 20, 30}) do s = s + v end; return s"), 60)
 end)
 
-test.skip("generic for iterates over keyed table", function()
+test.it("generic for iterates over keyed table", function()
 	test.equal(eval("local s = 0; for k, v in next, {a = 1, b = 2, c = 3}, nil do s = s + v end; return s"), 6)
 end)
 
-test.skip("generic for with multiple vars", function()
+test.it("generic for with multiple vars", function()
 	test.equal(eval("local a, b = 0, 0; for i, j in next, {10, 20, 30}, nil do a = a + i; b = b + j end; return a + b"),
 		66)
 end)
