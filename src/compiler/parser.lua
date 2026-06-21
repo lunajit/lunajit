@@ -1,3 +1,5 @@
+local validate = require("lj.compiler.validate")
+
 ---@class Node.Base
 ---@field span Span
 
@@ -643,13 +645,10 @@ function Parser:parse()
 	return block
 end
 
-local validate
-
 ---@param tokens Token[]
 ---@param src string
 local function parse(tokens, src)
 	local block = Parser:new(tokens, src):parse()
-	validate = validate or require("lj.compiler.validate")
 	validate(block)
 	return block
 end

@@ -1,6 +1,10 @@
 local Proto      = require("lj.compiler.opcode")
 local Op         = Proto.Op
-local bit        = require("bit")
+
+local lex        = require("lj.compiler.lexer")
+local parse      = require("lj.compiler.parser")
+local compile    = require("lj.compiler.codegen")
+
 local unpack     = unpack or table.unpack
 
 local MULTIRET   = -1
@@ -373,9 +377,6 @@ end
 ---@param src string
 ---@return any?
 function VM:doString(src)
-	local lex = require("lj.compiler.lexer")
-	local parse = require("lj.compiler.parser")
-	local compile = require("lj.compiler.codegen")
 	local chunk = compile(parse(lex(src), src))
 	return self:run(chunk)
 end
