@@ -1,22 +1,35 @@
 local Chunk      = require("lj.compiler.opcode")
 local Op         = Chunk.Op
+local bit        = require("bit")
 
--- Sentinel values for special opcode arguments.
-local MULTIRET   = -1 -- return/call count: adjust to actual count
-local VARARG_ALL = 0  -- vararg copy count: copy all
+local MULTIRET   = -1
+local VARARG_ALL = 0
+
+---@class lj.VM.Upvalue
+---@field open boolean
+---@field reg number
+---@field R table<number,any>?
+---@field value any
 
 ---@class lj.VM
----@field env table
+---@field env table<string, any>
 ---@field _K any[]
----@field _R table
+---@field _R table<number, any>
 ---@field _ops lj.Instruction[]
 ---@field _pc number
 ---@field _len number
 ---@field _result any
+---@field _callResultCount number
+---@field _lastCallDst number
+---@field _chunk lj.Chunk
+---@field _openUpvalues table<table<number,any>, table<number, lj.VM.Upvalue[]>>
+---@field _upvalues lj.VM.Upvalue[]
+---@field _varargBase number
+---@field _varargCount number
 local VM         = {}
 VM.__index       = VM
 
----@param globals? table
+---@param globals? table<string, any>
 ---@return lj.VM
 function VM.new(globals)
 	local self = setmetatable({
@@ -28,14 +41,12 @@ function VM.new(globals)
 	return self
 end
 
----Register a value into the global table.
 ---@param name string
 ---@param value any
 function VM:setGlobal(name, value)
 	self.env[name] = value
 end
 
----Run a compiled chunk. Returns the value passed to the first RETURN.
 ---@param chunk lj.Chunk
 ---@return any?
 function VM:run(chunk)
@@ -56,17 +67,15 @@ function VM:run(chunk)
 	return self._result
 end
 
----Create an upvalue object pointing to a register in the current frame.
 ---@param reg number
----@return table
+---@return lj.VM.Upvalue
 local function makeUpvalue(reg)
 	return { open = true, reg = reg, R = nil, value = nil }
 end
 
----Find or create an open upvalue for (frame, register).
----@param R table  current register frame
+---@param R table<number, any>
 ---@param reg number
----@return table upvalue
+---@return lj.VM.Upvalue
 local function captureUpvalue(self, R, reg)
 	local byFrame = self._openUpvalues[R]
 	if byFrame then
@@ -192,16 +201,13 @@ function VM:_step()
 			error("attempt to call a " .. type(f) .. " value")
 		end
 	elseif ins.op == Op.CLOSURE then
-		-- Create a closure from chunk constant and capture upvalues
 		local subChunk = K[ins.idx]
 		local upvalues = {}
 		if subChunk.upvalues then
 			for i, desc in ipairs(subChunk.upvalues) do
 				if desc < 0 then
-					-- Negative: reference outer closure's upvalue by index
 					upvalues[i] = self._upvalues[-desc]
 				else
-					-- Positive: capture register from current frame
 					upvalues[i] = captureUpvalue(self, R, desc)
 				end
 			end
@@ -222,7 +228,6 @@ function VM:_step()
 			uv.value = R[ins.src]
 		end
 	elseif ins.op == Op.CLOSE then
-		-- Close all open upvalues at or above the given register in the current frame
 		self:_closeUpvalues(R, ins.dst)
 	elseif ins.op == Op.NEWTABLE then
 		R[dst] = {}
@@ -294,7 +299,6 @@ function VM:_callChunk(chunk, base, nargs, upvalues)
 		R[i] = savedR[base + i]
 	end
 
-	-- Compute vararg info
 	local numParams = chunk.numParams or 0
 	if chunk.hasVararg then
 		self._varargBase = numParams + 1
@@ -315,10 +319,8 @@ function VM:_callChunk(chunk, base, nargs, upvalues)
 		self:_step()
 	end
 
-	-- Close any still-open upvalues that reference this frame before it's destroyed.
 	self:_closeUpvalues(R)
 
-	-- Write return values
 	local result = self._result
 	if type(result) == "table" and result.n then
 		self._callResultCount = result.n
@@ -341,7 +343,6 @@ function VM:_callChunk(chunk, base, nargs, upvalues)
 	self._upvalues = savedUpvalues
 end
 
----Compile and run source code in one call.
 ---@param src string
 ---@return any?
 function VM:doString(src)
@@ -352,7 +353,6 @@ function VM:doString(src)
 	return self:run(chunk)
 end
 
----Run a chunk and return all results unpacked (for multi-return).
 ---@param chunk lj.Chunk
 ---@return ...
 function VM:runUnpacked(chunk)

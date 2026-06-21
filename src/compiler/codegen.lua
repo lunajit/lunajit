@@ -1,15 +1,11 @@
 local Chunk       = require("lj.compiler.opcode")
 local Op          = Chunk.Op
 
--- Register 0 is reserved for the environment table (globals).
 local ENV_REG     = 0
+local MULTIRET    = -1
+local VARARG_ALL  = 0
+local VARARG_RESA = 256
 
--- Sentinel values for special opcode arguments.
-local MULTIRET    = -1  -- ret() / call() count: adjust to actual return count
-local VARARG_ALL  = 0   -- vararg() count: copy all varargs
-local VARARG_RESA = 256 -- register space reserved for varargs in functions
-
----True if this expression node should produce multiple results (last expr is a call with remaining slots).
 ---@param i number  1-based expression index
 ---@param n number   number of expressions
 ---@param remaining number  number of unfilled target slots
@@ -20,7 +16,7 @@ end
 
 ---@class lj.Codegen.Context
 ---@field chunk lj.Chunk
----@field ci table
+---@field ci table<any, number>
 ---@field constCount number
 ---@field locals table<string, number>
 ---@field regCount number
@@ -28,6 +24,9 @@ end
 ---@field patches table<string, {pos:number}[]>
 ---@field scopeStack {regCount:number, decls:string[][], prev:table<string,number>}[]
 ---@field loopStack string[]
+---@field outerCtx? lj.Codegen.Context
+---@field capturedRegs? table<number, boolean>
+---@field uvMap? table<string, number>
 
 ---@param chunk lj.Chunk
 ---@return lj.Codegen.Context
@@ -87,7 +86,6 @@ local function allocReg(ctx)
 	return reg
 end
 
----Allocate registers for local declarations. Records them for scope cleanup.
 ---@param ctx lj.Codegen.Context
 ---@param names string[]
 ---@return number[] registers
@@ -118,7 +116,6 @@ local function resolveLocal(ctx, name)
 	return ctx.locals[name]
 end
 
----Mark that a register has been captured by an inner function (for scope close).
 ---@param ctx lj.Codegen.Context
 ---@param reg number
 local function markCaptured(ctx, reg)
@@ -128,9 +125,6 @@ local function markCaptured(ctx, reg)
 	end
 end
 
----Resolve a name in enclosing scopes (for upvalue capture).
----Always returns a uvIdx (into ctx.chunk.upvalues) or nil.
----Side effect: creates upvalue entries and sets ctx.uvMap[name].
 ---@param ctx lj.Codegen.Context
 ---@param name string
 ---@return number? uvIdx
@@ -224,7 +218,6 @@ end
 local compileExpr
 local compileChunk
 
----Flatten a concat chain into a list of segments, left to right.
 ---@param node Node
 ---@param out Node[]
 local function flattenConcat(node, out)
@@ -260,13 +253,11 @@ local function compileIdent(ctx, node, dst)
 		if dst ~= reg then ctx.chunk:move(dst, reg) end
 		return
 	end
-	-- Try upvalue resolution (creates upvalue entries as a side effect)
 	local uvIdx = resolveOuter(ctx, name)
 	if uvIdx then
 		ctx.chunk:getUpval(dst, uvIdx)
 		return
 	end
-	-- Global lookup
 	ctx.chunk:getField(dst, ENV_REG, constIdx(ctx, name))
 end
 
@@ -294,9 +285,10 @@ local BINOPS = {
 	[">="] = { fn = "lessThan", invert = true },
 }
 
----Emit a binary-op expression into `dst`.
 ---@param ctx lj.Codegen.Context
----@param bo table  BINOPS entry
+---@param node Node
+---@param dst number
+---@param bo { fn: string, flip?: boolean, invert?: boolean }
 local function compileBinaryOp(ctx, node, dst, bo)
 	compileExpr(ctx, node.lhs, dst)
 	local bReg = allocReg(ctx)
@@ -563,7 +555,6 @@ compileStmt = function(ctx, stmt)
 		local condReg = allocReg(ctx)
 		compileExpr(ctx, stmt.cond, condReg)
 		jumpIfFalseTo(ctx, condReg, labelEnd)
-		-- Close upvalues from previous iteration before running body
 		ctx.chunk:closeUpval(1)
 		compileStmt(ctx, stmt.body)
 		jumpTo(ctx, labelStart)
@@ -575,7 +566,6 @@ compileStmt = function(ctx, stmt)
 
 		ctx.loopStack[#ctx.loopStack + 1] = labelEnd
 		defineLabel(ctx, labelStart)
-		-- Close upvalues from previous iteration before running body
 		ctx.chunk:closeUpval(1)
 		compileStmt(ctx, stmt.body)
 		local condReg = allocReg(ctx)
@@ -616,7 +606,6 @@ compileStmt = function(ctx, stmt)
 			ctx.chunk:ret(base, n)
 		end
 	elseif t == "break" then
-		-- Close upvalues before exiting the loop
 		ctx.chunk:closeUpval(1)
 		local labelEnd = ctx.loopStack[#ctx.loopStack]
 		jumpTo(ctx, labelEnd)
@@ -654,30 +643,29 @@ compileStmt = function(ctx, stmt)
 		local zeroReg = allocReg(ctx)
 		ctx.chunk:loadConstant(zeroReg, zeroIdx)
 		local stepNegReg = allocReg(ctx)
-		ctx.chunk:lessThan(stepNegReg, stepReg, zeroReg) -- step < 0 ?
+		ctx.chunk:lessThan(stepNegReg, stepReg, zeroReg)
 
 		local labelPosCheck = "for_pos_" .. tostring(#ctx.chunk.ops)
 		local labelBody = "for_body_" .. tostring(#ctx.chunk.ops + 1)
 		jumpIfFalseTo(ctx, stepNegReg, labelPosCheck)
 
-		-- Negative step branch: exit when i < fin
-		ctx.chunk:lessThan(cmpReg, iterReg, finReg) -- i < fin
-		ctx.chunk:logicalNot(cmpReg, cmpReg)  -- not (i < fin) = i >= fin
+		-- Negative step: exit when i < fin
+		ctx.chunk:lessThan(cmpReg, iterReg, finReg)
+		ctx.chunk:logicalNot(cmpReg, cmpReg)
 		jumpIfFalseTo(ctx, cmpReg, labelEnd)
 		jumpTo(ctx, labelBody)
 
-		-- Positive step branch: exit when i > fin
+		-- Positive step: exit when i > fin
 		defineLabel(ctx, labelPosCheck)
-		ctx.chunk:lessThan(cmpReg, finReg, iterReg) -- fin < i = i > fin
-		ctx.chunk:logicalNot(cmpReg, cmpReg)  -- not (fin < i) = i <= fin
+		ctx.chunk:lessThan(cmpReg, finReg, iterReg)
+		ctx.chunk:logicalNot(cmpReg, cmpReg)
 		jumpIfFalseTo(ctx, cmpReg, labelEnd)
 
 		defineLabel(ctx, labelBody)
 
 		compileStmt(ctx, stmt.body)
 
-		-- Close upvalues for the loop variable so the next iteration
-		-- creates fresh captures (closures see the per-iteration value).
+		-- Close the loop variable upval so each iteration creates a fresh capture.
 		ctx.chunk:closeUpval(iterReg)
 
 		ctx.chunk:add(iterReg, iterReg, stepReg)
@@ -692,10 +680,8 @@ compileStmt = function(ctx, stmt)
 	end
 end
 
----Compile a block AST node into a Chunk.
----Returns nil for empty blocks.
 ---@param node Node
----@param params? string[]  function parameter names (allocated to R[1], R[2], ...)
+---@param params? string[]  function parameter names
 ---@param vararg? boolean    whether the function accepts varargs
 ---@param outerCtx? lj.Codegen.Context  enclosing scope for upvalue resolution
 ---@return lj.Chunk?
