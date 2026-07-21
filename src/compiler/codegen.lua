@@ -556,25 +556,49 @@ compileStmt = function(ctx, stmt)
 		for _, v in ipairs(stmt.vars) do
 			names[#names + 1] = v.value
 		end
-		local regs = allocLocals(ctx, names)
 		if #stmt.exprs > 0 then
-			local remaining = #regs - #stmt.exprs + 1
-			local n = #stmt.exprs
-			local lastWasMulti = false
-			for i, e in ipairs(stmt.exprs) do
-				if i <= #regs then
+			-- Check if this is `local function f()` pattern:
+			-- single expression that is a function, and single variable.
+			-- In that case, allocate the name first so the function can self-reference.
+			local isFuncDecl = #names == 1 and #stmt.exprs == 1 and stmt.exprs[1].type == "func"
+			if isFuncDecl then
+				-- Allocate local first (allows recursion)
+				local regs = allocLocals(ctx, names)
+				compileExpr(ctx, stmt.exprs[1], regs[1])
+			else
+				-- Evaluate expressions into temporary registers BEFORE declaring locals.
+				-- This ensures `local x = x` resolves the RHS `x` to the outer scope.
+				local remaining = #names - #stmt.exprs + 1
+				local n = #stmt.exprs
+				local tempRegs = {}
+				local lastWasMulti = false
+				for i, e in ipairs(stmt.exprs) do
+					local tmp = allocReg(ctx)
 					local nresults = isMultiCall(i, n, remaining, e) and remaining or 1
 					if nresults > 1 then lastWasMulti = true end
-					compileExpr(ctx, e, regs[i], nresults)
-				else
-					compileExpr(ctx, e, allocReg(ctx))
+					compileExpr(ctx, e, tmp, nresults)
+					tempRegs[#tempRegs + 1] = tmp
+					if nresults > 1 then
+						for j = 2, nresults do
+							tempRegs[#tempRegs + 1] = tmp + j - 1
+						end
+					end
+				end
+				-- Now allocate the locals
+				local regs = allocLocals(ctx, names)
+				-- Move evaluated values to the local registers
+				for i, reg in ipairs(regs) do
+					if i <= #tempRegs then
+						if reg ~= tempRegs[i] then
+							ctx.chunk:move(reg, tempRegs[i])
+						end
+					elseif not lastWasMulti then
+						ctx.chunk:loadNil(reg, 1)
+					end
 				end
 			end
-			if not lastWasMulti then
-				for i = #stmt.exprs + 1, #regs do
-					ctx.chunk:loadNil(regs[i], 1)
-				end
-			end
+		else
+			allocLocals(ctx, names)
 		end
 	elseif t == "assign" then
 		if stmt.compound then

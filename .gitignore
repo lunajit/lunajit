@@ -1,2 +1,5 @@
 /target/
 /lde.lock
+/vm/modules.c
+/vm/lj
+/vm/lj_debug
