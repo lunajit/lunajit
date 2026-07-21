@@ -48,6 +48,10 @@ local Op = {
 	CLOSE    = 34,
 	TFORCALL = 35,
 	TFORLOOP = 36,
+	-- LuaJIT 3.0 extensions
+	IDIV     = 37,
+	SAR      = 38,
+	BNOT     = 39,
 }
 
 ---@class lj.Proto  compiled bytecode for a function or top-level chunk
@@ -381,7 +385,7 @@ function Proto:shl(dst, a, b)
 	return self
 end
 
---- R[dst] = R[a] >> R[b]
+--- R[dst] = R[a] >> R[b] (logical)
 ---@param dst number
 ---@param a number
 ---@param b number
@@ -389,6 +393,38 @@ function Proto:shr(dst, a, b)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { Op.SHR, dst, a, b }
+	return self
+end
+
+--- R[dst] = R[a] ~>> R[b] (arithmetic)
+---@param dst number
+---@param a number
+---@param b number
+function Proto:sar(dst, a, b)
+	local i = self.opCount + 1
+	self.opCount = i
+	self.ops[i] = { Op.SAR, dst, a, b }
+	return self
+end
+
+--- R[dst] = R[a] // R[b] (floor division)
+---@param dst number
+---@param a number
+---@param b number
+function Proto:idiv(dst, a, b)
+	local i = self.opCount + 1
+	self.opCount = i
+	self.ops[i] = { Op.IDIV, dst, a, b }
+	return self
+end
+
+--- R[dst] = ~R[src] (bitwise not)
+---@param dst number
+---@param src number
+function Proto:bnot(dst, src)
+	local i = self.opCount + 1
+	self.opCount = i
+	self.ops[i] = { Op.BNOT, dst, src, 0 }
 	return self
 end
 

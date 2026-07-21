@@ -602,3 +602,330 @@ end)
 test.it("bitwise comparison", function()
 	test.equal(eval("return (1 | 2) == 3"), true)
 end)
+
+-- ============================================================================
+-- LuaJIT 3.0: Floor division
+-- ============================================================================
+
+test.it("floor division", function()
+	test.equal(eval("return 7 // 2"), 3)
+end)
+
+test.it("floor division with negative", function()
+	test.equal(eval("return -7 // 2"), -4)
+end)
+
+test.it("floor division with variables", function()
+	test.equal(eval("local a, b = 10, 3; return a // b"), 3)
+end)
+
+-- ============================================================================
+-- LuaJIT 3.0: Arithmetic right shift
+-- ============================================================================
+
+test.it("arithmetic right shift positive", function()
+	test.equal(eval("return 8 ~>> 2"), 2)
+end)
+
+test.it("arithmetic right shift negative", function()
+	test.equal(eval("return -8 ~>> 2"), -2)
+end)
+
+-- ============================================================================
+-- LuaJIT 3.0: Unary bitwise not
+-- ============================================================================
+
+test.it("unary bitwise not", function()
+	test.equal(eval("return ~0"), -1)
+end)
+
+-- ============================================================================
+-- LuaJIT 3.0: Customary operators
+-- ============================================================================
+
+test.it("customary not !", function()
+	test.equal(eval("return !false"), true)
+end)
+
+test.it("customary not ! on truthy", function()
+	test.equal(eval("return !true"), false)
+end)
+
+test.it("customary and &&", function()
+	test.equal(eval("return true && false"), false)
+end)
+
+test.it("customary and && both true", function()
+	test.equal(eval("return 1 && 2"), 2)
+end)
+
+test.it("customary or ||", function()
+	test.equal(eval("return false || true"), true)
+end)
+
+test.it("customary or || short circuits", function()
+	test.equal(eval("return 1 || 2"), 1)
+end)
+
+test.it("customary != unequal", function()
+	test.equal(eval("return 1 != 2"), true)
+end)
+
+test.it("customary != equal returns false", function()
+	test.equal(eval("return 1 != 1"), false)
+end)
+
+test.it("customary operators mixed with classic", function()
+	test.equal(eval("return !false && true || false"), true)
+end)
+
+-- ============================================================================
+-- LuaJIT 3.0: Nil-coalescing
+-- ============================================================================
+
+test.it("nil-coalescing nil returns default", function()
+	test.equal(eval("local x = nil; return x ?? 42"), 42)
+end)
+
+test.it("nil-coalescing non-nil returns left", function()
+	test.equal(eval("local x = 10; return x ?? 42"), 10)
+end)
+
+test.it("nil-coalescing false returns false", function()
+	test.equal(eval("local x = false; return x ?? 42"), false)
+end)
+
+-- ============================================================================
+-- LuaJIT 3.0: Ternary operator
+-- ============================================================================
+
+test.it("ternary operator true branch", function()
+	test.equal(eval("return true ? 1 : 0"), 1)
+end)
+
+test.it("ternary operator false branch", function()
+	test.equal(eval("return false ? 1 : 0"), 0)
+end)
+
+test.it("ternary with comparison", function()
+	test.equal(eval("return 5 > 3 ? 'yes' : 'no'"), "yes")
+end)
+
+test.it("ternary with comparison false", function()
+	test.equal(eval("return 5 < 3 ? 'yes' : 'no'"), "no")
+end)
+
+test.it("ternary short-circuits", function()
+	-- The false branch should not be evaluated, so no error
+	local result = eval([[
+		local function ok() return 'yes' end
+		local function nope() error('should not run') end
+		return true ? ok() : nope()
+	]])
+	test.equal(result, "yes")
+end)
+
+test.it("ternary nesting right-associative", function()
+	test.equal(eval("return false ? 1 : true ? 2 : 3"), 2)
+end)
+
+-- ============================================================================
+-- LuaJIT 3.0: Safe navigation
+-- ============================================================================
+
+test.it("safe navigation on nil table returns nil", function()
+	local result = eval([[
+		local t = nil
+		return t?.field
+	]])
+	test.equal(result, nil)
+end)
+
+test.it("safe navigation on valid table", function()
+	local result = eval([[
+		local t = { field = 42 }
+		return t?.field
+	]])
+	test.equal(result, 42)
+end)
+
+-- ============================================================================
+-- LuaJIT 3.0: Compound assignments
+-- ============================================================================
+
+test.it("compound add +=", function()
+	local result = eval([[
+		local x = 5
+		x += 3
+		return x
+	]])
+	test.equal(result, 8)
+end)
+
+test.it("compound sub -=", function()
+	local result = eval([[
+		local x = 5
+		x -= 2
+		return x
+	]])
+	test.equal(result, 3)
+end)
+
+test.it("compound mul *=", function()
+	local result = eval([[
+		local x = 4
+		x *= 3
+		return x
+	]])
+	test.equal(result, 12)
+end)
+
+test.it("compound div /=", function()
+	local result = eval([[
+		local x = 8
+		x /= 2
+		return x
+	]])
+	test.equal(result, 4)
+end)
+
+test.it("compound floor div //=", function()
+	local result = eval([[
+		local x = 7
+		x //= 2
+		return x
+	]])
+	test.equal(result, 3)
+end)
+
+test.it("compound mod %=", function()
+	local result = eval([[
+		local x = 10
+		x %= 3
+		return x
+	]])
+	test.equal(result, 1)
+end)
+
+test.it("compound and &=", function()
+	local result = eval([[
+		local x = 0xFF
+		x &= 0x0F
+		return x
+	]])
+	test.equal(result, 15)
+end)
+
+test.it("compound or |=", function()
+	local result = eval([[
+		local x = 0x0F
+		x |= 0xF0
+		return x
+	]])
+	test.equal(result, 255)
+end)
+
+test.it("compound xor ~=", function()
+	local result = eval([[
+		local x = 0xFF
+		x ~= 0x0F
+		return x
+	]])
+	test.equal(result, 0xF0)
+end)
+
+test.it("compound shl <<=", function()
+	local result = eval([[
+		local x = 1
+		x <<= 3
+		return x
+	]])
+	test.equal(result, 8)
+end)
+
+test.it("compound shr >>=", function()
+	local result = eval([[
+		local x = 8
+		x >>= 2
+		return x
+	]])
+	test.equal(result, 2)
+end)
+
+test.it("compound arithmetic shr ~>>=", function()
+	local result = eval([[
+		local x = -8
+		x ~>>= 2
+		return x
+	]])
+	test.equal(result, -2)
+end)
+
+test.it("compound concat ..=", function()
+	local result = eval([[
+		local x = 'hello'
+		x ..= ' world'
+		return x
+	]])
+	test.equal(result, "hello world")
+end)
+
+test.it("compound assignment regular = still works", function()
+	local result = eval([[
+		local x = 1
+		x = 42
+		return x
+	]])
+	test.equal(result, 42)
+end)
+
+-- ============================================================================
+-- LuaJIT 3.0: Short function expressions
+-- ============================================================================
+
+test.it("short function zero params", function()
+	local result = eval("return (|| -> 42)()")
+	test.equal(result, 42)
+end)
+
+test.it("short function one param", function()
+	local result = eval("return (|x| -> x + 1)(5)")
+	test.equal(result, 6)
+end)
+
+test.it("short function passed as argument", function()
+	local result = eval([[
+		local function call(f, a, b) return f(a, b) end
+		return call(|a, b| -> a + b, 3, 4)
+	]])
+	test.equal(result, 7)
+end)
+
+-- ============================================================================
+-- LuaJIT 3.0: continue statement
+-- ============================================================================
+
+test.it("continue in while loop", function()
+	local result = eval([[
+		local i, sum = 0, 0
+		while i < 10 do
+			i = i + 1
+			if i % 2 == 0 then continue end
+			sum = sum + i
+		end
+		return sum
+	]])
+	test.equal(result, 25)
+end)
+
+-- ============================================================================
+-- LuaJIT 3.0: const declaration
+-- ============================================================================
+
+test.it("const declaration works like local", function()
+	local result = eval([[
+		const x = 42
+		return x
+	]])
+	test.equal(result, 42)
+end)

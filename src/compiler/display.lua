@@ -51,6 +51,8 @@ local function display(node)
 		return '"' .. concat(esc) .. '"'
 	elseif node.type == "break" then
 		return "break"
+	elseif node.type == "continue" then
+		return "continue"
 	elseif node.type == "goto" then
 		return "goto " .. node.label
 	elseif node.type == "label" then
@@ -75,13 +77,14 @@ local function display(node)
 	elseif node.type == "while" then
 		return string.format("while %s do\n\t%s\nend", display(node.cond), indent(display(node.body)))
 	elseif node.type == "local" then
+		local prefix = node.isConst and "const " or "local "
 		local names = {}
 		for _, v in ipairs(node.vars) do names[#names + 1] = v.value end
 		if #node.exprs == 0 then
-			return "local " .. table.concat(names, ", ")
+			return prefix .. table.concat(names, ", ")
 		end
 		local exprs = util.map(node.exprs, display)
-		return string.format("local %s = %s", table.concat(names, ", "), table.concat(exprs, ", "))
+		return string.format(prefix .. "%s = %s", table.concat(names, ", "), table.concat(exprs, ", "))
 	elseif node.type == "assign" then
 		if #node.exprs == 1 and node.exprs[1].type == "func" and #node.vars == 1 and node.vars[1].type == "ident" then
 			local f = node.exprs[1]
@@ -144,6 +147,22 @@ local function display(node)
 		return "#" .. display(node.rhs)
 	elseif node.lhs and node.rhs then
 		return display(node.lhs) .. " " .. node.type .. " " .. display(node.rhs)
+	elseif node.type == "?:" then
+		return "(" .. display(node.cond) .. " ? " .. display(node.consequent) .. " : " .. display(node.alternate) .. ")"
+	elseif node.type == "bnot" then
+		return "~" .. display(node.rhs)
+	elseif node.type == "??" then
+		return display(node.lhs) .. " ?? " .. display(node.rhs)
+	elseif node.type == "safedot" then
+		return display(node.prefix) .. "?." .. node.field
+	elseif node.type == "safeindex" then
+		return display(node.prefix) .. "?.[" .. display(node.key) .. "]"
+	elseif node.type == "safecall" then
+		local args = util.map(node.args, display)
+		if node.method then
+			return display(node.prefix) .. "?.:" .. node.method .. "?.( " .. table.concat(args, ", ") .. ")"
+		end
+		return display(node.prefix) .. "?.( " .. table.concat(args, ", ") .. ")"
 	end
 
 	error("unexpected node type: " .. node.type)

@@ -24,7 +24,9 @@ local special = {
 	"if", "true", "false", "then", "elseif", "else", "nil", "while", "do", "end",
 	"function", "return", "local", "break", "goto", "not", "and", "or", "(", ")", "[", "]", "{", "}",
 	"for", "in", "repeat", "until", "=", "==", "...", ".", "..", ",", ";", ":", "+", "-", "*", "/", "//",
-	"%", "^", "<", ">", "<=", ">=", "~=", "#", "<<", ">>", "|", "~", "&"
+	"%", "^", "<", ">", "<=", ">=", "~=", "#", "<<", ">>", "~>>", "|", "~", "&",
+	"!", "&&", "||", "!=", "??", "?.", "?", "->",
+	"+=", "-=", "*=", "/=", "//=", "%=", "&=", "|=", "<<=", ">>=", "~>>=", "..="
 }
 
 for _, k in ipairs(special) do
@@ -419,6 +421,15 @@ function Lexer:lex()
 				self.ptr = self.ptr + 2
 				self.tokens[#self.tokens + 1] = { type = "label", value = label, s = start, e = self.ptr }
 				break
+			end
+
+			if self.ptr + 3 <= self.len then
+				local four = sub(self.src, self.ptr, self.ptr + 3)
+				if special[four] then
+					self.tokens[#self.tokens + 1] = { type = four, s = start, e = self.ptr + 4 }
+					self.ptr = self.ptr + 4
+					break
+				end
 			end
 
 			if self.ptr + 2 <= self.len then

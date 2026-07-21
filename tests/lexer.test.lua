@@ -536,3 +536,203 @@ test.it("lexes bitwise operators in expression", function()
 		{ type = "ident", value = "b" },
 	})
 end)
+
+-- LuaJIT 3.0 custom operators
+
+test.it("lexes customary not operator !", function()
+	local tokens = lex("!x")
+	test.deepEqual(strip(tokens), {
+		{ type = "!" },
+		{ type = "ident", value = "x" },
+	})
+end)
+
+test.it("lexes customary and operator &&", function()
+	local tokens = lex("a && b")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "&&" },
+		{ type = "ident", value = "b" },
+	})
+end)
+
+test.it("lexes customary or operator ||", function()
+	local tokens = lex("a || b")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "||" },
+		{ type = "ident", value = "b" },
+	})
+end)
+
+test.it("lexes customary not-equal operator !=", function()
+	local tokens = lex("a != b")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "!=" },
+		{ type = "ident", value = "b" },
+	})
+end)
+
+test.it("lexes nil-coalescing operator ??", function()
+	local tokens = lex("a ?? b")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "??" },
+		{ type = "ident", value = "b" },
+	})
+end)
+
+test.it("lexes safe navigation operator ?.", function()
+	local tokens = lex("a?.b")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "?." },
+		{ type = "ident", value = "b" },
+	})
+end)
+
+test.it("lexes safe index operator ?. [", function()
+	local tokens = lex("a?.[b")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "?." },
+		{ type = "[" },
+		{ type = "ident", value = "b" },
+	})
+end)
+
+test.it("lexes ternary question mark ?", function()
+	local tokens = lex("a ? b")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "?" },
+		{ type = "ident", value = "b" },
+	})
+end)
+
+test.it("lexes arrow operator ->", function()
+	local tokens = lex("->")
+	test.deepEqual(strip(tokens), {
+		{ type = "->" },
+	})
+end)
+
+test.it("lexes arithmetic right shift ~>>", function()
+	local tokens = lex("a ~>> b")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "a" },
+		{ type = "~>>" },
+		{ type = "ident", value = "b" },
+	})
+end)
+
+-- LuaJIT 3.0 compound assignment operators
+
+test.it("lexes compound add +=", function()
+	local tokens = lex("x += 1")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "+=" },
+		{ type = "number", value = 1 },
+	})
+end)
+
+test.it("lexes compound sub -=", function()
+	local tokens = lex("x -= 1")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "-=" },
+		{ type = "number", value = 1 },
+	})
+end)
+
+test.it("lexes compound mul *=", function()
+	local tokens = lex("x *= 2")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "*=" },
+		{ type = "number", value = 2 },
+	})
+end)
+
+test.it("lexes compound div /=", function()
+	local tokens = lex("x /= 2")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "/=" },
+		{ type = "number", value = 2 },
+	})
+end)
+
+test.it("lexes compound floor div //=", function()
+	local tokens = lex("x //= 2")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "//=" },
+		{ type = "number", value = 2 },
+	})
+end)
+
+test.it("lexes compound mod %=", function()
+	local tokens = lex("x %= 2")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "%=" },
+		{ type = "number", value = 2 },
+	})
+end)
+
+test.it("lexes compound and &=", function()
+	local tokens = lex("x &= 1")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "&=" },
+		{ type = "number", value = 1 },
+	})
+end)
+
+test.it("lexes compound or |=", function()
+	local tokens = lex("x |= 1")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "|=" },
+		{ type = "number", value = 1 },
+	})
+end)
+
+test.it("lexes compound shl <<=", function()
+	local tokens = lex("x <<= 1")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "<<=" },
+		{ type = "number", value = 1 },
+	})
+end)
+
+test.it("lexes compound shr >>=", function()
+	local tokens = lex("x >>= 1")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = ">>=" },
+		{ type = "number", value = 1 },
+	})
+end)
+
+test.it("lexes compound arithmetic shr ~>>=", function()
+	local tokens = lex("x ~>>= 1")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "~>>=" },
+		{ type = "number", value = 1 },
+	})
+end)
+
+test.it("lexes compound concat ..=", function()
+	local tokens = lex("x ..= y")
+	test.deepEqual(strip(tokens), {
+		{ type = "ident", value = "x" },
+		{ type = "..=" },
+		{ type = "ident", value = "y" },
+	})
+end)

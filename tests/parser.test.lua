@@ -1124,3 +1124,266 @@ test.it("bitwise precedence: shifts above and", function()
 	local expr = p("local x = a & b << c").body[1].exprs[1]
 	bin(expr, "&", id("a"), function(n) bin(n, "<<", id("b"), id("c")) end)
 end)
+
+-- LuaJIT 3.0: Floor division
+
+test.it("parses floor division", function()
+	local expr = p("local x = a // b").body[1].exprs[1]
+	test.equal(expr.type, "//")
+	id("a")(expr.lhs)
+	id("b")(expr.rhs)
+end)
+
+-- LuaJIT 3.0: Arithmetic right shift
+
+test.it("parses arithmetic right shift", function()
+	local expr = p("local x = a ~>> b").body[1].exprs[1]
+	test.equal(expr.type, "~>>")
+	id("a")(expr.lhs)
+	id("b")(expr.rhs)
+end)
+
+-- LuaJIT 3.0: Customary operators
+
+test.it("parses customary not ! as alias for not", function()
+	local expr = p("local x = !a").body[1].exprs[1]
+	test.equal(expr.type, "not")
+	id("a")(expr.rhs)
+end)
+
+test.it("parses customary not ! mixed with not", function()
+	local expr = p("local x = !true").body[1].exprs[1]
+	test.equal(expr.type, "not")
+	test.equal(expr.rhs.type, "bool")
+	test.equal(expr.rhs.value, true)
+end)
+
+test.it("parses customary and &&", function()
+	local expr = p("local x = a && b").body[1].exprs[1]
+	bin(expr, "and", id("a"), id("b"))
+end)
+
+test.it("parses customary or ||", function()
+	local expr = p("local x = a || b").body[1].exprs[1]
+	bin(expr, "or", id("a"), id("b"))
+end)
+
+test.it("parses customary != as alias for ~=", function()
+	local expr = p("local x = a != b").body[1].exprs[1]
+	bin(expr, "~=", id("a"), id("b"))
+end)
+
+test.it("customary && and || interact correctly", function()
+	local expr = p("local x = a || b && c").body[1].exprs[1]
+	bin(expr, "or", id("a"), function(n) bin(n, "and", id("b"), id("c")) end)
+end)
+
+-- LuaJIT 3.0: Ternary operator
+
+test.it("parses ternary operator", function()
+	local expr = p("local x = a ? b : c").body[1].exprs[1]
+	test.equal(expr.type, "?:")
+	id("a")(expr.cond)
+	id("b")(expr.consequent)
+	id("c")(expr.alternate)
+end)
+
+test.it("ternary is right-associative", function()
+	local expr = p("local x = a ? b : c ? d : e").body[1].exprs[1]
+	test.equal(expr.type, "?:")
+	id("a")(expr.cond)
+	id("b")(expr.consequent)
+	-- alternate should be the nested ternary
+	test.equal(expr.alternate.type, "?:")
+	id("c")(expr.alternate.cond)
+	id("d")(expr.alternate.consequent)
+	id("e")(expr.alternate.alternate)
+end)
+
+test.it("ternary with comparison condition", function()
+	local expr = p("local x = a > 10 ? 1 : 0").body[1].exprs[1]
+	test.equal(expr.type, "?:")
+	bin(expr.cond, ">", id("a"), num(10))
+end)
+
+-- LuaJIT 3.0: Nil-coalescing
+
+test.it("parses nil-coalescing operator ??", function()
+	local expr = p("local x = a ?? b").body[1].exprs[1]
+	test.equal(expr.type, "??")
+	id("a")(expr.lhs)
+	id("b")(expr.rhs)
+end)
+
+-- LuaJIT 3.0: Unary bitwise not
+
+test.it("parses unary bitwise not ~", function()
+	local expr = p("local x = ~a").body[1].exprs[1]
+	test.equal(expr.type, "bnot")
+	id("a")(expr.rhs)
+end)
+
+-- LuaJIT 3.0: Safe navigation operators
+
+test.it("parses safe dot navigation", function()
+	local expr = p("local x = a?.b").body[1].exprs[1]
+	test.equal(expr.type, "safedot")
+	id("a")(expr.prefix)
+	test.equal(expr.field, "b")
+end)
+
+test.it("parses safe index navigation", function()
+	local expr = p("local x = a?.[b]").body[1].exprs[1]
+	test.equal(expr.type, "safeindex")
+	id("a")(expr.prefix)
+	id("b")(expr.key)
+end)
+
+test.it("parses safe call navigation", function()
+	local expr = p("local x = a?.(b)").body[1].exprs[1]
+	test.equal(expr.type, "safecall")
+	id("a")(expr.prefix)
+	test.equal(#expr.args, 1)
+	id("b")(expr.args[1])
+end)
+
+test.it("parses safe method call navigation", function()
+	local expr = p("local x = a?.:meth(b)").body[1].exprs[1]
+	test.equal(expr.type, "safecall")
+	id("a")(expr.prefix)
+	test.equal(expr.method, "meth")
+	test.equal(#expr.args, 1)
+	id("b")(expr.args[1])
+end)
+
+-- LuaJIT 3.0: Compound assignments
+
+test.it("parses compound add assignment", function()
+	local node = p("x += 1")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "assign")
+	test.equal(stmt.compound, "+")
+	test.equal(#stmt.vars, 1)
+	id("x")(stmt.vars[1])
+	test.equal(#stmt.exprs, 1)
+	num(1)(stmt.exprs[1])
+end)
+
+test.it("parses compound mul assignment", function()
+	local node = p("x *= 2")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "assign")
+	test.equal(stmt.compound, "*")
+end)
+
+test.it("parses compound concat assignment", function()
+	local node = p("x ..= y")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "assign")
+	test.equal(stmt.compound, "..")
+end)
+
+test.it("parses compound xor assignment ~=", function()
+	local node = p("x ~= 1")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "assign")
+	test.equal(stmt.compound, "~")
+end)
+
+test.it("parses compound floor div assignment", function()
+	local node = p("x //= 2")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "assign")
+	test.equal(stmt.compound, "//")
+end)
+
+test.it("parses compound arithmetic right shift", function()
+	local node = p("x ~>>= 1")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "assign")
+	test.equal(stmt.compound, "~>>")
+end)
+
+test.it("compound assignment still works with regular =", function()
+	local node = p("x = 1")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "assign")
+	test.equal(stmt.compound, nil)
+end)
+
+-- LuaJIT 3.0: Short function expressions
+
+test.it("parses short function with zero params", function()
+	local expr = p("local x = || -> 42").body[1].exprs[1]
+	test.equal(expr.type, "func")
+	test.equal(#expr.params, 0)
+	test.equal(expr.vararg, false)
+	test.equal(expr.body.body[1].exprs[1].value, 42)
+end)
+
+test.it("parses short function with one param", function()
+	local expr = p("local x = |a| -> a + 1").body[1].exprs[1]
+	test.equal(expr.type, "func")
+	test.equal(#expr.params, 1)
+	test.equal(expr.params[1], "a")
+end)
+
+test.it("parses short function with multiple params", function()
+	local expr = p("local x = |a, b| -> a + b").body[1].exprs[1]
+	test.equal(expr.type, "func")
+	test.equal(#expr.params, 2)
+	test.equal(expr.params[1], "a")
+	test.equal(expr.params[2], "b")
+end)
+
+test.it("parses short function with do-end body", function()
+	local expr = p("local x = |a| -> do return a + 1 end").body[1].exprs[1]
+	test.equal(expr.type, "func")
+	test.equal(#expr.params, 1)
+	test.equal(expr.body.body[1].type, "return")
+end)
+
+test.it("short function passed as argument", function()
+	local expr = p("local x = map(t, |a, b| -> a ~ b)").body[1].exprs[1]
+	test.equal(expr.type, "call")
+	local lambda = expr.args[2]
+	test.equal(lambda.type, "func")
+	test.equal(#lambda.params, 2)
+end)
+
+-- LuaJIT 3.0: continue statement
+
+test.it("parses continue in while loop", function()
+	local node = p("while true do continue end")
+	local whileNode = node.body[1]
+	test.equal(whileNode.type, "while")
+	test.equal(whileNode.body.body[1].type, "continue")
+end)
+
+-- LuaJIT 3.0: const declaration
+
+test.it("parses const declaration", function()
+	local node = p("const x = 42")
+	local stmt = node.body[1]
+	test.equal(stmt.type, "local")
+	test.equal(stmt.isConst, true)
+	test.equal(stmt.vars[1].value, "x")
+	test.equal(stmt.exprs[1].value, 42)
+end)
+
+test.it("parses const function", function()
+	local node = p("const function foo() end")
+	local stmt = node.body[1]
+	test.equal(stmt.isConst, true)
+	test.equal(stmt.vars[1].value, "foo")
+end)
+
+-- LuaJIT 3.0: Named varargs
+
+test.it("parses named varargs", function()
+	local node = p("local function f(a, ...args) end")
+	local func = node.body[1].exprs[1]
+	test.equal(func.vararg, true)
+	test.equal(func.varargName, "args")
+	test.equal(#func.params, 1)
+end)

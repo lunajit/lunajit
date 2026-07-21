@@ -48,6 +48,7 @@ local validate = require("lj.compiler.validate")
 ---@field type "local"
 ---@field vars Node[]
 ---@field exprs Node[]
+---@field isConst? boolean
 
 ---@class Node.Bool: Node.Base
 ---@field type "bool"
@@ -55,6 +56,9 @@ local validate = require("lj.compiler.validate")
 
 ---@class Node.Break: Node.Base
 ---@field type "break"
+
+---@class Node.Continue: Node.Base
+---@field type "continue"
 
 ---@class Node.Goto: Node.Base
 ---@field type "goto"
@@ -68,6 +72,7 @@ local validate = require("lj.compiler.validate")
 ---@field type "assign"
 ---@field vars Node[]
 ---@field exprs Node[]
+---@field compound? string  -- set for compound assignments like +=, -=
 
 ---@class Node.Binary: Node.Base
 ---@field lhs Node
@@ -93,6 +98,44 @@ local validate = require("lj.compiler.validate")
 
 ---@class Node.Ne: Node.Binary
 ---@field type "~="
+
+---@class Node.Ne: Node.Binary
+---@field type "~="
+
+---@class Node.FloorDiv: Node.Binary
+---@field type "//"
+
+---@class Node.AShr: Node.Binary
+---@field type "~>>"
+
+---@class Node.Ternary: Node.Base
+---@field type "?:"
+---@field cond Node
+---@field consequent Node
+---@field alternate Node
+
+---@class Node.NilCoalesce: Node.Binary
+---@field type "??"
+
+---@class Node.BNot: Node.Base
+---@field type "bnot"
+---@field rhs Node
+
+---@class Node.SafeDot: Node.Base
+---@field type "safedot"
+---@field prefix Node
+---@field field string
+
+---@class Node.SafeIndex: Node.Base
+---@field type "safeindex"
+---@field prefix Node
+---@field key Node
+
+---@class Node.SafeCall: Node.Base
+---@field type "safecall"
+---@field prefix Node
+---@field args Node[]
+---@field method string?
 
 ---@class Node.Eq: Node.Binary
 ---@field type "=="
@@ -161,6 +204,7 @@ local validate = require("lj.compiler.validate")
 ---@field type "func"
 ---@field params string[]
 ---@field vararg boolean
+---@field varargName string?
 ---@field body Node
 
 ---@class Node.Dot: Node.Base
@@ -201,6 +245,7 @@ local validate = require("lj.compiler.validate")
 --- | Node.Local
 --- | Node.Block
 --- | Node.Break
+--- | Node.Continue
 --- | Node.Goto
 --- | Node.Label
 --- | Node.Assign
@@ -224,6 +269,14 @@ local validate = require("lj.compiler.validate")
 --- | Node.Div
 --- | Node.Mod
 --- | Node.Pow
+--- | Node.FloorDiv
+--- | Node.AShr
+--- | Node.Ternary
+--- | Node.NilCoalesce
+--- | Node.BNot
+--- | Node.SafeDot
+--- | Node.SafeIndex
+--- | Node.SafeCall
 --- | Node.ForRange
 --- | Node.ForIter
 --- | Node.Nil
@@ -243,19 +296,27 @@ local span = require("lj.compiler.span")
 
 ---@format disable-next
 local operators = {
-	["or"]  = { prec = 1 }, ["and"] = { prec = 2 },
-	["<"]   = { prec = 3 }, [">"]   = { prec = 3 }, ["<="]  = { prec = 3 }, [">="]  = { prec = 3 }, ["~="]  = { prec = 3 }, ["=="]  = { prec = 3 },
-	["|"] = { prec = 4 },
-	["~"]  = { prec = 5 },
-	["&"]   = { prec = 6 },
-	["<<"]  = { prec = 7 }, [">>"]  = { prec = 7 },
-	[".."]  = { prec = 8, right = true },
-	["+"]   = { prec = 9 }, ["-"]   = { prec = 9 },
-	["*"]   = { prec = 10 }, ["/"]   = { prec = 10 }, ["%"]   = { prec = 10 },
-	["^"]   = { prec = 12, right = true },
+	["or"]  = { prec = 1     }, ["and"]  = { prec = 2     }, ["||"]   = { prec = 1     }, ["&&"]  = { prec = 2      },
+	["<"]   = { prec = 3     }, [">"]   = { prec = 3     }, ["<="]   = { prec = 3     }, [">="]  = { prec = 3      }, ["~="]  = { prec = 3     }, ["!="] = { prec = 3     }, ["=="] = { prec = 3      },
+	["?"]   = { prec = 3.5, ternary = true, right = true },
+	["|"]   = { prec = 4     },
+	["~"]   = { prec = 5     },
+	["&"]   = { prec = 6     },
+	["<<"]  = { prec = 7     }, [">>"]  = { prec = 7     }, ["~>>"]  = { prec = 7      },
+	["??"]  = { prec = 7.5   },
+	[".."]  = { prec = 8,     right = true },
+	["+"]   = { prec = 9     }, ["-"]   = { prec = 9     },
+	["*"]   = { prec = 10    }, ["/"]   = { prec = 10    }, ["//"]   = { prec = 10     }, ["%"]  = { prec = 10     },
+	["^"]   = { prec = 12,    right = true },
 }
 
-local _error = error
+local customaryAlias = { ["||"] = "or", ["&&"] = "and", ["!="] = "~=" }
+
+local compoundOp = {
+	["+="] = "+", ["-="] = "-", ["*="] = "*", ["/="] = "/", ["//="] = "//",
+	["%="] = "%", ["&="] = "&", ["|="] = "|", ["~="] = "~", ["<<="] = "<<",
+	[">>="] = ">>", ["~>>="] = "~>>", ["..="] = "..",
+}
 
 local Parser = {}
 Parser.__index = Parser
@@ -276,7 +337,7 @@ function Parser:_formatMessage(message)
 end
 
 function Parser:_error(message, level)
-	_error(self:_formatMessage(message), level)
+	error(self:_formatMessage(message), level)
 end
 
 function Parser:assert(cond, message)
@@ -346,8 +407,9 @@ end
 
 function Parser:parseUnary()
 	if self:consume("-") then return { type = "unm", rhs = self:consumePrefix() } end
-	if self:consume("not") then return { type = "not", rhs = self:consumePrefix() } end
+	if self:consume("not") or self:consume("!") then return { type = "not", rhs = self:consumePrefix() } end
 	if self:consume("#") then return { type = "len", rhs = self:consumePrefix() } end
+	if self:consume("~") then return { type = "bnot", rhs = self:consumePrefix() } end
 	return self:consumeAtom()
 end
 
@@ -399,16 +461,67 @@ function Parser:consumeAtom()
 		return self:parseFuncBody()
 	end
 
+	-- Short function: || -> expr  or  |params| -> (expr | do ... end)
+	if self:consume("||") then
+		self:assert(self:consume("->"), "expected '->'")
+		if self:consume("do") then
+			return { type = "func", params = {}, vararg = false, body = self:assert(self:consumeBlock(nil, "end"), "expected 'end'") }
+		end
+		local expr = self:assert(self:consumeExpr(), "expected expression")
+		return { type = "func", params = {}, vararg = false, body = { type = "block", body = { { type = "return", exprs = { expr } } } } }
+	end
+
+	if self:consume("|") then
+		local saved = self.i
+		local params = self:separated(self.identParser)
+		if not self:consume("|") then
+			self.i = saved
+		else
+			self:assert(self:consume("->"), "expected '->'")
+			local names = {}
+			for _, p in ipairs(params) do names[#names + 1] = p.value end
+			if self:consume("do") then
+				return { type = "func", params = names, vararg = false, body = self:assert(self:consumeBlock(nil, "end"), "expected 'end'") }
+			end
+			local expr = self:assert(self:consumeExpr(), "expected expression")
+			return { type = "func", params = names, vararg = false, body = { type = "block", body = { { type = "return", exprs = { expr } } } } }
+		end
+	end
+
 	return self:ident() or self:number() or self:string() --[[@as Node?]]
 end
 
-function Parser:consumePrefix()
+function Parser:consumePrefix(noColon)
 	local node = self:parseUnary()
 	if not node then return nil end
 	while true do
 		if self:consume(".") then
 			local field = self:assert(self:ident(), "expected field name")
 			node = { type = "dot", prefix = node, field = field.value }
+		elseif self:consume("?.") then
+			if self:consume(":") then
+				local method = self:assert(self:ident(), "expected method name")
+				if self:peek("?.") then
+					self:consume("?.")
+					self:assert(self:consume("("), "expected '('")
+					local args = self:delimited(self.exprParser)
+					node = { type = "safecall", prefix = node, method = method.value, args = args }
+				else
+					self:assert(self:consume("("), "expected '('")
+					local args = self:delimited(self.exprParser)
+					node = { type = "safecall", prefix = node, method = method.value, args = args }
+				end
+			elseif self:consume("(") then
+				local args = self:delimited(self.exprParser)
+				node = { type = "safecall", prefix = node, args = args }
+			elseif self:consume("[") then
+				local key = self:assert(self:consumeExpr(), "expected expression")
+				self:assert(self:consume("]"), "expected ']'")
+				node = { type = "safeindex", prefix = node, key = key }
+			else
+				local field = self:assert(self:ident(), "expected field name")
+				node = { type = "safedot", prefix = node, field = field.value }
+			end
 		elseif self:consume("[") then
 			local key = self:assert(self:consumeExpr(), "expected expression")
 			self:assert(self:consume("]"), "expected ']'")
@@ -416,7 +529,7 @@ function Parser:consumePrefix()
 		elseif self:consume("(") then
 			local args = self:delimited(self.exprParser)
 			node = { type = "call", prefix = node, args = args }
-		elseif self:consume(":") then
+		elseif not noColon and self:consume(":") then
 			local method = self:assert(self:ident(), "expected method name")
 			self:assert(self:consume("("), "expected '('")
 			local args = self:delimited(self.exprParser)
@@ -436,12 +549,33 @@ function Parser:parseExpr(minPrec)
 		local tok = self.tokens[self.i]
 		local op = tok and operators[tok.type]
 		if not op or op.prec < minPrec then break end
-		self.i = self.i + 1
-		lhs = {
-			type = tok.type,
-			lhs = lhs,
-			rhs = self:parseExpr(op.right and op.prec or (op.prec + 1)),
-		}
+		local tokType = customaryAlias[tok.type] or tok.type
+
+		if op.ternary then
+			self.i = self.i + 1
+			local consequent = self:consumePrefix(true)
+			while true do
+				local t2 = self.tokens[self.i]
+				if not t2 or t2.type == ":" then break end
+				local op2 = operators[t2.type]
+				if not op2 then break end
+				self.i = self.i + 1
+				consequent = {
+					type = customaryAlias[t2.type] or t2.type,
+					lhs = consequent,
+					rhs = self:parseExpr(op2.right and op2.prec or (op2.prec + 1)),
+				}
+			end
+			self:assert(self:consume(":"), "expected ':' for ternary")
+			lhs = { type = "?:", cond = lhs, consequent = consequent, alternate = self:parseExpr() }
+		else
+			self.i = self.i + 1
+			lhs = {
+				type = tokType,
+				lhs = lhs,
+				rhs = self:parseExpr(op.right and op.prec or (op.prec + 1)),
+			}
+		end
 	end
 	return lhs
 end
@@ -454,9 +588,14 @@ function Parser:parseFuncBody()
 	self:assert(self:consume("("), "expected '('")
 	local params = {}
 	local vararg = false
+	local varargName = nil
 	while not self:consume(")") do
 		if self:consume("...") then
 			vararg = true
+			local nameTok = self:ident()
+			if nameTok then
+				varargName = nameTok.value
+			end
 			self:assert(self:consume(")"), "expected ')' after '...'")
 			break
 		end
@@ -468,7 +607,7 @@ function Parser:parseFuncBody()
 		end
 	end
 	local body = self:assert(self:consumeBlock(nil, "end"), "expected function body")
-	return { type = "func", params = params, vararg = vararg, body = body }
+	return { type = "func", params = params, vararg = vararg, varargName = varargName, body = body }
 end
 
 function Parser:consumeBlock(start, finish)
@@ -539,6 +678,28 @@ function Parser:consumeStmt()
 		return { type = "local", vars = vars, exprs = {} }
 	end
 
+	local constTok = self:consume("ident")
+	if constTok and constTok.value == "const" then
+		if self:consume("function") then
+			local name = self:assert(self:ident(), "expected function name")
+			local funcNode = self:parseFuncBody()
+			return { type = "local", isConst = true, vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
+		end
+		local vars = self:separated(self.identParser)
+		if self:consume("=") then
+			local exprs = self:separated(self.exprParser)
+			return { type = "local", isConst = true, vars = vars, exprs = exprs }
+		end
+		return { type = "local", isConst = true, vars = vars, exprs = {} }
+	end
+	if constTok then self.i = self.i - 1 end
+
+	local contTok = self:consume("ident")
+	if contTok and contTok.value == "continue" then
+		return { type = "continue" }
+	end
+	if contTok then self.i = self.i - 1 end
+
 	if self:peek("ident") or self:peek("(") then
 		local saved = self.i
 		local node = self:consumePrefix()
@@ -547,14 +708,22 @@ function Parser:consumeStmt()
 	end
 
 	if self:peek("ident") then
-		local vars = {}
-		while true do
-			vars[#vars + 1] = self:consumePrefix()
-			if not self:consume(",") then break end
+		local saved = self.i
+		local vars = self:separated(function(s)
+			return s:consumePrefix()
+		end)
+		if #vars == 0 then
+			self.i = saved
+		else
+			local tok = self.tokens[self.i]
+			if tok and compoundOp[tok.type] then
+				self:consume(tok.type)
+				return { type = "assign", vars = vars, exprs = self:separated(self.exprParser), compound = compoundOp[tok.type] }
+			end
+			self:assert(self:consume("="), "expected '='")
+			local exprs = self:separated(self.exprParser)
+			return { type = "assign", vars = vars, exprs = exprs }
 		end
-		self:assert(self:consume("="), "expected '='")
-		local exprs = self:separated(self.exprParser)
-		return { type = "assign", vars = vars, exprs = exprs }
 	end
 
 	if self:consume("function") then

@@ -275,6 +275,12 @@ function VM:_step()
 		R[dst] = bit.lshift(R[a], R[b])
 	elseif op == Op.SHR then
 		R[dst] = bit.rshift(R[a], R[b])
+	elseif op == Op.SAR then
+		R[dst] = bit.arshift(R[a], R[b])
+	elseif op == Op.IDIV then
+		R[dst] = math.floor(R[a] / R[b])
+	elseif op == Op.BNOT then
+		R[dst] = bit.bnot(R[a])
 	elseif op == Op.VARARG then
 		local base = self._varargBase or 1
 		local count = self._varargCount or 0
