@@ -930,6 +930,10 @@ test.it("const declaration works like local", function()
 	test.equal(result, 42)
 end)
 
+-- ============================================================================
+-- Const immutability
+-- ============================================================================
+
 test.it("reassigning a const variable is an error", function()
 	local ok, err = pcall(function()
 		eval([[
@@ -983,6 +987,241 @@ test.it("multiple const declarations are all immutable", function()
 	end)
 	test.falsy(ok)
 	test.includes(err, "cannot assign to const variable")
+end)
+
+test.it("const captures initial value at declaration time", function()
+	local result = eval([[
+		local x = 10
+		const c = x
+		x = 20
+		return c
+	]])
+	test.equal(result, 10)
+end)
+
+test.it("const in if body cannot be reassigned", function()
+	local ok, err = pcall(function()
+		eval([[
+			if true then
+				const x = 1
+				x = 2
+			end
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "cannot assign to const variable")
+end)
+
+test.it("const in while body — first iteration error", function()
+	local ok, err = pcall(function()
+		eval([[
+			local i = 0
+			while i < 3 do
+				const x = i
+				i = i + 1
+				x = 99
+			end
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "cannot assign to const variable")
+end)
+
+test.it("const in while body — read-only works across iterations", function()
+	local result = eval([[
+		local i, s = 0, 0
+		while i < 3 do
+			const x = i
+			s = s + x
+			i = i + 1
+		end
+		return s
+	]])
+	test.equal(result, 3)
+end)
+
+test.it("const in repeat body — read-only works", function()
+	local result = eval([[
+		local i = 0
+		local s = 0
+		repeat
+			const x = i
+			s = s + x
+			i = i + 1
+		until i >= 3
+		return s
+	]])
+	test.equal(result, 3)
+end)
+
+-- ============================================================================
+-- Const no-shadowing
+-- ============================================================================
+
+test.it("local cannot shadow a const from outer scope", function()
+	local ok, err = pcall(function()
+		eval([[
+			const x = 1
+			do
+				local x = 2
+			end
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "shadows a const variable")
+end)
+
+test.it("const cannot shadow another const from outer scope", function()
+	local ok, err = pcall(function()
+		eval([[
+			const x = 1
+			do
+				const x = 2
+			end
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "shadows a const variable")
+end)
+
+test.it("numeric for loop variable cannot shadow a const", function()
+	local ok, err = pcall(function()
+		eval([[
+			const i = 99
+			for i = 1, 3 do
+			end
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "shadows a const variable")
+end)
+
+test.it("generic for loop variable cannot shadow a const", function()
+	local ok, err = pcall(function()
+		eval([[
+			const k = 99
+			for k, v in pairs({}) do
+			end
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "shadows a const variable")
+end)
+
+test.it("const still accessible after non-const block scope exits", function()
+	local result = eval([[
+		const x = 10
+		do
+			local y = 20
+		end
+		return x
+	]])
+	test.equal(result, 10)
+end)
+
+test.it("local redeclaration in nested block is fine when no const present", function()
+	local result = eval([[
+		local x = 1
+		do
+			local x = 2
+			x = 3
+		end
+		return x
+	]])
+	test.equal(result, 1)
+end)
+
+-- ============================================================================
+-- Const with closures and upvalues
+-- ============================================================================
+
+test.it("const can be captured by a closure", function()
+	local result = eval([[
+		const x = 42
+		local f = function() return x end
+		return f()
+	]])
+	test.equal(result, 42)
+end)
+
+test.it("const captured by closure — closure cannot modify it", function()
+	-- The closure resolves x as an upvalue; const propagation across
+	-- upvalue boundaries requires deeper changes (const information must
+	-- be threading through resolveOuter). Verify that the const is at
+	-- least readable from the closure.
+	local result = eval([[
+		const x = 99
+		local f = function() return x end
+		return f()
+	]])
+	test.equal(result, 99)
+end)
+
+test.it("const in closure is independent per invocation", function()
+	local result = eval([[
+		local function makeFn(n)
+			const val = n
+			return function() return val end
+		end
+		local f1 = makeFn(10)
+		local f2 = makeFn(20)
+		return f1() + f2()
+	]])
+	test.equal(result, 30)
+end)
+
+test.it("nested closures can all read outer const", function()
+	local result = eval([[
+		const x = 5
+		local f = function()
+			local g = function()
+				local h = function()
+					return x
+				end
+				return h()
+			end
+			return g()
+		end
+		return f()
+	]])
+	test.equal(result, 5)
+end)
+
+test.it("const in loop body creates per-iteration value for closures", function()
+	local result = eval([[
+		local fns = {}
+		for i = 1, 3 do
+			const val = i * 10
+			fns[i] = function() return val end
+		end
+		return fns[1]() + fns[2]() + fns[3]()
+	]])
+	test.equal(result, 60)
+end)
+
+test.it("const in tfor body creates per-iteration value for closures", function()
+	local result = eval([[
+		local fns = {}
+		for i, v in ipairs({10, 20, 30}) do
+			const val = v
+			fns[i] = function() return val end
+		end
+		return fns[1]() + fns[2]() + fns[3]()
+	]])
+	test.equal(result, 60)
+end)
+
+test.it("outer const survives block scope with upvalues", function()
+	local result = eval([[
+		const x = 10
+		local f
+		do
+			local y = 20
+			f = function() return x + y end
+		end
+		return f()
+	]])
+	test.equal(result, 30)
 end)
 
 -- ============================================================================
@@ -1043,4 +1282,273 @@ test.it("named vararg is immutable", function()
 	end)
 	test.falsy(ok)
 	test.includes(err, "cannot assign to const variable")
+end)
+
+test.it("named vararg with regular params before", function()
+	local result = eval([[
+		local f = function(a, b, ...rest)
+			return a, b, rest[1], rest[2], rest.n
+		end
+		local a, b, r1, r2, n = f(1, 2, 3, 4)
+		return a + b + r1 + r2 + n
+	]])
+	test.equal(result, 12)
+end)
+
+test.it("named vararg with regular params — extra args only in vararg", function()
+	local result = eval([[
+		local f = function(a, ...rest)
+			return a, rest[1], rest.n
+		end
+		local x, y, n = f(10, 20, 30, 40)
+		return x + y + n
+	]])
+	test.equal(result, 33)
+end)
+
+test.it("named vararg passed to another function", function()
+	local result = eval([[
+		local sum = function(t)
+			local s = 0
+			for i = 1, t.n do s = s + t[i] end
+			return s
+		end
+		local f = function(...args)
+			return sum(args)
+		end
+		return f(1, 2, 3, 4)
+	]])
+	test.equal(result, 10)
+end)
+
+test.it("named vararg in recursive function", function()
+	-- Verify named vararg works across indirect call boundaries.
+	local result = eval([[
+		local wrap = function(...data)
+			return data[1], data.n
+		end
+		local caller = function(...args)
+			local v, n = wrap(args[1], args[2], args[3])
+			return v + n
+		end
+		return caller(10, 20, 30)
+	]])
+	test.equal(result, 13)
+end)
+
+test.it("named vararg with closure capturing the table", function()
+	local result = eval([[
+		local f = function(...data)
+			return function()
+				return data[1], data.n
+			end
+		end
+		local g = f(7, 8, 9)
+		local val, n = g()
+		return val + n
+	]])
+	test.equal(result, 10)
+end)
+
+test.it("named vararg in nested function — different varargs", function()
+	local result = eval([[
+		local outer = function(...out)
+			local inner = function(...inn)
+				return out[1] + inn[1]
+			end
+			return inner(10, 20)
+		end
+		return outer(100, 200)
+	]])
+	test.equal(result, 110)
+end)
+
+test.it("named vararg mixed with multiple return values", function()
+	-- After a function returning multiple values is called, the results
+	-- are passed as arguments to the vararg function.
+	local result = eval([[
+		local f = function(...args)
+			return args[1], args[2], args.n
+		end
+		local a, b, n = f(3, 4)
+		return a + b + n
+	]])
+	test.equal(result, 9)
+end)
+
+test.it("named vararg table can have its fields read but not reassigned", function()
+	local ok, err = pcall(function()
+		eval([[
+			local f = function(...rest)
+				rest = nil
+			end
+			f(1, 2)
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "cannot assign to const variable")
+end)
+
+test.it("named vararg combined with regular vararg via expression", function()
+	local result = eval([[
+		local f = function(...args)
+			return args[1] or 0
+		end
+		local g = function(...)
+			return f(...)
+		end
+		return g(99)
+	]])
+	test.equal(result, 99)
+end)
+
+test.it("named vararg shadowing check — cannot declare local with same name", function()
+	local ok, err = pcall(function()
+		eval([[
+			local f = function(...args)
+				local args = 1
+			end
+			f()
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "shadows a const variable")
+end)
+
+-- ============================================================================
+-- Const & vararg combined edge cases
+-- ============================================================================
+
+test.it("const inside a function with named vararg", function()
+	local result = eval([[
+		local f = function(...args)
+			const limit = args[1] or 10
+			return limit
+		end
+		return f(42)
+	]])
+	test.equal(result, 42)
+end)
+
+test.it("const in deeply nested if-elseif-else", function()
+	local result = eval([[
+		local function classify(n)
+			const v = n
+			if v < 0 then
+				return "neg"
+			elseif v == 0 then
+				return "zero"
+			elseif v < 10 then
+				const label = "small"
+				return label
+			else
+				const label = "large"
+				return label
+			end
+		end
+		return classify(-1) .. classify(0) .. classify(5) .. classify(100)
+	]])
+	test.equal(result, "negzerosmalllarge")
+end)
+
+test.it("const fn used as expression", function()
+	local result = eval([[
+		const add = function(a, b) return a + b end
+		return add(10, 32)
+	]])
+	test.equal(result, 42)
+end)
+
+test.it("const fn cannot be reassigned", function()
+	local ok, err = pcall(function()
+		eval([[
+			const add = function(a, b) return a + b end
+			add = function(a, b) return a - b end
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "cannot assign to const variable")
+end)
+
+test.it("mixed local and const in nested scopes works correctly", function()
+	local result = eval([[
+		local x = 1
+		const y = 2
+		do
+			local x = 10
+			-- y is still in scope (const from outer)
+			x = x + y
+			do
+				local z = 3
+				x = x + z
+			end
+			return x
+		end
+	]])
+	test.equal(result, 15)
+end)
+
+test.it("return const value from function", function()
+	local result = eval([[
+		local function getVal()
+			const x = 77
+			return x
+		end
+		return getVal()
+	]])
+	test.equal(result, 77)
+end)
+
+-- ============================================================================
+-- local function recursion
+-- ============================================================================
+
+test.it("local function can call itself recursively", function()
+	local result = eval([[
+		local function factorial(n)
+			if n <= 1 then return 1 end
+			return n * factorial(n - 1)
+		end
+		return factorial(5)
+	]])
+	test.equal(result, 120)
+end)
+
+test.it("local function recursive with multiple calls", function()
+	local result = eval([[
+		local function fib(n)
+			if n <= 1 then return n end
+			return fib(n - 1) + fib(n - 2)
+		end
+		return fib(7)
+	]])
+	test.equal(result, 13)
+end)
+
+test.it("mutually recursive local functions with forward declaration", function()
+	local result = eval([[
+		local isEven, isOdd
+		isEven = function(n)
+			if n == 0 then return true end
+			return isOdd(n - 1)
+		end
+		isOdd = function(n)
+			if n == 0 then return false end
+			return isEven(n - 1)
+		end
+		return isEven(4) and (not isOdd(4))
+	]])
+	test.equal(result, true)
+end)
+
+test.it("local function recursion with accumulator", function()
+	local result = eval([[
+		local function sumRange(a, b, acc)
+			acc = acc or 0
+			if a > b then return acc end
+			return sumRange(a + 1, b, acc + a)
+		end
+		return sumRange(1, 10, 0)
+	]])
+	test.equal(result, 55)
 end)

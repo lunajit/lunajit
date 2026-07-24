@@ -105,6 +105,11 @@ local function allocLocals(ctx, names)
 			if old and not frame.prev[name] then
 				frame.prev[name] = old
 			end
+			-- Save const status of shadowed outer variable, clear for current scope.
+			if ctx.constLocals[name] and not frame.prevConst[name] then
+				frame.prevConst[name] = true
+				ctx.constLocals[name] = nil
+			end
 		end
 		ctx.locals[name] = reg
 		regs[#regs + 1] = reg
@@ -562,6 +567,12 @@ compileStmt = function(ctx, stmt)
 		for _, v in ipairs(stmt.vars) do
 			names[#names + 1] = v.value
 		end
+		-- Prevent shadowing of const variables from outer scopes.
+		for _, name in ipairs(names) do
+			if ctx.constLocals[name] then
+				error("cannot declare '" .. name .. "' - shadows a const variable")
+			end
+		end
 		local regs = allocLocals(ctx, names)
 		if stmt.isConst then
 			for _, name in ipairs(names) do
@@ -784,7 +795,14 @@ compileStmt = function(ctx, stmt)
 
 		ctx.loopStack[#ctx.loopStack + 1] = { cont = labelStart, end_ = labelEnd }
 
-				local iterRegs = allocLocals(ctx, stmt.idents)
+		-- Prevent shadowing of const variables.
+		for _, name in ipairs(stmt.idents) do
+			if ctx.constLocals[name] then
+				error("cannot declare '" .. name .. "' - shadows a const variable")
+			end
+		end
+
+		local iterRegs = allocLocals(ctx, stmt.idents)
 		local iterReg = iterRegs[1]
 		local finReg = allocReg(ctx)
 		local stepReg = allocReg(ctx)
@@ -876,12 +894,21 @@ compileStmt = function(ctx, stmt)
 
 		enterScope(ctx)
 		for i, name in ipairs(names) do
+			-- Prevent shadowing of const variables.
+			if ctx.constLocals[name] then
+				error("cannot declare '" .. name .. "' - shadows a const variable")
+			end
 			local reg = base + 2 + i
 			if #ctx.scopeStack > 0 then
 				local frame = ctx.scopeStack[#ctx.scopeStack]
 				local old = ctx.locals[name]
 				if old and not frame.prev[name] then
 					frame.prev[name] = old
+				end
+				-- Save const status of shadowed outer variable.
+				if ctx.constLocals[name] and not frame.prevConst[name] then
+					frame.prevConst[name] = true
+					ctx.constLocals[name] = nil
 				end
 			end
 			ctx.locals[name] = reg
