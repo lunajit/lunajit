@@ -345,6 +345,17 @@ function VM:_callChunk(chunk, base, nargs, upvalues)
 		self._varargCount = 0
 	end
 
+	-- Named vararg: construct table { [1] = arg1, ..., n = #args }
+	if chunk.varargReg then
+		local t = {}
+		local count = math.max(0, nargs - numParams)
+		for i = 1, count do
+			t[i] = savedR[base + numParams + i]
+		end
+		t.n = count
+		R[chunk.varargReg] = t
+	end
+
 	self._ops = chunk.ops
 	self._len = chunk.opCount
 	self._pc = 1

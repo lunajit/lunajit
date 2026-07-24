@@ -64,6 +64,8 @@ local Op = {
 ---@field maxRegisters number?  highest register slot used (set by analyzeProto)
 ---@field childProtos lj.Proto[]?  nested protos referenced by CLOSURE
 ---@field upvalueDescs {reg: number, indirect: boolean}[]?  classified upvalue metadata
+---@field varargReg number?  register for named vararg table (...name)
+---@field varargName string?  name of the named vararg parameter
 local Proto = {}
 Proto.__index = Proto
 

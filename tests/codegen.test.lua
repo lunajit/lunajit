@@ -929,3 +929,118 @@ test.it("const declaration works like local", function()
 	]])
 	test.equal(result, 42)
 end)
+
+test.it("reassigning a const variable is an error", function()
+	local ok, err = pcall(function()
+		eval([[
+			const x = 1
+			x = 2
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "cannot assign to const variable")
+end)
+
+test.it("compound assignment to const variable is an error", function()
+	local ok, err = pcall(function()
+		eval([[
+			const x = 1
+			x += 2
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "cannot assign to const variable")
+end)
+
+test.it("const inside a block cannot be reassigned", function()
+	local ok, err = pcall(function()
+		eval([[
+			do
+				const x = 1
+				x = 2
+			end
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "cannot assign to const variable")
+end)
+
+test.it("const variable can be read without error", function()
+	local result = eval([[
+		const x = 99
+		local y = x + 1
+		return y
+	]])
+	test.equal(result, 100)
+end)
+
+test.it("multiple const declarations are all immutable", function()
+	local ok, err = pcall(function()
+		eval([[
+			const a, b = 1, 2
+			b = 3
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "cannot assign to const variable")
+end)
+
+-- ============================================================================
+-- Named vararg (...name)
+-- ============================================================================
+
+test.it("named vararg creates a table with varargs", function()
+	local result = eval([[
+		local f = function(...args)
+			return args[1], args[2], args.n
+		end
+		local a, b, n = f(10, 20, 30)
+		return a + b + n
+	]])
+	test.equal(result, 33)
+end)
+
+test.it("named vararg with no args produces empty table", function()
+	local result = eval([[
+		local f = function(...args)
+			return args.n
+		end
+		return f()
+	]])
+	test.equal(result, 0)
+end)
+
+test.it("named vararg with single arg", function()
+	local result = eval([[
+		local f = function(...rest)
+			return rest[1], rest.n
+		end
+		local val, n = f(42)
+		return val + n
+	]])
+	test.equal(result, 43)
+end)
+
+test.it("named vararg table is indexed starting at 1", function()
+	local result = eval([[
+		local f = function(...vals)
+			return vals[1], vals[2], vals[3]
+		end
+		local x, y, z = f("a", "b", "c")
+		return x .. y .. z
+	]])
+	test.equal(result, "abc")
+end)
+
+test.it("named vararg is immutable", function()
+	local ok, err = pcall(function()
+		eval([[
+			local f = function(...args)
+				args = {}
+			end
+			f(1, 2, 3)
+		]])
+	end)
+	test.falsy(ok)
+	test.includes(err, "cannot assign to const variable")
+end)

@@ -19,7 +19,13 @@ end
 local function paramsStr(funcNode)
 	local parts = {}
 	for _, p in ipairs(funcNode.params) do parts[#parts + 1] = p end
-	if funcNode.vararg then parts[#parts + 1] = "..." end
+	if funcNode.vararg then
+		if funcNode.varargName then
+			parts[#parts + 1] = "..." .. funcNode.varargName
+		else
+			parts[#parts + 1] = "..."
+		end
+	end
 	return table.concat(parts, ", ")
 end
 

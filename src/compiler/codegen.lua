@@ -19,10 +19,11 @@ end
 ---@field ci table<any, number>
 ---@field constCount number
 ---@field locals table<string, number>
+---@field constLocals table<string, true>
 ---@field regCount number
 ---@field labels table<string, number>
 ---@field patches table<string, {pos:number}[]>
----@field scopeStack {regCount:number, decls:string[][], prev:table<string,number>}[]
+---@field scopeStack {regCount:number, decls:string[][], prev:table<string,number>, prevConst:table<string,true>}[]
 ---@field loopStack string[]
 ---@field outerCtx? lj.Codegen.Context
 ---@field capturedRegs? table<number, boolean>
@@ -36,6 +37,7 @@ local function makeContext(chunk)
 		ci = {},
 		constCount = 0,
 		locals = {},
+		constLocals = {},
 		regCount = ENV_REG + 1,
 		labels = {},
 		patches = {},
@@ -46,7 +48,7 @@ end
 
 ---@param ctx lj.Codegen.Context
 local function enterScope(ctx)
-	ctx.scopeStack[#ctx.scopeStack + 1] = { regCount = ctx.regCount, decls = {}, prev = {} }
+	ctx.scopeStack[#ctx.scopeStack + 1] = { regCount = ctx.regCount, decls = {}, prev = {}, prevConst = {} }
 end
 
 ---@param ctx lj.Codegen.Context
@@ -68,10 +70,14 @@ local function exitScope(ctx)
 	for name, prevReg in pairs(frame.prev) do
 		ctx.locals[name] = prevReg
 	end
+	for name, _ in pairs(frame.prevConst) do
+		ctx.constLocals[name] = true
+	end
 	for _, names in ipairs(frame.decls) do
 		for _, name in ipairs(names) do
 			if not frame.prev[name] then
 				ctx.locals[name] = nil
+				ctx.constLocals[name] = nil
 			end
 		end
 	end
@@ -557,6 +563,11 @@ compileStmt = function(ctx, stmt)
 			names[#names + 1] = v.value
 		end
 		local regs = allocLocals(ctx, names)
+		if stmt.isConst then
+			for _, name in ipairs(names) do
+				ctx.constLocals[name] = true
+			end
+		end
 		if #stmt.exprs > 0 then
 			local remaining = #regs - #stmt.exprs + 1
 			local n = #stmt.exprs
@@ -584,6 +595,9 @@ compileStmt = function(ctx, stmt)
 			for _, v in ipairs(stmt.vars) do
 				if v.type ~= "ident" then
 					error("compound assign to complex LHS not yet supported")
+				end
+				if ctx.constLocals[v.value] then
+					error("cannot assign to const variable '" .. v.value .. "'")
 				end
 				local reg = resolveLocal(ctx, v.value)
 				if not reg then
@@ -617,6 +631,9 @@ compileStmt = function(ctx, stmt)
 		for i, v in ipairs(stmt.vars) do
 			local valReg = i <= #rhsRegs and rhsRegs[i]
 			if v.type == "ident" then
+				if ctx.constLocals[v.value] then
+					error("cannot assign to const variable '" .. v.value .. "'")
+				end
 				local reg = resolveLocal(ctx, v.value)
 				if reg then
 					if valReg then ctx.chunk:move(reg, valReg) else ctx.chunk:loadNil(reg, 1) end
@@ -938,6 +955,9 @@ compileChunk = function(node, params, vararg, outerCtx, varargName)
 		if varargName then
 			local vaReg = allocReg(ctx)
 			ctx.locals[varargName] = vaReg
+			ctx.constLocals[varargName] = true
+			chunk.varargReg = vaReg
+			chunk.varargName = varargName
 		end
 	end
 
