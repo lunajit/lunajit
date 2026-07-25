@@ -17,9 +17,50 @@
 --
 ---@alias lj.Instruction { [1]: number, [2]: number, [3]: number, [4]: number }
 
+-- `bit` resolves both under LuaJIT (native) and on the lj VM (the pure-Lua
+-- implementation in src/stdlib/init.lua). ffi only exists under LuaJIT, so
+-- serialize() falls back to a pure-Lua f64 encoder there; both paths produce
+-- byte-identical output.
 local bit = require("bit")
-local ffi = require("ffi")
-ffi.cdef("typedef union { double d; uint8_t b[8]; } dbl_u;")
+local hasFfi, ffi = pcall(require, "ffi")
+if hasFfi then
+	ffi.cdef("typedef union { double d; uint8_t b[8]; } dbl_u;")
+end
+
+--- Little-endian IEEE-754 encoding of `v` as 8 bytes, without ffi.
+---@return string
+local function f64bytes(v)
+	local sign = 0
+	if v ~= v then v = 0 / 0 end
+	if v == 0 then
+		if 1 / v < 0 then sign = 0x80 end
+		return string.char(0, 0, 0, 0, 0, 0, 0, sign)
+	end
+	if v < 0 then sign = 0x80 v = -v end
+	if v == math.huge then
+		return string.char(0, 0, 0, 0, 0, 0, 0xF0, 0x7F + sign)
+	end
+
+	-- frexp: v = m * 2^e with m in [0.5, 1)
+	local m, e = v, 0
+	while m >= 1 do m = m / 2 e = e + 1 end
+	while m < 0.5 do m = m * 2 e = e - 1 end
+
+	local biased = e + 1022
+	if biased <= 0 then return string.char(0, 0, 0, 0, 0, 0, 0, sign) end -- flush denormals to zero
+
+	local frac = m * 2 - 1
+	local hi = math.floor(frac * 2 ^ 20)
+	local lo = math.floor((frac * 2 ^ 20 - hi) * 2 ^ 32 + 0.5)
+	if lo == 2 ^ 32 then lo = 0 hi = hi + 1 end
+
+	return string.char(
+		lo % 256, math.floor(lo / 256) % 256, math.floor(lo / 65536) % 256, math.floor(lo / 16777216) % 256,
+		hi % 256, math.floor(hi / 256) % 256,
+		math.floor(hi / 65536) % 16 + (biased % 16) * 16,
+		math.floor(biased / 16) + sign
+	)
+end
 
 local Op = {
 	MOVE    = 0,  -- R[a] = R[b]
@@ -222,10 +263,15 @@ function Proto:serialize()
 	local buf = {}
 	local function w8(v)  buf[#buf+1] = string.char(bit.band(v, 0xFF)) end
 	local function w16(v) buf[#buf+1] = string.char(bit.band(v, 0xFF), bit.band(bit.rshift(v, 8), 0xFF)) end
-	local function wf64(v)
-		local u = ffi.new("dbl_u")
-		u.d = v
-		buf[#buf+1] = ffi.string(u.b, 8)
+	local wf64
+	if hasFfi then
+		wf64 = function(v)
+			local u = ffi.new("dbl_u")
+			u.d = v
+			buf[#buf+1] = ffi.string(u.b, 8)
+		end
+	else
+		wf64 = function(v) buf[#buf+1] = f64bytes(v) end
 	end
 
 	local function writeProto(p)

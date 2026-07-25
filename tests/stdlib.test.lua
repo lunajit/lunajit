@@ -789,3 +789,45 @@ end)
 test.it("io.readfile returns nil for a missing file", function()
 	test.equal(out("print(io.readfile('target/modules/absent'))"), "nil")
 end)
+
+-- ============================================================================
+-- bit
+-- ============================================================================
+
+test.it("bit is requireable and a global", function()
+	test.equal(p("type(bit), type(require('bit')), require('bit') == bit"), "table\ttable\ttrue")
+end)
+
+test.it("bit.band, bor and bxor combine two values", function()
+	test.equal(p("bit.band(0xFF, 0x0F), bit.bor(0xF0, 0x0F), bit.bxor(0xFF, 0x0F)"), "15\t255\t240")
+end)
+
+test.it("bit operations fold over many arguments", function()
+	test.equal(p("bit.bor(1, 2, 4, 8), bit.band(7, 6, 5), bit.bxor(1, 2, 3)"), "15\t4\t0")
+end)
+
+test.it("bit.bnot flips every bit", function()
+	test.equal(p("bit.bnot(0), bit.bnot(-1), bit.bnot(5)"), "-1\t0\t-6")
+end)
+
+test.it("bit shifts move bits around", function()
+	test.equal(p("bit.lshift(1, 8), bit.lshift(3, 1), bit.rshift(256, 4)"), "256\t6\t16")
+end)
+
+test.it("bit.rshift is logical, bit.arshift keeps the sign", function()
+	test.equal(p("bit.rshift(-1, 60), bit.arshift(-16, 2), bit.arshift(-1, 1)"), "15\t-4\t-1")
+end)
+
+test.it("bit.tobit wraps to a signed 32-bit integer", function()
+	test.equal(p("bit.tobit(2^31), bit.tobit(2^32 + 5), bit.tobit(-1)"), "-2147483648\t5\t-1")
+end)
+
+test.it("bit.rol and bit.ror rotate within 32 bits", function()
+	test.equal(p("bit.rol(1, 4), bit.rol(0x80000000, 1), bit.ror(1, 1), bit.ror(16, 4)"),
+		"16\t1\t2147483648\t1")
+end)
+
+test.it("bit works through the string serializer path", function()
+	-- bit.band/rshift as used by the bytecode serializer's w8/w16 helpers
+	test.equal(p("bit.band(0x1234, 0xFF), bit.band(bit.rshift(0x1234, 8), 0xFF)"), "52\t18")
+end)
