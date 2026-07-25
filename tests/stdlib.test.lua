@@ -667,7 +667,7 @@ test.it("io.open returns a file object", function()
 end)
 
 test.it("io.open reports failure", function()
-	test.equal(out("print(io.open('/definitely/not/here'))"), "nil\tcannot open file")
+	test.equal(out("print(io.open('/definitely/not/here'))"), "nil\tcannot open /definitely/not/here")
 end)
 
 test.it("io.type distinguishes open, closed and non-files", function()

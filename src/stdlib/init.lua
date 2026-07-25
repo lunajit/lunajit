@@ -14,7 +14,6 @@ setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.t
 rawget, rawset, rawlen, rawequal = raw.rawget, raw.rawset, raw.rawlen, raw.rawequal
 
 local rawtostring = raw.rawtostring
-local rawfile = raw.file
 local byte, char, sub = string.byte, string.char, string.sub
 local floor = math.floor
 
@@ -31,12 +30,14 @@ function tostring(v)
 	return rawtostring(v)
 end
 
+-- io.stdout exists only after the io section below runs; print looks it up
+-- at call time, so this early definition is fine.
 function print(...xs)
 	for i = 1, xs.n do
-		if i > 1 then rawfile.write(1, "\t") end
-		rawfile.write(1, tostring(xs[i]))
+		if i > 1 then io.stdout:write("\t") end
+		io.stdout:write(tostring(xs[i]))
 	end
-	rawfile.write(1, "\n")
+	io.stdout:write("\n")
 end
 
 function assert(v, msg)
@@ -552,17 +553,13 @@ function string.format(fmt, ...xs)
 end
 
 -- ============================================================================
--- bit
+-- ffi
 --
--- The operations live in C (see vm.c): 32-bit shifts and rotates need exact
--- uint32 arithmetic, which doubles cannot represent once intermediate values
--- exceed 2^53. The operators (& | ~ << >> ~>>) remain 64-bit.
+-- The foreign function interface: ffi.lib() / lib:bind() / ffi.type() /
+-- ffi.struct() in vm.c. ctypes are callable and construct cdata. Arithmetic
+-- on cdata keeps the cdata's type, so u32 math wraps like C.
 -- ============================================================================
 
-bit = raw.bit
-
--- The foreign function interface: ffi.lib() / lib:bind() / ffi.type() /
--- ffi.struct() in vm.c. ctypes are callable and construct cdata.
 ffi = raw.ffi
 
 --- Casts `val` to the type named `ty` (or an already-resolved ctype).
@@ -579,50 +576,168 @@ function ffi.cast(ty, val)
 end
 
 -- ============================================================================
+-- bit
+--
+-- The LuaJIT bit library, built on ffi u32 cdata: casting to u32 gives exact
+-- 32-bit wraparound that raw doubles cannot represent. Results come back as
+-- signed 32-bit Lua numbers, like LuaJIT.
+-- ============================================================================
+
+bit = {}
+
+local u32ct, i32ct = ffi.type("u32"), ffi.type("i32")
+
+--- A u32 cdata as a signed 32-bit Lua number.
+local function s32(x) return tonumber(i32ct(x)) end
+
+function bit.tobit(x) return s32(u32ct(x)) end
+
+function bit.band(a, ...xs)
+	local acc = u32ct(a)
+	for i = 1, xs.n do acc = acc & u32ct(xs[i]) end
+	return s32(acc)
+end
+
+function bit.bor(a, ...xs)
+	local acc = u32ct(a)
+	for i = 1, xs.n do acc = acc | u32ct(xs[i]) end
+	return s32(acc)
+end
+
+function bit.bxor(a, ...xs)
+	local acc = u32ct(a)
+	for i = 1, xs.n do acc = acc ~ u32ct(xs[i]) end
+	return s32(acc)
+end
+
+function bit.bnot(x) return s32(~u32ct(x)) end
+
+-- Shift counts wrap modulo 32, matching LuaJIT.
+function bit.lshift(x, n) return s32(u32ct(x) << (n % 32)) end
+function bit.rshift(x, n) return s32(u32ct(x) >> (n % 32)) end      -- logical
+function bit.arshift(x, n) return s32(i32ct(x) ~>> (n % 32)) end    -- arithmetic
+
+function bit.rol(x, n)
+	n = n % 32
+	return bit.bor(bit.lshift(x, n), bit.rshift(x, 32 - n))
+end
+
+function bit.ror(x, n) return bit.rol(x, -n) end
+
+-- ============================================================================
 -- io
 --
--- The C side hands out integer file handles; everything below is the usual
--- Lua file-object API built on top of them.
+-- Built on libc through the ffi: FILE* streams from fdopen (standard
+-- descriptors) and fopen (paths). The standard streams are made unbuffered
+-- so they mix safely with the VM's own writes. Buffers come from malloc and
+-- become lj strings through ffi.string; like the VM arena, they are never
+-- freed.
 -- ============================================================================
+
+local libc = ffi.lib("c", {
+	fopen   = { { "str", "str" }, "ptr" },
+	fdopen  = { { "i32", "str" }, "ptr" },
+	fclose  = { { "ptr" }, "i32" },
+	fread   = { { "ptr", "u64", "u64", "ptr" }, "u64" },
+	fwrite  = { { "ptr", "u64", "u64", "ptr" }, "u64" },
+	fseek   = { { "ptr", "i64", "i32" }, "i32" },
+	ftell   = { { "ptr" }, "i64" },
+	fflush  = { { "ptr" }, "i32" },
+	fgetc   = { { "ptr" }, "i32" },
+	setvbuf = { { "ptr", "ptr", "i32", "u64" }, "i32" },
+	malloc  = { { "u64" }, "ptr" },
+	realloc = { { "ptr", "u64" }, "ptr" },
+})
+
+local IO_UNBUFFERED = 2   -- _IONBF on every supported libc
+
+-- One shared, growable read buffer.
+local bufCap = 4096
+local buf = libc.malloc(bufCap)
+
+local function ensureBuf(n)
+	if n > bufCap then
+		buf = libc.realloc(buf, n)
+		bufCap = n
+	end
+end
+
+local WHENCE = { set = 0, cur = 1, ['end'] = 2 }
 
 local File = {}
 File.__index = File
 File.__name = "FILE*"
 
 function File.__tostring(f)
-	return f.id ? "file (" .. f.id .. ")" : "file (closed)"
+	return f.stream and ("file (" .. tostring(f.stream) .. ")") or "file (closed)"
 end
 
-local function wrap(id)
-	return setmetatable({ id = id }, File)
+local function wrap(stream)
+	return setmetatable({ stream = stream }, File)
 end
 
 local function checkOpen(f)
-	if not f.id then error("attempt to use a closed file") end
-	return f.id
+	if not f.stream then error("attempt to use a closed file") end
+	return f.stream
+end
+
+--- Reads the whole stream in bufCap-sized chunks.
+local function readAll(stream)
+	local parts = {}
+	while true do
+		local got = libc.fread(buf, 1, bufCap, stream)
+		if got == 0 then break end
+		parts[#parts + 1] = ffi.string(buf, got)
+		if got < bufCap then break end
+	end
+	return table.concat(parts)
+end
+
+--- Reads one line; keeps the newline when `keep` is set.
+local function readLine(stream, keep)
+	local chars = {}
+	local gotAny = false
+	while true do
+		local ch = libc.fgetc(stream)
+		if ch == -1 then break end
+		gotAny = true
+		if ch == 10 then
+			if keep then chars[#chars + 1] = "\n" end
+			break
+		end
+		chars[#chars + 1] = char(ch)
+	end
+	if not gotAny and #chars == 0 then return nil end
+	return table.concat(chars)
 end
 
 --- Reads one format: "a", "l", "L", "n" (each also accepted as "*a" etc.)
 --- or a byte count.
-local function readOne(id, fmt)
-	if type(fmt) == "number" then return rawfile.read(id, fmt) end
+local function readOne(stream, fmt)
+	if type(fmt) == "number" then
+		if fmt <= 0 then return "" end
+		ensureBuf(fmt)
+		local got = libc.fread(buf, 1, fmt, stream)
+		return got > 0 and ffi.string(buf, got) or nil
+	end
 
 	local spec = string.sub(fmt, 1, 1) == "*" ? string.sub(fmt, 2, 2) : string.sub(fmt, 1, 1)
-	if spec == "a" then return rawfile.readall(id) end
-	if spec == "l" then return rawfile.readline(id, false) end
-	if spec == "L" then return rawfile.readline(id, true) end
+	if spec == "a" then return readAll(stream) end
+	if spec == "l" then return readLine(stream, false) end
+	if spec == "L" then return readLine(stream, true) end
 	if spec == "n" then
 		-- Consume a numeral one byte at a time, then put back the byte that
 		-- ended it.
 		local text = ""
 		while true do
-			local c = rawfile.read(id, 1)
-			if c == nil then break end
+			local ch = libc.fgetc(stream)
+			if ch == -1 then break end
+			local c = char(ch)
 			if string.match(c, "%s") and text == "" then continue end
 			if string.match(c, "[%d%.%+%-eExXaAbBcCdDfF]") then
 				text ..= c
 			else
-				rawfile.seek(id, "cur", -1)
+				libc.fseek(stream, -1, WHENCE.cur)
 				break
 			end
 		end
@@ -632,63 +747,74 @@ local function readOne(id, fmt)
 end
 
 function File:read(...xs)
-	local id = checkOpen(self)
-	if xs.n == 0 then return rawfile.readline(id, false) end
+	local stream = checkOpen(self)
+	if xs.n == 0 then return readLine(stream, false) end
 	local out = {}
-	for i = 1, xs.n do out[i] = readOne(id, xs[i]) end
+	for i = 1, xs.n do out[i] = readOne(stream, xs[i]) end
 	return unpack(out, 1, xs.n)
 end
 
 function File:write(...xs)
-	local id = checkOpen(self)
+	local stream = checkOpen(self)
 	for i = 1, xs.n do
 		local v = xs[i]
 		if type(v) ~= "string" and type(v) ~= "number" then
 			error("bad argument to 'write' (string expected)")
 		end
-		rawfile.write(id, v)
+		local s = tostring(v)
+		libc.fwrite(s, 1, #s, stream)
 	end
 	return self
 end
 
 function File:lines(...xs)
-	local id = checkOpen(self)
+	local stream = checkOpen(self)
 	local fmt = xs.n > 0 ? xs[1] : "l"
-	return function() return readOne(id, fmt) end
+	return function() return readOne(stream, fmt) end
 end
 
 function File:seek(whence, offset)
-	return rawfile.seek(checkOpen(self), whence ?? "cur", offset ?? 0)
+	local stream = checkOpen(self)
+	local w = WHENCE[whence ?? "cur"]
+	if not w then return nil, "invalid whence" end
+	if libc.fseek(stream, offset ?? 0, w) ~= 0 then return nil, "seek failed" end
+	return libc.ftell(stream)
 end
 
 function File:flush()
-	rawfile.flush(checkOpen(self))
+	libc.fflush(checkOpen(self))
 	return self
 end
 
 function File:close()
-	if self.id then
-		rawfile.close(self.id)
-		self.id = nil
+	if self.stream then
+		libc.fclose(self.stream)
+		self.stream = nil
 	end
 	return true
 end
 
 function File:setvbuf() return true end
 
-io = { stdin = wrap(0), stdout = wrap(1), stderr = wrap(2) }
+local function stdStream(fd, mode)
+	local stream = libc.fdopen(fd, mode)
+	libc.setvbuf(stream, nil, IO_UNBUFFERED, 0)
+	return wrap(stream)
+end
+
+io = { stdin = stdStream(0, "r"), stdout = stdStream(1, "w"), stderr = stdStream(2, "w") }
 
 local defaultIn, defaultOut = io.stdin, io.stdout
 
 function io.open(path, mode)
-	local id, err = rawfile.open(path, mode ?? "r")
-	if not id then return nil, err end
-	return wrap(id)
+	local stream = libc.fopen(path, mode ?? "r")
+	if not stream then return nil, "cannot open " .. path end
+	return wrap(stream)
 end
 
 function io.type(v)
 	if type(v) ~= "table" or getmetatable(v) ~= File then return nil end
-	return v.id ? "file" : "closed file"
+	return v.stream and "file" or "closed file"
 end
 
 function io.input(f)
@@ -711,7 +837,7 @@ function io.lines(path, ...xs)
 	local f = assert(io.open(path, "r"))
 	local fmt = xs.n > 0 ? xs[1] : "l"
 	return function()
-		local v = readOne(f.id, fmt)
+		local v = readOne(checkOpen(f), fmt)
 		if v == nil then f:close() end
 		return v
 	end

@@ -92,8 +92,8 @@ test.it("a null string return becomes nil", function()
 end)
 
 test.it("void returns produce no values", function()
-	test.equal(out("local puts = require('ffi').lib('c'):bind('puts', {'str'}) " ..
-		"print(select('#', puts('from ffi')))"), "from ffi\n0")
+	test.equal(p("select('#', free(malloc(8)))",
+		"local libc = require('ffi').lib('c') local malloc = libc:bind('malloc', {'u64'}, 'ptr') local free = libc:bind('free', {'ptr'}, 'void')"), "0")
 end)
 
 test.it("bool returns become lj booleans", function()
@@ -207,7 +207,12 @@ end)
 
 test.it("tostring shows ctype and cdata types", function()
 	test.equal(p("tostring(ffi.type('f64'))"), "ctype<f64>")
-	test.includes(out("print(tostring(ffi.cast('u64', 1)))"), "cdata<u64>:")
+	test.includes(out("print(tostring(ffi.cast('ptr', 'x')))"), "cdata<ptr>:")
+end)
+
+test.it("numeric cdata prints as its number, like a Lua number", function()
+	test.equal(p("tostring(ffi.cast('u64', 42)), tostring(ffi.cast('f64', 1.5))"), "42\t1.5")
+	test.equal(p("ffi.cast('i32', 7) .. ''"), "7")
 end)
 
 -- ============================================================================

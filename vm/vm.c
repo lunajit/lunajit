@@ -343,6 +343,18 @@ static double scalarLoad(const uint8_t *p, int ct) {
     }
 }
 
+static void scalarStoreI64(uint8_t *p, int ct, int64_t x) {
+    switch (ct) {
+    case CT_I8:  { int8_t v = (int8_t)x; memcpy(p, &v, 1); break; }
+    case CT_U8:  { uint8_t v = (uint8_t)(uint64_t)x; memcpy(p, &v, 1); break; }
+    case CT_I16: { int16_t v = (int16_t)x; memcpy(p, &v, 2); break; }
+    case CT_U16: { uint16_t v = (uint16_t)(uint64_t)x; memcpy(p, &v, 2); break; }
+    case CT_I32: { int32_t v = (int32_t)x; memcpy(p, &v, 4); break; }
+    case CT_U32: { uint32_t v = (uint32_t)(uint64_t)x; memcpy(p, &v, 4); break; }
+    default:     { int64_t v = x; memcpy(p, &v, 8); break; }  // i64/u64
+    }
+}
+
 static void scalarStore(uint8_t *p, int ct, double d) {
     switch (ct) {
     case CT_F32: { float x = (float)d; memcpy(p, &x, 4); break; }
@@ -433,6 +445,38 @@ static bool cdataSet(CData *c, Value k, Value v) {
         return true;
     }
     return false;
+}
+
+// The type of an arithmetic result: the cdata operand's type; with two cdata
+// operands, the one with the higher rank (floats outrank ints, then size).
+static const CType *cdataResultType(Value x, Value y) {
+    CData *cx = isKind(x, O_CD) ? asObj(x) : NULL;
+    CData *cy = isKind(y, O_CD) ? asObj(y) : NULL;
+    if (!cx) return cy->ct;
+    if (!cy) return cx->ct;
+    int rx = (cx->ct->ct <= CT_F64 ? 100 : 0) + (int)cx->ct->size;
+    int ry = (cy->ct->ct <= CT_F64 ? 100 : 0) + (int)cy->ct->size;
+    return rx >= ry ? cx->ct : cy->ct;
+}
+
+// The result of an arithmetic op: a plain number, or a cdata of the result
+// type when an operand was cdata (so u32 math wraps like C).
+static Value arithResult(Value xv, Value yv, double res) {
+    if (!isKind(xv, O_CD) && !isKind(yv, O_CD)) return num(res);
+    const CType *ct = cdataResultType(xv, yv);
+    Value v = newCdata(ct);
+    scalarStore(((CData *)asObj(v))->data, ct->ct, res);
+    return v;
+}
+
+// Same for bitwise ops, computed on int64 and truncated to the result type.
+static Value bitResult(Value xv, Value yv, int64_t res) {
+    if (!isKind(xv, O_CD) && !isKind(yv, O_CD)) return num((double)res);
+    const CType *ct = cdataResultType(xv, yv);
+    if (ct->ct == CT_F32 || ct->ct == CT_F64) fail("attempt to perform bitwise op on a float cdata");
+    Value v = newCdata(ct);
+    scalarStoreI64(((CData *)asObj(v))->data, ct->ct, res);
+    return v;
 }
 
 // Initializes a scalar or pointer cdata from a Value at construction time.
@@ -528,6 +572,10 @@ static double toNum(Value v, const char *what) {
         double d = strtod(s->data, &end);
         if (end != s->data && *end == 0) return d;
     }
+    if (isKind(v, O_CD)) {
+        CData *c = asObj(v);
+        if (c->ct->ct != CT_STRUCT && c->ct->ct != CT_PTR) return scalarLoad(c->data, c->ct->ct);
+    }
     fail(what);
     return 0;
 }
@@ -547,7 +595,13 @@ static const char *toStr(Value v, char *buf, uint32_t *len) {
     else if (v == NIL) n = snprintf(buf, 32, "nil");
     else if (v == TRUE) n = snprintf(buf, 32, "true");
     else if (v == FALSE) n = snprintf(buf, 32, "false");
-    else if (kindOf(v) == O_CD) n = snprintf(buf, 32, "cdata<%s>: %p", ((CData *)asObj(v))->ct->tname->data, asObj(v));
+    else if (kindOf(v) == O_CD) {
+        // Numeric cdata is interchangeable with a Lua number, including how
+        // it prints. Structs and pointers keep the cdata<...> form.
+        CData *c = asObj(v);
+        if (c->ct->ct != CT_STRUCT && c->ct->ct != CT_PTR) n = snprintf(buf, 32, "%.14g", scalarLoad(c->data, c->ct->ct));
+        else n = snprintf(buf, 32, "cdata<%s>: %p", c->ct->tname->data, asObj(v));
+    }
     else if (kindOf(v) == O_CT) n = snprintf(buf, 32, "ctype<%s>", ((CType *)asObj(v))->tname->data);
     else n = snprintf(buf, 32, "%s: %p", kindOf(v) == O_TAB ? "table" : "function", asObj(v));
     *len = (uint32_t)n;
@@ -713,20 +767,20 @@ static int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         case NOT: R[a] = boo(isFalsy(R[b])); break;
         case UNM: {
             double x;
-            if (coerce(R[b], &x)) R[a] = num(-x);
+            if (coerce(R[b], &x)) R[a] = arithResult(R[b], R[b], -x);
             else R[a] = metaBin(MM_UNM, R[b], R[b], "attempt to negate a non-number");
             break;
         }
-        case BNOT: R[a] = num((double)~toInt(R[b], "attempt to complement a non-number")); break;
+        case BNOT: R[a] = bitResult(R[b], R[b], ~toInt(R[b], "attempt to complement a non-number")); break;
 
 #define ARITH(expr) { double x, y; \
-                      if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = num(expr); \
+                      if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = arithResult(R[b], R[c], (expr)); \
                       else R[a] = metaBin(MM_ADD + (i[0] - ADD), R[b], R[c], \
                                           "attempt to perform arithmetic on a non-number"); \
                       break; }
 #define BITOP(expr) { int64_t x = toInt(R[b], "attempt to perform bitwise op on a non-number"), \
                               y = toInt(R[c], "attempt to perform bitwise op on a non-number"); \
-                      R[a] = num((double)(expr)); break; }
+                      R[a] = bitResult(R[b], R[c], (expr)); break; }
 
         case ADD: ARITH(x + y)
         case SUB: ARITH(x - y)
@@ -744,7 +798,8 @@ static int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         case CONCAT: {
             char xb[32], yb[32];
             uint32_t xl, yl;
-            if ((!isNum(R[b]) && !isKind(R[b], O_STR)) || (!isNum(R[c]) && !isKind(R[c], O_STR))) {
+            if ((!isNum(R[b]) && !isKind(R[b], O_STR) && !isKind(R[b], O_CD)) ||
+                (!isNum(R[c]) && !isKind(R[c], O_STR) && !isKind(R[c], O_CD))) {
                 R[a] = metaBin(MM_CONCAT, R[b], R[c], "attempt to concatenate a non-string value");
                 break;
             }
@@ -1307,116 +1362,6 @@ NAT(natLoad) {
     return 1;
 }
 
-// --- raw file handles -------------------------------------------------------
-// Files are exposed as small integer ids; src/stdlib/init.lua wraps them in
-// the usual file objects. 0, 1 and 2 are stdin, stdout and stderr.
-
-#define MAXFILES 64
-static FILE *files[MAXFILES];
-
-static FILE *checkFile(Value v) {
-    double id = checkNum(v, "expected a file handle");
-    if (id < 0 || id >= MAXFILES || !files[(int)id]) fail("attempt to use a closed file");
-    return files[(int)id];
-}
-
-NAT(natFopen) {
-    (void)n;
-    Str *path = checkStr(ARG(0), "io.open expects a path");
-    Str *mode = checkStr(ARG(1), "io.open expects a mode");
-    int slot = 3;
-    while (slot < MAXFILES && files[slot]) slot++;
-    if (slot == MAXFILES) { r[0] = NIL; r[1] = str("too many open files"); return 2; }
-    FILE *f = fopen(path->data, mode->data);
-    if (!f) { r[0] = NIL; r[1] = str("cannot open file"); return 2; }
-    files[slot] = f;
-    r[0] = num(slot);
-    return 1;
-}
-
-NAT(natFclose) {
-    (void)n;
-    double id = checkNum(ARG(0), "expected a file handle");
-    if (id >= 3 && id < MAXFILES && files[(int)id]) {
-        fclose(files[(int)id]);
-        files[(int)id] = NULL;
-    }
-    r[0] = TRUE;
-    return 1;
-}
-
-// Reads exactly `count` bytes, or as many as remain; nil once at EOF.
-NAT(natFread) {
-    (void)n;
-    FILE *f = checkFile(ARG(0));
-    long count = (long)checkNum(ARG(1), "expected a byte count");
-    if (count <= 0) { r[0] = str(""); return 1; }
-    char *buf = malloc((size_t)count);
-    if (!buf) fail("out of memory");
-    size_t got = fread(buf, 1, (size_t)count, f);
-    r[0] = got ? newStr(buf, (uint32_t)got) : NIL;
-    free(buf);
-    return 1;
-}
-
-NAT(natFreadline) {
-    (void)n;
-    FILE *f = checkFile(ARG(0));
-    bool keep = !isFalsy(ARG(1));
-    size_t cap = 128, len = 0;
-    char *buf = malloc(cap);
-    if (!buf) fail("out of memory");
-    int ch;
-    while ((ch = fgetc(f)) != EOF) {
-        if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); if (!buf) fail("out of memory"); }
-        if (ch == '\n') { if (keep) buf[len++] = '\n'; break; }
-        buf[len++] = (char)ch;
-    }
-    r[0] = (ch == EOF && len == 0) ? NIL : newStr(buf, (uint32_t)len);
-    free(buf);
-    return 1;
-}
-
-NAT(natFreadall) {
-    (void)n;
-    FILE *f = checkFile(ARG(0));
-    size_t cap = 4096, len = 0;
-    char *buf = malloc(cap);
-    for (;;) {
-        if (len == cap) { cap *= 2; buf = realloc(buf, cap); }
-        if (!buf) fail("out of memory");
-        size_t got = fread(buf + len, 1, cap - len, f);
-        len += got;
-        if (got == 0) break;
-    }
-    r[0] = newStr(buf, (uint32_t)len);
-    free(buf);
-    return 1;
-}
-
-NAT(natFwrite) {
-    FILE *f = checkFile(ARG(0));
-    for (int i = 1; i < n; i++) writeValue(f, a[i]);
-    r[0] = TRUE;
-    return 1;
-}
-
-NAT(natFseek) {
-    (void)n;
-    FILE *f = checkFile(ARG(0));
-    Str *whence = checkStr(ARG(1), "seek expects a whence string");
-    long off = (long)checkNum(ARG(2), "seek expects an offset");
-    int mode = SEEK_CUR;
-    if (!strcmp(whence->data, "set")) mode = SEEK_SET;
-    else if (!strcmp(whence->data, "end")) mode = SEEK_END;
-    else if (strcmp(whence->data, "cur")) { r[0] = NIL; r[1] = str("invalid whence"); return 2; }
-    if (fseek(f, off, mode)) { r[0] = NIL; r[1] = str("seek failed"); return 2; }
-    r[0] = num((double)ftell(f));
-    return 1;
-}
-
-NAT(natFflush) { (void)n; fflush(checkFile(ARG(0))); r[0] = TRUE; return 1; }
-
 static int natFfiBind(Value *a, int n, Value *r);
 
 // ffi.lib(name?, defs?): opens a library and returns a table of bound
@@ -1601,6 +1546,20 @@ NAT(natFfiSizeof) {
     return 0;
 }
 
+// ffi.string(ptr, len?): turns raw memory into an lj string. Without len the
+// bytes up to the first NUL are used.
+NAT(natFfiString) {
+    Value v = ARG(0);
+    if (isKind(v, O_STR)) { r[0] = v; return 1; }
+    const char *p = valueToPtr(v);
+    if (!p) { r[0] = NIL; return 1; }
+    uint32_t len = isNil(ARG(1))
+        ? (uint32_t)strlen(p)
+        : (uint32_t)checkNum(ARG(1), "ffi.string expects a length");
+    r[0] = newStr(p, len);
+    return 1;
+}
+
 NAT(natClock) { (void)a; (void)n; r[0] = num((double)clock() / CLOCKS_PER_SEC); return 1; }
 NAT(natTime)  { (void)a; (void)n; r[0] = num((double)time(NULL)); return 1; }
 NAT(natExit)  { (void)r; exit(n > 0 ? (int)checkNum(a[0], "os.exit expects a number") : 0); }
@@ -1614,34 +1573,6 @@ NAT(natRandom) {
     }
     return 1;
 }
-
-// --- bit --------------------------------------------------------------------
-// 32-bit bit operations with LuaJIT's bit library semantics. Doing these in C
-// sidesteps double precision: a 64-bit logical shift of a negative number
-// exceeds 2^53 and would lose bits if computed in Lua.
-
-static uint32_t bitU32(Value v) { return (uint32_t)(int64_t)checkNum(v, "bit expects numbers"); }
-static uint32_t bitShift(Value v) { return bitU32(v) & 31; }
-static Value bitNum(uint32_t x) { return num((double)(int32_t)x); }
-
-NAT(natBitBand) { uint32_t acc = 0xFFFFFFFFu; for (int i = 0; i < n; i++) acc &= bitU32(a[i]); r[0] = bitNum(acc); return 1; }
-NAT(natBitBor)  { uint32_t acc = 0; for (int i = 0; i < n; i++) acc |= bitU32(a[i]); r[0] = bitNum(acc); return 1; }
-NAT(natBitBxor) { uint32_t acc = 0; for (int i = 0; i < n; i++) acc ^= bitU32(a[i]); r[0] = bitNum(acc); return 1; }
-NAT(natBitBnot) { r[0] = bitNum(~bitU32(ARG(0))); return 1; }
-NAT(natBitLshift) { r[0] = bitNum(bitU32(ARG(0)) << bitShift(ARG(1))); return 1; }
-NAT(natBitRshift) { r[0] = bitNum(bitU32(ARG(0)) >> bitShift(ARG(1))); return 1; }
-NAT(natBitArshift) { r[0] = num((double)((int32_t)bitU32(ARG(0)) >> bitShift(ARG(1)))); return 1; }
-NAT(natBitRol) {
-    uint32_t x = bitU32(ARG(0)), s = bitShift(ARG(1));
-    r[0] = bitNum(s ? (x << s) | (x >> (32 - s)) : x);
-    return 1;
-}
-NAT(natBitRor) {
-    uint32_t x = bitU32(ARG(0)), s = bitShift(ARG(1));
-    r[0] = bitNum(s ? (x >> s) | (x << (32 - s)) : x);
-    return 1;
-}
-NAT(natBitTobit) { r[0] = bitNum(bitU32(ARG(0))); return 1; }
 
 #define MATH1(name, fn) NAT(name) { (void)n; r[0] = num(fn(checkNum(ARG(0), "number expected"))); return 1; }
 MATH1(natFloor, floor)
@@ -1681,16 +1612,6 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "math", "log", natLog },
     { "math", "atan", natAtan },
     { "math", "random", natRandom },
-    { "bit", "band", natBitBand },
-    { "bit", "bor", natBitBor },
-    { "bit", "bxor", natBitBxor },
-    { "bit", "bnot", natBitBnot },
-    { "bit", "lshift", natBitLshift },
-    { "bit", "rshift", natBitRshift },
-    { "bit", "arshift", natBitArshift },
-    { "bit", "rol", natBitRol },
-    { "bit", "ror", natBitRor },
-    { "bit", "tobit", natBitTobit },
     { "os", "clock", natClock },
     { "os", "time", natTime },
     { "os", "exit", natExit },
@@ -1699,22 +1620,13 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "type", natFfiType },
     { "ffi", "struct", natFfiStruct },
     { "ffi", "sizeof", natFfiSizeof },
-    { "file", "open", natFopen },
-    { "file", "close", natFclose },
-    { "file", "read", natFread },
-    { "file", "readline", natFreadline },
-    { "file", "readall", natFreadall },
-    { "file", "write", natFwrite },
-    { "file", "seek", natFseek },
-    { "file", "flush", natFflush },
+    { "ffi", "string", natFfiString },
 };
 
 
 // Builds the table of C primitives handed to the stdlib chunk. Nothing is
 // installed into _G here; src/stdlib/init.lua decides what becomes public.
 static Value openLibs(void) {
-    files[0] = stdin; files[1] = stdout; files[2] = stderr;
-
     for (int i = 0; i < NMM; i++) mmName[i] = str(MM_NAMES[i]);
     mmName[NMM] = str("string");
 
@@ -1740,6 +1652,15 @@ static Value openLibs(void) {
         }
         tabSet(dst, str(NATIVES[i].name), obj(fn));
     }
+
+    // ffi.os names the host operating system.
+#if defined(_WIN32)
+    tabSet(asObj(tabGet(g, str("ffi"))), str("os"), str("windows"));
+#elif defined(__APPLE__)
+    tabSet(asObj(tabGet(g, str("ffi"))), str("os"), str("macos"));
+#else
+    tabSet(asObj(tabGet(g, str("ffi"))), str("os"), str("linux"));
+#endif
     return obj(g);
 }
 
