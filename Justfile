@@ -10,14 +10,17 @@ stdlib:
     lde run -- embed-compiler vm/compiler.h
 
 # Compile the C interpreter.
+# libdl for ffi's dlopen (glibc only; folded into libc elsewhere).
+dl := if os() == "linux" { "-ldl" } else { "" }
+
 build: stdlib
     mkdir -p vm/target
-    gcc -Wall -Wextra -std=c11 -O2 -o {{vm}} vm/vm.c -lm
+    gcc -Wall -Wextra -std=c11 -O2 -o {{vm}} vm/vm.c -lm {{dl}}
 
 # Compile with sanitizers, for debugging the interpreter.
 debug: stdlib
     mkdir -p vm/target
-    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -o {{vm}} vm/vm.c -lm
+    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -o {{vm}} vm/vm.c -lm {{dl}}
 
 # Run the whole test suite (compiler tests + the C VM through lde-test).
 test: build

@@ -22,7 +22,10 @@
 -- serialize() falls back to a pure-Lua f64 encoder there; both paths produce
 -- byte-identical output.
 local bit = require("bit")
+-- Only LuaJIT's ffi has cdef; lj's own ffi library (vm.c) does not, and the
+-- pure-Lua f64 encoder below is used there instead.
 local hasFfi, ffi = pcall(require, "ffi")
+hasFfi = hasFfi and type(ffi.cdef) == "function"
 if hasFfi then
 	ffi.cdef("typedef union { double d; uint8_t b[8]; } dbl_u;")
 end

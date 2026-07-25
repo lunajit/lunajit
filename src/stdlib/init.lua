@@ -561,6 +561,9 @@ end
 
 bit = raw.bit
 
+-- The foreign function interface: ffi.lib() / lib:bind() in vm.c.
+ffi = raw.ffi
+
 -- ============================================================================
 -- io
 --
@@ -727,7 +730,7 @@ end
 
 package = {
 	path = "./?.ljbc;./?/init.ljbc",
-	loaded = { bit = bit },
+	loaded = { bit = bit, ffi = ffi },
 	preload = {},
 }
 
