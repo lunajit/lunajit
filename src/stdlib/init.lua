@@ -7,7 +7,7 @@
 
 local raw = ...
 
-string, math, os = raw.string, raw.math, raw.os
+string = raw.string
 type, next, unpack, error, pcall, load = raw.type, raw.next, raw.unpack, raw.error, raw.pcall, raw.load
 loadstring = raw.load  -- the C load accepts both ljbc images and source
 setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.tonumber
@@ -15,7 +15,30 @@ rawget, rawset, rawlen, rawequal = raw.rawget, raw.rawset, raw.rawlen, raw.raweq
 
 local rawtostring = raw.rawtostring
 local byte, char, sub = string.byte, string.char, string.sub
-local floor = math.floor
+
+-- ============================================================================
+-- ffi
+--
+-- The foreign function interface: ffi.lib() / lib:bind() / ffi.type() /
+-- ffi.struct() in vm.c. ctypes are callable and construct cdata. Arithmetic
+-- on cdata keeps the cdata's type, so u32 math wraps like C. Everything below
+-- this section is pure Lua on top of it.
+-- ============================================================================
+
+ffi = raw.ffi
+
+--- Casts `val` to the type named `ty` (or an already-resolved ctype).
+--- Type lookups are cached; ctype(v) is the uncached direct form.
+local castCache = {}
+function ffi.cast(ty, val)
+	if type(ty) ~= "string" then return ty(val) end
+	local ct = castCache[ty]
+	if not ct then
+		ct = ffi.type(ty)
+		castCache[ty] = ct
+	end
+	return ct(val)
+end
 
 -- ============================================================================
 -- Base
@@ -129,7 +152,31 @@ end
 
 -- ============================================================================
 -- math
+--
+-- The one-argument functions and rand come from libm/libc through the ffi
+-- (lj links libm, so the process namespace already has every symbol).
 -- ============================================================================
+
+math = {}
+
+local libm = ffi.lib("c", {
+	floor = { { "f64" }, "f64" },
+	ceil  = { { "f64" }, "f64" },
+	sqrt  = { { "f64" }, "f64" },
+	sin   = { { "f64" }, "f64" },
+	cos   = { { "f64" }, "f64" },
+	tan   = { { "f64" }, "f64" },
+	exp   = { { "f64" }, "f64" },
+	log   = { { "f64" }, "f64" },
+	atan  = { { "f64" }, "f64" },
+	rand  = { {}, "i32" },
+})
+
+math.floor, math.ceil, math.sqrt = libm.floor, libm.ceil, libm.sqrt
+math.sin, math.cos, math.tan = libm.sin, libm.cos, libm.tan
+math.exp, math.log, math.atan = libm.exp, libm.log, libm.atan
+
+local floor = math.floor
 
 math.pi = 3.141592653589793
 math.huge = 1 / 0
@@ -154,7 +201,36 @@ function math.max(...xs)
 	return m
 end
 
+local RAND_MAX = 2147483647   -- glibc and macOS agree
+
+function math.random(m, n)
+	local x = libm.rand() / (RAND_MAX + 1)
+	if m == nil then return x end
+	if n == nil then return floor(x * m) + 1 end
+	return floor(m + x * (n - m + 1))
+end
+
 function math.randomseed() end
+
+-- ============================================================================
+-- os
+--
+-- clock, time and exit from libc through the ffi.
+-- ============================================================================
+
+os = {}
+
+local osc = ffi.lib("c", {
+	clock = { {}, "i64" },
+	time  = { { "ptr" }, "i64" },
+	exit  = { { "i32" }, "void" },
+})
+
+local CLOCKS_PER_SEC = ffi.os == "windows" and 1000 or 1000000
+
+function os.clock() return osc.clock() / CLOCKS_PER_SEC end
+function os.time() return osc.time(nil) end
+function os.exit(code) osc.exit(code ?? 0) end
 
 -- ============================================================================
 -- string
@@ -550,29 +626,6 @@ function string.format(fmt, ...xs)
 		out ..= pad(text, width, left, zero)
 	end
 	return out
-end
-
--- ============================================================================
--- ffi
---
--- The foreign function interface: ffi.lib() / lib:bind() / ffi.type() /
--- ffi.struct() in vm.c. ctypes are callable and construct cdata. Arithmetic
--- on cdata keeps the cdata's type, so u32 math wraps like C.
--- ============================================================================
-
-ffi = raw.ffi
-
---- Casts `val` to the type named `ty` (or an already-resolved ctype).
---- Type lookups are cached; ctype(v) is the uncached direct form.
-local castCache = {}
-function ffi.cast(ty, val)
-	if type(ty) ~= "string" then return ty(val) end
-	local ct = castCache[ty]
-	if not ct then
-		ct = ffi.type(ty)
-		castCache[ty] = ct
-	end
-	return ct(val)
 end
 
 -- ============================================================================

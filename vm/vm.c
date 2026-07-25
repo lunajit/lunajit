@@ -15,7 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define REGS      256              // registers per frame
 #define STACK    (REGS * 4096)     // total register slots
@@ -1560,31 +1559,6 @@ NAT(natFfiString) {
     return 1;
 }
 
-NAT(natClock) { (void)a; (void)n; r[0] = num((double)clock() / CLOCKS_PER_SEC); return 1; }
-NAT(natTime)  { (void)a; (void)n; r[0] = num((double)time(NULL)); return 1; }
-NAT(natExit)  { (void)r; exit(n > 0 ? (int)checkNum(a[0], "os.exit expects a number") : 0); }
-NAT(natRandom) {
-    double x = (double)rand() / ((double)RAND_MAX + 1);
-    if (n == 0) r[0] = num(x);
-    else if (n == 1) r[0] = num(floor(x * checkNum(a[0], "math.random expects numbers")) + 1);
-    else {
-        double lo = checkNum(a[0], "math.random expects numbers"), hi = checkNum(a[1], "math.random expects numbers");
-        r[0] = num(floor(lo + x * (hi - lo + 1)));
-    }
-    return 1;
-}
-
-#define MATH1(name, fn) NAT(name) { (void)n; r[0] = num(fn(checkNum(ARG(0), "number expected"))); return 1; }
-MATH1(natFloor, floor)
-MATH1(natCeil, ceil)
-MATH1(natSqrt, sqrt)
-MATH1(natSin, sin)
-MATH1(natCos, cos)
-MATH1(natTan, tan)
-MATH1(natExp, exp)
-MATH1(natLog, log)
-MATH1(natAtan, atan)
-
 static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { NULL, "type", natType },
     { NULL, "rawget", natRawget },
@@ -1602,19 +1576,6 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "string", "sub", natSub },
     { "string", "byte", natByte },
     { "string", "char", natChar },
-    { "math", "floor", natFloor },
-    { "math", "ceil", natCeil },
-    { "math", "sqrt", natSqrt },
-    { "math", "sin", natSin },
-    { "math", "cos", natCos },
-    { "math", "tan", natTan },
-    { "math", "exp", natExp },
-    { "math", "log", natLog },
-    { "math", "atan", natAtan },
-    { "math", "random", natRandom },
-    { "os", "clock", natClock },
-    { "os", "time", natTime },
-    { "os", "exit", natExit },
     { NULL, "load", natLoad },
     { "ffi", "lib", natFfiLib },
     { "ffi", "type", natFfiType },
