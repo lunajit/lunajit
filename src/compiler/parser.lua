@@ -422,6 +422,9 @@ function Parser:consumeAtom()
 	if self:consume("(") then
 		local e = self:consumeExpr()
 		self:assert(self:consume(")"), "expected ')'")
+		-- Parentheses are not just grouping: they truncate a call or `...` to a
+		-- single value, so the node has to remember it was wrapped.
+		if e then e.paren = true end
 		return e
 	end
 
@@ -668,7 +671,8 @@ function Parser:consumeStmt()
 		if self:consume("function") then
 			local name = self:assert(self:ident(), "expected function name")
 			local funcNode = self:parseFuncBody()
-			return { type = "local", vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
+			-- `recursive`: the name is in scope inside its own body.
+			return { type = "local", recursive = true, vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
 		end
 		local vars = self:separated(self.identParser)
 		if self:consume("=") then
@@ -683,7 +687,7 @@ function Parser:consumeStmt()
 		if self:consume("function") then
 			local name = self:assert(self:ident(), "expected function name")
 			local funcNode = self:parseFuncBody()
-			return { type = "local", isConst = true, vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
+			return { type = "local", isConst = true, recursive = true, vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
 		end
 		local vars = self:separated(self.identParser)
 		if self:consume("=") then

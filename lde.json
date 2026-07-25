@@ -1,5 +1,9 @@
 {
-  "name": "lj",
-  "version": "0.1.0",
-  "dependencies": {}
+	"name": "lj",
+	"version": "0.1.0",
+	"dependencies": {
+		"process": {
+			"git": "https://github.com/lde-org/process"
+		}
+	}
 }

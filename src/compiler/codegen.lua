@@ -1,18 +1,10 @@
-local Proto       = require("lj.compiler.opcode")
-local Op          = Proto.Op
+local Proto      = require("lj.compiler.opcode")
 
-local ENV_REG     = 0
-local MULTIRET    = -1
-local VARARG_ALL  = 0
-local VARARG_RESA = 256
-
----@param i number  1-based expression index
----@param n number   number of expressions
----@param remaining number  number of unfilled target slots
----@param e Node
-local function isMultiCall(i, n, remaining, e)
-	return i == n and remaining > 1 and e.type == "call"
-end
+local ENV_REG    = 0
+--- Passed as a value count to mean "as many as there are".
+local MULTI      = -1
+--- Passed as a vararg count to mean "pack them into a table".
+local PACK       = 0
 
 ---@class lj.Codegen.Context
 ---@field chunk lj.Proto
@@ -20,11 +12,12 @@ end
 ---@field constCount number
 ---@field locals table<string, number>
 ---@field constLocals table<string, true>
----@field regCount number
+---@field regCount number  first free register
+---@field liveTop number   first register above every named local currently in scope
 ---@field labels table<string, number>
 ---@field patches table<string, {pos:number}[]>
----@field scopeStack {regCount:number, decls:string[][], prev:table<string,number>, prevConst:table<string,true>}[]
----@field loopStack string[]
+---@field scopeStack {regCount:number, liveTop:number, decls:string[][], prev:table<string,number>, prevConst:table<string,true>}[]
+---@field loopStack {cont:string, end_:string, base:number}[]
 ---@field outerCtx? lj.Codegen.Context
 ---@field capturedRegs? table<number, boolean>
 ---@field uvMap? table<string, number>
@@ -39,7 +32,9 @@ local function makeContext(chunk)
 		locals = {},
 		constLocals = {},
 		regCount = ENV_REG + 1,
+		liveTop = ENV_REG + 1,
 		labels = {},
+		labelSeq = 0,
 		patches = {},
 		scopeStack = {},
 		loopStack = {},
@@ -48,24 +43,33 @@ end
 
 ---@param ctx lj.Codegen.Context
 local function enterScope(ctx)
-	ctx.scopeStack[#ctx.scopeStack + 1] = { regCount = ctx.regCount, decls = {}, prev = {}, prevConst = {} }
+	ctx.scopeStack[#ctx.scopeStack + 1] =
+		{ regCount = ctx.regCount, liveTop = ctx.liveTop, decls = {}, prev = {}, prevConst = {} }
+end
+
+--- Emit a CLOSE if any local at or above `reg` was captured by a closure.
+--- CLOSE takes the lowest register to close; everything above it goes too.
+---@param ctx lj.Codegen.Context
+---@param reg number
+local function closeFrom(ctx, reg)
+	if not ctx.capturedRegs then return end
+	local found = false
+	for r in pairs(ctx.capturedRegs) do
+		if r >= reg then
+			found = true
+			ctx.capturedRegs[r] = nil
+		end
+	end
+	if found then ctx.chunk:closeUpval(reg) end
 end
 
 ---@param ctx lj.Codegen.Context
 local function exitScope(ctx)
 	local frame = ctx.scopeStack[#ctx.scopeStack]
 	ctx.scopeStack[#ctx.scopeStack] = nil
-	-- Close any upvalues that reference locals in this scope.
-	-- The scope's regCount marks the first register of this scope.
-	-- Any captured registers >= frame.regCount are in this scope.
-	if ctx.capturedRegs then
-		for reg, _ in pairs(ctx.capturedRegs) do
-			if reg >= frame.regCount then
-				ctx.chunk:closeUpval(reg)
-				ctx.capturedRegs[reg] = nil
-			end
-		end
-	end
+
+	closeFrom(ctx, frame.regCount)
+
 	-- Restore shadowed outer locals before clearing this scope's declarations.
 	for name, prevReg in pairs(frame.prev) do
 		ctx.locals[name] = prevReg
@@ -82,25 +86,38 @@ local function exitScope(ctx)
 		end
 	end
 	ctx.regCount = frame.regCount
+	ctx.liveTop = frame.liveTop
 end
 
 ---@param ctx lj.Codegen.Context
 ---@return number
 local function allocReg(ctx)
 	local reg = ctx.regCount
-	ctx.regCount = ctx.regCount + 1
+	ctx.regCount = reg + 1
+	if reg > 250 then error("codegen: out of registers") end
 	return reg
 end
 
+--- Reserve `n` consecutive registers without binding names to them yet.
+---@param ctx lj.Codegen.Context
+---@param n number
+---@return number base
+local function allocRegs(ctx, n)
+	local base = ctx.regCount
+	for _ = 1, n do allocReg(ctx) end
+	return base
+end
+
+--- Bind names to already-reserved consecutive registers starting at `base`.
+--- Binding happens after the initializers are compiled, so `local x = x` sees
+--- the outer x.
 ---@param ctx lj.Codegen.Context
 ---@param names string[]
----@return number[] registers
-local function allocLocals(ctx, names)
-	local regs = {}
-	for _, name in ipairs(names) do
-		local reg = allocReg(ctx)
-		if #ctx.scopeStack > 0 then
-			local frame = ctx.scopeStack[#ctx.scopeStack]
+---@param base number
+local function bindLocals(ctx, names, base)
+	local frame = ctx.scopeStack[#ctx.scopeStack]
+	for i, name in ipairs(names) do
+		if frame then
 			local old = ctx.locals[name]
 			if old and not frame.prev[name] then
 				frame.prev[name] = old
@@ -111,13 +128,12 @@ local function allocLocals(ctx, names)
 				ctx.constLocals[name] = nil
 			end
 		end
-		ctx.locals[name] = reg
-		regs[#regs + 1] = reg
+		ctx.locals[name] = base + i - 1
 	end
-	if #ctx.scopeStack > 0 then
-		ctx.scopeStack[#ctx.scopeStack].decls[#ctx.scopeStack[#ctx.scopeStack].decls + 1] = names
+	if frame then
+		frame.decls[#frame.decls + 1] = names
 	end
-	return regs
+	ctx.liveTop = math.max(ctx.liveTop, base + #names)
 end
 
 ---@param ctx lj.Codegen.Context
@@ -187,6 +203,16 @@ local function patchPos(ctx)
 	return ctx.chunk.opCount
 end
 
+--- A fresh internal label. The '@' prefix keeps these out of the namespace of
+--- user-written goto labels.
+---@param ctx lj.Codegen.Context
+---@param kind string
+---@return string
+local function newLabel(ctx, kind)
+	ctx.labelSeq = ctx.labelSeq + 1
+	return "@" .. kind .. ctx.labelSeq
+end
+
 ---@param ctx lj.Codegen.Context
 ---@param name string
 local function defineLabel(ctx, name)
@@ -218,7 +244,9 @@ local function applyPatches(ctx)
 		local target = ctx.labels[name]
 		if target then
 			for _, p in ipairs(patches) do
-				ctx.chunk.ops[p.pos][3] = target - p.pos - 1
+				local off = target - p.pos - 1
+				if off < -32768 or off > 32767 then error("codegen: jump out of range") end
+				ctx.chunk.ops[p.pos][3] = off
 			end
 		end
 	end
@@ -254,6 +282,33 @@ local function constIdx(ctx, value)
 	return idx
 end
 
+--- R[dst] = R[tbl][key], where key is a compile-time constant.
+---@param ctx lj.Codegen.Context
+local function getField(ctx, dst, tbl, key)
+	local kReg = allocReg(ctx)
+	ctx.chunk:loadConstant(kReg, constIdx(ctx, key))
+	ctx.chunk:getTable(dst, tbl, kReg)
+	ctx.regCount = kReg
+end
+
+--- R[tbl][key] = R[val], where key is a compile-time constant.
+---@param ctx lj.Codegen.Context
+local function setField(ctx, tbl, key, val)
+	local kReg = allocReg(ctx)
+	ctx.chunk:loadConstant(kReg, constIdx(ctx, key))
+	ctx.chunk:setTable(tbl, kReg, val)
+	ctx.regCount = kReg
+end
+
+--- Expressions that can yield any number of values. A safe call is not one of
+--- them: its short-circuit path produces exactly one value (nil), so it is
+--- always truncated to a single result.
+---@param node Node
+local function isMulti(node)
+	local t = node.type
+	return (t == "call" or t == "vararg") and not node.paren
+end
+
 ---@param ctx lj.Codegen.Context
 ---@param node Node
 ---@param dst number
@@ -269,19 +324,16 @@ local function compileIdent(ctx, node, dst)
 		ctx.chunk:getUpval(dst, uvIdx)
 		return
 	end
-	ctx.chunk:getField(dst, ENV_REG, constIdx(ctx, name))
+	getField(ctx, dst, ENV_REG, name)
 end
 
----@param ctx lj.Codegen.Context
----@param node Node
----@param dst number
 ---Map of binary-op AST types to { fn = Proto method, flip = swap a/b, invert = add NOT }.
 local BINOPS = {
 	["+"]  = { fn = "add" },
 	["-"]  = { fn = "sub" },
 	["*"]  = { fn = "mul" },
 	["/"]  = { fn = "div" },
-	["//"]  = { fn = "idiv" },
+	["//"] = { fn = "idiv" },
 	["%"]  = { fn = "mod" },
 	["^"]  = { fn = "pow" },
 	["|"]  = { fn = "bor" },
@@ -290,6 +342,7 @@ local BINOPS = {
 	["<<"] = { fn = "shl" },
 	[">>"] = { fn = "shr" },
 	["~>>"] = { fn = "sar" },
+	[".."] = { fn = "concat" },
 	["=="] = { fn = "equals" },
 	["~="] = { fn = "equals", invert = true },
 	["!="] = { fn = "equals", invert = true },
@@ -300,17 +353,119 @@ local BINOPS = {
 }
 
 ---@param ctx lj.Codegen.Context
+---@param dst number
+---@param a number
+---@param b number
+---@param bo { fn: string, flip?: boolean, invert?: boolean }
+local function emitBinop(ctx, dst, a, b, bo)
+	if bo.flip then a, b = b, a end
+	ctx.chunk[bo.fn](ctx.chunk, dst, a, b)
+	if bo.invert then ctx.chunk:logicalNot(dst, dst) end
+end
+
+---@param ctx lj.Codegen.Context
 ---@param node Node
 ---@param dst number
 ---@param bo { fn: string, flip?: boolean, invert?: boolean }
 local function compileBinaryOp(ctx, node, dst, bo)
-	compileExpr(ctx, node.lhs, dst)
+	local save = ctx.regCount
+	local aReg = dst
+	-- The result register may alias a live local, so evaluate into a scratch
+	-- register unless dst is already the top of the register stack.
+	if dst < save - 1 then aReg = allocReg(ctx) end
+	compileExpr(ctx, node.lhs, aReg)
 	local bReg = allocReg(ctx)
 	compileExpr(ctx, node.rhs, bReg)
-	local a, b = dst, bReg
-	if bo.flip then a, b = b, dst end
-	ctx.chunk[bo.fn](ctx.chunk, dst, a, b)
-	if bo.invert then ctx.chunk:logicalNot(dst, dst) end
+	emitBinop(ctx, dst, aReg, bReg, bo)
+	ctx.regCount = save
+end
+
+--- Emit the argument list of a call and the CALL itself. `base` holds the
+--- callee and `argBase` the first argument slot (base+1, or base+2 for a
+--- method call whose receiver is already in place).
+---@param ctx lj.Codegen.Context
+---@param args Node[]
+---@param base number
+---@param argBase number
+---@param nres number  wanted result count, or MULTI
+local function emitCall(ctx, args, base, argBase, nres)
+	local n = #args
+	local nargs = (argBase - base - 1) + n
+	for i, a in ipairs(args) do
+		local reg = argBase + i - 1
+		ctx.regCount = reg + 1
+		if i == n and isMulti(a) then
+			compileExpr(ctx, a, reg, MULTI)
+			nargs = MULTI
+		else
+			compileExpr(ctx, a, reg, 1)
+		end
+	end
+	ctx.regCount = math.max(ctx.regCount, base + 1)
+	ctx.chunk:call(base, nargs, nres)
+end
+
+--- Emit a call whose receiver has already been evaluated into `recv`
+--- (or a plain call, when `recv` is nil and the callee is in `base`).
+---@param ctx lj.Codegen.Context
+local function emitCallOn(ctx, node, base, recv, nres)
+	local argBase = base + 1
+	if recv then
+		if node.method then
+			getField(ctx, base, recv, node.method)
+		else
+			ctx.chunk:move(base, recv)
+		end
+	end
+	if node.method then
+		ctx.regCount = math.max(ctx.regCount, argBase + 1)
+		ctx.chunk:move(argBase, recv)
+		argBase = argBase + 1
+	end
+	emitCall(ctx, node.args, base, argBase, nres)
+end
+
+--- Emit a call. Arguments are laid out at base+1..; results land at base..
+---@param ctx lj.Codegen.Context
+---@param node Node
+---@param base number  function register
+---@param nres number  wanted result count, or MULTI
+local function compileCallAt(ctx, node, base, nres)
+	ctx.regCount = math.max(ctx.regCount, base + 1)
+	if node.method then
+		-- t:m(...) evaluates t once, then passes it as the first argument.
+		local recv = allocReg(ctx)
+		compileExpr(ctx, node.prefix, recv)
+		emitCallOn(ctx, node, base, recv, nres)
+	else
+		compileExpr(ctx, node.prefix, base)
+		emitCallOn(ctx, node, base, nil, nres)
+	end
+end
+
+---@param ctx lj.Codegen.Context
+---@param node Node
+---@param dst number
+---@param nres number
+local function compileCall(ctx, node, dst, nres)
+	local save = ctx.regCount
+	-- A call clobbers everything from its base upward, so it can only run in
+	-- place when dst sits at the top of the register stack.
+	if nres == 1 and dst < save - 1 then
+		local base = allocReg(ctx)
+		compileCallAt(ctx, node, base, 1)
+		ctx.chunk:move(dst, base)
+	else
+		compileCallAt(ctx, node, dst, nres)
+	end
+	ctx.regCount = save
+end
+
+--- R[dst] = (R[src] == nil), using one scratch register.
+---@param ctx lj.Codegen.Context
+local function emitIsNil(ctx, dst, src)
+	ctx.chunk:loadNil(dst)
+	ctx.chunk:equals(dst, src, dst)
 end
 
 compileExpr = function(ctx, node, dst, nresults)
@@ -320,31 +475,27 @@ compileExpr = function(ctx, node, dst, nresults)
 	if t == "number" or t == "string" then
 		ctx.chunk:loadConstant(dst, constIdx(ctx, node.value))
 	elseif t == "bool" then
-		ctx.chunk:loadBool(dst, node.value and 1 or 0)
+		ctx.chunk:loadConstant(dst, constIdx(ctx, node.value))
 	elseif t == "nil" then
-		ctx.chunk:loadNil(dst, 1)
+		ctx.chunk:loadNil(dst)
 	elseif t == "vararg" then
-		ctx.chunk:vararg(dst, 1)
+		ctx.chunk:vararg(dst, nresults)
 	elseif t == "ident" then
 		compileIdent(ctx, node, dst)
-	elseif t == "bnot" then
-		compileExpr(ctx, node.rhs, dst)
-		ctx.chunk:bnot(dst, dst)
 	elseif BINOPS[t] then
 		compileBinaryOp(ctx, node, dst, BINOPS[t])
-	elseif t == "not" then
-		compileExpr(ctx, node.rhs, dst)
-		ctx.chunk:logicalNot(dst, dst)
-	elseif t == "unm" then
-		compileExpr(ctx, node.rhs, dst)
-		ctx.chunk:unm(dst, dst)
-	elseif t == "len" then
-		compileExpr(ctx, node.rhs, dst)
-		ctx.chunk:length(dst, dst)
+	elseif t == "not" or t == "unm" or t == "len" or t == "bnot" then
+		local save = ctx.regCount
+		local src = dst
+		if dst < save - 1 then src = allocReg(ctx) end
+		compileExpr(ctx, node.rhs, src)
+		local fn = t == "not" and "logicalNot" or t == "unm" and "unm" or t == "len" and "length" or "bnot"
+		ctx.chunk[fn](ctx.chunk, dst, src)
+		ctx.regCount = save
 	elseif t == "?:" then
+		local labelElse = newLabel(ctx, "tern_else")
+		local labelEnd = newLabel(ctx, "tern_end")
 		compileExpr(ctx, node.cond, dst)
-		local labelElse = "tern_else_" .. tostring(#ctx.chunk.ops)
-		local labelEnd = "tern_end_" .. tostring(#ctx.chunk.ops)
 		jumpIfFalseTo(ctx, dst, labelElse)
 		compileExpr(ctx, node.consequent, dst)
 		jumpTo(ctx, labelEnd)
@@ -352,207 +503,432 @@ compileExpr = function(ctx, node, dst, nresults)
 		compileExpr(ctx, node.alternate, dst)
 		defineLabel(ctx, labelEnd)
 	elseif t == "??" then
+		local save = ctx.regCount
+		local labelEnd = newLabel(ctx, "coalesce_end")
 		compileExpr(ctx, node.lhs, dst)
-		local labelRhs = "coalesce_rhs_" .. tostring(#ctx.chunk.ops)
-		local labelEnd = "coalesce_end_" .. tostring(#ctx.chunk.ops)
-		local nilReg = allocReg(ctx)
-		ctx.chunk:loadNil(nilReg, 1)
-		ctx.chunk:equals(dst, dst, nilReg)
-		ctx.chunk:logicalNot(dst, dst)
-		jumpIfFalseTo(ctx, dst, labelRhs)
-		compileExpr(ctx, node.lhs, dst)
-		jumpTo(ctx, labelEnd)
-		defineLabel(ctx, labelRhs)
+		local cReg = allocReg(ctx)
+		emitIsNil(ctx, cReg, dst)
+		jumpIfFalseTo(ctx, cReg, labelEnd)
 		compileExpr(ctx, node.rhs, dst)
 		defineLabel(ctx, labelEnd)
-	elseif t == "safedot" then
-		local tblReg = allocReg(ctx)
-		compileExpr(ctx, node.prefix, tblReg)
-		local labelEnd = "safedot_end_" .. tostring(#ctx.chunk.ops)
-		local labelDot = "safedot_dot_" .. tostring(#ctx.chunk.ops)
-		local nilReg = allocReg(ctx)
-		ctx.chunk:loadNil(nilReg, 1)
-		ctx.chunk:equals(dst, tblReg, nilReg)
-		jumpIfFalseTo(ctx, dst, labelDot)
-		ctx.chunk:loadNil(dst, 1)
-		jumpTo(ctx, labelEnd)
-		defineLabel(ctx, labelDot)
-		ctx.chunk:getField(dst, tblReg, constIdx(ctx, node.field))
-		defineLabel(ctx, labelEnd)
-	elseif t == "safeindex" then
-		local tblReg = allocReg(ctx)
-		compileExpr(ctx, node.prefix, tblReg)
-		local labelEnd = "safeidx_end_" .. tostring(#ctx.chunk.ops)
-		local labelIdx = "safeidx_idx_" .. tostring(#ctx.chunk.ops)
-		local nilReg = allocReg(ctx)
-		ctx.chunk:loadNil(nilReg, 1)
-		ctx.chunk:equals(dst, tblReg, nilReg)
-		jumpIfFalseTo(ctx, dst, labelIdx)
-		ctx.chunk:loadNil(dst, 1)
-		jumpTo(ctx, labelEnd)
-		defineLabel(ctx, labelIdx)
-		local keyReg = allocReg(ctx)
-		compileExpr(ctx, node.key, keyReg)
-		ctx.chunk:getTable(dst, tblReg, keyReg)
-		defineLabel(ctx, labelEnd)
-	elseif t == "safecall" then
-		local prefixReg = allocReg(ctx)
-		compileExpr(ctx, node.prefix, prefixReg)
-		local labelEnd = "safecall_end_" .. tostring(#ctx.chunk.ops)
-		local labelCall = "safecall_do_" .. tostring(#ctx.chunk.ops)
-		local nilReg = allocReg(ctx)
-		ctx.chunk:loadNil(nilReg, 1)
-		ctx.chunk:equals(dst, prefixReg, nilReg)
-		jumpIfFalseTo(ctx, dst, labelCall)
-		ctx.chunk:loadNil(dst, 1)
-		jumpTo(ctx, labelEnd)
-		defineLabel(ctx, labelCall)
-		if node.method then
-			local keyIdx = constIdx(ctx, node.method)
-			ctx.chunk:getField(dst, prefixReg, keyIdx)
-			local argBase = dst + 1
-			ctx.regCount = math.max(ctx.regCount, argBase + 1)
-			ctx.chunk:move(argBase, prefixReg)
-			for i, a in ipairs(node.args) do
-				local aReg = argBase + i
-				ctx.regCount = math.max(ctx.regCount, aReg + 1)
-				compileExpr(ctx, a, aReg)
-			end
-			ctx.regCount = math.max(ctx.regCount, argBase + #node.args + 1)
-			ctx.chunk:call(dst, #node.args + 1, nresults)
+		ctx.regCount = save
+	elseif t == "safedot" or t == "safeindex" or t == "safecall" then
+		local save = ctx.regCount
+		local label = newLabel(ctx, "safe")
+		local pReg = allocReg(ctx)
+		compileExpr(ctx, node.prefix, pReg)
+		local cReg = allocReg(ctx)
+		emitIsNil(ctx, cReg, pReg)
+		jumpIfFalseTo(ctx, cReg, label .. "_ok")
+		ctx.regCount = cReg
+		ctx.chunk:loadNil(dst)
+		jumpTo(ctx, label .. "_end")
+		defineLabel(ctx, label .. "_ok")
+		if t == "safedot" then
+			getField(ctx, dst, pReg, node.field)
+		elseif t == "safeindex" then
+			local kReg = allocReg(ctx)
+			compileExpr(ctx, node.key, kReg)
+			ctx.chunk:getTable(dst, pReg, kReg)
+			ctx.regCount = kReg
 		else
-			ctx.chunk:move(dst, prefixReg)
-			local argBase = dst + 1
-			for i, a in ipairs(node.args) do
-				local aReg = argBase + i - 1
-				ctx.regCount = math.max(ctx.regCount, aReg + 1)
-				compileExpr(ctx, a, aReg)
-			end
-			ctx.regCount = math.max(ctx.regCount, argBase + #node.args)
-			ctx.chunk:call(dst, #node.args, nresults)
+			-- The prefix is already evaluated; call it (or its method) directly.
+			local base = allocReg(ctx)
+			emitCallOn(ctx, node, base, pReg, nresults)
+			if base ~= dst then ctx.chunk:move(dst, base) end
 		end
-		defineLabel(ctx, labelEnd)
-	elseif t == ".." then
-		local segments = {}
-		flattenConcat(node, segments)
-		local startReg = dst
-		for i, seg in ipairs(segments) do
-			local reg = startReg + i - 1
-			compileExpr(ctx, seg, reg)
-		end
-		if startReg + #segments - 1 >= ctx.regCount then
-			ctx.regCount = startReg + #segments
-		end
-		ctx.chunk:concat(dst, startReg, startReg + #segments - 1)
+		defineLabel(ctx, label .. "_end")
+		ctx.regCount = save
 	elseif t == "and" then
 		compileExpr(ctx, node.lhs, dst)
-		local labelDone = "and_done_" .. tostring(dst) .. "_" .. tostring(#ctx.chunk.ops)
+		local labelDone = newLabel(ctx, "and_done")
 		jumpIfFalseTo(ctx, dst, labelDone)
 		compileExpr(ctx, node.rhs, dst)
 		defineLabel(ctx, labelDone)
 	elseif t == "or" then
 		compileExpr(ctx, node.lhs, dst)
-		local labelRhs = "or_rhs_" .. tostring(#ctx.chunk.ops)
-		local labelEnd = "or_end_" .. tostring(#ctx.chunk.ops)
+		local labelRhs = newLabel(ctx, "or_rhs")
+		local labelEnd = newLabel(ctx, "or_end")
 		jumpIfFalseTo(ctx, dst, labelRhs)
 		jumpTo(ctx, labelEnd)
 		defineLabel(ctx, labelRhs)
 		compileExpr(ctx, node.rhs, dst)
 		defineLabel(ctx, labelEnd)
 	elseif t == "table" then
-		ctx.chunk:newTable(dst)
+		local save = ctx.regCount
+		local tReg = dst
+		if dst < save - 1 then tReg = allocReg(ctx) end
+		ctx.chunk:newTable(tReg)
 		local arrIdx = 1
+		local last = node.fields[#node.fields]
 		for _, f in ipairs(node.fields) do
-			if f.name then
-				local keyIdx = constIdx(ctx, f.name)
+			local mark = ctx.regCount
+			if f == last and not f.name and not f.key and isMulti(f.value) then
+				-- A trailing call or `...` contributes all of its values.
+				local iReg = allocReg(ctx)
+				ctx.chunk:loadConstant(iReg, constIdx(ctx, arrIdx))
+				local vBase = allocReg(ctx)
+				compileExpr(ctx, f.value, vBase, MULTI)
+				ctx.chunk:setList(tReg, vBase, iReg)
+			elseif f.name then
 				local vReg = allocReg(ctx)
 				compileExpr(ctx, f.value, vReg)
-				ctx.chunk:setField(dst, keyIdx, vReg)
-			elseif f.key then
-				local kReg = allocReg(ctx)
-				compileExpr(ctx, f.key, kReg)
-				local vReg = allocReg(ctx)
-				compileExpr(ctx, f.value, vReg)
-				ctx.chunk:setTable(dst, kReg, vReg)
+				setField(ctx, tReg, f.name, vReg)
 			else
-				-- Array-like: assign to next integer key
 				local kReg = allocReg(ctx)
-				ctx.chunk:loadConstant(kReg, constIdx(ctx, arrIdx))
+				if f.key then
+					compileExpr(ctx, f.key, kReg)
+				else
+					ctx.chunk:loadConstant(kReg, constIdx(ctx, arrIdx))
+					arrIdx = arrIdx + 1
+				end
 				local vReg = allocReg(ctx)
 				compileExpr(ctx, f.value, vReg)
-				ctx.chunk:setTable(dst, kReg, vReg)
-				arrIdx = arrIdx + 1
+				ctx.chunk:setTable(tReg, kReg, vReg)
 			end
+			ctx.regCount = mark
 		end
+		if tReg ~= dst then ctx.chunk:move(dst, tReg) end
+		ctx.regCount = save
 	elseif t == "dot" then
+		local save = ctx.regCount
 		local tblReg = allocReg(ctx)
 		compileExpr(ctx, node.prefix, tblReg)
-		local keyIdx = constIdx(ctx, node.field)
-		ctx.chunk:getField(dst, tblReg, keyIdx)
+		getField(ctx, dst, tblReg, node.field)
+		ctx.regCount = save
 	elseif t == "index" then
+		local save = ctx.regCount
 		local tblReg = allocReg(ctx)
 		compileExpr(ctx, node.prefix, tblReg)
 		local keyReg = allocReg(ctx)
 		compileExpr(ctx, node.key, keyReg)
 		ctx.chunk:getTable(dst, tblReg, keyReg)
+		ctx.regCount = save
 	elseif t == "call" then
-		if node.method then
-			-- Method call t:f(args): compile t, get t.f, pass t as first arg
-			local recvReg = allocReg(ctx)
-			compileExpr(ctx, node.prefix, recvReg)
-			local keyIdx = constIdx(ctx, node.method)
-			ctx.chunk:getField(dst, recvReg, keyIdx)
-			local argBase = dst + 1
-			ctx.regCount = math.max(ctx.regCount, argBase + 1)
-			ctx.chunk:move(argBase, recvReg)
-			for i, a in ipairs(node.args) do
-				local aReg = argBase + i
-				ctx.regCount = math.max(ctx.regCount, aReg + 1)
-				compileExpr(ctx, a, aReg)
-			end
-			ctx.regCount = math.max(ctx.regCount, argBase + #node.args + 1)
-			ctx.chunk:call(dst, #node.args + 1, nresults)
-		else
-			compileExpr(ctx, node.prefix, dst)
-			local argBase = dst + 1
-			for i, a in ipairs(node.args) do
-				local aReg = argBase + i - 1
-				ctx.regCount = math.max(ctx.regCount, aReg + 1)
-				compileExpr(ctx, a, aReg)
-			end
-			ctx.regCount = math.max(ctx.regCount, argBase + #node.args)
-			ctx.chunk:call(dst, #node.args, nresults)
-		end
+		compileCall(ctx, node, dst, nresults)
 	elseif t == "func" then
 		local subChunk = compileChunk(node.body, node.params, node.vararg, ctx, node.varargName)
 		ctx.constCount = ctx.constCount + 1
 		local fidx = ctx.constCount
 		ctx.chunk.constants[fidx] = subChunk
 		ctx.chunk:closure(dst, fidx)
-		-- If inside a loop, close captured upvalues immediately so each
-		-- iteration's closure snapshots the current value, not a shared ref.
-		if #ctx.loopStack > 0 then
-			for _, desc in ipairs(subChunk.upvalues) do
-				if desc > 0 then
-					ctx.chunk:closeUpval(desc)
-				end
-			end
-		end
 	else
 		error("codegen: unsupported expression type: " .. tostring(t))
 	end
 end
 
+--- Evaluate an expression list into `want` consecutive registers at `base`.
+--- A trailing call or `...` expands to fill whatever slots are left over.
+---@param ctx lj.Codegen.Context
+---@param exprs Node[]
+---@param base number
+---@param want number
+local function compileExprList(ctx, exprs, base, want)
+	local n = #exprs
+	ctx.regCount = math.max(ctx.regCount, base + want)
+	for i, e in ipairs(exprs) do
+		if i > want then
+			-- Surplus expression: evaluate for its side effects only.
+			local tmp = allocReg(ctx)
+			compileExpr(ctx, e, tmp)
+			ctx.regCount = tmp
+		else
+			local reg = base + i - 1
+			local nres = 1
+			if i == n and want > n and isMulti(e) then nres = want - n + 1 end
+			compileExpr(ctx, e, reg, nres)
+			if nres > 1 then return end
+		end
+	end
+	for i = n + 1, want do
+		ctx.chunk:loadNil(base + i - 1)
+	end
+end
+
 local compileStmt
+
+--- Compile a block's statements into the current scope.
+---@param ctx lj.Codegen.Context
+---@param block Node
+local function compileStmts(ctx, block)
+	for _, stmt in ipairs(block.body) do
+		local save = math.max(ctx.regCount, ctx.liveTop)
+		compileStmt(ctx, stmt)
+		-- Statement temporaries die with the statement; declared locals do not.
+		ctx.regCount = math.max(ctx.liveTop, math.min(save, ctx.regCount))
+	end
+end
 
 ---@param ctx lj.Codegen.Context
 ---@param block Node
 local function compileBlock(ctx, block)
 	enterScope(ctx)
-	for _, stmt in ipairs(block.body) do
-		compileStmt(ctx, stmt)
-	end
+	compileStmts(ctx, block)
 	exitScope(ctx)
+end
+
+---@param ctx lj.Codegen.Context
+---@param stmt Node
+local function compileLocal(ctx, stmt)
+	local names = {}
+	for _, v in ipairs(stmt.vars) do
+		names[#names + 1] = v.value
+	end
+	-- Prevent shadowing of const variables from outer scopes.
+	for _, name in ipairs(names) do
+		if ctx.constLocals[name] then
+			error("cannot declare '" .. name .. "' - shadows a const variable")
+		end
+	end
+
+	local base = allocRegs(ctx, #names)
+	-- `local function f` binds the name first so the body can recurse.
+	if stmt.recursive then bindLocals(ctx, names, base) end
+
+	if #stmt.exprs > 0 then
+		compileExprList(ctx, stmt.exprs, base, #names)
+	else
+		for i = 1, #names do ctx.chunk:loadNil(base + i - 1) end
+	end
+
+	if not stmt.recursive then bindLocals(ctx, names, base) end
+	if stmt.isConst then
+		for _, name in ipairs(names) do
+			ctx.constLocals[name] = true
+		end
+	end
+end
+
+--- Store R[valReg] into the assignment target `v`.
+---@param ctx lj.Codegen.Context
+---@param v Node
+---@param valReg number
+local function compileStore(ctx, v, valReg)
+	if v.type == "ident" then
+		if ctx.constLocals[v.value] then
+			error("cannot assign to const variable '" .. v.value .. "'")
+		end
+		local reg = resolveLocal(ctx, v.value)
+		if reg then
+			ctx.chunk:move(reg, valReg)
+			return
+		end
+		local uvIdx = resolveOuter(ctx, v.value)
+		if uvIdx then
+			ctx.chunk:setUpval(uvIdx, valReg)
+		else
+			setField(ctx, ENV_REG, v.value, valReg)
+		end
+	elseif v.type == "dot" then
+		local save = ctx.regCount
+		local tblReg = allocReg(ctx)
+		compileExpr(ctx, v.prefix, tblReg)
+		setField(ctx, tblReg, v.field, valReg)
+		ctx.regCount = save
+	elseif v.type == "index" then
+		local save = ctx.regCount
+		local tblReg = allocReg(ctx)
+		compileExpr(ctx, v.prefix, tblReg)
+		local keyReg = allocReg(ctx)
+		compileExpr(ctx, v.key, keyReg)
+		ctx.chunk:setTable(tblReg, keyReg, valReg)
+		ctx.regCount = save
+	else
+		error("codegen: cannot assign to " .. tostring(v.type))
+	end
+end
+
+---@param ctx lj.Codegen.Context
+---@param stmt Node
+local function compileAssign(ctx, stmt)
+	if stmt.compound then
+		local bo = BINOPS[stmt.compound]
+		if not bo then error("codegen: unsupported compound operator " .. stmt.compound) end
+		local save = ctx.regCount
+		local rhsReg = allocReg(ctx)
+		compileExpr(ctx, stmt.exprs[1], rhsReg)
+		for _, v in ipairs(stmt.vars) do
+			if v.type == "ident" and ctx.constLocals[v.value] then
+				error("cannot assign to const variable '" .. v.value .. "'")
+			end
+			local reg = v.type == "ident" and resolveLocal(ctx, v.value)
+			if reg then
+				emitBinop(ctx, reg, reg, rhsReg, bo)
+			else
+				-- Upvalues, globals and fields have to be read, combined and
+				-- written back; the target expression is evaluated twice.
+				local cur = allocReg(ctx)
+				compileExpr(ctx, v, cur)
+				emitBinop(ctx, cur, cur, rhsReg, bo)
+				compileStore(ctx, v, cur)
+				ctx.regCount = cur
+			end
+		end
+		ctx.regCount = save
+		return
+	end
+
+	local save = ctx.regCount
+	local n = #stmt.vars
+	-- Evaluate the whole RHS before storing, so `a, b = b, a` swaps.
+	local base = allocRegs(ctx, n)
+	compileExprList(ctx, stmt.exprs, base, n)
+	for i, v in ipairs(stmt.vars) do
+		compileStore(ctx, v, base + i - 1)
+	end
+	ctx.regCount = save
+end
+
+---@param ctx lj.Codegen.Context
+---@param stmt Node
+local function compileNumericFor(ctx, stmt)
+	local labelStart = newLabel(ctx, "for_start")
+	local labelEnd = newLabel(ctx, "for_end")
+	local labelPos = newLabel(ctx, "for_pos")
+	local labelBody = newLabel(ctx, "for_body")
+	-- `continue` must still run the increment, so it targets its own label.
+	local labelCont = newLabel(ctx, "for_cont")
+
+	for _, name in ipairs(stmt.idents) do
+		if ctx.constLocals[name] then
+			error("cannot declare '" .. name .. "' - shadows a const variable")
+		end
+	end
+
+	enterScope(ctx)
+	ctx.loopStack[#ctx.loopStack + 1] = { cont = labelCont, end_ = labelEnd, base = ctx.regCount }
+
+	local iterReg = allocReg(ctx)
+	local finReg = allocReg(ctx)
+	local stepReg = allocReg(ctx)
+	compileExpr(ctx, stmt.start, iterReg)
+	compileExpr(ctx, stmt.finish, finReg)
+	if stmt.step then
+		compileExpr(ctx, stmt.step, stepReg)
+	else
+		ctx.chunk:loadConstant(stepReg, constIdx(ctx, 1))
+	end
+	bindLocals(ctx, { stmt.idents[1] }, iterReg)
+
+	-- The direction of the comparison depends on the sign of the step, which is
+	-- loop-invariant, so test it once up front.
+	local negReg = allocReg(ctx)
+	local cmpReg = allocReg(ctx)
+	ctx.chunk:loadConstant(cmpReg, constIdx(ctx, 0))
+	ctx.chunk:lessThan(negReg, stepReg, cmpReg)
+	-- These live for the whole loop, so keep the body from reusing them.
+	ctx.liveTop = ctx.regCount
+
+	defineLabel(ctx, labelStart)
+	jumpIfFalseTo(ctx, negReg, labelPos)
+	-- Counting down: stop once iter < fin.
+	ctx.chunk:lessThan(cmpReg, iterReg, finReg)
+	ctx.chunk:logicalNot(cmpReg, cmpReg)
+	jumpIfFalseTo(ctx, cmpReg, labelEnd)
+	jumpTo(ctx, labelBody)
+	-- Counting up: stop once iter > fin.
+	defineLabel(ctx, labelPos)
+	ctx.chunk:lessThan(cmpReg, finReg, iterReg)
+	ctx.chunk:logicalNot(cmpReg, cmpReg)
+	jumpIfFalseTo(ctx, cmpReg, labelEnd)
+	defineLabel(ctx, labelBody)
+
+	compileStmt(ctx, stmt.body)
+
+	defineLabel(ctx, labelCont)
+	-- Each iteration rebinds the control variable, so any closure that captured
+	-- it keeps this iteration's value.
+	if ctx.capturedRegs and ctx.capturedRegs[iterReg] then
+		ctx.chunk:closeUpval(iterReg)
+	end
+	ctx.chunk:add(iterReg, iterReg, stepReg)
+	jumpTo(ctx, labelStart)
+	defineLabel(ctx, labelEnd)
+
+	ctx.loopStack[#ctx.loopStack] = nil
+	exitScope(ctx)
+end
+
+---@param ctx lj.Codegen.Context
+---@param stmt Node
+local function compileGenericFor(ctx, stmt)
+	local labelStart = newLabel(ctx, "tfor_start")
+	local labelCont = newLabel(ctx, "tfor_cont")
+	local labelEnd = newLabel(ctx, "tfor_end")
+
+	for _, name in ipairs(stmt.idents) do
+		if ctx.constLocals[name] then
+			error("cannot declare '" .. name .. "' - shadows a const variable")
+		end
+	end
+
+	enterScope(ctx)
+	ctx.loopStack[#ctx.loopStack + 1] = { cont = labelCont, end_ = labelEnd, base = ctx.regCount }
+
+	-- iterator function, state, control variable
+	local base = allocRegs(ctx, 3)
+	compileExprList(ctx, stmt.exprs, base, 3)
+	ctx.regCount = base + 3
+
+	local nvars = #stmt.idents
+	local varBase = allocRegs(ctx, nvars)
+	bindLocals(ctx, stmt.idents, varBase)
+
+	-- Scratch area for the iterator call; results are copied down to the
+	-- loop variables so that closures capturing them see per-iteration values.
+	local callBase = allocRegs(ctx, math.max(nvars, 3))
+	local nilReg = allocReg(ctx)
+	-- All of the above live for the whole loop.
+	ctx.liveTop = ctx.regCount
+
+	defineLabel(ctx, labelStart)
+	ctx.chunk:move(callBase, base)
+	ctx.chunk:move(callBase + 1, base + 1)
+	ctx.chunk:move(callBase + 2, base + 2)
+	ctx.chunk:call(callBase, 2, nvars)
+	ctx.chunk:loadNil(nilReg)
+	ctx.chunk:equals(nilReg, callBase, nilReg)
+	ctx.chunk:logicalNot(nilReg, nilReg)
+	jumpIfFalseTo(ctx, nilReg, labelEnd)
+	ctx.chunk:move(base + 2, callBase)
+	for i = 1, nvars do
+		ctx.chunk:move(varBase + i - 1, callBase + i - 1)
+	end
+
+	compileStmt(ctx, stmt.body)
+
+	defineLabel(ctx, labelCont)
+	closeFrom(ctx, varBase)
+	jumpTo(ctx, labelStart)
+	defineLabel(ctx, labelEnd)
+
+	ctx.loopStack[#ctx.loopStack] = nil
+	exitScope(ctx)
+end
+
+---@param ctx lj.Codegen.Context
+---@param stmt Node
+local function compileReturn(ctx, stmt)
+	local n = #stmt.exprs
+	if n == 0 then
+		ctx.chunk:ret(0, 0)
+		return
+	end
+	local save = ctx.regCount
+	local base = allocRegs(ctx, n)
+	local count = n
+	for i, e in ipairs(stmt.exprs) do
+		local reg = base + i - 1
+		ctx.regCount = math.max(ctx.regCount, reg + 1)
+		if i == n and isMulti(e) then
+			compileExpr(ctx, e, reg, MULTI)
+			count = MULTI
+		else
+			compileExpr(ctx, e, reg, 1)
+		end
+	end
+	ctx.chunk:ret(base, count)
+	ctx.regCount = save
 end
 
 ---@param ctx lj.Codegen.Context
@@ -563,154 +939,27 @@ compileStmt = function(ctx, stmt)
 	if t == "block" then
 		compileBlock(ctx, stmt)
 	elseif t == "local" then
-		local names = {}
-		for _, v in ipairs(stmt.vars) do
-			names[#names + 1] = v.value
-		end
-		-- Prevent shadowing of const variables from outer scopes.
-		for _, name in ipairs(names) do
-			if ctx.constLocals[name] then
-				error("cannot declare '" .. name .. "' - shadows a const variable")
-			end
-		end
-		local regs = allocLocals(ctx, names)
-		if stmt.isConst then
-			for _, name in ipairs(names) do
-				ctx.constLocals[name] = true
-			end
-		end
-		if #stmt.exprs > 0 then
-			local remaining = #regs - #stmt.exprs + 1
-			local n = #stmt.exprs
-			local lastWasMulti = false
-			for i, e in ipairs(stmt.exprs) do
-				if i <= #regs then
-					local nresults = isMultiCall(i, n, remaining, e) and remaining or 1
-					if nresults > 1 then lastWasMulti = true end
-					compileExpr(ctx, e, regs[i], nresults)
-				else
-					compileExpr(ctx, e, allocReg(ctx))
-				end
-			end
-			if not lastWasMulti then
-				for i = #stmt.exprs + 1, #regs do
-					ctx.chunk:loadNil(regs[i], 1)
-				end
-			end
-		end
+		compileLocal(ctx, stmt)
 	elseif t == "assign" then
-		if stmt.compound then
-			local op = stmt.compound
-			local rhsReg = allocReg(ctx)
-			compileExpr(ctx, stmt.exprs[1], rhsReg)
-			for _, v in ipairs(stmt.vars) do
-				if v.type ~= "ident" then
-					error("compound assign to complex LHS not yet supported")
-				end
-				if ctx.constLocals[v.value] then
-					error("cannot assign to const variable '" .. v.value .. "'")
-				end
-				local reg = resolveLocal(ctx, v.value)
-				if not reg then
-					error("compound assign to non-local not yet supported")
-				end
-				if op == ".." then
-					ctx.chunk:concat(reg, reg, rhsReg)
-				else
-					local bo = BINOPS[op]
-					local a, b = reg, rhsReg
-					if bo.flip then a, b = b, reg end
-					ctx.chunk[bo.fn](ctx.chunk, reg, a, b)
-					if bo.invert then ctx.chunk:logicalNot(reg, reg) end
-				end
-			end
-			return
-		end
-		local remaining = #stmt.vars - #stmt.exprs + 1
-		local n = #stmt.exprs
-		local rhsRegs = {}
-		for i, e in ipairs(stmt.exprs) do
-			local tmp = allocReg(ctx)
-			local nresults = isMultiCall(i, n, remaining, e) and remaining or 1
-			compileExpr(ctx, e, tmp, nresults)
-			if nresults > 1 then
-				for j = 1, nresults do rhsRegs[#rhsRegs + 1] = tmp + j - 1 end
-			else
-				rhsRegs[#rhsRegs + 1] = tmp
-			end
-		end
-		for i, v in ipairs(stmt.vars) do
-			local valReg = i <= #rhsRegs and rhsRegs[i]
-			if v.type == "ident" then
-				if ctx.constLocals[v.value] then
-					error("cannot assign to const variable '" .. v.value .. "'")
-				end
-				local reg = resolveLocal(ctx, v.value)
-				if reg then
-					if valReg then ctx.chunk:move(reg, valReg) else ctx.chunk:loadNil(reg, 1) end
-				else
-					local uvIdx = resolveOuter(ctx, v.value)
-					if uvIdx then
-						if valReg then
-							ctx.chunk:setUpval(uvIdx, valReg)
-						else
-							local tmp = allocReg(ctx)
-							ctx.chunk:loadNil(tmp, 1)
-							ctx.chunk:setUpval(uvIdx, tmp)
-						end
-					else
-						-- Global
-						local keyIdx = constIdx(ctx, v.value)
-						if valReg then
-							ctx.chunk:setField(ENV_REG, keyIdx, valReg)
-						else
-							local tmp = allocReg(ctx)
-							ctx.chunk:loadNil(tmp, 1)
-							ctx.chunk:setField(ENV_REG, keyIdx, tmp)
-						end
-					end
-				end
-			elseif v.type == "dot" then
-				local tblReg = allocReg(ctx)
-				compileExpr(ctx, v.prefix, tblReg)
-				local keyIdx = constIdx(ctx, v.field)
-				if valReg then
-					ctx.chunk:setField(tblReg, keyIdx, valReg)
-				else
-					local tmp = allocReg(ctx)
-					ctx.chunk:loadNil(tmp, 1)
-					ctx.chunk:setField(tblReg, keyIdx, tmp)
-				end
-			elseif v.type == "index" then
-				local tblReg = allocReg(ctx)
-				compileExpr(ctx, v.prefix, tblReg)
-				local keyReg = allocReg(ctx)
-				compileExpr(ctx, v.key, keyReg)
-				if valReg then
-					ctx.chunk:setTable(tblReg, keyReg, valReg)
-				else
-					local tmp = allocReg(ctx)
-					ctx.chunk:loadNil(tmp, 1)
-					ctx.chunk:setTable(tblReg, keyReg, tmp)
-				end
-			end
-		end
+		compileAssign(ctx, stmt)
 	elseif t == "if" then
-		local labelEnd = "if_end_" .. tostring(#ctx.chunk.ops)
-		local labelNext = labelEnd .. "_next"
+		local labelEnd = newLabel(ctx, "if_end")
+		local labelNext = newLabel(ctx, "if_next")
 
 		local condReg = allocReg(ctx)
 		compileExpr(ctx, stmt.cond, condReg)
+		ctx.regCount = condReg
 		jumpIfFalseTo(ctx, condReg, labelNext)
 		compileStmt(ctx, stmt.body)
 		jumpTo(ctx, labelEnd)
 
 		for _, eif in ipairs(stmt.elseifs) do
 			defineLabel(ctx, labelNext)
-			labelNext = labelEnd .. "_next_" .. tostring(#ctx.chunk.ops)
+			labelNext = newLabel(ctx, "if_next")
 			if eif.cond then
 				local cReg = allocReg(ctx)
 				compileExpr(ctx, eif.cond, cReg)
+				ctx.regCount = cReg
 				jumpIfFalseTo(ctx, cReg, labelNext)
 			end
 			compileStmt(ctx, eif.body)
@@ -721,232 +970,60 @@ compileStmt = function(ctx, stmt)
 		defineLabel(ctx, labelNext)
 		defineLabel(ctx, labelEnd)
 	elseif t == "while" then
-		local labelStart = "while_start_" .. tostring(#ctx.chunk.ops)
-		local labelEnd = "while_end_" .. tostring(#ctx.chunk.ops)
+		local labelStart = newLabel(ctx, "while_start")
+		local labelEnd = newLabel(ctx, "while_end")
 
-		ctx.loopStack[#ctx.loopStack + 1] = { cont = labelStart, end_ = labelEnd }
+		ctx.loopStack[#ctx.loopStack + 1] = { cont = labelStart, end_ = labelEnd, base = ctx.regCount }
 		defineLabel(ctx, labelStart)
 		local condReg = allocReg(ctx)
 		compileExpr(ctx, stmt.cond, condReg)
+		ctx.regCount = condReg
 		jumpIfFalseTo(ctx, condReg, labelEnd)
-		ctx.chunk:closeUpval(1)
 		compileStmt(ctx, stmt.body)
 		jumpTo(ctx, labelStart)
 		defineLabel(ctx, labelEnd)
 		ctx.loopStack[#ctx.loopStack] = nil
 	elseif t == "repeat" then
-		local labelStart = "repeat_start_" .. tostring(#ctx.chunk.ops)
-		local labelEnd = "repeat_end_" .. tostring(#ctx.chunk.ops)
+		local labelStart = newLabel(ctx, "repeat_start")
+		local labelCont = newLabel(ctx, "repeat_cont")
+		local labelEnd = newLabel(ctx, "repeat_end")
 
-		ctx.loopStack[#ctx.loopStack + 1] = { cont = labelStart, end_ = labelEnd }
+		-- The until-condition is part of the body's scope, so the block is
+		-- compiled open and only closed once the condition has been emitted.
+		enterScope(ctx)
+		local base = ctx.regCount
+		ctx.loopStack[#ctx.loopStack + 1] = { cont = labelCont, end_ = labelEnd, base = base }
 		defineLabel(ctx, labelStart)
-		ctx.chunk:closeUpval(1)
-		compileStmt(ctx, stmt.body)
+		compileStmts(ctx, stmt.body)
+		defineLabel(ctx, labelCont)
 		local condReg = allocReg(ctx)
 		compileExpr(ctx, stmt.cond, condReg)
+		ctx.regCount = condReg
+		closeFrom(ctx, base)
 		jumpIfFalseTo(ctx, condReg, labelStart)
 		defineLabel(ctx, labelEnd)
 		ctx.loopStack[#ctx.loopStack] = nil
+		exitScope(ctx)
 	elseif t == "return" then
-		local n = #stmt.exprs
-		if n == 0 then
-			ctx.chunk:loadNil(1, 1)
-			ctx.chunk:ret(1, 1)
-		elseif n == 1 and stmt.exprs[1].type == "call" then
-			local base = allocReg(ctx)
-			compileExpr(ctx, stmt.exprs[1], base)
-			ctx.chunk:ret(base, MULTIRET)
-		elseif n == 1 and stmt.exprs[1].type == "vararg" then
-			local base = allocReg(ctx)
-			ctx.chunk:vararg(base, VARARG_ALL)
-			ctx.chunk:ret(base, MULTIRET)
-		elseif n > 0 and stmt.exprs[n].type == "vararg" then
-			local base = allocReg(ctx)
-			local fixed = n - 1
-			for i = 1, fixed do
-				local reg = base + i - 1
-				ctx.regCount = math.max(ctx.regCount, reg + 1)
-				compileExpr(ctx, stmt.exprs[i], reg)
-			end
-			ctx.chunk:vararg(base + fixed, VARARG_ALL, fixed)
-			ctx.chunk:ret(base, MULTIRET)
-		else
-			local base = allocReg(ctx)
-			for i, e in ipairs(stmt.exprs) do
-				local reg = base + i - 1
-				if reg >= ctx.regCount then ctx.regCount = reg + 1 end
-				compileExpr(ctx, e, reg)
-			end
-			ctx.chunk:ret(base, n)
-		end
-	elseif t == "break" then
-		ctx.chunk:closeUpval(1)
-		jumpTo(ctx, ctx.loopStack[#ctx.loopStack].end_)
-	elseif t == "continue" then
-		ctx.chunk:closeUpval(1)
-		jumpTo(ctx, ctx.loopStack[#ctx.loopStack].cont)
+		compileReturn(ctx, stmt)
+	elseif t == "break" or t == "continue" then
+		local loop = ctx.loopStack[#ctx.loopStack]
+		if not loop then error("codegen: '" .. t .. "' outside of a loop") end
+		closeFrom(ctx, loop.base)
+		jumpTo(ctx, t == "break" and loop.end_ or loop.cont)
 	elseif t == "goto" then
 		jumpTo(ctx, stmt.label)
 	elseif t == "label" then
 		defineLabel(ctx, stmt.label)
 	elseif t == "ifor" then
-		local labelStart = "for_start_" .. tostring(#ctx.chunk.ops)
-		local labelEnd = "for_end_" .. tostring(#ctx.chunk.ops)
-
-		ctx.loopStack[#ctx.loopStack + 1] = { cont = labelStart, end_ = labelEnd }
-
-		-- Prevent shadowing of const variables.
-		for _, name in ipairs(stmt.idents) do
-			if ctx.constLocals[name] then
-				error("cannot declare '" .. name .. "' - shadows a const variable")
-			end
-		end
-
-		local iterRegs = allocLocals(ctx, stmt.idents)
-		local iterReg = iterRegs[1]
-		local finReg = allocReg(ctx)
-		local stepReg = allocReg(ctx)
-
-		compileExpr(ctx, stmt.start, iterReg)
-		compileExpr(ctx, stmt.finish, finReg)
-		if stmt.step then
-			compileExpr(ctx, stmt.step, stepReg)
-		else
-			local oneIdx = constIdx(ctx, 1)
-			ctx.chunk:loadConstant(stepReg, oneIdx)
-		end
-
-		defineLabel(ctx, labelStart)
-		local cmpReg = allocReg(ctx)
-
-		-- Handle both positive and negative step at runtime.
-		-- For positive step: continue while i <= fin, exit when i > fin (fin < i).
-		-- For negative step: continue while i >= fin, exit when i < fin.
-		local zeroIdx = constIdx(ctx, 0)
-		local zeroReg = allocReg(ctx)
-		ctx.chunk:loadConstant(zeroReg, zeroIdx)
-		local stepNegReg = allocReg(ctx)
-		ctx.chunk:lessThan(stepNegReg, stepReg, zeroReg)
-
-		local labelPosCheck = "for_pos_" .. tostring(#ctx.chunk.ops)
-		local labelBody = "for_body_" .. tostring(#ctx.chunk.ops + 1)
-		jumpIfFalseTo(ctx, stepNegReg, labelPosCheck)
-
-		-- Negative step: exit when i < fin
-		ctx.chunk:lessThan(cmpReg, iterReg, finReg)
-		ctx.chunk:logicalNot(cmpReg, cmpReg)
-		jumpIfFalseTo(ctx, cmpReg, labelEnd)
-		jumpTo(ctx, labelBody)
-
-		-- Positive step: exit when i > fin
-		defineLabel(ctx, labelPosCheck)
-		ctx.chunk:lessThan(cmpReg, finReg, iterReg)
-		ctx.chunk:logicalNot(cmpReg, cmpReg)
-		jumpIfFalseTo(ctx, cmpReg, labelEnd)
-
-		defineLabel(ctx, labelBody)
-
-		compileStmt(ctx, stmt.body)
-
-		-- Close the loop variable upval so each iteration creates a fresh capture.
-		ctx.chunk:closeUpval(iterReg)
-
-		ctx.chunk:add(iterReg, iterReg, stepReg)
-		jumpTo(ctx, labelStart)
-		defineLabel(ctx, labelEnd)
-		ctx.loopStack[#ctx.loopStack] = nil
+		compileNumericFor(ctx, stmt)
 	elseif t == "tfor" then
-		local labelStart = "tfor_start_" .. tostring(#ctx.chunk.ops)
-		local labelBody = "tfor_body_" .. tostring(#ctx.chunk.ops)
-		local labelEnd = "tfor_end_" .. tostring(#ctx.chunk.ops)
-
-		ctx.loopStack[#ctx.loopStack + 1] = { cont = labelStart, end_ = labelEnd }
-
-			-- Evaluate expression list: for vars in f, s, var do ...
-		-- f=iterator, s=state, var=initial control variable
-		local nExprs = #stmt.exprs
+		compileGenericFor(ctx, stmt)
+	elseif t == "call" or t == "safecall" then
+		local save = ctx.regCount
 		local base = allocReg(ctx)
-		ctx.regCount = math.max(ctx.regCount, base + 3)
-
-		-- Pre-initialize the three iterator slots to nil so missing
-		-- expression-list values are nil.
-		ctx.chunk:loadNil(base, 3)
-
-		local remaining = 3 - nExprs + 1
-		for i, e in ipairs(stmt.exprs) do
-			local reg = base + i - 1
-			local nresults = isMultiCall(i, nExprs, remaining, e) and remaining or 1
-			ctx.regCount = math.max(ctx.regCount, reg + nresults)
-			compileExpr(ctx, e, reg, nresults)
-			if nresults > 1 then
-				remaining = remaining - (nresults - 1)
-			end
-		end
-
-		-- Loop variables as locals at base+3 .. base+2+nvars
-		local nvars = #stmt.idents
-		ctx.regCount = math.max(ctx.regCount, base + 3 + nvars)
-
-		local names = {}
-		for _, ident in ipairs(stmt.idents) do
-			names[#names + 1] = ident
-		end
-
-		enterScope(ctx)
-		for i, name in ipairs(names) do
-			-- Prevent shadowing of const variables.
-			if ctx.constLocals[name] then
-				error("cannot declare '" .. name .. "' - shadows a const variable")
-			end
-			local reg = base + 2 + i
-			if #ctx.scopeStack > 0 then
-				local frame = ctx.scopeStack[#ctx.scopeStack]
-				local old = ctx.locals[name]
-				if old and not frame.prev[name] then
-					frame.prev[name] = old
-				end
-				-- Save const status of shadowed outer variable.
-				if ctx.constLocals[name] and not frame.prevConst[name] then
-					frame.prevConst[name] = true
-					ctx.constLocals[name] = nil
-				end
-			end
-			ctx.locals[name] = reg
-		end
-		if #ctx.scopeStack > 0 then
-			ctx.scopeStack[#ctx.scopeStack].decls[#ctx.scopeStack[#ctx.scopeStack].decls + 1] = names
-		end
-
-		-- Jump to TFORCALL (skip body on first entry)
-		jumpTo(ctx, labelBody)
-
-		-- labelStart: body re-entry point (after successful TFORLOOP)
-		defineLabel(ctx, labelStart)
-
-		-- Compile loop body
-		compileStmt(ctx, stmt.body)
-
-		-- Close loop variable upvalues so closures inside capture per-iteration values
-		for i = 1, nvars do
-			ctx.chunk:closeUpval(base + 2 + i)
-		end
-
-		-- labelBody: TFORCALL to request the next batch of values
-		defineLabel(ctx, labelBody)
-		ctx.chunk:tforCall(base, nvars)
-
-		-- TFORLOOP with direct offset: jump back to body if first result non-nil
-		local tforLoopPc = patchPos(ctx) + 1
-		local targetPc = ctx.labels[labelStart]
-		ctx.chunk:tforLoop(base, targetPc - tforLoopPc - 1)
-
-		exitScope(ctx)
-
-		defineLabel(ctx, labelEnd)
-		ctx.loopStack[#ctx.loopStack] = nil
-	elseif t == "call" then
-		local funcReg = allocReg(ctx)
-		compileExpr(ctx, stmt, funcReg)
+		compileExpr(ctx, stmt, base, 0)
+		ctx.regCount = save
 	end
 end
 
@@ -954,6 +1031,7 @@ end
 ---@param params? string[]  function parameter names
 ---@param vararg? boolean    whether the function accepts varargs
 ---@param outerCtx? lj.Codegen.Context  enclosing scope for upvalue resolution
+---@param varargName? string  name for the packed vararg table, if any
 ---@return lj.Proto?
 compileChunk = function(node, params, vararg, outerCtx, varargName)
 	assert(node.type == "block", "codegen root must be a block")
@@ -969,34 +1047,31 @@ compileChunk = function(node, params, vararg, outerCtx, varargName)
 	local ctx = makeContext(chunk)
 	ctx.outerCtx = outerCtx
 	ctx.capturedRegs = {} -- reg -> true for locals captured by inner functions
-	ctx.uvMap = {}     -- name -> uvIdx for locals captured as upvalues
+	ctx.uvMap = {}        -- name -> uvIdx for locals captured as upvalues
 
 	if params then
 		for i, name in ipairs(params) do
 			ctx.locals[name] = i
 		end
 		ctx.regCount = #params + 1
-		if vararg then
-			ctx.regCount = math.max(ctx.regCount, VARARG_RESA)
-		end
+		ctx.liveTop = ctx.regCount
 		if varargName then
 			local vaReg = allocReg(ctx)
+			ctx.chunk:vararg(vaReg, PACK)
 			ctx.locals[varargName] = vaReg
 			ctx.constLocals[varargName] = true
-			chunk.varargReg = vaReg
-			chunk.varargName = varargName
+			ctx.liveTop = ctx.regCount
 		end
 	end
 
 	compileBlock(ctx, node)
 
 	-- Ensure every chunk ends with a RETURN so the VM terminates.
-	chunk:loadNil(1, 1)
-	chunk:ret(1, 1)
+	chunk:ret(0, 0)
 
 	applyPatches(ctx)
 
-	return chunk:emit()
+	return chunk
 end
 
 return compileChunk

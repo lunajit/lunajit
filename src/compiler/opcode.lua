@@ -4,55 +4,71 @@
 --
 -- Slot layout:
 --   [1] op
---   [2] a  -- first operand:  dst / cond / upvalue idx
---   [3] b  -- second operand: src / a / const idx / n / off / count
---   [4] c  -- third operand:  b (0 when unused)
+--   [2] a  -- destination register (or first source, for the store ops)
+--   [3] b  -- second operand; for WIDE ops this holds a full 16-bit value
+--   [4] c  -- third operand (0 when unused; always 0 for WIDE ops)
+--
+-- Encoded form is a fixed 4 bytes: op, a, b, c. WIDE ops (LOADK, JMP, JF,
+-- CLOSURE) instead encode b as a little-endian 16-bit field over bytes 3-4,
+-- signed for the two jumps.
+--
+-- Constants are 1-based. Index 0 always reads back as nil, so there is no
+-- LOADNIL/LOADBOOL: `LOADK dst, 0` is the nil load.
 --
 ---@alias lj.Instruction { [1]: number, [2]: number, [3]: number, [4]: number }
 
+local bit = require("bit")
+local ffi = require("ffi")
+ffi.cdef("typedef union { double d; uint8_t b[8]; } dbl_u;")
+
 local Op = {
-	MOVE     = 0,
-	LOADK    = 1,
-	LOADBOOL = 2,
-	LOADNIL  = 3,
-	ADD      = 4,
-	SUB      = 5,
-	MUL      = 6,
-	DIV      = 7,
-	EQ       = 8,
-	LT       = 9,
-	NOT      = 10,
-	JMP      = 11,
-	JF       = 12,
-	RETURN   = 13,
-	CALL     = 14,
-	NEWTABLE = 15,
-	SETFIELD = 16,
-	GETFIELD = 17,
-	SETTABLE = 18,
-	GETTABLE = 19,
-	CONCAT   = 20,
-	UNM      = 21,
-	LEN      = 22,
-	MOD      = 23,
-	POW      = 24,
-	BOR      = 25,
-	BAND     = 26,
-	BXOR     = 27,
-	SHL      = 28,
-	SHR      = 29,
-	VARARG   = 30,
-	GETUPVAL = 31,
-	SETUPVAL = 32,
-	CLOSURE  = 33,
-	CLOSE    = 34,
-	TFORCALL = 35,
-	TFORLOOP = 36,
-	-- LuaJIT 3.0 extensions
-	IDIV     = 37,
-	SAR      = 38,
-	BNOT     = 39,
+	MOVE    = 0,  -- R[a] = R[b]
+	LOADK   = 1,  -- R[a] = K[b]                        (WIDE)
+	GETTAB  = 2,  -- R[a] = R[b][R[c]]
+	SETTAB  = 3,  -- R[a][R[b]] = R[c]
+	NEWTAB  = 4,  -- R[a] = {}
+	LEN     = 5,  -- R[a] = #R[b]
+	NOT     = 6,  -- R[a] = not R[b]
+	UNM     = 7,  -- R[a] = -R[b]
+	BNOT    = 8,  -- R[a] = ~R[b]
+	ADD     = 9,  -- R[a] = R[b] + R[c]
+	SUB     = 10,
+	MUL     = 11,
+	DIV     = 12,
+	IDIV    = 13,
+	MOD     = 14,
+	POW     = 15,
+	BAND    = 16,
+	BOR     = 17,
+	BXOR    = 18,
+	SHL     = 19,
+	SHR     = 20, -- logical right shift
+	SAR     = 21, -- arithmetic right shift
+	CONCAT  = 22, -- R[a] = R[b] .. R[c]
+	EQ      = 23, -- R[a] = R[b] == R[c]
+	LT      = 24, -- R[a] = R[b] < R[c]
+	JMP     = 25, -- pc += b                             (WIDE, signed)
+	JF      = 26, -- if not R[a] then pc += b            (WIDE, signed)
+	CALL    = 27, -- R[a],... = R[a](R[a+1]..R[a+b-1]); b/c biased, see :call
+	RET     = 28, -- return R[a]..R[a+b-2]; b biased, see :ret
+	CLOSURE = 29, -- R[a] = closure(K[b])                (WIDE)
+	GETUPV  = 30, -- R[a] = upvalue[b]
+	SETUPV  = 31, -- upvalue[a] = R[b]
+	CLOSE   = 32, -- close every open upvalue pointing at R[a] or above
+	VARARG  = 33, -- R[a],... = ...; b biased, see :vararg
+	SETLIST = 34, -- R[a][R[c] + i] = R[b + i] for every value up to the stack top
 }
+
+--- Ops whose b operand is a 16-bit field spanning encoded bytes 3-4.
+local WIDE = {
+	[Op.LOADK] = true,
+	[Op.JMP] = true,
+	[Op.JF] = true,
+	[Op.CLOSURE] = true,
+}
+
+local NAMES = {}
+for name, code in pairs(Op) do NAMES[code] = name end
 
 ---@class lj.Proto  compiled bytecode for a function or top-level chunk
 ---@field constants any[]
@@ -60,16 +76,12 @@ local Op = {
 ---@field opCount number
 ---@field numParams number
 ---@field hasVararg boolean
----@field upvalues number[]  list of outer register numbers (neg = indirect)
----@field maxRegisters number?  highest register slot used (set by analyzeProto)
----@field childProtos lj.Proto[]?  nested protos referenced by CLOSURE
----@field upvalueDescs {reg: number, indirect: boolean}[]?  classified upvalue metadata
----@field varargReg number?  register for named vararg table (...name)
----@field varargName string?  name of the named vararg parameter
+---@field upvalues number[]  positive = enclosing register, negative = enclosing upvalue index
 local Proto = {}
 Proto.__index = Proto
 
 Proto.Op = Op
+Proto.WIDE = WIDE
 
 ---@param constants? any[]
 function Proto.new(constants)
@@ -77,428 +89,93 @@ function Proto.new(constants)
 end
 
 ---@private
-function Proto:emit()
+function Proto:emit(op, a, b, c)
+	local i = self.opCount + 1
+	self.opCount = i
+	self.ops[i] = { op, a or 0, b or 0, c or 0 }
 	return self
 end
 
 --- R[dst] = R[src]
----@param dst number
----@param src number
-function Proto:move(dst, src)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.MOVE, dst, src, 0 }
-	return self
-end
+function Proto:move(dst, src) return self:emit(Op.MOVE, dst, src) end
 
---- R[dst] = CONST[idx]
----@param dst number
----@param idx number
-function Proto:loadConstant(dst, idx)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.LOADK, dst, idx, 0 }
-	return self
-end
+--- R[dst] = K[idx]  (idx 0 loads nil)
+function Proto:loadConstant(dst, idx) return self:emit(Op.LOADK, dst, idx) end
 
---- R[dst] = val ~= 0
----@param dst number  register
----@param val number  0 for false, 1 for true
-function Proto:loadBool(dst, val)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.LOADBOOL, dst, val, 0 }
-	return self
-end
+--- R[dst] = nil
+function Proto:loadNil(dst) return self:emit(Op.LOADK, dst, 0) end
 
---- R[dst] through R[dst + n - 1] = nil
----@param dst number  first register
----@param n number  count
-function Proto:loadNil(dst, n)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.LOADNIL, dst, n, 0 }
-	return self
-end
+--- R[dst] = R[tbl][R[key]]
+function Proto:getTable(dst, tbl, key) return self:emit(Op.GETTAB, dst, tbl, key) end
 
---- R[dst] = R[a] + R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:add(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.ADD, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] - R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:sub(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.SUB, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] * R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:mul(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.MUL, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] / R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:div(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.DIV, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] == R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:equals(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.EQ, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] < R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:lessThan(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.LT, dst, a, b }
-	return self
-end
-
---- R[dst] = not R[src]
----@param dst number
----@param src number
-function Proto:logicalNot(dst, src)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.NOT, dst, src, 0 }
-	return self
-end
-
---- pc += off
----@param offset number
-function Proto:jmp(offset)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.JMP, 0, offset, 0 }
-	return self
-end
-
---- if falsy R[cond] then pc += off
----@param cond number
----@param offset number
-function Proto:jmpIfFalse(cond, offset)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.JF, cond, offset, 0 }
-	return self
-end
-
---- return R[val], ..., R[val+count-1]
----@param val number  first return register
----@param count number  number of values
-function Proto:ret(val, count)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.RETURN, val, count or 1, 0 }
-	return self
-end
-
---- R[dst], ..., R[dst + b - 1] = R[dst](R[dst + 1], ..., R[dst + n - 1])
----@param dst number  function register (also first result)
----@param n number    number of arguments
----@param b number    number of results
-function Proto:call(dst, n, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.CALL, dst, n, b }
-	return self
-end
+--- R[tbl][R[key]] = R[val]
+function Proto:setTable(tbl, key, val) return self:emit(Op.SETTAB, tbl, key, val) end
 
 --- R[dst] = {}
----@param dst number
-function Proto:newTable(dst)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.NEWTABLE, dst, 0, 0 }
-	return self
-end
-
---- R[dst][K[a]] = R[b]
----@param dst number  table register
----@param a number     constant index for field name
----@param b number     value register
-function Proto:setField(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.SETFIELD, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a][K[b]]
----@param dst number  result register
----@param a number     table register
----@param b number     constant index for field name
-function Proto:getField(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.GETFIELD, dst, a, b }
-	return self
-end
-
---- R[dst][R[a]] = R[b]
----@param dst number  table register
----@param a number     key register
----@param b number     value register
-function Proto:setTable(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.SETTABLE, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a][R[b]]
----@param dst number  result register
----@param a number     table register
----@param b number     key register
-function Proto:getTable(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.GETTABLE, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] .. R[a + 1] .. ... .. R[b]
----@param dst number  result register
----@param a number     first source register
----@param b number     last source register
-function Proto:concat(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.CONCAT, dst, a, b }
-	return self
-end
-
---- R[dst] = -R[src]
----@param dst number
----@param src number
-function Proto:unm(dst, src)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.UNM, dst, src, 0 }
-	return self
-end
+function Proto:newTable(dst) return self:emit(Op.NEWTAB, dst) end
 
 --- R[dst] = #R[src]
+function Proto:length(dst, src) return self:emit(Op.LEN, dst, src) end
+
+--- R[dst] = not R[src]
+function Proto:logicalNot(dst, src) return self:emit(Op.NOT, dst, src) end
+
+--- R[dst] = -R[src]
+function Proto:unm(dst, src) return self:emit(Op.UNM, dst, src) end
+
+--- R[dst] = ~R[src]
+function Proto:bnot(dst, src) return self:emit(Op.BNOT, dst, src) end
+
+for name, op in pairs({
+	add = Op.ADD, sub = Op.SUB, mul = Op.MUL, div = Op.DIV, idiv = Op.IDIV,
+	mod = Op.MOD, pow = Op.POW, band = Op.BAND, bor = Op.BOR, bxor = Op.BXOR,
+	shl = Op.SHL, shr = Op.SHR, sar = Op.SAR, concat = Op.CONCAT,
+	equals = Op.EQ, lessThan = Op.LT,
+}) do
+	--- R[dst] = R[a] <op> R[b]
+	Proto[name] = function(self, dst, a, b) return self:emit(op, dst, a, b) end
+end
+
+--- pc += offset
+function Proto:jmp(offset) return self:emit(Op.JMP, 0, offset) end
+
+--- if not R[cond] then pc += offset end
+function Proto:jmpIfFalse(cond, offset) return self:emit(Op.JF, cond, offset) end
+
+--- R[base], ... = R[base](R[base+1], ..., R[base+nargs])
+---@param base number   function register, also the first result register
+---@param nargs number  argument count, or -1 for "everything up to the stack top"
+---@param nres number   result count, or -1 for "all results" (sets the stack top)
+function Proto:call(base, nargs, nres) return self:emit(Op.CALL, base, nargs + 1, nres + 1) end
+
+--- return R[base], ..., R[base+n-1]
+---@param base number
+---@param n number  value count, or -1 for "everything up to the stack top"
+function Proto:ret(base, n) return self:emit(Op.RET, base, n + 1) end
+
+--- R[dst] = closure(K[idx])
+function Proto:closure(dst, idx) return self:emit(Op.CLOSURE, dst, idx) end
+
+--- R[dst] = upvalue[idx]
+function Proto:getUpval(dst, idx) return self:emit(Op.GETUPV, dst, idx) end
+
+--- upvalue[idx] = R[src]
+function Proto:setUpval(idx, src) return self:emit(Op.SETUPV, idx, src) end
+
+--- Close every open upvalue pointing at R[reg] or a higher register.
+function Proto:closeUpval(reg) return self:emit(Op.CLOSE, reg) end
+
+--- R[dst], ... = ...
 ---@param dst number
+---@param n number  wanted count, -1 for "all" (sets the stack top), 0 to pack them into a table
+function Proto:vararg(dst, n) return self:emit(Op.VARARG, dst, n + 1) end
+
+--- Append every value from R[src] up to the stack top to the table in R[tbl],
+--- starting at the integer index held in R[idx].
+---@param tbl number
 ---@param src number
-function Proto:length(dst, src)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.LEN, dst, src, 0 }
-	return self
-end
-
---- R[dst] = R[a] % R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:mod(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.MOD, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] ^ R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:pow(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.POW, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] | R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:bor(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.BOR, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] & R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:band(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.BAND, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] ~ R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:bxor(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.BXOR, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] << R[b]
----@param dst number
----@param a number
----@param b number
-function Proto:shl(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.SHL, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] >> R[b] (logical)
----@param dst number
----@param a number
----@param b number
-function Proto:shr(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.SHR, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] ~>> R[b] (arithmetic)
----@param dst number
----@param a number
----@param b number
-function Proto:sar(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.SAR, dst, a, b }
-	return self
-end
-
---- R[dst] = R[a] // R[b] (floor division)
----@param dst number
----@param a number
----@param b number
-function Proto:idiv(dst, a, b)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.IDIV, dst, a, b }
-	return self
-end
-
---- R[dst] = ~R[src] (bitwise not)
----@param dst number
----@param src number
-function Proto:bnot(dst, src)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.BNOT, dst, src, 0 }
-	return self
-end
-
---- Copy varargs to R[dst] through R[dst + count - 1]
----@param dst number  first destination register
----@param count number  number of varargs to copy (0 = all)
----@param fixed number  number of fixed expressions before varargs
-function Proto:vararg(dst, count, fixed)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.VARARG, dst, count, fixed or 0 }
-	return self
-end
-
---- R[dst] = upvalues[idx].value (or outerR[reg] if open)
----@param dst number
----@param idx number  upvalue index into closure's upvalues list
-function Proto:getUpval(dst, idx)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.GETUPVAL, dst, idx, 0 }
-	return self
-end
-
---- upvalues[idx].value = R[src] (or outerR[reg] = R[src] if open)
----@param idx number  upvalue index into closure's upvalues list
----@param src number
-function Proto:setUpval(idx, src)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.SETUPVAL, idx, src, 0 }
-	return self
-end
-
---- Create a closure from constant[idx], capturing upvalues
----@param dst number  destination register
----@param idx number   constant index of the sub-Proto
-function Proto:closure(dst, idx)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.CLOSURE, dst, idx, 0 }
-	return self
-end
-
---- Close the upvalue at upvalues[idx] (copy value from register, mark closed)
----@param idx number  upvalue index into closure's upvalues list
-function Proto:closeUpval(idx)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.CLOSE, idx, 0, 0 }
-	return self
-end
-
---- R(base+3)..R(base+2+nvars) = R(base)(R(base+1), R(base+2))
----@param base number  register holding iterator function (state at base+1, var at base+2)
----@param nvars number  number of loop variables
-function Proto:tforCall(base, nvars)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.TFORCALL, base, nvars, 0 }
-	return self
-end
-
---- if R(base+3) ~= nil then R(base+2) = R(base+3); pc += offset end
----@param base number  same base as TFORCALL
----@param offset number  jump offset (negative to loop back)
-function Proto:tforLoop(base, offset)
-	local i = self.opCount + 1
-	self.opCount = i
-	self.ops[i] = { Op.TFORLOOP, base, offset, 0 }
-	return self
-end
+---@param idx number
+function Proto:setList(tbl, src, idx) return self:emit(Op.SETLIST, tbl, src, idx) end
 
 ---@param v any
 ---@param out string[]
@@ -528,13 +205,61 @@ local function write(v, out)
 		if v.upvalues and #v.upvalues > 0 then
 			out[#out + 1] = ',upvalues={' .. table.concat(v.upvalues, ',') .. '}'
 		end
-		if v.maxRegisters then
-			out[#out + 1] = ',maxRegisters=' .. v.maxRegisters
-		end
 		out[#out + 1] = '}'
 	else
 		error('cannot serialize ' .. type(v))
 	end
+end
+
+--- Serialize this proto to the ljbc binary format (without the leading magic).
+---
+---   proto := u8 numParams, u8 hasVararg, u16 nupvals, u16 nconsts, u16 nops,
+---            nupvals * i16, nconsts * const, nops * 4 bytes
+---   const := u8 tag  -- 0 nil, 1 false, 2 true, 3 f64, 4 string (u16 len), 5 proto
+---
+---@return string
+function Proto:serialize()
+	local buf = {}
+	local function w8(v)  buf[#buf+1] = string.char(bit.band(v, 0xFF)) end
+	local function w16(v) buf[#buf+1] = string.char(bit.band(v, 0xFF), bit.band(bit.rshift(v, 8), 0xFF)) end
+	local function wf64(v)
+		local u = ffi.new("dbl_u")
+		u.d = v
+		buf[#buf+1] = ffi.string(u.b, 8)
+	end
+
+	local function writeProto(p)
+		w8(p.numParams or 0) w8(p.hasVararg and 1 or 0)
+		w16(#(p.upvalues or {})) w16(#(p.constants or {})) w16(p.opCount or 0)
+
+		for _, uv in ipairs(p.upvalues or {}) do
+			w16(uv)
+		end
+
+		for _, c in ipairs(p.constants or {}) do
+			if type(c) == "boolean" then w8(c and 2 or 1)
+			elseif type(c) == "number" then w8(3) wf64(c)
+			elseif type(c) == "string" then w8(4) w16(#c) buf[#buf+1] = c
+			elseif type(c) == "table" and c.ops then w8(5) writeProto(c)
+			else w8(0)
+			end
+		end
+
+		for i = 1, p.opCount do
+			local ins = p.ops[i]
+			w8(ins[1]) w8(ins[2])
+			if WIDE[ins[1]] then w16(ins[3]) else w8(ins[3]) w8(ins[4]) end
+		end
+	end
+
+	writeProto(self)
+	return table.concat(buf)
+end
+
+--- Serialize to a complete, loadable ljbc image.
+---@return string
+function Proto:bytecode()
+	return "ljbc" .. self:serialize()
 end
 
 ---@return string
@@ -542,6 +267,30 @@ function Proto:dump()
 	local out = { 'return ' }
 	write(self, out)
 	return table.concat(out)
+end
+
+--- Human-readable listing, for debugging the compiler.
+---@return string
+function Proto:disasm(name)
+	local out = { (name or "main") .. ": " .. (self.numParams or 0) .. " params, "
+		.. #(self.upvalues or {}) .. " upvals" }
+	for i = 1, self.opCount do
+		local ins = self.ops[i]
+		local line = string.format("  %4d  %-8s %3d %5d %3d", i, NAMES[ins[1]] or "?", ins[2], ins[3], ins[4])
+		if ins[1] == Op.LOADK or ins[1] == Op.CLOSURE then
+			local k = self.constants[ins[3]]
+			line = line .. "  ; " .. (type(k) == "string" and string.format("%q", k) or tostring(k))
+		elseif ins[1] == Op.JMP or ins[1] == Op.JF then
+			line = line .. "  ; -> " .. (i + 1 + ins[3])
+		end
+		out[#out + 1] = line
+	end
+	for i, k in ipairs(self.constants) do
+		if type(k) == "table" and k.ops then
+			out[#out + 1] = k:disasm((name or "main") .. "/" .. i)
+		end
+	end
+	return table.concat(out, "\n")
 end
 
 ---@param str string
