@@ -29,6 +29,8 @@ static jmp_buf *errJmp;
 static Value errValue;
 static Value newStrV(const char *s, uint32_t len);
 static void writeValue(FILE *f, Value v);
+static double toNum(Value v, const char *what);
+static int64_t toInt(Value v, const char *what);
 
 static void throwValue(Value v) {
     if (errJmp) { errValue = v; longjmp(*errJmp, 1); }
@@ -88,6 +90,8 @@ static Value obj(void *p)      { return SIGN | QNAN | (uint64_t)(uintptr_t)p; }
 #define O_NAT 3
 #define O_PRO 4
 #define O_FFN 5
+#define O_CT  6
+#define O_CD  7
 
 typedef struct { uint8_t kind; } Obj;
 static uint8_t kindOf(Value v) { return isObj(v) ? ((Obj *)asObj(v))->kind : 0xFF; }
@@ -256,6 +260,198 @@ static double tabLen(Table *t) {
     return n;
 }
 
+// --------------------------------------------------------------------- cdata
+//
+// Ctypes describe a C layout; cdata is a value of one. Built-in ctypes are
+// interned (one instance each, so pointer equality is type identity); struct
+// types are created per ffi.struct() call. A cdata object carries its payload
+// inline: 8 bytes for scalars and pointers, ctype size for structs.
+
+enum { CT_F32, CT_F64, CT_I8, CT_U8, CT_I16, CT_U16, CT_I32, CT_U32,
+       CT_I64, CT_U64, CT_PTR, CT_STRUCT };
+
+typedef struct CType CType;
+typedef struct { Str *name; uint32_t offset; const CType *type; } CField;
+struct CType {
+    uint8_t kind;      // O_CT
+    uint8_t ct;        // CT_*
+    uint16_t nfields;
+    uint32_t size, align;
+    Str *tname;
+    CField *fields;    // structs only
+};
+
+typedef struct {
+    uint8_t kind;
+    const CType *ct;
+    uint8_t data[];
+} CData;
+
+static const struct { const char *name; uint8_t ct; uint32_t size, align; } CT_DEFS[] = {
+    { "f32", CT_F32, 4, 4 }, { "f64", CT_F64, 8, 8 },
+    { "i8",  CT_I8,  1, 1 }, { "u8",  CT_U8,  1, 1 },
+    { "i16", CT_I16, 2, 2 }, { "u16", CT_U16, 2, 2 },
+    { "i32", CT_I32, 4, 4 }, { "u32", CT_U32, 4, 4 },
+    { "i64", CT_I64, 8, 8 }, { "u64", CT_U64, 8, 8 },
+    { "ptr", CT_PTR, 8, 8 },
+};
+#define NCT ((int)(sizeof CT_DEFS / sizeof *CT_DEFS))
+
+static CType ctBuiltins[NCT];
+static bool ctInit;
+static Value ctypeMetaTab = NIL;   // holds the shared __call for ctypes
+
+static Value str(const char *s);
+
+static void ctInitBuiltins(void) {
+    if (ctInit) return;
+    ctInit = true;
+    for (int i = 0; i < NCT; i++) {
+        ctBuiltins[i].kind = O_CT;
+        ctBuiltins[i].ct = CT_DEFS[i].ct;
+        ctBuiltins[i].nfields = 0;
+        ctBuiltins[i].size = CT_DEFS[i].size;
+        ctBuiltins[i].align = CT_DEFS[i].align;
+        ctBuiltins[i].tname = asObj(str(CT_DEFS[i].name));
+        ctBuiltins[i].fields = NULL;
+    }
+}
+
+static const CType *ctypeByName(const char *name) {
+    ctInitBuiltins();
+    for (int i = 0; i < NCT; i++)
+        if (!strcmp(name, CT_DEFS[i].name)) return &ctBuiltins[i];
+    char msg[128];
+    snprintf(msg, sizeof msg, "ffi: unknown type '%s'", name);
+    fail(msg);
+    return NULL;
+}
+
+static double scalarLoad(const uint8_t *p, int ct) {
+    switch (ct) {
+    case CT_F32: { float x; memcpy(&x, p, 4); return (double)x; }
+    case CT_F64: { double x; memcpy(&x, p, 8); return x; }
+    case CT_I8:  { int8_t x; memcpy(&x, p, 1); return x; }
+    case CT_U8:  { uint8_t x; memcpy(&x, p, 1); return x; }
+    case CT_I16: { int16_t x; memcpy(&x, p, 2); return x; }
+    case CT_U16: { uint16_t x; memcpy(&x, p, 2); return x; }
+    case CT_I32: { int32_t x; memcpy(&x, p, 4); return x; }
+    case CT_U32: { uint32_t x; memcpy(&x, p, 4); return x; }
+    case CT_I64: { int64_t x; memcpy(&x, p, 8); return (double)x; }
+    case CT_U64: { uint64_t x; memcpy(&x, p, 8); return (double)x; }
+    default: return 0;
+    }
+}
+
+static void scalarStore(uint8_t *p, int ct, double d) {
+    switch (ct) {
+    case CT_F32: { float x = (float)d; memcpy(p, &x, 4); break; }
+    case CT_F64: { double x = d; memcpy(p, &x, 8); break; }
+    case CT_I8:  { int8_t x = (int8_t)(int64_t)d; memcpy(p, &x, 1); break; }
+    case CT_U8:  { uint8_t x = (uint8_t)(uint64_t)(int64_t)d; memcpy(p, &x, 1); break; }
+    case CT_I16: { int16_t x = (int16_t)(int64_t)d; memcpy(p, &x, 2); break; }
+    case CT_U16: { uint16_t x = (uint16_t)(uint64_t)(int64_t)d; memcpy(p, &x, 2); break; }
+    case CT_I32: { int32_t x = (int32_t)(int64_t)d; memcpy(p, &x, 4); break; }
+    case CT_U32: { uint32_t x = (uint32_t)(uint64_t)(int64_t)d; memcpy(p, &x, 4); break; }
+    case CT_I64: { int64_t x = (int64_t)d; memcpy(p, &x, 8); break; }
+    case CT_U64: { uint64_t x = (uint64_t)(int64_t)d; memcpy(p, &x, 8); break; }
+    default: break;
+    }
+}
+
+static Value newCdata(const CType *ct) {
+    size_t sz = ct->size < 8 ? 8 : ct->size;
+    CData *c = alloc(sizeof(CData) + sz);
+    c->kind = O_CD;
+    c->ct = ct;
+    memset(c->data, 0, sz);
+    return obj(c);
+}
+
+static Value newPtrCdata(void *p) {
+    ctInitBuiltins();
+    Value v = newCdata(&ctBuiltins[CT_PTR]);
+    memcpy(((CData *)asObj(v))->data, &p, 8);
+    return v;
+}
+
+// Anything pointer-shaped: nil is NULL, strings are their bytes, ptr cdata is
+// its payload, struct cdata decays to its address, numbers are raw addresses.
+static void *valueToPtr(Value v) {
+    if (isNil(v)) return NULL;
+    if (isKind(v, O_STR)) return ((Str *)asObj(v))->data;
+    if (isKind(v, O_CD)) {
+        CData *c = asObj(v);
+        if (c->ct->ct == CT_PTR) { void *p; memcpy(&p, c->data, 8); return p; }
+        return c->data;
+    }
+    return (void *)(uintptr_t)toInt(v, "ffi: a pointer must be a string, cdata, number or nil");
+}
+
+// Struct field read; returns false when the field does not exist.
+static bool cdataGet(CData *c, Value k, Value *out) {
+    if (c->ct->ct != CT_STRUCT || !isKind(k, O_STR)) return false;
+    Str *name = asObj(k);
+    for (int i = 0; i < c->ct->nfields; i++) {
+        CField *f = &c->ct->fields[i];
+        if (f->name != name) continue;   // interned strings: pointer compare
+        const uint8_t *p = c->data + f->offset;
+        if (f->type->ct == CT_STRUCT) {
+            Value sub = newCdata(f->type);
+            memcpy(((CData *)asObj(sub))->data, p, f->type->size);
+            *out = sub;
+        } else if (f->type->ct == CT_PTR) {
+            void *ptr;
+            memcpy(&ptr, p, 8);
+            *out = newPtrCdata(ptr);
+        } else {
+            *out = num(scalarLoad(p, f->type->ct));
+        }
+        return true;
+    }
+    return false;
+}
+
+// Struct field write; returns false when the field does not exist.
+static bool cdataSet(CData *c, Value k, Value v) {
+    if (c->ct->ct != CT_STRUCT || !isKind(k, O_STR)) return false;
+    Str *name = asObj(k);
+    for (int i = 0; i < c->ct->nfields; i++) {
+        CField *f = &c->ct->fields[i];
+        if (f->name != name) continue;
+        uint8_t *p = c->data + f->offset;
+        if (f->type->ct == CT_STRUCT) {
+            if (!isKind(v, O_CD) || ((CData *)asObj(v))->ct != f->type)
+                fail("ffi: incompatible struct field assignment");
+            memcpy(p, ((CData *)asObj(v))->data, f->type->size);
+        } else if (f->type->ct == CT_PTR) {
+            void *ptr = valueToPtr(v);
+            memcpy(p, &ptr, 8);
+        } else {
+            scalarStore(p, f->type->ct, toNum(v, "ffi: a number expected for this field"));
+        }
+        return true;
+    }
+    return false;
+}
+
+// Initializes a scalar or pointer cdata from a Value at construction time.
+static void cdataInit(CData *c, Value v) {
+    if (c->ct->ct == CT_PTR) {
+        void *p = valueToPtr(v);
+        memcpy(c->data, &p, 8);
+        return;
+    }
+    if (isKind(v, O_CD)) {
+        CData *s = asObj(v);
+        if (s->ct->ct == CT_STRUCT || s->ct->ct == CT_PTR)
+            fail("ffi: cannot convert this cdata to a number");
+        scalarStore(c->data, c->ct->ct, scalarLoad(s->data, s->ct->ct));
+        return;
+    }
+    scalarStore(c->data, c->ct->ct, toNum(v, "ffi: a number expected"));
+}
+
 // ------------------------------------------------------------------ bytecode
 
 // Must stay in the same order as Op in src/compiler/opcode.lua.
@@ -351,6 +547,8 @@ static const char *toStr(Value v, char *buf, uint32_t *len) {
     else if (v == NIL) n = snprintf(buf, 32, "nil");
     else if (v == TRUE) n = snprintf(buf, 32, "true");
     else if (v == FALSE) n = snprintf(buf, 32, "false");
+    else if (kindOf(v) == O_CD) n = snprintf(buf, 32, "cdata<%s>: %p", ((CData *)asObj(v))->ct->tname->data, asObj(v));
+    else if (kindOf(v) == O_CT) n = snprintf(buf, 32, "ctype<%s>", ((CType *)asObj(v))->tname->data);
     else n = snprintf(buf, 32, "%s: %p", kindOf(v) == O_TAB ? "table" : "function", asObj(v));
     *len = (uint32_t)n;
     return buf;
@@ -379,13 +577,16 @@ enum { MM_INDEX, MM_NEWINDEX, MM_CALL, MM_EQ, MM_LT, MM_LE, MM_LEN,
 static Value mmName[NMM + 1];   // the extra slot holds the string "string"
 
 // Only tables carry metatables; strings share the global `string` table as
-// their __index, which is what makes ("x"):upper() work.
+// their __index, which is what makes ("x"):upper() work. Ctypes share one
+// metatable providing __call (construction).
 static Value getmeta(Value v, int mm) {
     if (isKind(v, O_TAB)) {
         Table *t = asObj(v);
         return t->meta ? tabGet(t->meta, mmName[mm]) : NIL;
     }
     if (isKind(v, O_STR) && mm == MM_INDEX) return tabGet(asObj(globals), mmName[NMM]);
+    if (isKind(v, O_CT) && mm == MM_CALL && !isNil(ctypeMetaTab))
+        return tabGet(asObj(ctypeMetaTab), mmName[MM_CALL]);
     return NIL;
 }
 
@@ -400,6 +601,10 @@ static Value index(Value t, Value k) {
         if (isKind(t, O_TAB)) {
             Value v = tabGet(asObj(t), k);
             if (!isNil(v)) return v;
+        } else if (isKind(t, O_CD)) {
+            Value v;
+            if (!cdataGet(asObj(t), k, &v)) fail("cdata has no such field");
+            return v;
         } else if (!isKind(t, O_STR)) {
             fail("attempt to index a non-table value");
         }
@@ -414,7 +619,13 @@ static Value index(Value t, Value k) {
 
 static void newindex(Value t, Value k, Value v) {
     for (int depth = 0; depth < 64; depth++) {
-        if (!isKind(t, O_TAB)) fail("attempt to index a non-table value");
+        if (!isKind(t, O_TAB)) {
+            if (isKind(t, O_CD)) {
+                if (!cdataSet(asObj(t), k, v)) fail("cdata has no such field");
+                return;
+            }
+            fail("attempt to index a non-table value");
+        }
         Table *tt = asObj(t);
         if (!isNil(tabGet(tt, k)) || !tt->meta) { tabSet(tt, k, v); return; }
         Value h = tabGet(tt->meta, mmName[MM_NEWINDEX]);
@@ -445,6 +656,12 @@ static bool coerce(Value v, double *out) {
         char *end;
         double d = strtod(s->data, &end);
         if (end != s->data && *end == 0) { *out = d; return true; }
+    }
+    if (isKind(v, O_CD)) {
+        CData *c = asObj(v);
+        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_PTR) return false;
+        *out = scalarLoad(c->data, c->ct->ct);
+        return true;
     }
     return false;
 }
@@ -540,6 +757,11 @@ static int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         }
         case EQ:
             if (R[b] == R[c]) R[a] = TRUE;
+            else if ((isKind(R[b], O_CD) || isKind(R[c], O_CD))) {
+                // Numeric cdata compares with numbers by value.
+                double x, y;
+                R[a] = boo(coerce(R[b], &x) && coerce(R[c], &y) && x == y);
+            }
             else if (isKind(R[b], O_TAB) && isKind(R[c], O_TAB) && !isNil(getmeta(R[b], MM_EQ)))
                 R[a] = boo(!isFalsy(call1(getmeta(R[b], MM_EQ), R[b], R[c])));
             else R[a] = FALSE;
@@ -708,14 +930,15 @@ __asm__(
     "movq %rdi, %r10\n"        // fn
     "movq %r8, %rax\n"         // al = number of vector registers used
     "movq %rcx, %r11\n"        // out (kept on the stack across the call)
-    "movsd 0(%rdx), %xmm0\n"
-    "movsd 8(%rdx), %xmm1\n"
-    "movsd 16(%rdx), %xmm2\n"
-    "movsd 24(%rdx), %xmm3\n"
-    "movsd 32(%rdx), %xmm4\n"
-    "movsd 40(%rdx), %xmm5\n"
-    "movsd 48(%rdx), %xmm6\n"
-    "movsd 56(%rdx), %xmm7\n"
+    // movq, not movsd: f32 arguments arrive as raw bits in the low 32.
+    "movq 0(%rdx), %xmm0\n"
+    "movq 8(%rdx), %xmm1\n"
+    "movq 16(%rdx), %xmm2\n"
+    "movq 24(%rdx), %xmm3\n"
+    "movq 32(%rdx), %xmm4\n"
+    "movq 40(%rdx), %xmm5\n"
+    "movq 48(%rdx), %xmm6\n"
+    "movq 56(%rdx), %xmm7\n"
     "movq 0(%rsi), %rdi\n"
     "movq 16(%rsi), %rdx\n"
     "movq 32(%rsi), %r8\n"
@@ -735,19 +958,18 @@ __asm__(
 #endif
 );
 enum {
-    F_VOID, F_BOOL, F_INT, F_I64, F_U64, F_DOUBLE, F_STR, F_PTR
+    F_VOID, F_BOOL, F_INT, F_I64, F_U64, F_F32, F_DOUBLE, F_STR, F_PTR
 };
 
+// Signature types for ffi functions. Canonical names only; void/bool/str are
+// valid here but not as cdata (str is a borrowed char*, not a ctype).
 static int ffiType(const char *s) {
     static const struct { const char *name; int type; } TYPES[] = {
-        { "void", F_VOID }, { "bool", F_BOOL },
-        { "char", F_INT }, { "short", F_INT }, { "int", F_INT },
-        { "long", F_INT }, { "llong", F_I64 },
-        { "uchar", F_INT }, { "ushort", F_INT }, { "uint", F_INT }, { "ulong", F_U64 },
+        { "void", F_VOID }, { "bool", F_BOOL }, { "str", F_STR },
+        { "f32", F_F32 }, { "f64", F_DOUBLE },
         { "i8", F_INT }, { "i16", F_INT }, { "i32", F_INT }, { "i64", F_I64 },
         { "u8", F_INT }, { "u16", F_INT }, { "u32", F_INT }, { "u64", F_U64 },
-        { "size_t", F_U64 },
-        { "double", F_DOUBLE }, { "string", F_STR }, { "pointer", F_PTR },
+        { "ptr", F_PTR },
     };
     for (size_t i = 0; i < sizeof TYPES / sizeof *TYPES; i++)
         if (!strcmp(s, TYPES[i].name)) return TYPES[i].type;
@@ -764,17 +986,23 @@ static void ffiMarshal(Value v, int type, uint64_t *iargs, int *ni, double *darg
         if (*nd == 8) fail("ffi: too many floating-point arguments (max 8)");
         dargs[(*nd)++] = toNum(v, "ffi: a number argument expected");
         return;
+    case F_F32: {
+        if (*nd == 8) fail("ffi: too many floating-point arguments (max 8)");
+        float f = (float)toNum(v, "ffi: a number argument expected");
+        uint64_t bits = 0;
+        memcpy(&bits, &f, 4);   // passed raw in the low 32 bits of the xmm
+        ((uint64_t *)dargs)[(*nd)++] = bits;
+        return;
+    }
     case F_STR: {
         if (*ni == 6) fail("ffi: too many integer-class arguments (max 6)");
-        Str *s = checkStr(v, "ffi: a string argument expected");
-        iargs[(*ni)++] = (uint64_t)(uintptr_t)s->data;
+        if (!isKind(v, O_STR) && !isKind(v, O_CD)) fail("ffi: a string argument expected");
+        iargs[(*ni)++] = (uint64_t)(uintptr_t)valueToPtr(v);
         return;
     }
     case F_PTR:
         if (*ni == 6) fail("ffi: too many integer-class arguments (max 6)");
-        if (isKind(v, O_STR)) iargs[(*ni)++] = (uint64_t)(uintptr_t)((Str *)asObj(v))->data;
-        else if (isNil(v)) iargs[(*ni)++] = 0;
-        else iargs[(*ni)++] = (uint64_t)toInt(v, "ffi: a pointer argument must be a string, number or nil");
+        iargs[(*ni)++] = (uint64_t)(uintptr_t)valueToPtr(v);
         return;
     case F_BOOL:
         if (*ni == 6) fail("ffi: too many integer-class arguments (max 6)");
@@ -804,11 +1032,12 @@ static int callForeign(FFun *f, Value *args, int nargs, Value *ret, int nres) {
     case F_INT:    ret[0] = num((double)(int32_t)(uint32_t)out[0]); break;
     case F_I64:    ret[0] = num((double)(int64_t)out[0]); break;
     case F_U64:    ret[0] = num((double)out[0]); break;
+    case F_F32:    { uint32_t lo = (uint32_t)out[1]; float x; memcpy(&x, &lo, 4); ret[0] = num((double)x); break; }
     case F_DOUBLE: { union { uint64_t u; double d; } c = { out[1] }; ret[0] = num(c.d); break; }
     case F_STR:
         ret[0] = out[0] ? newStr((const char *)(uintptr_t)out[0], (uint32_t)strlen((const char *)(uintptr_t)out[0])) : NIL;
         break;
-    default:       ret[0] = num((double)(uintptr_t)out[0]); break;  // F_PTR, as a number until cdata exists
+    default:       ret[0] = out[0] ? newPtrCdata((void *)(uintptr_t)out[0]) : NIL; break;  // F_PTR
     }
     return 1;
 }
@@ -912,6 +1141,7 @@ NAT(natType) {
     else if (v == TRUE || v == FALSE) t = "boolean";
     else if (isKind(v, O_STR)) t = "string";
     else if (isKind(v, O_TAB)) t = "table";
+    else if (isKind(v, O_CD) || isKind(v, O_CT)) t = "cdata";
     else if (!isNil(v)) t = "function";
     r[0] = newStr(t, (uint32_t)strlen(t));
     return 1;
@@ -1231,6 +1461,146 @@ NAT(natFfiBind) {
     return 1;
 }
 
+// ffi.type(name): the interned ctype object for a built-in type. Calling it
+// constructs a cdata; structs come from ffi.struct().
+NAT(natFfiType) {
+    (void)n;
+    Str *s = checkStr(ARG(0), "ffi.type expects a type name");
+    r[0] = obj((void *)ctypeByName(s->data));
+    return 1;
+}
+
+static void ffiAddField(CField *fields, int *nf, Str *name, Value ty) {
+    if (*nf == 64) fail("ffi.struct: too many fields");
+    const CType *ft;
+    if (isKind(ty, O_CT)) ft = asObj(ty);
+    else if (isKind(ty, O_STR)) ft = ctypeByName(((Str *)asObj(ty))->data);
+    else { fail("ffi.struct: a field type must be a type name or ctype"); return; }
+    fields[*nf].name = name;
+    fields[*nf].type = ft;
+    fields[*nf].offset = 0;
+    (*nf)++;
+}
+
+// Parses one "name: type" entry (ws-tolerant).
+static void ffiParseField(char *s, CField *fields, int *nf) {
+    while (*s == ' ' || *s == '\t') s++;
+    char *colon = strchr(s, ':');
+    if (!colon) fail("ffi.struct: expected 'name: type'");
+    char *end = colon;
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    char *ty = colon + 1;
+    while (*ty == ' ' || *ty == '\t') ty++;
+    char *tyEnd = ty + strlen(ty);
+    while (tyEnd > ty && (tyEnd[-1] == ' ' || tyEnd[-1] == '\t' || tyEnd[-1] == '\r')) *--tyEnd = 0;
+    if (end == s || !*ty) fail("ffi.struct: expected 'name: type'");
+    Str *name = asObj(newStr(s, (uint32_t)(end - s)));
+    ffiAddField(fields, nf, name, newStr(ty, (uint32_t)(tyEnd - ty)));
+}
+
+// ffi.struct(spec): a new struct ctype. spec is a list of {name, type}
+// tables or "name: type" strings, or one "name: type, ..." string.
+NAT(natFfiStruct) {
+    ctInitBuiltins();
+    CField fields[64];
+    int nf = 0;
+    Value spec = ARG(0);
+    if (isKind(spec, O_TAB)) {
+        Table *t = asObj(spec);
+        int len = (int)tabLen(t);
+        for (int i = 1; i <= len; i++) {
+            Value e = tabGet(t, num(i));
+            if (isKind(e, O_TAB)) {
+                Table *et = asObj(e);
+                Str *nm = checkStr(tabGet(et, num(1)), "ffi.struct: a field name must be a string");
+                ffiAddField(fields, &nf, nm, tabGet(et, num(2)));
+            } else if (isKind(e, O_STR)) {
+                Str *es = asObj(e);
+                char *copy = alloc(es->len + 1);
+                memcpy(copy, es->data, es->len + 1);
+                ffiParseField(copy, fields, &nf);
+            } else {
+                fail("ffi.struct: entries must be {name, type} tables or 'name: type' strings");
+            }
+        }
+    } else if (isKind(spec, O_STR)) {
+        Str *ss = asObj(spec);
+        char *copy = alloc(ss->len + 1);
+        memcpy(copy, ss->data, ss->len + 1);
+        char *p = copy;
+        for (;;) {
+            char *sep = strpbrk(p, ",\n");
+            if (sep) *sep = 0;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (*p) ffiParseField(p, fields, &nf);
+            if (!sep) break;
+            p = sep + 1;
+        }
+    } else {
+        fail("ffi.struct expects a table or a string");
+    }
+
+    // C layout rules: each field aligned to its type, the struct to the max.
+    uint32_t off = 0, align = 1;
+    for (int i = 0; i < nf; i++) {
+        uint32_t fa = fields[i].type->align;
+        off = (off + fa - 1) & ~(fa - 1);
+        fields[i].offset = off;
+        off += fields[i].type->size;
+        if (fa > align) align = fa;
+    }
+
+    CType *st = alloc(sizeof(CType));
+    st->kind = O_CT;
+    st->ct = CT_STRUCT;
+    st->nfields = (uint16_t)nf;
+    st->align = align;
+    st->size = (off + align - 1) & ~(align - 1);
+    st->tname = asObj(str("struct"));
+    st->fields = alloc((size_t)(nf ? nf : 1) * sizeof(CField));
+    memcpy(st->fields, fields, (size_t)nf * sizeof(CField));
+    r[0] = obj(st);
+    return 1;
+}
+
+// The __call behind every ctype: constructs a cdata. Structs take an optional
+// initializer table (or a cdata of the same type, copied); scalars a value.
+NAT(natCdataNew) {
+    if (!isKind(ARG(0), O_CT)) fail("attempt to call a non-ctype value");
+    const CType *ct = asObj(ARG(0));
+    Value init = ARG(1);
+    Value v = newCdata(ct);
+    CData *c = asObj(v);
+    if (ct->ct == CT_STRUCT) {
+        if (isNil(init)) { r[0] = v; return 1; }
+        if (isKind(init, O_CD) && ((CData *)asObj(init))->ct == ct) {
+            memcpy(c->data, ((CData *)asObj(init))->data, ct->size);
+            r[0] = v;
+            return 1;
+        }
+        Table *t = checkTab(init, "a struct constructor expects a table or cdata");
+        for (uint32_t i = 0; i < t->cap; i++) {
+            if (isNil(t->slots[i].key) || isNil(t->slots[i].val)) continue;
+            if (!cdataSet(c, t->slots[i].key, t->slots[i].val)) fail("ffi: unknown struct field in constructor");
+        }
+        r[0] = v;
+        return 1;
+    }
+    if (!isNil(init)) cdataInit(c, init);
+    r[0] = v;
+    return 1;
+}
+
+// ffi.sizeof(ctype or cdata): the byte size.
+NAT(natFfiSizeof) {
+    (void)n;
+    Value v = ARG(0);
+    if (isKind(v, O_CT)) { r[0] = num(((CType *)asObj(v))->size); return 1; }
+    if (isKind(v, O_CD)) { r[0] = num(((CData *)asObj(v))->ct->size); return 1; }
+    fail("ffi.sizeof expects a ctype or cdata");
+    return 0;
+}
+
 NAT(natClock) { (void)a; (void)n; r[0] = num((double)clock() / CLOCKS_PER_SEC); return 1; }
 NAT(natTime)  { (void)a; (void)n; r[0] = num((double)time(NULL)); return 1; }
 NAT(natExit)  { (void)r; exit(n > 0 ? (int)checkNum(a[0], "os.exit expects a number") : 0); }
@@ -1326,6 +1696,9 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "os", "exit", natExit },
     { NULL, "load", natLoad },
     { "ffi", "lib", natFfiLib },
+    { "ffi", "type", natFfiType },
+    { "ffi", "struct", natFfiStruct },
+    { "ffi", "sizeof", natFfiSizeof },
     { "file", "open", natFopen },
     { "file", "close", natFclose },
     { "file", "read", natFread },
@@ -1344,6 +1717,15 @@ static Value openLibs(void) {
 
     for (int i = 0; i < NMM; i++) mmName[i] = str(MM_NAMES[i]);
     mmName[NMM] = str("string");
+
+    // Ctypes share a metatable whose only entry is the constructor __call.
+    Table *cm = newTable();
+    Native *new = alloc(sizeof(Native));
+    new->kind = O_NAT;
+    new->fn = natCdataNew;
+    tabSet(cm, str("__call"), obj(new));
+    ctypeMetaTab = obj(cm);
+    ctInitBuiltins();
 
     Table *g = newTable();
     for (size_t i = 0; i < sizeof NATIVES / sizeof *NATIVES; i++) {

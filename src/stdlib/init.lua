@@ -561,8 +561,22 @@ end
 
 bit = raw.bit
 
--- The foreign function interface: ffi.lib() / lib:bind() in vm.c.
+-- The foreign function interface: ffi.lib() / lib:bind() / ffi.type() /
+-- ffi.struct() in vm.c. ctypes are callable and construct cdata.
 ffi = raw.ffi
+
+--- Casts `val` to the type named `ty` (or an already-resolved ctype).
+--- Type lookups are cached; ctype(v) is the uncached direct form.
+local castCache = {}
+function ffi.cast(ty, val)
+	if type(ty) ~= "string" then return ty(val) end
+	local ct = castCache[ty]
+	if not ct then
+		ct = ffi.type(ty)
+		castCache[ty] = ct
+	end
+	return ct(val)
+end
 
 -- ============================================================================
 -- io
