@@ -569,3 +569,223 @@ test.it("a queue class built on metatables", function()
 	]]
 	test.equal(out(src), "a\t2")
 end)
+
+-- ============================================================================
+-- package / require
+-- ============================================================================
+
+--- Compiles `src` to a .ljbc module under target/modules and returns its dir.
+---@param name string
+---@param src string
+---@return string dir
+local function writeModule(name, src)
+	local dir = "target/modules"
+	os.execute("mkdir -p " .. dir .. "/" .. (name:match("(.*)/") or ""))
+	local proto = compile(parse(lex(src, name), name))
+	local f = assert(io.open(dir .. "/" .. name .. ".ljbc", "wb"))
+	f:write(proto:bytecode())
+	f:close()
+	return dir
+end
+
+test.it("require loads a compiled module", function()
+	local dir = writeModule("greet", "local M = {} function M.hi(n) return 'hi ' .. n end return M")
+	test.equal(out(("package.path = '%s/?.ljbc' print(require('greet').hi('bob'))"):format(dir)), "hi bob")
+end)
+
+test.it("require caches the module table", function()
+	local dir = writeModule("counter", "local M = {n = 0} M.n = M.n + 1 return M")
+	local src = ("package.path = '%s/?.ljbc' local a = require('counter') local b = require('counter') print(a == b, a.n)")
+		:format(dir)
+	test.equal(out(src), "true\t1")
+end)
+
+test.it("require passes the module name to the chunk", function()
+	local dir = writeModule("named", "local name = ... return name")
+	test.equal(out(("package.path = '%s/?.ljbc' print(require('named'))"):format(dir)), "named")
+end)
+
+test.it("a module returning nothing is recorded as true", function()
+	local dir = writeModule("sideeffect", "SIDE = 1")
+	test.equal(out(("package.path = '%s/?.ljbc' print(require('sideeffect'), SIDE)"):format(dir)), "true\t1")
+end)
+
+test.it("require reports every path it tried", function()
+	local ok = out("package.path = 'a/?.ljbc;b/?.ljbc' local ok, err = pcall(require, 'ghost') print(err)")
+	test.includes(ok, "module 'ghost' not found")
+	test.includes(ok, "no file 'a/ghost.ljbc'")
+	test.includes(ok, "no file 'b/ghost.ljbc'")
+end)
+
+test.it("require prefers package.preload", function()
+	test.equal(out("package.preload.virt = function() return 'from preload' end print(require('virt'))"),
+		"from preload")
+end)
+
+test.it("dotted module names map to directories", function()
+	local dir = writeModule("pkg/sub", "return 'nested'")
+	test.equal(out(("package.path = '%s/?.ljbc' print(require('pkg.sub'))"):format(dir)), "nested")
+end)
+
+test.it("dofile runs a compiled chunk", function()
+	local dir = writeModule("script", "print('ran') return 5")
+	test.equal(out(("print(dofile('%s/script.ljbc'))"):format(dir)), "ran\n5")
+end)
+
+test.it("loadfile reports a missing file", function()
+	test.equal(out("local fn, err = loadfile('nope.ljbc') print(fn, err)"), "nil\tcannot open nope.ljbc")
+end)
+
+test.it("load rejects something that is not bytecode", function()
+	test.equal(out("print(load('just text'))"), "nil\tnot an lj bytecode chunk")
+end)
+
+test.it("io.readfile and io.writefile round-trip", function()
+	local src = [[
+		io.writefile('target/modules/io.txt', 'payload')
+		print(io.readfile('target/modules/io.txt'), io.readfile('target/modules/missing'))
+	]]
+	test.equal(out(src), "payload\tnil")
+end)
+
+-- ============================================================================
+-- io
+-- ============================================================================
+
+local TMP = "target/modules/io_test.txt"
+
+--- Runs `src` with a fresh scratch file path available as TMP.
+---@param src string
+---@return string
+local function withFile(src)
+	os.execute("mkdir -p target/modules")
+	return out(("local TMP = '%s' "):format(TMP) .. src)
+end
+
+test.it("io.open returns a file object", function()
+	test.equal(withFile("local f = io.open(TMP, 'w') print(io.type(f)) f:close()"), "file")
+end)
+
+test.it("io.open reports failure", function()
+	test.equal(out("print(io.open('/definitely/not/here'))"), "nil\tcannot open file")
+end)
+
+test.it("io.type distinguishes open, closed and non-files", function()
+	test.equal(withFile("local f = io.open(TMP, 'w') f:close() print(io.type(f), io.type(io.stdout), io.type(1))"),
+		"closed file\tfile\tnil")
+end)
+
+test.it("write then read back the whole file", function()
+	test.equal(withFile("local f = io.open(TMP, 'w') f:write('ab', 'cd', 5) f:close() print(io.open(TMP):read('a'))"),
+		"abcd5")
+end)
+
+test.it("file:write returns the file so calls chain", function()
+	test.equal(withFile("local f = io.open(TMP, 'w') f:write('a'):write('b') f:close() print(io.open(TMP):read('a'))"),
+		"ab")
+end)
+
+test.it("file:write rejects non-string values", function()
+	test.equal(withFile("local f = io.open(TMP, 'w') print(pcall(f.write, f, {}))"),
+		"false\tbad argument to 'write' (string expected)")
+end)
+
+test.it("reads lines with and without the newline", function()
+	local src = [[
+		io.writefile(TMP, 'one\ntwo\n')
+		local f = io.open(TMP)
+		print(f:read('l'), f:read('*L') == 'two\n')
+	]]
+	test.equal(withFile(src), "one\ttrue")
+end)
+
+test.it("read with no format reads a line", function()
+	test.equal(withFile("io.writefile(TMP, 'hi\\nthere\\n') print(io.open(TMP):read())"), "hi")
+end)
+
+test.it("read returns nil at end of file", function()
+	test.equal(withFile("io.writefile(TMP, 'x\\n') local f = io.open(TMP) f:read('l') print(f:read('l'))"), "nil")
+end)
+
+test.it("reads a fixed number of bytes", function()
+	test.equal(withFile("io.writefile(TMP, 'abcdef') local f = io.open(TMP) print(f:read(3), f:read(2))"), "abc\tde")
+end)
+
+test.it("reads numbers", function()
+	test.equal(withFile("io.writefile(TMP, '  42 3.5') local f = io.open(TMP) print(f:read('n'), f:read('*n'))"),
+		"42\t3.5")
+end)
+
+test.it("reads several formats in one call", function()
+	test.equal(withFile("io.writefile(TMP, 'ab\\ncd\\n') print(io.open(TMP):read('l', 'l'))"), "ab\tcd")
+end)
+
+test.it("file:seek moves and reports the position", function()
+	local src = [[
+		io.writefile(TMP, 'abcdef')
+		local f = io.open(TMP)
+		f:read(3)
+		print(f:seek(), f:seek('set', 1), f:read(2), f:seek('end', 0))
+	]]
+	test.equal(withFile(src), "3\t1\tbc\t6")
+end)
+
+test.it("file:lines iterates the file", function()
+	local src = [[
+		io.writefile(TMP, 'a\nb\nc\n')
+		local acc = ''
+		for line in io.open(TMP):lines() do acc = acc .. line end
+		print(acc)
+	]]
+	test.equal(withFile(src), "abc")
+end)
+
+test.it("io.lines opens and closes the file itself", function()
+	local src = [[
+		io.writefile(TMP, '1\n2\n3\n')
+		local sum = 0
+		for line in io.lines(TMP) do sum = sum + tonumber(line) end
+		print(sum)
+	]]
+	test.equal(withFile(src), "6")
+end)
+
+test.it("closing twice is harmless", function()
+	test.equal(withFile("local f = io.open(TMP, 'w') print(f:close(), f:close())"), "true\ttrue")
+end)
+
+test.it("using a closed file raises", function()
+	test.equal(withFile("local f = io.open(TMP, 'w') f:close() print(pcall(f.read, f, 'a'))"),
+		"false\tattempt to use a closed file")
+end)
+
+test.it("io.write goes to the default output", function()
+	test.equal(out("io.write('a', 1, 'b') io.write('\\n')"), "a1b")
+end)
+
+test.it("io.output redirects the default output", function()
+	local src = [[
+		io.output(TMP)
+		io.write('redirected')
+		io.close()
+		io.output(io.stdout)
+		print(io.readfile(TMP))
+	]]
+	test.equal(withFile(src), "redirected")
+end)
+
+test.it("io.input redirects the default input", function()
+	test.equal(withFile("io.writefile(TMP, 'from file\\n') io.input(TMP) print(io.read('l'))"), "from file")
+end)
+
+test.it("io.stdout and io.stderr are open files", function()
+	test.equal(out("print(io.type(io.stdin), io.type(io.stdout), io.type(io.stderr))"), "file\tfile\tfile")
+end)
+
+test.it("tostring of a file mentions it is a file", function()
+	test.includes(withFile("print(tostring(io.open(TMP, 'w')))"), "file (")
+end)
+
+test.it("io.readfile returns nil for a missing file", function()
+	test.equal(out("print(io.readfile('target/modules/absent'))"), "nil")
+end)

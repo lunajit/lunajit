@@ -658,6 +658,8 @@ static int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
 
 // Natives read their arguments before writing results, because `ret` may
 // overlap `args`. They return at most NRET values.
+static Value str(const char *s) { return newStr(s, (uint32_t)strlen(s)); }
+
 #define NAT(name) static int name(Value *a, int n, Value *r)
 #define ARG(i) ((i) < n ? a[i] : NIL)
 
@@ -825,11 +827,134 @@ NAT(natChar) {
     return 1;
 }
 
-NAT(natWrite) {
-    for (int i = 0; i < n; i++) writeValue(stdout, a[i]);
-    (void)r;
-    return 0;
+// load(image): turns an ljbc chunk into a callable function. Compiling source
+// needs the compiler itself, which does not run on lj yet.
+NAT(natLoad) {
+    (void)n;
+    Str *s = checkStr(ARG(0), "load expects a string");
+    if (s->len < 4 || memcmp(s->data, "ljbc", 4)) {
+        r[0] = NIL;
+        r[1] = str("not an lj bytecode chunk");
+        return 2;
+    }
+    Reader rd = { (const uint8_t *)s->data + 4, (const uint8_t *)s->data + s->len };
+    Closure *cl = alloc(sizeof(Closure));
+    cl->kind = O_CLO;
+    cl->proto = readProto(&rd);
+    cl->upvals = NULL;
+    r[0] = obj(cl);
+    return 1;
 }
+
+// --- raw file handles -------------------------------------------------------
+// Files are exposed as small integer ids; src/stdlib/init.lua wraps them in
+// the usual file objects. 0, 1 and 2 are stdin, stdout and stderr.
+
+#define MAXFILES 64
+static FILE *files[MAXFILES];
+
+static FILE *checkFile(Value v) {
+    double id = checkNum(v, "expected a file handle");
+    if (id < 0 || id >= MAXFILES || !files[(int)id]) fail("attempt to use a closed file");
+    return files[(int)id];
+}
+
+NAT(natFopen) {
+    (void)n;
+    Str *path = checkStr(ARG(0), "io.open expects a path");
+    Str *mode = checkStr(ARG(1), "io.open expects a mode");
+    int slot = 3;
+    while (slot < MAXFILES && files[slot]) slot++;
+    if (slot == MAXFILES) { r[0] = NIL; r[1] = str("too many open files"); return 2; }
+    FILE *f = fopen(path->data, mode->data);
+    if (!f) { r[0] = NIL; r[1] = str("cannot open file"); return 2; }
+    files[slot] = f;
+    r[0] = num(slot);
+    return 1;
+}
+
+NAT(natFclose) {
+    (void)n;
+    double id = checkNum(ARG(0), "expected a file handle");
+    if (id >= 3 && id < MAXFILES && files[(int)id]) {
+        fclose(files[(int)id]);
+        files[(int)id] = NULL;
+    }
+    r[0] = TRUE;
+    return 1;
+}
+
+// Reads exactly `count` bytes, or as many as remain; nil once at EOF.
+NAT(natFread) {
+    (void)n;
+    FILE *f = checkFile(ARG(0));
+    long count = (long)checkNum(ARG(1), "expected a byte count");
+    if (count <= 0) { r[0] = str(""); return 1; }
+    char *buf = malloc((size_t)count);
+    if (!buf) fail("out of memory");
+    size_t got = fread(buf, 1, (size_t)count, f);
+    r[0] = got ? newStr(buf, (uint32_t)got) : NIL;
+    free(buf);
+    return 1;
+}
+
+NAT(natFreadline) {
+    (void)n;
+    FILE *f = checkFile(ARG(0));
+    bool keep = !isFalsy(ARG(1));
+    size_t cap = 128, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) fail("out of memory");
+    int ch;
+    while ((ch = fgetc(f)) != EOF) {
+        if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); if (!buf) fail("out of memory"); }
+        if (ch == '\n') { if (keep) buf[len++] = '\n'; break; }
+        buf[len++] = (char)ch;
+    }
+    r[0] = (ch == EOF && len == 0) ? NIL : newStr(buf, (uint32_t)len);
+    free(buf);
+    return 1;
+}
+
+NAT(natFreadall) {
+    (void)n;
+    FILE *f = checkFile(ARG(0));
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    for (;;) {
+        if (len == cap) { cap *= 2; buf = realloc(buf, cap); }
+        if (!buf) fail("out of memory");
+        size_t got = fread(buf + len, 1, cap - len, f);
+        len += got;
+        if (got == 0) break;
+    }
+    r[0] = newStr(buf, (uint32_t)len);
+    free(buf);
+    return 1;
+}
+
+NAT(natFwrite) {
+    FILE *f = checkFile(ARG(0));
+    for (int i = 1; i < n; i++) writeValue(f, a[i]);
+    r[0] = TRUE;
+    return 1;
+}
+
+NAT(natFseek) {
+    (void)n;
+    FILE *f = checkFile(ARG(0));
+    Str *whence = checkStr(ARG(1), "seek expects a whence string");
+    long off = (long)checkNum(ARG(2), "seek expects an offset");
+    int mode = SEEK_CUR;
+    if (!strcmp(whence->data, "set")) mode = SEEK_SET;
+    else if (!strcmp(whence->data, "end")) mode = SEEK_END;
+    else if (strcmp(whence->data, "cur")) { r[0] = NIL; r[1] = str("invalid whence"); return 2; }
+    if (fseek(f, off, mode)) { r[0] = NIL; r[1] = str("seek failed"); return 2; }
+    r[0] = num((double)ftell(f));
+    return 1;
+}
+
+NAT(natFflush) { (void)n; fflush(checkFile(ARG(0))); r[0] = TRUE; return 1; }
 
 NAT(natClock) { (void)a; (void)n; r[0] = num((double)clock() / CLOCKS_PER_SEC); return 1; }
 NAT(natTime)  { (void)a; (void)n; r[0] = num((double)time(NULL)); return 1; }
@@ -886,14 +1011,23 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "os", "clock", natClock },
     { "os", "time", natTime },
     { "os", "exit", natExit },
-    { "io", "write", natWrite },
+    { NULL, "load", natLoad },
+    { "file", "open", natFopen },
+    { "file", "close", natFclose },
+    { "file", "read", natFread },
+    { "file", "readline", natFreadline },
+    { "file", "readall", natFreadall },
+    { "file", "write", natFwrite },
+    { "file", "seek", natFseek },
+    { "file", "flush", natFflush },
 };
 
-static Value str(const char *s) { return newStr(s, (uint32_t)strlen(s)); }
 
 // Builds the table of C primitives handed to the stdlib chunk. Nothing is
 // installed into _G here; src/stdlib/init.lua decides what becomes public.
 static Value openLibs(void) {
+    files[0] = stdin; files[1] = stdout; files[2] = stderr;
+
     for (int i = 0; i < NMM; i++) mmName[i] = str(MM_NAMES[i]);
     mmName[NMM] = str("string");
 

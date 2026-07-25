@@ -7,12 +7,13 @@
 
 local raw = ...
 
-string, math, os, io = raw.string, raw.math, raw.os, raw.io
-type, next, unpack, error, pcall = raw.type, raw.next, raw.unpack, raw.error, raw.pcall
+string, math, os = raw.string, raw.math, raw.os
+type, next, unpack, error, pcall, load = raw.type, raw.next, raw.unpack, raw.error, raw.pcall, raw.load
 setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.tonumber
 rawget, rawset, rawlen, rawequal = raw.rawget, raw.rawset, raw.rawlen, raw.rawequal
 
 local rawtostring = raw.rawtostring
+local rawfile = raw.file
 local byte, char, sub = string.byte, string.char, string.sub
 local floor = math.floor
 
@@ -31,10 +32,10 @@ end
 
 function print(...xs)
 	for i = 1, xs.n do
-		if i > 1 then io.write("\t") end
-		io.write(tostring(xs[i]))
+		if i > 1 then rawfile.write(1, "\t") end
+		rawfile.write(1, tostring(xs[i]))
 	end
-	io.write("\n")
+	rawfile.write(1, "\n")
 end
 
 function assert(v, msg)
@@ -547,4 +548,224 @@ function string.format(fmt, ...xs)
 		out ..= pad(text, width, left, zero)
 	end
 	return out
+end
+
+-- ============================================================================
+-- io
+--
+-- The C side hands out integer file handles; everything below is the usual
+-- Lua file-object API built on top of them.
+-- ============================================================================
+
+local File = {}
+File.__index = File
+File.__name = "FILE*"
+
+function File.__tostring(f)
+	return f.id ? "file (" .. f.id .. ")" : "file (closed)"
+end
+
+local function wrap(id)
+	return setmetatable({ id = id }, File)
+end
+
+local function checkOpen(f)
+	if not f.id then error("attempt to use a closed file") end
+	return f.id
+end
+
+--- Reads one format: "a", "l", "L", "n" (each also accepted as "*a" etc.)
+--- or a byte count.
+local function readOne(id, fmt)
+	if type(fmt) == "number" then return rawfile.read(id, fmt) end
+
+	local spec = string.sub(fmt, 1, 1) == "*" ? string.sub(fmt, 2, 2) : string.sub(fmt, 1, 1)
+	if spec == "a" then return rawfile.readall(id) end
+	if spec == "l" then return rawfile.readline(id, false) end
+	if spec == "L" then return rawfile.readline(id, true) end
+	if spec == "n" then
+		-- Consume a numeral one byte at a time, then put back the byte that
+		-- ended it.
+		local text = ""
+		while true do
+			local c = rawfile.read(id, 1)
+			if c == nil then break end
+			if string.match(c, "%s") and text == "" then continue end
+			if string.match(c, "[%d%.%+%-eExXaAbBcCdDfF]") then
+				text ..= c
+			else
+				rawfile.seek(id, "cur", -1)
+				break
+			end
+		end
+		return tonumber(text)
+	end
+	error("invalid format '" .. tostring(fmt) .. "'")
+end
+
+function File:read(...xs)
+	local id = checkOpen(self)
+	if xs.n == 0 then return rawfile.readline(id, false) end
+	local out = {}
+	for i = 1, xs.n do out[i] = readOne(id, xs[i]) end
+	return unpack(out, 1, xs.n)
+end
+
+function File:write(...xs)
+	local id = checkOpen(self)
+	for i = 1, xs.n do
+		local v = xs[i]
+		if type(v) ~= "string" and type(v) ~= "number" then
+			error("bad argument to 'write' (string expected)")
+		end
+		rawfile.write(id, v)
+	end
+	return self
+end
+
+function File:lines(...xs)
+	local id = checkOpen(self)
+	local fmt = xs.n > 0 ? xs[1] : "l"
+	return function() return readOne(id, fmt) end
+end
+
+function File:seek(whence, offset)
+	return rawfile.seek(checkOpen(self), whence ?? "cur", offset ?? 0)
+end
+
+function File:flush()
+	rawfile.flush(checkOpen(self))
+	return self
+end
+
+function File:close()
+	if self.id then
+		rawfile.close(self.id)
+		self.id = nil
+	end
+	return true
+end
+
+function File:setvbuf() return true end
+
+io = { stdin = wrap(0), stdout = wrap(1), stderr = wrap(2) }
+
+local defaultIn, defaultOut = io.stdin, io.stdout
+
+function io.open(path, mode)
+	local id, err = rawfile.open(path, mode ?? "r")
+	if not id then return nil, err end
+	return wrap(id)
+end
+
+function io.type(v)
+	if type(v) ~= "table" or getmetatable(v) ~= File then return nil end
+	return v.id ? "file" : "closed file"
+end
+
+function io.input(f)
+	if f ~= nil then defaultIn = type(f) == "string" ? assert(io.open(f, "r")) : f end
+	return defaultIn
+end
+
+function io.output(f)
+	if f ~= nil then defaultOut = type(f) == "string" ? assert(io.open(f, "w")) : f end
+	return defaultOut
+end
+
+function io.read(...xs) return defaultIn:read(unpack(xs, 1, xs.n)) end
+function io.write(...xs) return defaultOut:write(unpack(xs, 1, xs.n)) end
+function io.close(f) return (f ?? defaultOut):close() end
+function io.flush() return defaultOut:flush() end
+
+function io.lines(path, ...xs)
+	if path == nil then return defaultIn:lines() end
+	local f = assert(io.open(path, "r"))
+	local fmt = xs.n > 0 ? xs[1] : "l"
+	return function()
+		local v = readOne(f.id, fmt)
+		if v == nil then f:close() end
+		return v
+	end
+end
+
+--- Not part of Lua's io, but handy and used by require().
+function io.readfile(path)
+	local f = io.open(path, "rb")
+	if not f then return nil end
+	local body = f:read("a")
+	f:close()
+	return body
+end
+
+function io.writefile(path, body)
+	local f = io.open(path, "wb")
+	if not f then return false end
+	f:write(body)
+	f:close()
+	return true
+end
+
+-- ============================================================================
+-- package / require
+--
+-- Modules are loaded as compiled bytecode: `load` takes an ljbc image, not
+-- source, because compiling source needs the compiler itself, which does not
+-- run on lj yet. Build modules with `lj compile mod.lua`.
+-- ============================================================================
+
+package = {
+	path = "./?.ljbc;./?/init.ljbc",
+	loaded = {},
+	preload = {},
+}
+
+function loadfile(path)
+	local image = io.readfile(path)
+	if not image then return nil, "cannot open " .. path end
+	return load(image, path)
+end
+
+function dofile(path)
+	local fn, err = loadfile(path)
+	if not fn then error(err) end
+	return fn()
+end
+
+--- Turns "a.b" into every candidate path in package.path.
+local function searchPaths(name)
+	local base = string.gsub(name, "%.", "/")
+	local paths = {}
+	for pattern in string.gmatch(package.path, "[^;]+") do
+		paths[#paths + 1] = string.gsub(pattern, "%?", base)
+	end
+	return paths
+end
+
+function require(name)
+	local cached = package.loaded[name]
+	if cached ~= nil then return cached end
+
+	local fn = package.preload[name]
+	if not fn then
+		local tried = {}
+		for _, path in ipairs(searchPaths(name)) do
+			local image = io.readfile(path)
+			if image then
+				local chunk, err = load(image, path)
+				if not chunk then error("error loading module '" .. name .. "': " .. err) end
+				fn = chunk
+				break
+			end
+			tried[#tried + 1] = "no file '" .. path .. "'"
+		end
+		if not fn then
+			error("module '" .. name .. "' not found:\n\t" .. table.concat(tried, "\n\t"))
+		end
+	end
+
+	local result = fn(name)
+	if result == nil then result = true end
+	package.loaded[name] = result
+	return result
 end
