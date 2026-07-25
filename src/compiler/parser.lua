@@ -420,7 +420,11 @@ function Parser:consumeAtom()
 	if self:consume("...") then return { type = "vararg" } end
 
 	if self:consume("(") then
+		-- Parentheses re-enable ':' method calls inside a ternary branch.
+		local outerTernary = self.ternary
+		self.ternary = 0
 		local e = self:consumeExpr()
+		self.ternary = outerTernary
 		self:assert(self:consume(")"), "expected ')'")
 		-- Parentheses are not just grouping: they truncate a call or `...` to a
 		-- single value, so the node has to remember it was wrapped.
@@ -532,7 +536,7 @@ function Parser:consumePrefix(noColon)
 		elseif self:consume("(") then
 			local args = self:delimited(self.exprParser)
 			node = { type = "call", prefix = node, args = args }
-		elseif not noColon and self:consume(":") then
+		elseif not noColon and (self.ternary or 0) == 0 and self:consume(":") then
 			local method = self:assert(self:ident(), "expected method name")
 			self:assert(self:consume("("), "expected '('")
 			local args = self:delimited(self.exprParser)
@@ -555,7 +559,10 @@ function Parser:parseExpr(minPrec)
 		local tokType = customaryAlias[tok.type] or tok.type
 
 		if op.ternary then
+			-- Inside a ternary consequent a ':' is the branch separator, never
+			-- a method call, all the way down the nested expression.
 			self.i = self.i + 1
+			self.ternary = (self.ternary or 0) + 1
 			local consequent = self:consumePrefix(true)
 			while true do
 				local t2 = self.tokens[self.i]
@@ -569,6 +576,7 @@ function Parser:parseExpr(minPrec)
 					rhs = self:parseExpr(op2.right and op2.prec or (op2.prec + 1)),
 				}
 			end
+			self.ternary = self.ternary - 1
 			self:assert(self:consume(":"), "expected ':' for ternary")
 			lhs = { type = "?:", cond = lhs, consequent = consequent, alternate = self:parseExpr() }
 		else

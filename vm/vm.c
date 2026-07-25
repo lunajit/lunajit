@@ -9,17 +9,36 @@
 // in the bytecode is in bounds by construction.  R[0] holds the globals table.
 
 #include <math.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define REGS      256              // registers per frame
 #define STACK    (REGS * 4096)     // total register slots
 #define ARENA    (1 << 20)         // arena block size
+#define NRET      64               // most results a native can return
 
-static void fail(const char *msg) { fprintf(stderr, "lj: %s\n", msg); exit(1); }
+typedef uint64_t Value;
+
+// Errors unwind to the innermost pcall; with none active they end the process.
+static jmp_buf *errJmp;
+static Value errValue;
+static Value newStrV(const char *s, uint32_t len);
+static void writeValue(FILE *f, Value v);
+
+static void throwValue(Value v) {
+    if (errJmp) { errValue = v; longjmp(*errJmp, 1); }
+    fputs("lj: ", stderr);
+    writeValue(stderr, v);
+    fputc('\n', stderr);
+    exit(1);
+}
+
+static void fail(const char *msg) { throwValue(newStrV(msg, (uint32_t)strlen(msg))); }
 
 // ---------------------------------------------------------------- allocator
 
@@ -48,8 +67,6 @@ static void *alloc(size_t n) {
 #define QNAN 0x7FFC000000000000ULL
 #define SIGN 0x8000000000000000ULL
 #define PAYL 0x0000FFFFFFFFFFFFULL
-
-typedef uint64_t Value;
 
 #define NIL   (QNAN | 1)
 #define FALSE (QNAN | 2)
@@ -81,12 +98,14 @@ typedef struct {
     char *data;
 } Str;
 
+typedef struct Table Table;
 typedef struct { Value key, val; } Slot;
-typedef struct {
+struct Table {
     uint8_t kind;
     uint32_t n, cap;   // n counts occupied slots, including nil-valued ones
     Slot *slots;
-} Table;
+    Table *meta;
+};
 
 typedef struct Proto {
     uint8_t kind;
@@ -157,6 +176,8 @@ static Value newStr(const char *s, uint32_t len) {
     return obj(str);
 }
 
+static Value newStrV(const char *s, uint32_t len) { return newStr(s, len); }
+
 // --------------------------------------------------------------------- tables
 
 static Table *newTable(void) {
@@ -164,6 +185,7 @@ static Table *newTable(void) {
     t->kind = O_TAB;
     t->n = t->cap = 0;
     t->slots = NULL;
+    t->meta = NULL;
     return t;
 }
 
@@ -329,6 +351,90 @@ static Value globals;
 
 static int call(Value fn, Value *args, int nargs, Value *ret, int nres);
 
+// ------------------------------------------------------------- metamethods
+
+// Order must match MM_* below; MM_ADD..MM_POW line up with ADD..POW.
+static const char *MM_NAMES[] = {
+    "__index", "__newindex", "__call", "__eq", "__lt", "__le", "__len",
+    "__concat", "__unm", "__tostring",
+    "__add", "__sub", "__mul", "__div", "__idiv", "__mod", "__pow"
+};
+enum { MM_INDEX, MM_NEWINDEX, MM_CALL, MM_EQ, MM_LT, MM_LE, MM_LEN,
+       MM_CONCAT, MM_UNM, MM_TOSTRING, MM_ADD };
+#define NMM ((int)(sizeof MM_NAMES / sizeof *MM_NAMES))
+static Value mmName[NMM + 1];   // the extra slot holds the string "string"
+
+// Only tables carry metatables; strings share the global `string` table as
+// their __index, which is what makes ("x"):upper() work.
+static Value getmeta(Value v, int mm) {
+    if (isKind(v, O_TAB)) {
+        Table *t = asObj(v);
+        return t->meta ? tabGet(t->meta, mmName[mm]) : NIL;
+    }
+    if (isKind(v, O_STR) && mm == MM_INDEX) return tabGet(asObj(globals), mmName[NMM]);
+    return NIL;
+}
+
+static Value call1(Value fn, Value a, Value b) {
+    Value args[2] = { a, b }, r = NIL;
+    call(fn, args, 2, &r, 1);
+    return r;
+}
+
+static Value index(Value t, Value k) {
+    for (int depth = 0; depth < 64; depth++) {
+        if (isKind(t, O_TAB)) {
+            Value v = tabGet(asObj(t), k);
+            if (!isNil(v)) return v;
+        } else if (!isKind(t, O_STR)) {
+            fail("attempt to index a non-table value");
+        }
+        Value h = getmeta(t, MM_INDEX);
+        if (isNil(h)) return NIL;
+        if (isKind(h, O_CLO) || isKind(h, O_NAT)) return call1(h, t, k);
+        t = h;
+    }
+    fail("__index chain too long");
+    return NIL;
+}
+
+static void newindex(Value t, Value k, Value v) {
+    for (int depth = 0; depth < 64; depth++) {
+        if (!isKind(t, O_TAB)) fail("attempt to index a non-table value");
+        Table *tt = asObj(t);
+        if (!isNil(tabGet(tt, k)) || !tt->meta) { tabSet(tt, k, v); return; }
+        Value h = tabGet(tt->meta, mmName[MM_NEWINDEX]);
+        if (isNil(h)) { tabSet(tt, k, v); return; }
+        if (isKind(h, O_CLO) || isKind(h, O_NAT)) {
+            Value args[3] = { t, k, v }, r = NIL;
+            call(h, args, 3, &r, 0);
+            return;
+        }
+        t = h;
+    }
+    fail("__newindex chain too long");
+}
+
+// Binary metamethod fallback: whichever operand defines it wins.
+static Value metaBin(int mm, Value x, Value y, const char *what) {
+    Value h = getmeta(x, mm);
+    if (isNil(h)) h = getmeta(y, mm);
+    if (isNil(h)) fail(what);
+    return call1(h, x, y);
+}
+
+// Numbers, and strings that look like numbers, are usable as numbers.
+static bool coerce(Value v, double *out) {
+    if (isNum(v)) { *out = asNum(v); return true; }
+    if (isKind(v, O_STR)) {
+        Str *s = asObj(v);
+        char *end;
+        double d = strtod(s->data, &end);
+        if (end != s->data && *end == 0) { *out = d; return true; }
+    }
+    return false;
+}
+
 // Executes `cl` with `nargs` arguments at `args`, writing at most `nres`
 // results to `ret` (nres < 0 means "all of them") and returning how many
 // results there were.
@@ -362,27 +468,31 @@ static int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         switch (i[0]) {
         case MOVE: R[a] = R[b]; break;
         case LOADK: R[a] = bc <= p->numConsts ? p->consts[bc] : NIL; break;
-        case GETTAB:
-            if (!isKind(R[b], O_TAB)) fail("attempt to index a non-table value");
-            R[a] = tabGet(asObj(R[b]), R[c]);
-            break;
-        case SETTAB:
-            if (!isKind(R[a], O_TAB)) fail("attempt to index a non-table value");
-            tabSet(asObj(R[a]), R[b], R[c]);
-            break;
+        case GETTAB: R[a] = index(R[b], R[c]); break;
+        case SETTAB: newindex(R[a], R[b], R[c]); break;
         case NEWTAB: R[a] = obj(newTable()); break;
-        case LEN:
-            if (isKind(R[b], O_STR)) R[a] = num(((Str *)asObj(R[b]))->len);
+        case LEN: {
+            Value h = getmeta(R[b], MM_LEN);
+            if (!isNil(h)) R[a] = call1(h, R[b], R[b]);
+            else if (isKind(R[b], O_STR)) R[a] = num(((Str *)asObj(R[b]))->len);
             else if (isKind(R[b], O_TAB)) R[a] = num(tabLen(asObj(R[b])));
             else fail("attempt to get length of a non-string/table value");
             break;
+        }
         case NOT: R[a] = boo(isFalsy(R[b])); break;
-        case UNM: R[a] = num(-toNum(R[b], "attempt to negate a non-number")); break;
+        case UNM: {
+            double x;
+            if (coerce(R[b], &x)) R[a] = num(-x);
+            else R[a] = metaBin(MM_UNM, R[b], R[b], "attempt to negate a non-number");
+            break;
+        }
         case BNOT: R[a] = num((double)~toInt(R[b], "attempt to complement a non-number")); break;
 
-#define ARITH(expr) { double x = toNum(R[b], "attempt to perform arithmetic on a non-number"), \
-                             y = toNum(R[c], "attempt to perform arithmetic on a non-number"); \
-                      R[a] = num(expr); break; }
+#define ARITH(expr) { double x, y; \
+                      if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = num(expr); \
+                      else R[a] = metaBin(MM_ADD + (i[0] - ADD), R[b], R[c], \
+                                          "attempt to perform arithmetic on a non-number"); \
+                      break; }
 #define BITOP(expr) { int64_t x = toInt(R[b], "attempt to perform bitwise op on a non-number"), \
                               y = toInt(R[c], "attempt to perform bitwise op on a non-number"); \
                       R[a] = num((double)(expr)); break; }
@@ -403,8 +513,10 @@ static int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         case CONCAT: {
             char xb[32], yb[32];
             uint32_t xl, yl;
-            if ((!isNum(R[b]) && !isKind(R[b], O_STR)) || (!isNum(R[c]) && !isKind(R[c], O_STR)))
-                fail("attempt to concatenate a non-string value");
+            if ((!isNum(R[b]) && !isKind(R[b], O_STR)) || (!isNum(R[c]) && !isKind(R[c], O_STR))) {
+                R[a] = metaBin(MM_CONCAT, R[b], R[c], "attempt to concatenate a non-string value");
+                break;
+            }
             const char *x = toStr(R[b], xb, &xl), *y = toStr(R[c], yb, &yl);
             char *buf = alloc(xl + yl + 1);
             memcpy(buf, x, xl);
@@ -412,16 +524,24 @@ static int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
             R[a] = newStr(buf, xl + yl);
             break;
         }
-        case EQ: R[a] = boo(R[b] == R[c]); break;
+        case EQ:
+            if (R[b] == R[c]) R[a] = TRUE;
+            else if (isKind(R[b], O_TAB) && isKind(R[c], O_TAB) && !isNil(getmeta(R[b], MM_EQ)))
+                R[a] = boo(!isFalsy(call1(getmeta(R[b], MM_EQ), R[b], R[c])));
+            else R[a] = FALSE;
+            break;
         case LT:
             if (isKind(R[b], O_STR) && isKind(R[c], O_STR)) {
                 // Strings may contain NUL bytes, so compare by length, not strcmp.
                 Str *x = asObj(R[b]), *y = asObj(R[c]);
                 int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
                 R[a] = boo(d ? d < 0 : x->len < y->len);
-            } else
-                R[a] = boo(toNum(R[b], "attempt to compare incompatible values")
-                         < toNum(R[c], "attempt to compare incompatible values"));
+            } else {
+                double x, y;
+                if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = boo(x < y);
+                else R[a] = boo(!isFalsy(metaBin(MM_LT, R[b], R[c],
+                                                 "attempt to compare incompatible values")));
+            }
             break;
         case JMP: pc += (int16_t)bc; break;
         case JF: if (isFalsy(R[a])) pc += (int16_t)bc; break;
@@ -481,6 +601,7 @@ static int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
             if (b == 1) {   // pack into a table: `function f(...xs)`
                 Table *t = newTable();
                 for (int j = 0; j < nva; j++) tabSet(t, num(j + 1), va[j]);
+                tabSet(t, newStr("n", 1), num(nva));
                 R[a] = obj(t);
                 break;
             }
@@ -521,11 +642,24 @@ static int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
         for (int i = 0; i < got; i++) ret[i] = out[i];
         return got;
     }
+    Value h = getmeta(fn, MM_CALL);
+    if (!isNil(h)) {
+        Value buf[REGS];
+        if (nargs > REGS - 1) fail("too many arguments");
+        buf[0] = fn;
+        for (int i = 0; i < nargs; i++) buf[i + 1] = args[i];
+        return call(h, buf, nargs + 1, ret, nres);
+    }
     fail("attempt to call a non-function value");
     return 0;
 }
 
 // ------------------------------------------------------------------- natives
+
+// Natives read their arguments before writing results, because `ret` may
+// overlap `args`. They return at most NRET values.
+#define NAT(name) static int name(Value *a, int n, Value *r)
+#define ARG(i) ((i) < n ? a[i] : NIL)
 
 static void writeValue(FILE *f, Value v) {
     char buf[32];
@@ -534,24 +668,254 @@ static void writeValue(FILE *f, Value v) {
     fwrite(s, 1, len, f);
 }
 
-static int nativePrint(Value *args, int nargs, Value *ret) {
-    (void)ret;
-    for (int i = 0; i < nargs; i++) {
-        if (i) putchar('\t');
-        writeValue(stdout, args[i]);
+static Str *checkStr(Value v, const char *what) {
+    if (!isKind(v, O_STR)) fail(what);
+    return asObj(v);
+}
+static Table *checkTab(Value v, const char *what) {
+    if (!isKind(v, O_TAB)) fail(what);
+    return asObj(v);
+}
+static double checkNum(Value v, const char *what) {
+    double d;
+    if (!coerce(v, &d)) fail(what);
+    return d;
+}
+
+NAT(natType) {
+    const char *t = "nil";
+    Value v = ARG(0);
+    if (isNum(v)) t = "number";
+    else if (v == TRUE || v == FALSE) t = "boolean";
+    else if (isKind(v, O_STR)) t = "string";
+    else if (isKind(v, O_TAB)) t = "table";
+    else if (!isNil(v)) t = "function";
+    r[0] = newStr(t, (uint32_t)strlen(t));
+    return 1;
+}
+
+NAT(natRawget) { Table *t = checkTab(ARG(0), "rawget expects a table"); r[0] = tabGet(t, ARG(1)); return 1; }
+NAT(natRawset) { Table *t = checkTab(ARG(0), "rawset expects a table"); Value k = ARG(1), v = ARG(2); tabSet(t, k, v); r[0] = obj(t); return 1; }
+NAT(natRawlen) { Value v = ARG(0); r[0] = num(isKind(v, O_STR) ? ((Str *)asObj(v))->len : tabLen(checkTab(v, "rawlen expects a table or string"))); return 1; }
+NAT(natRawequal) { r[0] = boo(ARG(0) == ARG(1)); return 1; }
+
+NAT(natTostring) {
+    char buf[32];
+    uint32_t len;
+    const char *s = toStr(ARG(0), buf, &len);
+    r[0] = newStr(s, len);
+    return 1;
+}
+
+NAT(natTonumber) {
+    Value v = ARG(0);
+    double base = isNil(ARG(1)) ? 10 : checkNum(ARG(1), "tonumber base must be a number");
+    if (base != 10) {
+        Str *s = checkStr(v, "tonumber with a base expects a string");
+        char *end;
+        long l = strtol(s->data, &end, (int)base);
+        r[0] = (end != s->data && *end == 0) ? num((double)l) : NIL;
+        return 1;
     }
-    putchar('\n');
+    double d;
+    r[0] = coerce(v, &d) ? num(d) : NIL;
+    return 1;
+}
+
+// next(t, k): walks the hash slots, skipping keys whose value is nil.
+NAT(natNext) {
+    Table *t = checkTab(ARG(0), "next expects a table");
+    Value k = ARG(1);
+    uint32_t i = 0;
+    if (!isNil(k)) {
+        if (!t->cap) { r[0] = NIL; return 1; }
+        i = (uint32_t)(findSlot(t->slots, t->cap, normKey(k)) - t->slots) + 1;
+    }
+    for (; i < t->cap; i++) {
+        if (isNil(t->slots[i].key) || isNil(t->slots[i].val)) continue;
+        r[0] = t->slots[i].key;
+        r[1] = t->slots[i].val;
+        return 2;
+    }
+    r[0] = NIL;
+    return 1;
+}
+
+NAT(natSetmetatable) {
+    Table *t = checkTab(ARG(0), "setmetatable expects a table");
+    Value mt = ARG(1);
+    t->meta = isNil(mt) ? NULL : checkTab(mt, "metatable must be a table or nil");
+    r[0] = obj(t);
+    return 1;
+}
+
+NAT(natGetmetatable) {
+    Value v = ARG(0);
+    Table *t = isKind(v, O_TAB) ? ((Table *)asObj(v))->meta : NULL;
+    r[0] = t ? obj(t) : NIL;
+    return 1;
+}
+
+NAT(natError) { (void)n; (void)r; throwValue(ARG(0)); return 0; }
+
+NAT(natPcall) {
+    if (n < 1) fail("pcall expects a function");
+    Value fn = a[0];
+    Value args[REGS];
+    int nargs = n - 1;
+    if (nargs > REGS) fail("too many arguments");
+    for (int i = 0; i < nargs; i++) args[i] = a[i + 1];
+
+    jmp_buf jb, *prev = errJmp;
+    size_t savedStack = stackTop;
+    errJmp = &jb;
+    if (setjmp(jb)) {
+        errJmp = prev;
+        stackTop = savedStack;
+        r[0] = FALSE;
+        r[1] = errValue;
+        return 2;
+    }
+    int got = call(fn, args, nargs, r + 1, NRET - 1);
+    errJmp = prev;
+    r[0] = TRUE;
+    return got + 1;
+}
+
+NAT(natUnpack) {
+    Table *t = checkTab(ARG(0), "unpack expects a table");
+    double i = isNil(ARG(1)) ? 1 : checkNum(ARG(1), "unpack index must be a number");
+    double j = isNil(ARG(2)) ? tabLen(t) : checkNum(ARG(2), "unpack index must be a number");
+    int got = 0;
+    for (; i <= j && got < NRET; i++) r[got++] = tabGet(t, num(i));
+    return got;
+}
+
+NAT(natSub) {
+    Str *s = checkStr(ARG(0), "string.sub expects a string");
+    double len = s->len;
+    double i = isNil(ARG(1)) ? 1 : checkNum(ARG(1), "string.sub expects a number");
+    double j = isNil(ARG(2)) ? -1 : checkNum(ARG(2), "string.sub expects a number");
+    if (i < 0) i = len + i + 1;
+    if (j < 0) j = len + j + 1;
+    if (i < 1) i = 1;
+    if (j > len) j = len;
+    r[0] = j < i ? newStr("", 0) : newStr(s->data + (int)i - 1, (uint32_t)(j - i + 1));
+    return 1;
+}
+
+NAT(natByte) {
+    Str *s = checkStr(ARG(0), "string.byte expects a string");
+    double i = isNil(ARG(1)) ? 1 : checkNum(ARG(1), "string.byte expects a number");
+    double j = isNil(ARG(2)) ? i : checkNum(ARG(2), "string.byte expects a number");
+    if (i < 0) i = s->len + i + 1;
+    if (j < 0) j = s->len + j + 1;
+    if (i < 1) i = 1;
+    if (j > s->len) j = s->len;
+    int got = 0;
+    for (; i <= j && got < NRET; i++) r[got++] = num((uint8_t)s->data[(int)i - 1]);
+    return got;
+}
+
+NAT(natChar) {
+    char buf[NRET];
+    int len = n > NRET ? NRET : n;
+    for (int i = 0; i < len; i++) buf[i] = (char)(int)checkNum(a[i], "string.char expects numbers");
+    r[0] = newStr(buf, (uint32_t)len);
+    return 1;
+}
+
+NAT(natWrite) {
+    for (int i = 0; i < n; i++) writeValue(stdout, a[i]);
+    (void)r;
     return 0;
 }
 
-static void defGlobal(const char *name, NativeFn fn) {
-    Native *n = alloc(sizeof(Native));
-    n->kind = O_NAT;
-    n->fn = fn;
-    tabSet(asObj(globals), newStr(name, (uint32_t)strlen(name)), obj(n));
+NAT(natClock) { (void)a; (void)n; r[0] = num((double)clock() / CLOCKS_PER_SEC); return 1; }
+NAT(natTime)  { (void)a; (void)n; r[0] = num((double)time(NULL)); return 1; }
+NAT(natExit)  { (void)r; exit(n > 0 ? (int)checkNum(a[0], "os.exit expects a number") : 0); }
+NAT(natRandom) {
+    double x = (double)rand() / ((double)RAND_MAX + 1);
+    if (n == 0) r[0] = num(x);
+    else if (n == 1) r[0] = num(floor(x * checkNum(a[0], "math.random expects numbers")) + 1);
+    else {
+        double lo = checkNum(a[0], "math.random expects numbers"), hi = checkNum(a[1], "math.random expects numbers");
+        r[0] = num(floor(lo + x * (hi - lo + 1)));
+    }
+    return 1;
+}
+
+#define MATH1(name, fn) NAT(name) { (void)n; r[0] = num(fn(checkNum(ARG(0), "number expected"))); return 1; }
+MATH1(natFloor, floor)
+MATH1(natCeil, ceil)
+MATH1(natSqrt, sqrt)
+MATH1(natSin, sin)
+MATH1(natCos, cos)
+MATH1(natTan, tan)
+MATH1(natExp, exp)
+MATH1(natLog, log)
+MATH1(natAtan, atan)
+
+static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
+    { NULL, "type", natType },
+    { NULL, "rawget", natRawget },
+    { NULL, "rawset", natRawset },
+    { NULL, "rawlen", natRawlen },
+    { NULL, "rawequal", natRawequal },
+    { NULL, "rawtostring", natTostring },
+    { NULL, "tonumber", natTonumber },
+    { NULL, "next", natNext },
+    { NULL, "setmetatable", natSetmetatable },
+    { NULL, "getmetatable", natGetmetatable },
+    { NULL, "error", natError },
+    { NULL, "pcall", natPcall },
+    { NULL, "unpack", natUnpack },
+    { "string", "sub", natSub },
+    { "string", "byte", natByte },
+    { "string", "char", natChar },
+    { "math", "floor", natFloor },
+    { "math", "ceil", natCeil },
+    { "math", "sqrt", natSqrt },
+    { "math", "sin", natSin },
+    { "math", "cos", natCos },
+    { "math", "tan", natTan },
+    { "math", "exp", natExp },
+    { "math", "log", natLog },
+    { "math", "atan", natAtan },
+    { "math", "random", natRandom },
+    { "os", "clock", natClock },
+    { "os", "time", natTime },
+    { "os", "exit", natExit },
+    { "io", "write", natWrite },
+};
+
+static Value str(const char *s) { return newStr(s, (uint32_t)strlen(s)); }
+
+// Builds the table of C primitives handed to the stdlib chunk. Nothing is
+// installed into _G here; src/stdlib/init.lua decides what becomes public.
+static Value openLibs(void) {
+    for (int i = 0; i < NMM; i++) mmName[i] = str(MM_NAMES[i]);
+    mmName[NMM] = str("string");
+
+    Table *g = newTable();
+    for (size_t i = 0; i < sizeof NATIVES / sizeof *NATIVES; i++) {
+        Native *fn = alloc(sizeof(Native));
+        fn->kind = O_NAT;
+        fn->fn = NATIVES[i].fn;
+        Table *dst = g;
+        if (NATIVES[i].lib) {
+            Value lib = tabGet(g, str(NATIVES[i].lib));
+            if (!isKind(lib, O_TAB)) { lib = obj(newTable()); tabSet(g, str(NATIVES[i].lib), lib); }
+            dst = asObj(lib);
+        }
+        tabSet(dst, str(NATIVES[i].name), obj(fn));
+    }
+    return obj(g);
 }
 
 // ---------------------------------------------------------------------- main
+
+#include "stdlib.h"   // generated from src/stdlib/init.lua by `just build`
 
 static uint8_t *readAll(FILE *f, size_t *outLen) {
     size_t cap = 1 << 16, len = 0;
@@ -567,6 +931,17 @@ static uint8_t *readAll(FILE *f, size_t *outLen) {
     return buf;
 }
 
+// Loads an ljbc image and runs its chunk; returns how many values it returned.
+static int runImage(const uint8_t *data, size_t size, Value *args, int nargs, Value *ret) {
+    if (size < 4 || memcmp(data, "ljbc", 4)) fail("not an ljbc image");
+    Reader r = { data + 4, data + size };
+    Closure *cl = alloc(sizeof(Closure));
+    cl->kind = O_CLO;
+    cl->proto = readProto(&r);
+    cl->upvals = NULL;
+    return run(cl, args, nargs, ret, 1);
+}
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "-";
     size_t size;
@@ -580,20 +955,13 @@ int main(int argc, char **argv) {
         fclose(f);
     }
 
-    if (size < 4 || memcmp(data, "ljbc", 4)) fail("not an ljbc image");
-    Reader r = { data + 4, data + size };
-
     globals = obj(newTable());
-    defGlobal("print", nativePrint);
-
-    Proto *p = readProto(&r);
-    Closure *cl = alloc(sizeof(Closure));
-    cl->kind = O_CLO;
-    cl->proto = p;
-    cl->upvals = NULL;
+    Value prims = openLibs();
 
     Value ret = NIL;
-    if (run(cl, NULL, 0, &ret, 1) > 0) {
+    runImage(STDLIB, sizeof STDLIB, &prims, 1, &ret);
+
+    if (runImage(data, size, NULL, 0, &ret) > 0) {
         writeValue(stdout, ret);
         putchar('\n');
     }

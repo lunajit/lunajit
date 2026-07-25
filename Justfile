@@ -4,15 +4,19 @@ vm := "vm/target/lj"
 
 default: test
 
+# Compile the Lua standard library into vm/stdlib.h.
+stdlib:
+    lde run -- embed vm/stdlib.h
+
 # Compile the C interpreter.
-build:
+build: stdlib
     mkdir -p vm/target
     gcc -Wall -Wextra -std=c11 -O2 -o {{vm}} vm/vm.c -lm
 
 # Compile with sanitizers, for debugging the interpreter.
-debug:
+debug: stdlib
     mkdir -p vm/target
-    gcc -Wall -Wextra -std=c11 -g -O0 -fsanitize=address,undefined -o {{vm}} vm/vm.c -lm
+    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -o {{vm}} vm/vm.c -lm
 
 # Run the whole test suite (compiler tests + the C VM through lde-test).
 test: build
