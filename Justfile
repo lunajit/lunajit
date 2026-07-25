@@ -4,9 +4,10 @@ vm := "vm/target/lj"
 
 default: test
 
-# Compile the Lua standard library into vm/stdlib.h.
+# Compile the Lua standard library and the compiler into C headers.
 stdlib:
     lde run -- embed vm/stdlib.h
+    lde run -- embed-compiler vm/compiler.h
 
 # Compile the C interpreter.
 build: stdlib

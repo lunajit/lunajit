@@ -573,7 +573,7 @@ function Parser:parseExpr(minPrec)
 				consequent = {
 					type = customaryAlias[t2.type] or t2.type,
 					lhs = consequent,
-					rhs = self:parseExpr(op2.right and op2.prec or (op2.prec + 1)),
+					rhs = self:assert(self:parseExpr(op2.right and op2.prec or (op2.prec + 1)), "expected expression"),
 				}
 			end
 			self.ternary = self.ternary - 1
@@ -584,7 +584,7 @@ function Parser:parseExpr(minPrec)
 			lhs = {
 				type = tokType,
 				lhs = lhs,
-				rhs = self:parseExpr(op.right and op.prec or (op.prec + 1)),
+				rhs = self:assert(self:parseExpr(op.right and op.prec or (op.prec + 1)), "expected expression after '" .. tokType .. "'"),
 			}
 		end
 	end

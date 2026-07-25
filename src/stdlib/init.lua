@@ -9,6 +9,7 @@ local raw = ...
 
 string, math, os = raw.string, raw.math, raw.os
 type, next, unpack, error, pcall, load = raw.type, raw.next, raw.unpack, raw.error, raw.pcall, raw.load
+loadstring = raw.load  -- the C load accepts both ljbc images and source
 setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.tonumber
 rawget, rawset, rawlen, rawequal = raw.rawget, raw.rawset, raw.rawlen, raw.rawequal
 
@@ -553,42 +554,12 @@ end
 -- ============================================================================
 -- bit
 --
--- Pure-Lua implementation of the LuaJIT bit library on top of lj's bitwise
--- operators, so code written against `require("bit")` (like the compiler's
--- bytecode serializer) runs unchanged on the lj VM.
+-- The operations live in C (see vm.c): 32-bit shifts and rotates need exact
+-- uint32 arithmetic, which doubles cannot represent once intermediate values
+-- exceed 2^53. The operators (& | ~ << >> ~>>) remain 64-bit.
 -- ============================================================================
 
-bit = {}
-
---- Folds `op` over `xs`; used by the multi-argument bit operations.
-local function bitFold(op, xs)
-	local acc = xs[1] ?? 0
-	for i = 2, xs.n do acc = op(acc, xs[i]) end
-	return acc
-end
-
-function bit.band(...xs) return bitFold(function(a, b) return a & b end, xs) end
-function bit.bor(...xs)  return bitFold(function(a, b) return a | b end, xs) end
-function bit.bxor(...xs) return bitFold(function(a, b) return a ~ b end, xs) end
-function bit.bnot(x)     return ~x end
-function bit.lshift(x, n) return x << n end
-function bit.rshift(x, n) return x >> n end    -- logical
-function bit.arshift(x, n) return x ~>> n end  -- arithmetic
-
---- Low 32 bits as a signed integer, like LuaJIT's bit.tobit.
-function bit.tobit(x)
-	x = x % 4294967296
-	return x >= 2147483648 ? x - 4294967296 : x
-end
-
---- Rotate `x` left by `n` bits (32-bit semantics).
-function bit.rol(x, n)
-	n = n % 32
-	local lo = x % 4294967296
-	return ((lo << n) % 4294967296) | (lo >> (32 - n))
-end
-
-function bit.ror(x, n) return bit.rol(x, -n) end
+bit = raw.bit
 
 -- ============================================================================
 -- io
@@ -749,9 +720,9 @@ end
 -- ============================================================================
 -- package / require
 --
--- Modules are loaded as compiled bytecode: `load` takes an ljbc image, not
--- source, because compiling source needs the compiler itself, which does not
--- run on lj yet. Build modules with `lj compile mod.lua`.
+-- Modules are loaded as compiled bytecode (.ljbc) from package.path; `load`
+-- accepts both images and source, so package.preload chunks and anything
+-- loadstring() produces work too.
 -- ============================================================================
 
 package = {

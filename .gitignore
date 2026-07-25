@@ -2,3 +2,4 @@ target
 Cargo.lock
 /lde.lock
 vm/stdlib.h
+vm/compiler.h

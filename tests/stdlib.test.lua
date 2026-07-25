@@ -636,8 +636,8 @@ test.it("loadfile reports a missing file", function()
 	test.equal(out("local fn, err = loadfile('nope.ljbc') print(fn, err)"), "nil\tcannot open nope.ljbc")
 end)
 
-test.it("load rejects something that is not bytecode", function()
-	test.equal(out("print(load('just text'))"), "nil\tnot an lj bytecode chunk")
+test.it("load reports a syntax error for uncompilable source", function()
+	test.equal(out("print(load('just text'))"), "nil\t=(load): expected '=' at line 1, col 1")
 end)
 
 test.it("io.readfile and io.writefile round-trip", function()
@@ -824,7 +824,7 @@ end)
 
 test.it("bit.rol and bit.ror rotate within 32 bits", function()
 	test.equal(p("bit.rol(1, 4), bit.rol(0x80000000, 1), bit.ror(1, 1), bit.ror(16, 4)"),
-		"16\t1\t2147483648\t1")
+		"16\t1\t-2147483648\t1")
 end)
 
 test.it("bit works through the string serializer path", function()

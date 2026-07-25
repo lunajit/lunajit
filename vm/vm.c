@@ -348,6 +348,7 @@ static const char *toStr(Value v, char *buf, uint32_t *len) {
 static Value stack[STACK];
 static size_t stackTop;   // first free register slot
 static Value globals;
+static Value compilerFn;  // the embedded compiler's compile() function, or NIL
 
 static int call(Value fn, Value *args, int nargs, Value *ret, int nres);
 
@@ -827,17 +828,27 @@ NAT(natChar) {
     return 1;
 }
 
-// load(image): turns an ljbc chunk into a callable function. Compiling source
-// needs the compiler itself, which does not run on lj yet.
+// load(str, name?): turns an ljbc chunk or — via the embedded compiler — a
+// source string into a callable function. Returns nil plus a message when the
+// input is neither loadable bytecode nor compilable source.
 NAT(natLoad) {
-    (void)n;
     Str *s = checkStr(ARG(0), "load expects a string");
-    if (s->len < 4 || memcmp(s->data, "ljbc", 4)) {
-        r[0] = NIL;
-        r[1] = str("not an lj bytecode chunk");
-        return 2;
+    const uint8_t *data = (const uint8_t *)s->data;
+    size_t size = s->len;
+    if (size < 4 || memcmp(data, "ljbc", 4)) {
+        if (isNil(compilerFn)) { r[0] = NIL; r[1] = str("not an lj bytecode chunk"); return 2; }
+        Value args[2] = { ARG(0), ARG(1) }, out[2] = { NIL, NIL };
+        call(compilerFn, args, 2, out, 2);
+        if (!isKind(out[0], O_STR)) {
+            r[0] = NIL;
+            r[1] = isNil(out[1]) ? str("compilation failed") : out[1];
+            return 2;
+        }
+        Str *bc = asObj(out[0]);
+        data = (const uint8_t *)bc->data;
+        size = bc->len;
     }
-    Reader rd = { (const uint8_t *)s->data + 4, (const uint8_t *)s->data + s->len };
+    Reader rd = { data + 4, data + size };
     Closure *cl = alloc(sizeof(Closure));
     cl->kind = O_CLO;
     cl->proto = readProto(&rd);
@@ -970,6 +981,34 @@ NAT(natRandom) {
     return 1;
 }
 
+// --- bit --------------------------------------------------------------------
+// 32-bit bit operations with LuaJIT's bit library semantics. Doing these in C
+// sidesteps double precision: a 64-bit logical shift of a negative number
+// exceeds 2^53 and would lose bits if computed in Lua.
+
+static uint32_t bitU32(Value v) { return (uint32_t)(int64_t)checkNum(v, "bit expects numbers"); }
+static uint32_t bitShift(Value v) { return bitU32(v) & 31; }
+static Value bitNum(uint32_t x) { return num((double)(int32_t)x); }
+
+NAT(natBitBand) { uint32_t acc = 0xFFFFFFFFu; for (int i = 0; i < n; i++) acc &= bitU32(a[i]); r[0] = bitNum(acc); return 1; }
+NAT(natBitBor)  { uint32_t acc = 0; for (int i = 0; i < n; i++) acc |= bitU32(a[i]); r[0] = bitNum(acc); return 1; }
+NAT(natBitBxor) { uint32_t acc = 0; for (int i = 0; i < n; i++) acc ^= bitU32(a[i]); r[0] = bitNum(acc); return 1; }
+NAT(natBitBnot) { r[0] = bitNum(~bitU32(ARG(0))); return 1; }
+NAT(natBitLshift) { r[0] = bitNum(bitU32(ARG(0)) << bitShift(ARG(1))); return 1; }
+NAT(natBitRshift) { r[0] = bitNum(bitU32(ARG(0)) >> bitShift(ARG(1))); return 1; }
+NAT(natBitArshift) { r[0] = num((double)((int32_t)bitU32(ARG(0)) >> bitShift(ARG(1)))); return 1; }
+NAT(natBitRol) {
+    uint32_t x = bitU32(ARG(0)), s = bitShift(ARG(1));
+    r[0] = bitNum(s ? (x << s) | (x >> (32 - s)) : x);
+    return 1;
+}
+NAT(natBitRor) {
+    uint32_t x = bitU32(ARG(0)), s = bitShift(ARG(1));
+    r[0] = bitNum(s ? (x >> s) | (x << (32 - s)) : x);
+    return 1;
+}
+NAT(natBitTobit) { r[0] = bitNum(bitU32(ARG(0))); return 1; }
+
 #define MATH1(name, fn) NAT(name) { (void)n; r[0] = num(fn(checkNum(ARG(0), "number expected"))); return 1; }
 MATH1(natFloor, floor)
 MATH1(natCeil, ceil)
@@ -1008,6 +1047,16 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "math", "log", natLog },
     { "math", "atan", natAtan },
     { "math", "random", natRandom },
+    { "bit", "band", natBitBand },
+    { "bit", "bor", natBitBor },
+    { "bit", "bxor", natBitBxor },
+    { "bit", "bnot", natBitBnot },
+    { "bit", "lshift", natBitLshift },
+    { "bit", "rshift", natBitRshift },
+    { "bit", "arshift", natBitArshift },
+    { "bit", "rol", natBitRol },
+    { "bit", "ror", natBitRor },
+    { "bit", "tobit", natBitTobit },
     { "os", "clock", natClock },
     { "os", "time", natTime },
     { "os", "exit", natExit },
@@ -1049,7 +1098,8 @@ static Value openLibs(void) {
 
 // ---------------------------------------------------------------------- main
 
-#include "stdlib.h"   // generated from src/stdlib/init.lua by `just build`
+#include "stdlib.h"    // generated from src/stdlib/init.lua by `just build`
+#include "compiler.h"  // generated from the src/compiler bundle by `just build`
 
 static uint8_t *readAll(FILE *f, size_t *outLen) {
     size_t cap = 1 << 16, len = 0;
@@ -1065,9 +1115,19 @@ static uint8_t *readAll(FILE *f, size_t *outLen) {
     return buf;
 }
 
-// Loads an ljbc image and runs its chunk; returns how many values it returned.
+// Loads an ljbc image — or source, compiled through the embedded compiler —
+// and runs its chunk; returns how many values it returned.
 static int runImage(const uint8_t *data, size_t size, Value *args, int nargs, Value *ret) {
-    if (size < 4 || memcmp(data, "ljbc", 4)) fail("not an ljbc image");
+    if (size < 4 || memcmp(data, "ljbc", 4)) {
+        if (isNil(compilerFn)) fail("not an ljbc image");
+        Value src = newStr((const char *)data, (uint32_t)size);
+        Value cargs[2] = { src, str("=(command line)") }, out[2] = { NIL, NIL };
+        call(compilerFn, cargs, 2, out, 2);
+        if (!isKind(out[0], O_STR)) throwValue(isNil(out[1]) ? str("compilation failed") : out[1]);
+        Str *bc = asObj(out[0]);
+        data = (const uint8_t *)bc->data;
+        size = bc->len;
+    }
     Reader r = { data + 4, data + size };
     Closure *cl = alloc(sizeof(Closure));
     cl->kind = O_CLO;
@@ -1093,7 +1153,9 @@ int main(int argc, char **argv) {
     Value prims = openLibs();
 
     Value ret = NIL;
+    compilerFn = NIL;
     runImage(STDLIB, sizeof STDLIB, &prims, 1, &ret);
+    if (runImage(COMPILER, sizeof COMPILER, NULL, 0, &ret) > 0) compilerFn = ret;
 
     if (runImage(data, size, NULL, 0, &ret) > 0) {
         writeValue(stdout, ret);
