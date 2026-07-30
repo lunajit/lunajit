@@ -1,0 +1,249 @@
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bytecode.h"
+#include "cdata.h"
+#include "convert.h"
+#include "error.h"
+#include "ffi.h"
+#include "gc.h"
+#include "interp.h"
+#include "meta.h"
+#include "strings.h"
+#include "tables.h"
+
+Value stack[STACK];
+size_t stackTop;
+Value globals = NIL;
+Value compilerFn = NIL;
+
+int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
+    Proto *p = cl->proto;
+    if (stackTop + REGS > STACK) fail("stack overflow");
+
+    Value *R = &stack[stackTop];
+    size_t frame = stackTop;
+    stackTop += REGS;
+
+    for (int i = 0; i < REGS; i++) R[i] = NIL;
+    R[0] = globals;
+    int np = p->numParams;
+    for (int i = 0; i < np && i < nargs; i++) R[i + 1] = args[i];
+
+    // Extra arguments stay in the caller's frame, which outlives this one.
+    Value *va = args + np;
+    int nva = nargs > np ? nargs - np : 0;
+
+    Upval *open = NULL;   // unordered list of open upvalues into this frame
+    const uint8_t *code = p->code;
+    int pc = 0, top = 0, nout = 0;
+
+    for (;;) {
+        if (pc < 0 || pc >= p->numOps) fail("pc out of range");
+        const uint8_t *i = &code[pc++ * 4];
+        uint8_t a = i[1], b = i[2], c = i[3];
+        uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
+
+        switch (i[0]) {
+        case MOVE: R[a] = R[b]; break;
+        case LOADK: R[a] = bc <= p->numConsts ? p->consts[bc] : NIL; break;
+        case GETTAB: R[a] = index(R[b], R[c]); break;
+        case SETTAB: newindex(R[a], R[b], R[c]); break;
+        case NEWTAB: R[a] = obj(newTable()); break;
+        case LEN: {
+            Value h = getmeta(R[b], MM_LEN);
+            if (!isNil(h)) R[a] = call1(h, R[b], R[b]);
+            else if (isKind(R[b], O_STR)) R[a] = num(((Str *)asObj(R[b]))->len);
+            else if (isKind(R[b], O_TAB)) R[a] = num(tabLen(asObj(R[b])));
+            else fail("attempt to get length of a non-string/table value");
+            break;
+        }
+        case NOT: R[a] = boo(isFalsy(R[b])); break;
+        case UNM: {
+            double x;
+            if (coerce(R[b], &x)) R[a] = arithResult(R[b], R[b], -x);
+            else R[a] = metaBin(MM_UNM, R[b], R[b], "attempt to negate a non-number");
+            break;
+        }
+        case BNOT: R[a] = bitResult(R[b], R[b], ~toInt(R[b], "attempt to complement a non-number")); break;
+
+#define ARITH(expr) { double x, y; \
+                      if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = arithResult(R[b], R[c], (expr)); \
+                      else R[a] = metaBin(MM_ADD + (i[0] - ADD), R[b], R[c], \
+                                          "attempt to perform arithmetic on a non-number"); \
+                      break; }
+#define BITOP(expr) { int64_t x = toInt(R[b], "attempt to perform bitwise op on a non-number"), \
+                              y = toInt(R[c], "attempt to perform bitwise op on a non-number"); \
+                      R[a] = bitResult(R[b], R[c], (expr)); break; }
+
+        case ADD: ARITH(x + y)
+        case SUB: ARITH(x - y)
+        case MUL: ARITH(x * y)
+        case DIV: ARITH(x / y)
+        case IDIV: ARITH(floor(x / y))
+        case MOD: ARITH(x - floor(x / y) * y)
+        case POW: ARITH(pow(x, y))
+        case BAND: BITOP(x & y)
+        case BOR: BITOP(x | y)
+        case BXOR: BITOP(x ^ y)
+        case SHL: BITOP((int64_t)((uint64_t)x << (y & 63)))
+        case SHR: BITOP((int64_t)((uint64_t)x >> (y & 63)))
+        case SAR: BITOP(x >> (y & 63))
+        case CONCAT: {
+            char xb[32], yb[32];
+            uint32_t xl, yl;
+            if ((!isNum(R[b]) && !isKind(R[b], O_STR) && !isKind(R[b], O_CD)) ||
+                (!isNum(R[c]) && !isKind(R[c], O_STR) && !isKind(R[c], O_CD))) {
+                R[a] = metaBin(MM_CONCAT, R[b], R[c], "attempt to concatenate a non-string value");
+                break;
+            }
+            const char *x = toStr(R[b], xb, &xl), *y = toStr(R[c], yb, &yl);
+            char *buf = malloc(xl + yl + 1);
+            if (!buf) fail("out of memory");
+            memcpy(buf, x, xl);
+            memcpy(buf + xl, y, yl);
+            R[a] = newStr(buf, xl + yl);
+            free(buf);
+            break;
+        }
+        case EQ:
+            if (R[b] == R[c]) R[a] = TRUE;
+            else if ((isKind(R[b], O_CD) || isKind(R[c], O_CD))) {
+                // Numeric cdata compares with numbers by value.
+                double x, y;
+                R[a] = boo(coerce(R[b], &x) && coerce(R[c], &y) && x == y);
+            }
+            else if (isKind(R[b], O_TAB) && isKind(R[c], O_TAB) && !isNil(getmeta(R[b], MM_EQ)))
+                R[a] = boo(!isFalsy(call1(getmeta(R[b], MM_EQ), R[b], R[c])));
+            else R[a] = FALSE;
+            break;
+        case LT:
+            if (isKind(R[b], O_STR) && isKind(R[c], O_STR)) {
+                // Strings may contain NUL bytes, so compare by length, not strcmp.
+                Str *x = asObj(R[b]), *y = asObj(R[c]);
+                int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
+                R[a] = boo(d ? d < 0 : x->len < y->len);
+            } else {
+                double x, y;
+                if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = boo(x < y);
+                else R[a] = boo(!isFalsy(metaBin(MM_LT, R[b], R[c],
+                                                 "attempt to compare incompatible values")));
+            }
+            break;
+        case JMP: pc += (int16_t)bc; break;
+        case JF: if (isFalsy(R[a])) pc += (int16_t)bc; break;
+        case CALL: {
+            int nargs2 = b ? b - 1 : top - a - 1;
+            int want = c ? c - 1 : -1;
+            if (a + 1 + nargs2 > REGS) fail("too many arguments");
+            int got = call(R[a], &R[a + 1], nargs2, &R[a], want);
+            if (a + got > REGS) fail("too many results");
+            if (want < 0) top = a + got;
+            else for (int j = got; j < want; j++) R[a + j] = NIL;
+            break;
+        }
+        case RET:
+            nout = b ? b - 1 : top - a;
+            if (nres >= 0 && nout > nres) nout = nres;
+            for (int j = 0; j < nout; j++) ret[j] = R[a + j];
+            goto done;
+        case CLOSURE: {
+            Proto *sub = asObj(p->consts[bc]);
+            Closure *n = gcAlloc(sizeof(Closure), O_CLO);
+            n->proto = sub;
+            // calloc: the GC can run mid-loop and marks the filled prefix.
+            n->upvals = calloc(sub->numUpvals + 1, sizeof(Upval *));
+            if (!n->upvals) fail("out of memory");
+            for (int j = 0; j < sub->numUpvals; j++) {
+                int16_t d = sub->upvals[j];
+                if (d < 0) { n->upvals[j] = cl->upvals[-d - 1]; continue; }
+                // Reuse the open upvalue for this slot if there is one, so two
+                // closures over the same local share it.
+                Upval *u = open;
+                while (u && u->slot != &R[d]) u = u->next;
+                if (!u) {
+                    u = gcAlloc(sizeof(Upval), O_UPV);
+                    u->slot = &R[d];
+                    u->closed = NIL;
+                    u->next = open;
+                    open = u;
+                }
+                n->upvals[j] = u;
+            }
+            R[a] = obj(n);
+            break;
+        }
+        case GETUPV: R[a] = *cl->upvals[b - 1]->slot; break;
+        case SETUPV: *cl->upvals[a - 1]->slot = R[b]; break;
+        case CLOSE: {
+            Upval **link = &open;
+            while (*link) {
+                Upval *u = *link;
+                if (u->slot < &R[a]) { link = &u->next; continue; }
+                u->closed = *u->slot;
+                u->slot = &u->closed;
+                *link = u->next;
+            }
+            break;
+        }
+        case VARARG: {
+            if (b == 1) {   // pack into a table: `function f(...xs)`
+                Table *t = newTable();
+                for (int j = 0; j < nva; j++) tabSet(t, num(j + 1), va[j]);
+                tabSet(t, newStr("n", 1), num(nva));
+                R[a] = obj(t);
+                break;
+            }
+            int want = b ? b - 1 : nva;
+            if (a + want > REGS) fail("too many varargs");
+            for (int j = 0; j < want; j++) R[a + j] = j < nva ? va[j] : NIL;
+            if (!b) top = a + nva;
+            break;
+        }
+        case SETLIST: {
+            if (!isKind(R[a], O_TAB)) fail("attempt to index a non-table value");
+            Table *t = asObj(R[a]);
+            double idx = asNum(R[c]);
+            for (int j = b; j < top; j++) tabSet(t, num(idx + (j - b)), R[j]);
+            break;
+        }
+        default: fail("bad opcode");
+        }
+    }
+
+done:
+    // Anything still open points into this frame, which is about to go away.
+    while (open) {
+        open->closed = *open->slot;
+        open->slot = &open->closed;
+        open = open->next;
+    }
+    stackTop = frame;
+    // An empty stack is a safe point for queued finalizers: no frame is
+    // mid-flight, so the callbacks may run arbitrary Lua.
+    if (frame == 0) gcDrainFinalizers();
+    return nout;
+}
+
+int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
+    if (isKind(fn, O_CLO)) return run(asObj(fn), args, nargs, ret, nres);
+    if (isKind(fn, O_FFN)) return callForeign(asObj(fn), args, nargs, ret, nres);
+    if (isKind(fn, O_NAT)) {
+        Value out[NRET];
+        int got = ((Native *)asObj(fn))->fn(args, nargs, out);
+        if (nres >= 0 && got > nres) got = nres;
+        for (int i = 0; i < got; i++) ret[i] = out[i];
+        return got;
+    }
+    Value h = getmeta(fn, MM_CALL);
+    if (!isNil(h)) {
+        Value buf[REGS];
+        if (nargs > REGS - 1) fail("too many arguments");
+        buf[0] = fn;
+        for (int i = 0; i < nargs; i++) buf[i + 1] = args[i];
+        return call(h, buf, nargs + 1, ret, nres);
+    }
+    fail("attempt to call a non-function value");
+    return 0;
+}

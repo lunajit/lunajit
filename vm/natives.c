@@ -1,0 +1,492 @@
+// lj — the C natives behind the stdlib.
+//
+// Natives read their arguments before writing results, because `ret` may
+// overlap `args`.  They return at most NRET values.
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bytecode.h"
+#include "cdata.h"
+#include "convert.h"
+#include "error.h"
+#include "ffi.h"
+#include "gc.h"
+#include "interp.h"
+#include "meta.h"
+#include "natives.h"
+#include "strings.h"
+#include "tables.h"
+
+#define NAT(name) static int name(Value *a, int n, Value *r)
+#define ARG(i) ((i) < n ? a[i] : NIL)
+#define RET(i, v) r[i] = (v)
+#define RET(i, v) r[i] = (v)   // same, reads better at fresh-value sites
+
+NAT(natType) {
+    const char *t = "nil";
+    Value v = ARG(0);
+    if (isNum(v)) t = "number";
+    else if (v == TRUE || v == FALSE) t = "boolean";
+    else if (isKind(v, O_STR)) t = "string";
+    else if (isKind(v, O_TAB)) t = "table";
+    else if (isKind(v, O_CD) || isKind(v, O_CT)) t = "cdata";
+    else if (!isNil(v)) t = "function";
+    RET(0, newStr(t, (uint32_t)strlen(t)));
+    return 1;
+}
+
+NAT(natRawget) { Table *t = checkTab(ARG(0), "rawget expects a table"); RET(0, tabGet(t, ARG(1))); return 1; }
+NAT(natRawset) { Table *t = checkTab(ARG(0), "rawset expects a table"); tabSet(t, ARG(1), ARG(2)); RET(0, obj(t)); return 1; }
+NAT(natRawlen) { Value v = ARG(0); RET(0, num(isKind(v, O_STR) ? ((Str *)asObj(v))->len : tabLen(checkTab(v, "rawlen expects a table or string")))); return 1; }
+NAT(natRawequal) { RET(0, boo(ARG(0) == ARG(1))); return 1; }
+
+NAT(natTostring) {
+    char buf[32];
+    uint32_t len;
+    const char *s = toStr(ARG(0), buf, &len);
+    RET(0, newStr(s, len));
+    return 1;
+}
+
+NAT(natTonumber) {
+    Value v = ARG(0);
+    double base = isNil(ARG(1)) ? 10 : toNum(ARG(1), "tonumber base must be a number");
+    if (base != 10) {
+        Str *s = checkStr(v, "tonumber with a base expects a string");
+        char *end;
+        long l = strtol(s->data, &end, (int)base);
+        RET(0, (end != s->data && *end == 0) ? num((double)l) : NIL);
+        return 1;
+    }
+    double d;
+    RET(0, coerce(v, &d) ? num(d) : NIL);
+    return 1;
+}
+
+// next(t, k): walks the hash slots, skipping keys whose value is nil.
+NAT(natNext) {
+    Table *t = checkTab(ARG(0), "next expects a table");
+    Value k = ARG(1);
+    uint32_t i = 0;
+    if (!isNil(k)) {
+        if (!t->cap) { RET(0, NIL); return 1; }
+        i = (uint32_t)(findSlot(t->slots, t->cap, normKey(k)) - t->slots) + 1;
+    }
+    for (; i < t->cap; i++) {
+        if (isNil(t->slots[i].key) || isNil(t->slots[i].val)) continue;
+        RET(0, t->slots[i].key);
+        RET(1, t->slots[i].val);
+        return 2;
+    }
+    RET(0, NIL);
+    return 1;
+}
+
+NAT(natSetmetatable) {
+    Table *t = checkTab(ARG(0), "setmetatable expects a table");
+    Value mt = ARG(1);
+    Table *m = isNil(mt) ? NULL : checkTab(mt, "metatable must be a table or nil");
+    t->meta = m;
+    RET(0, obj(t));
+    return 1;
+}
+
+NAT(natGetmetatable) {
+    Value v = ARG(0);
+    Table *t = isKind(v, O_TAB) ? ((Table *)asObj(v))->meta : NULL;
+    RET(0, t ? obj(t) : NIL);
+    return 1;
+}
+
+NAT(natError) { (void)n; (void)r; throwValue(ARG(0)); return 0; }
+
+NAT(natPcall) {
+    if (n < 1) fail("pcall expects a function");
+    Value fn = a[0];
+    Value args[REGS];
+    int nargs = n - 1;
+    if (nargs > REGS) fail("too many arguments");
+    for (int i = 0; i < nargs; i++) args[i] = a[i + 1];
+
+    jmp_buf jb, *prev = errJmp;
+    size_t savedStack = stackTop;
+    errJmp = &jb;
+    if (setjmp(jb)) {
+        errJmp = prev;
+        // Frames above savedStack are dead.  Their register references are
+        // abandoned rather than released: open upvalues may still point into
+        // those slots, and a leak beats a dangling pointer until the
+        // collector can trace them.
+        stackTop = savedStack;
+        RET(0, FALSE);
+        RET(1, errValue);
+        return 2;
+    }
+    int got = call(fn, args, nargs, r + 1, NRET - 1);
+    errJmp = prev;
+    RET(0, TRUE);
+    return got + 1;
+}
+
+NAT(natUnpack) {
+    Table *t = checkTab(ARG(0), "unpack expects a table");
+    double i = isNil(ARG(1)) ? 1 : toNum(ARG(1), "unpack index must be a number");
+    double j = isNil(ARG(2)) ? tabLen(t) : toNum(ARG(2), "unpack index must be a number");
+    int got = 0;
+    for (; i <= j && got < NRET; i++) RET(got++, tabGet(t, num(i)));
+    return got;
+}
+
+NAT(natSub) {
+    Str *s = checkStr(ARG(0), "string.sub expects a string");
+    double len = s->len;
+    double i = isNil(ARG(1)) ? 1 : toNum(ARG(1), "string.sub expects a number");
+    double j = isNil(ARG(2)) ? -1 : toNum(ARG(2), "string.sub expects a number");
+    if (i < 0) i = len + i + 1;
+    if (j < 0) j = len + j + 1;
+    if (i < 1) i = 1;
+    if (j > len) j = len;
+    RET(0, j < i ? newStr("", 0) : newStr(s->data + (int)i - 1, (uint32_t)(j - i + 1)));
+    return 1;
+}
+
+NAT(natByte) {
+    Str *s = checkStr(ARG(0), "string.byte expects a string");
+    double i = isNil(ARG(1)) ? 1 : toNum(ARG(1), "string.byte expects a number");
+    double j = isNil(ARG(2)) ? i : toNum(ARG(2), "string.byte expects a number");
+    if (i < 0) i = s->len + i + 1;
+    if (j < 0) j = s->len + j + 1;
+    if (i < 1) i = 1;
+    if (j > s->len) j = s->len;
+    int got = 0;
+    for (; i <= j && got < NRET; i++) RET(got++, num((uint8_t)s->data[(int)i - 1]));
+    return got;
+}
+
+NAT(natChar) {
+    char buf[NRET];
+    int len = n > NRET ? NRET : n;
+    for (int i = 0; i < len; i++) buf[i] = (char)(int)toNum(a[i], "string.char expects numbers");
+    RET(0, newStr(buf, (uint32_t)len));
+    return 1;
+}
+
+Value toBytecode(Value src, Value name, Value *err) {
+    Str *s = asObj(src);
+    if (s->len >= 4 && !memcmp(s->data, "ljbc", 4)) return src;
+    if (isNil(compilerFn)) { *err = str("not an lj bytecode chunk"); return NIL; }
+    Value args[2] = { src, name }, out[2] = { NIL, NIL };
+    call(compilerFn, args, 2, out, 2);
+    if (!isKind(out[0], O_STR)) {
+        *err = isNil(out[1]) ? str("compilation failed") : out[1];
+        return NIL;
+    }
+    return out[0];
+}
+
+// load(str, name?): turns an ljbc chunk or source into a callable function.
+NAT(natLoad) {
+    checkStr(ARG(0), "load expects a string");
+    Value err = NIL;
+    Value bc = toBytecode(ARG(0), ARG(1), &err);
+    if (isNil(bc)) { RET(0, NIL); RET(1, err); return 2; }
+    Str *b = asObj(bc);
+    Reader rd = { (const uint8_t *)b->data + 4, (const uint8_t *)b->data + b->len };
+    Closure *cl = gcAlloc(sizeof(Closure), O_CLO);
+    cl->proto = readProto(&rd);   // the closure takes readProto's reference
+    cl->upvals = NULL;
+    RET(0, obj(cl));
+    return 1;
+}
+
+static int natFfiBind(Value *a, int n, Value *r);
+
+// ffi.lib(name?, defs?): opens a library and returns a table of bound
+// functions. `name` is nil/"c" for the process, or a library name ("m"
+// resolves to libm.so/libm.dylib). defs maps names to { args, ret }.
+NAT(natFfiLib) {
+    Value nv = ARG(0);
+    int hi = ffiOpen(isNil(nv) ? NULL : checkStr(nv, "ffi.lib expects a library name")->data);
+
+    Table *lib = newTable();
+    Value k = str("__h");
+    tabSet(lib, k, num(hi));
+    Native *bind = gcAlloc(sizeof(Native), O_NAT);
+    bind->fn = natFfiBind;
+    k = str("bind");
+    tabSet(lib, k, obj(bind));
+
+    Value defs = ARG(1);
+    if (!isNil(defs)) {
+        Table *d = checkTab(defs, "ffi.lib defs must be a table");
+        for (uint32_t i = 0; i < d->cap; i++) {
+            Slot s = d->slots[i];
+            if (isKind(s.key, O_STR) && isKind(s.val, O_TAB))
+                ffiDefInto(ffiHandles[hi], lib, s.key, asObj(s.val));
+        }
+    }
+    RET(0, obj(lib));
+    return 1;
+}
+
+// lib:bind(name, args, ret): binds a single function into the table and
+// returns it. All type parsing happens here, never at call time.
+NAT(natFfiBind) {
+    Table *lib = checkTab(ARG(0), "bind must be called as lib:bind(name, args, ret)");
+    Value hk = str("__h");
+    Value hv = tabGet(lib, hk);
+    if (!isNum(hv)) fail("ffi: bind on something that is not an ffi library");
+    Str *name = checkStr(ARG(1), "ffi: bind expects a function name");
+    Table *argsT = isNil(ARG(2)) ? NULL : checkTab(ARG(2), "ffi: bind args must be a table");
+    const char *ret = isNil(ARG(3)) ? "void" : checkStr(ARG(3), "ffi: bind ret must be a string")->data;
+    Value f = ffiBind(ffiHandles[(int)asNum(hv)], name->data, argsT, ret);
+    tabSet(lib, ARG(1), f);
+    r[0] = f;
+    return 1;
+}
+
+// ffi.type(name): the interned ctype object for a built-in type. Calling it
+// constructs a cdata; structs come from ffi.struct().
+NAT(natFfiType) {
+    (void)n;
+    Str *s = checkStr(ARG(0), "ffi.type expects a type name");
+    RET(0, obj((void *)ctypeByName(s->data)));
+    return 1;
+}
+
+static void ffiAddField(CField *fields, int *nf, Str *name, Value ty) {
+    if (*nf == 64) fail("ffi.struct: too many fields");
+    const CType *ft;
+    if (isKind(ty, O_CT)) ft = asObj(ty);
+    else if (isKind(ty, O_STR)) ft = ctypeByName(((Str *)asObj(ty))->data);
+    else { fail("ffi.struct: a field type must be a type name or ctype"); return; }
+    fields[*nf].name = name;
+    fields[*nf].type = ft;
+    fields[*nf].offset = 0;
+    (*nf)++;
+}
+
+static bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+// Trims surrounding whitespace in place and returns the start.
+static char *trim(char *s) {
+    while (isSpace(*s)) s++;
+    char *end = s + strlen(s);
+    while (end > s && isSpace(end[-1])) *--end = 0;
+    return s;
+}
+
+// Parses one "name: type" entry (ws-tolerant).
+static void ffiParseField(char *s, CField *fields, int *nf) {
+    char *colon = strchr(s, ':');
+    if (!colon) fail("ffi.struct: expected 'name: type'");
+    *colon = 0;
+    char *nm = trim(s), *ty = trim(colon + 1);
+    if (!*nm || !*ty) fail("ffi.struct: expected 'name: type'");
+    ffiAddField(fields, nf, asObj(newStr(nm, (uint32_t)strlen(nm))), str(ty));
+}
+
+// ffi.struct(spec): a new struct ctype. spec is a list of {name, type}
+// tables or "name: type" strings, or one "name: type, ..." string.
+NAT(natFfiStruct) {
+    ctInitBuiltins();
+    CField fields[64];
+    int nf = 0;
+    Value spec = ARG(0);
+    if (isKind(spec, O_TAB)) {
+        Table *t = asObj(spec);
+        int len = (int)tabLen(t);
+        for (int i = 1; i <= len; i++) {
+            Value e = tabGet(t, num(i));
+            if (isKind(e, O_TAB)) {
+                Table *et = asObj(e);
+                Str *nm = checkStr(tabGet(et, num(1)), "ffi.struct: a field name must be a string");
+                ffiAddField(fields, &nf, nm, tabGet(et, num(2)));
+            } else if (isKind(e, O_STR)) {
+                Str *es = asObj(e);
+                char *copy = malloc(es->len + 1);
+                if (!copy) fail("out of memory");
+                memcpy(copy, es->data, es->len + 1);
+                ffiParseField(copy, fields, &nf);
+                free(copy);
+            } else {
+                fail("ffi.struct: entries must be {name, type} tables or 'name: type' strings");
+            }
+        }
+    } else if (isKind(spec, O_STR)) {
+        Str *ss = asObj(spec);
+        char *copy = malloc(ss->len + 1);
+        if (!copy) fail("out of memory");
+        memcpy(copy, ss->data, ss->len + 1);
+        for (char *p = copy; p;) {
+            char *sep = strpbrk(p, ",\n");
+            if (sep) *sep = 0;
+            if (*trim(p)) ffiParseField(p, fields, &nf);
+            p = sep ? sep + 1 : NULL;
+        }
+        free(copy);
+    } else {
+        fail("ffi.struct expects a table or a string");
+    }
+
+    // C layout rules: each field aligned to its type, the struct to the max.
+    uint32_t off = 0, align = 1;
+    for (int i = 0; i < nf; i++) {
+        uint32_t fa = fields[i].type->align;
+        off = (off + fa - 1) & ~(fa - 1);
+        fields[i].offset = off;
+        off += fields[i].type->size;
+        if (fa > align) align = fa;
+    }
+
+    CType *st = gcAlloc(sizeof(CType), O_CT);
+    st->ct = CT_STRUCT;
+    st->nfields = (uint16_t)nf;
+    st->align = align;
+    st->size = (off + align - 1) & ~(align - 1);
+    Value tn = str("struct");
+    st->tname = asObj(tn);   // interned: rooted by the intern table
+    st->fields = malloc((size_t)(nf ? nf : 1) * sizeof(CField));
+    if (!st->fields) fail("out of memory");
+    memcpy(st->fields, fields, (size_t)nf * sizeof(CField));
+    RET(0, obj(st));
+    return 1;
+}
+
+// The __call behind every ctype: constructs a cdata. Structs take an optional
+// initializer table (or a cdata of the same type, copied); scalars a value.
+NAT(natCdataNew) {
+    if (!isKind(ARG(0), O_CT)) fail("attempt to call a non-ctype value");
+    const CType *ct = asObj(ARG(0));
+    Value init = ARG(1);
+    Value v = newCdata(ct);
+    CData *c = asObj(v);
+    if (ct->ct == CT_STRUCT) {
+        if (isNil(init)) { r[0] = v; return 1; }
+        if (isKind(init, O_CD) && ((CData *)asObj(init))->ct == ct) {
+            memcpy(c->data, ((CData *)asObj(init))->data, ct->size);
+            r[0] = v;
+            return 1;
+        }
+        Table *t = checkTab(init, "a struct constructor expects a table or cdata");
+        for (uint32_t i = 0; i < t->cap; i++) {
+            if (isNil(t->slots[i].key) || isNil(t->slots[i].val)) continue;
+            if (!cdataSet(c, t->slots[i].key, t->slots[i].val)) fail("ffi: unknown struct field in constructor");
+        }
+        r[0] = v;
+        return 1;
+    }
+    if (!isNil(init)) cdataInit(c, init);
+    r[0] = v;
+    return 1;
+}
+
+// ffi.gc(cdata, finalizer or nil): arms or disarms a finalizer.  The
+// finalizer is any callable — typically an ffi function such as libc.free,
+// but a Lua function works too.  It runs deferred, at a safe point after
+// the cdata becomes unreachable, and receives the cdata.
+NAT(natFfiGc) {
+    if (!isKind(ARG(0), O_CD)) fail("ffi.gc expects a cdata");
+    CData *c = asObj(ARG(0));
+    Value fin = ARG(1);
+    if (!isNil(fin) && !isKind(fin, O_CLO) && !isKind(fin, O_NAT) && !isKind(fin, O_FFN))
+        fail("ffi.gc: the finalizer must be a function or nil");
+    gcSet(&c->fin, fin);
+    RET(0, ARG(0));
+    return 1;
+}
+
+// ffi.sizeof(ctype or cdata): the byte size.
+NAT(natFfiSizeof) {
+    (void)n;
+    Value v = ARG(0);
+    if (isKind(v, O_CT)) { RET(0, num(((CType *)asObj(v))->size)); return 1; }
+    if (isKind(v, O_CD)) { RET(0, num(((CData *)asObj(v))->ct->size)); return 1; }
+    fail("ffi.sizeof expects a ctype or cdata");
+    return 0;
+}
+
+// ffi.string(ptr, len?): turns raw memory into an lj string. Without len the
+// bytes up to the first NUL are used.
+NAT(natFfiString) {
+    Value v = ARG(0);
+    if (isKind(v, O_STR)) { RET(0, v); return 1; }
+    const char *p = valueToPtr(v);
+    if (!p) { RET(0, NIL); return 1; }
+    uint32_t len = isNil(ARG(1))
+        ? (uint32_t)strlen(p)
+        : (uint32_t)toNum(ARG(1), "ffi.string expects a length");
+    RET(0, newStr(p, len));
+    return 1;
+}
+
+static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
+    { NULL, "type", natType },
+    { NULL, "rawget", natRawget },
+    { NULL, "rawset", natRawset },
+    { NULL, "rawlen", natRawlen },
+    { NULL, "rawequal", natRawequal },
+    { NULL, "rawtostring", natTostring },
+    { NULL, "tonumber", natTonumber },
+    { NULL, "next", natNext },
+    { NULL, "setmetatable", natSetmetatable },
+    { NULL, "getmetatable", natGetmetatable },
+    { NULL, "error", natError },
+    { NULL, "pcall", natPcall },
+    { NULL, "unpack", natUnpack },
+    { "string", "sub", natSub },
+    { "string", "byte", natByte },
+    { "string", "char", natChar },
+    { NULL, "load", natLoad },
+    { "ffi", "lib", natFfiLib },
+    { "ffi", "type", natFfiType },
+    { "ffi", "struct", natFfiStruct },
+    { "ffi", "gc", natFfiGc },
+    { "ffi", "sizeof", natFfiSizeof },
+    { "ffi", "string", natFfiString },
+};
+
+Value openLibs(void) {
+    initMeta();
+
+    // Ctypes share a metatable whose only entry is the constructor __call.
+    Table *cm = newTable();
+    Native *ctor = gcAlloc(sizeof(Native), O_NAT);
+    ctor->fn = natCdataNew;
+    Value k = str("__call");
+    tabSet(cm, k, obj(ctor));
+    ctypeMetaTab = obj(cm);
+    gcRoot(&ctypeMetaTab);
+    ctInitBuiltins();
+
+    Table *g = newTable();
+    for (size_t i = 0; i < sizeof NATIVES / sizeof *NATIVES; i++) {
+        Native *fn = gcAlloc(sizeof(Native), O_NAT);
+        fn->fn = NATIVES[i].fn;
+        Table *dst = g;
+        if (NATIVES[i].lib) {
+            k = str(NATIVES[i].lib);
+            Value lib = tabGet(g, k);
+            if (!isKind(lib, O_TAB)) { lib = obj(newTable()); tabSet(g, k, lib); }
+            dst = asObj(lib);
+        }
+        k = str(NATIVES[i].name);
+        tabSet(dst, k, obj(fn));
+    }
+
+    // ffi.os names the host operating system.
+    k = str("ffi");
+    Value ffiLib = tabGet(g, k);
+#if defined(_WIN32)
+    Value os = str("windows");
+#elif defined(__APPLE__)
+    Value os = str("macos");
+#else
+    Value os = str("linux");
+#endif
+    k = str("os");
+    tabSet(asObj(ffiLib), k, os);
+    return obj(g);
+}

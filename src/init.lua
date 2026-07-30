@@ -58,9 +58,11 @@ local function protoOf(path)
 	return compileSource(readFile(path), path)
 end
 
+--- The VM compiles source itself through the embedded compiler, so running a
+--- file is just handing the path over.
 ---@param path string
 local function runFile(path)
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = protoOf(path):bytecode() })
+	local code, stdout, stderr = process.exec(VM, { path })
 	io.write(stdout or "")
 	io.stderr:write(stderr or "")
 	os.exit(code or 1)

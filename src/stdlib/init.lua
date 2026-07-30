@@ -40,6 +40,29 @@ function ffi.cast(ty, val)
 	return ct(val)
 end
 
+-- The one libc handle the whole standard library shares (math, os, io).
+-- lj links libc and libm, so the process namespace has every symbol.
+local libc = ffi.lib("c", {
+	-- math
+	floor = { { "f64" }, "f64" }, ceil = { { "f64" }, "f64" },
+	sqrt  = { { "f64" }, "f64" }, sin  = { { "f64" }, "f64" },
+	cos   = { { "f64" }, "f64" }, tan  = { { "f64" }, "f64" },
+	exp   = { { "f64" }, "f64" }, log  = { { "f64" }, "f64" },
+	atan  = { { "f64" }, "f64" }, rand = { {}, "i32" },
+	-- os
+	clock = { {}, "i64" }, time = { { "ptr" }, "i64" }, exit = { { "i32" }, "void" },
+	-- io
+	fopen   = { { "str", "str" }, "ptr" }, fdopen = { { "i32", "str" }, "ptr" },
+	fclose  = { { "ptr" }, "i32" },
+	fread   = { { "ptr", "u64", "u64", "ptr" }, "u64" },
+	fwrite  = { { "ptr", "u64", "u64", "ptr" }, "u64" },
+	fseek   = { { "ptr", "i64", "i32" }, "i32" }, ftell = { { "ptr" }, "i64" },
+	fflush  = { { "ptr" }, "i32" }, fgetc = { { "ptr" }, "i32" },
+	setvbuf = { { "ptr", "ptr", "i32", "u64" }, "i32" },
+	malloc  = { { "u64" }, "ptr" }, realloc = { { "ptr", "u64" }, "ptr" },
+	free    = { { "ptr" }, "void" },
+})
+
 -- ============================================================================
 -- Base
 -- ============================================================================
@@ -159,22 +182,9 @@ end
 
 math = {}
 
-local libm = ffi.lib("c", {
-	floor = { { "f64" }, "f64" },
-	ceil  = { { "f64" }, "f64" },
-	sqrt  = { { "f64" }, "f64" },
-	sin   = { { "f64" }, "f64" },
-	cos   = { { "f64" }, "f64" },
-	tan   = { { "f64" }, "f64" },
-	exp   = { { "f64" }, "f64" },
-	log   = { { "f64" }, "f64" },
-	atan  = { { "f64" }, "f64" },
-	rand  = { {}, "i32" },
-})
-
-math.floor, math.ceil, math.sqrt = libm.floor, libm.ceil, libm.sqrt
-math.sin, math.cos, math.tan = libm.sin, libm.cos, libm.tan
-math.exp, math.log, math.atan = libm.exp, libm.log, libm.atan
+math.floor, math.ceil, math.sqrt = libc.floor, libc.ceil, libc.sqrt
+math.sin, math.cos, math.tan = libc.sin, libc.cos, libc.tan
+math.exp, math.log, math.atan = libc.exp, libc.log, libc.atan
 
 local floor = math.floor
 
@@ -204,7 +214,7 @@ end
 local RAND_MAX = 2147483647   -- glibc and macOS agree
 
 function math.random(m, n)
-	local x = libm.rand() / (RAND_MAX + 1)
+	local x = libc.rand() / (RAND_MAX + 1)
 	if m == nil then return x end
 	if n == nil then return floor(x * m) + 1 end
 	return floor(m + x * (n - m + 1))
@@ -220,17 +230,11 @@ function math.randomseed() end
 
 os = {}
 
-local osc = ffi.lib("c", {
-	clock = { {}, "i64" },
-	time  = { { "ptr" }, "i64" },
-	exit  = { { "i32" }, "void" },
-})
-
 local CLOCKS_PER_SEC = ffi.os == "windows" and 1000 or 1000000
 
-function os.clock() return osc.clock() / CLOCKS_PER_SEC end
-function os.time() return osc.time(nil) end
-function os.exit(code) osc.exit(code ?? 0) end
+function os.clock() return libc.clock() / CLOCKS_PER_SEC end
+function os.time() return libc.time(nil) end
+function os.exit(code) libc.exit(code ?? 0) end
 
 -- ============================================================================
 -- string
@@ -687,30 +691,18 @@ function bit.ror(x, n) return bit.rol(x, -n) end
 -- freed.
 -- ============================================================================
 
-local libc = ffi.lib("c", {
-	fopen   = { { "str", "str" }, "ptr" },
-	fdopen  = { { "i32", "str" }, "ptr" },
-	fclose  = { { "ptr" }, "i32" },
-	fread   = { { "ptr", "u64", "u64", "ptr" }, "u64" },
-	fwrite  = { { "ptr", "u64", "u64", "ptr" }, "u64" },
-	fseek   = { { "ptr", "i64", "i32" }, "i32" },
-	ftell   = { { "ptr" }, "i64" },
-	fflush  = { { "ptr" }, "i32" },
-	fgetc   = { { "ptr" }, "i32" },
-	setvbuf = { { "ptr", "ptr", "i32", "u64" }, "i32" },
-	malloc  = { { "u64" }, "ptr" },
-	realloc = { { "ptr", "u64" }, "ptr" },
-})
-
 local IO_UNBUFFERED = 2   -- _IONBF on every supported libc
 
--- One shared, growable read buffer.
+-- One shared, growable read buffer.  ffi.gc hands it back to libc when the
+-- buffer is collected; ensureBuf disarms the old pointer before realloc
+-- frees it, then re-arms the new one.
 local bufCap = 4096
-local buf = libc.malloc(bufCap)
+local buf = ffi.gc(libc.malloc(bufCap), libc.free)
 
 local function ensureBuf(n)
 	if n > bufCap then
-		buf = libc.realloc(buf, n)
+		ffi.gc(buf, nil)
+		buf = ffi.gc(libc.realloc(buf, n), libc.free)
 		bufCap = n
 	end
 end

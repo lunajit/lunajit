@@ -1,0 +1,144 @@
+// lj — shared value representation and object layouts.
+//
+// Values are NaN-boxed doubles.  A quiet NaN with one extra mantissa bit set
+// (QNAN) never occurs in hardware, so any Value matching it is not a number;
+// the low bits then hold either a tag or, with the sign bit set, a 48-bit
+// object pointer.  Strings are interned, so equality and table hashing are
+// always a comparison of the 64-bit value.
+//
+// Every heap object starts with the Obj header, so the GC can dispatch on
+// kind without knowing the concrete type.
+
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define REGS   256              // registers per frame
+#define STACK  (REGS * 4096)    // total register slots
+#define NRET   64               // most results a native can return
+
+typedef uint64_t Value;
+
+#define QNAN 0x7FFC000000000000ULL
+#define SIGN 0x8000000000000000ULL
+#define PAYL 0x0000FFFFFFFFFFFFULL
+
+#define NIL   (QNAN | 1)
+#define FALSE (QNAN | 2)
+#define TRUE  (QNAN | 3)
+
+static inline Value  num(double d)   { union { double d; Value v; } c = { d }; return c.v; }
+static inline double asNum(Value v)  { union { Value v; double d; } c = { v }; return c.d; }
+static inline bool   isNum(Value v)  { return (v & QNAN) != QNAN; }
+static inline Value  boo(bool b)     { return b ? TRUE : FALSE; }
+static inline bool   isNil(Value v)  { return v == NIL; }
+static inline bool   isFalsy(Value v){ return v == NIL || v == FALSE; }
+static inline bool   isObj(Value v)  { return (v & (SIGN | QNAN)) == (SIGN | QNAN); }
+// gcAlloc aborts on failure, so a real object pointer is never NULL — the
+// attribute keeps gcc's -Warray-bounds from flagging bit-masked pointers.
+#if defined(__GNUC__)
+__attribute__((returns_nonnull))
+#endif
+static inline void *asObj(Value v)  { return (void *)(uintptr_t)(v & PAYL); }
+static inline Value  obj(void *p)    { return SIGN | QNAN | (uint64_t)(uintptr_t)p; }
+
+enum {
+    O_STR,   // interned string
+    O_TAB,   // table
+    O_CLO,   // closure
+    O_NAT,   // native function
+    O_PRO,   // compiled prototype
+    O_FFN,   // bound foreign function
+    O_CT,    // ctype
+    O_CD,    // cdata
+    O_UPV,   // upvalue (never stored in a Value)
+};
+
+// Every GC-managed allocation starts with this header: a mark bit and a
+// link in the singly-linked heap list the sweep walks.
+#define OBJ_HEADER uint8_t kind; uint8_t gcMark; void *gcNext
+typedef struct { OBJ_HEADER; } Obj;
+
+static inline uint8_t kindOf(Value v) { return isObj(v) ? ((Obj *)asObj(v))->kind : 0xFF; }
+static inline bool isKind(Value v, uint8_t k) { return isObj(v) && ((Obj *)asObj(v))->kind == k; }
+
+typedef struct {
+    OBJ_HEADER;
+    uint32_t len, hash;
+    char *data;
+} Str;
+
+typedef struct Table Table;
+typedef struct { Value key, val; } Slot;
+struct Table {
+    OBJ_HEADER;
+    uint32_t n, cap;   // n counts occupied slots, including nil-valued ones
+    Slot *slots;
+    Table *meta;
+};
+
+typedef struct Proto {
+    OBJ_HEADER;
+    uint8_t numParams, hasVararg;
+    uint16_t numUpvals, numConsts, numOps;
+    int16_t *upvals;   // >0: enclosing register, <0: enclosing upvalue index
+    Value *consts;     // 1-based; consts[0] is nil
+    uint8_t *code;
+} Proto;
+
+typedef struct Upval {
+    OBJ_HEADER;
+    Value *slot;       // points into the stack while open, at `closed` after
+    Value closed;
+    struct Upval *next;
+} Upval;
+
+typedef struct {
+    OBJ_HEADER;
+    Proto *proto;
+    Upval **upvals;
+} Closure;
+
+typedef int (*NativeFn)(Value *args, int nargs, Value *ret);
+typedef struct { OBJ_HEADER; NativeFn fn; } Native;
+
+// A bound foreign function: symbol and argument/return types are resolved
+// once at bind time, so calls do no parsing. args[] holds one F_* type per
+// parameter.
+typedef struct {
+    OBJ_HEADER;
+    uint8_t ret;
+    uint16_t nargs;
+    void *fn;
+    uint8_t args[];
+} FFun;
+
+// ---------------------------------------------------------------- cdata
+//
+// Ctypes describe a C layout; cdata is a value of one. Built-in ctypes are
+// immortal (one static instance each, so pointer equality is type identity);
+// struct types are created per ffi.struct() call. A cdata object carries its
+// payload inline: 8 bytes for scalars and pointers, ctype size for structs.
+
+enum { CT_F32, CT_F64, CT_I8, CT_U8, CT_I16, CT_U16, CT_I32, CT_U32,
+       CT_I64, CT_U64, CT_PTR, CT_STRUCT };
+
+typedef struct CType CType;
+typedef struct { Str *name; uint32_t offset; const CType *type; } CField;
+struct CType {
+    OBJ_HEADER;
+    uint8_t ct;        // CT_*
+    uint16_t nfields;
+    uint32_t size, align;
+    Str *tname;
+    CField *fields;    // structs only
+};
+
+typedef struct {
+    OBJ_HEADER;
+    const CType *ct;
+    Value fin;       // ffi.gc finalizer: a callable, or NIL
+    uint8_t data[];
+} CData;
