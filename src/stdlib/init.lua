@@ -132,19 +132,30 @@ end
 local Buffer = {}
 Buffer.__index = Buffer
 
+-- b.ptr is the cdata that owns the block (ffi.gc frees it); b.addr is the
+-- same address as a plain number, so put() does number arithmetic instead
+-- of allocating a ptr cdata per call. The ffi accepts numbers as raw
+-- addresses for ptr parameters.
+local function bufferSetPtr(b, p)
+	b.ptr = p
+	b.addr = tonumber(ffi.cast("u64", p))
+end
+
 --- Ensures room for `n` more bytes.
 local function bufferReserve(b, n)
 	if b.cap - b.len >= n then return end
 	local cap = b.cap * 2
 	while cap < b.len + n do cap *= 2 end
 	ffi.gc(b.ptr, nil)   -- disarm before realloc frees the old block
-	b.ptr = ffi.gc(libc.realloc(b.ptr, cap), libc.free)
+	bufferSetPtr(b, ffi.gc(libc.realloc(b.ptr, cap), libc.free))
 	b.cap = cap
 end
 
 local function bufferNew(size)
 	size = size ?? 256
-	return setmetatable({ ptr = ffi.gc(libc.malloc(size), libc.free), len = 0, cap = size }, Buffer)
+	local b = setmetatable({ len = 0, cap = size }, Buffer)
+	bufferSetPtr(b, ffi.gc(libc.malloc(size), libc.free))
+	return b
 end
 
 function Buffer:reserve(n)
@@ -155,9 +166,10 @@ end
 function Buffer:put(...xs)
 	for i = 1, xs.n do
 		local s = tostring(xs[i])
-		bufferReserve(self, #s)
-		libc.memcpy(self.ptr + self.len, s, #s)
-		self.len += #s
+		local n = #s
+		bufferReserve(self, n)
+		libc.memcpy(self.addr + self.len, s, n)
+		self.len += n
 	end
 	return self
 end
