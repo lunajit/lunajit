@@ -27,40 +27,48 @@ local byte, char, sub = string.byte, string.char, string.sub
 
 ffi = raw.ffi
 
---- Casts `val` to the type named `ty` (or an already-resolved ctype).
---- Type lookups are cached; ctype(v) is the uncached direct form.
-local castCache = {}
+--- Casts `val` to the ctype `ty` (ffi.u32, ffi.ptr, a struct type, ...).
+--- Same as calling the type directly; exists for LuaJIT familiarity.
 function ffi.cast(ty, val)
-	if type(ty) ~= "string" then return ty(val) end
-	local ct = castCache[ty]
-	if not ct then
-		ct = ffi.type(ty)
-		castCache[ty] = ct
-	end
-	return ct(val)
+	return ty(val)
+end
+
+-- Type aliases: ffi.f64, ffi.u32, ffi.ptr, ... are the ctype values
+-- themselves, so they work anywhere a type is expected — ffi.cast, struct
+-- fields, ffi.fn signatures — and calling one constructs a cdata.
+local ffiTypes = { "f32", "f64", "i8", "u8", "i16", "u16", "i32", "u32",
+                   "i64", "u64", "ptr", "void", "str", "bool" }
+for i = 1, #ffiTypes do
+	ffi[ffiTypes[i]] = ffi.type(ffiTypes[i])
 end
 
 -- The one libc handle the whole standard library shares (math, os, io).
 -- lj links libc and libm, so the process namespace has every symbol.
 local libc = ffi.lib("c", {
 	-- math
-	floor = { { "f64" }, "f64" }, ceil = { { "f64" }, "f64" },
-	sqrt  = { { "f64" }, "f64" }, sin  = { { "f64" }, "f64" },
-	cos   = { { "f64" }, "f64" }, tan  = { { "f64" }, "f64" },
-	exp   = { { "f64" }, "f64" }, log  = { { "f64" }, "f64" },
-	atan  = { { "f64" }, "f64" }, rand = { {}, "i32" },
+	floor = ffi.fn({ ffi.f64 }, ffi.f64), ceil = ffi.fn({ ffi.f64 }, ffi.f64),
+	sqrt  = ffi.fn({ ffi.f64 }, ffi.f64), sin  = ffi.fn({ ffi.f64 }, ffi.f64),
+	cos   = ffi.fn({ ffi.f64 }, ffi.f64), tan  = ffi.fn({ ffi.f64 }, ffi.f64),
+	exp   = ffi.fn({ ffi.f64 }, ffi.f64), log  = ffi.fn({ ffi.f64 }, ffi.f64),
+	atan  = ffi.fn({ ffi.f64 }, ffi.f64), rand = ffi.fn({}, ffi.i32),
 	-- os
-	clock = { {}, "i64" }, time = { { "ptr" }, "i64" }, exit = { { "i32" }, "void" },
+	clock = ffi.fn({}, ffi.i64), time = ffi.fn({ ffi.ptr }, ffi.i64),
+	exit  = ffi.fn({ ffi.i32 }, ffi.void),
 	-- io
-	fopen   = { { "str", "str" }, "ptr" }, fdopen = { { "i32", "str" }, "ptr" },
-	fclose  = { { "ptr" }, "i32" },
-	fread   = { { "ptr", "u64", "u64", "ptr" }, "u64" },
-	fwrite  = { { "ptr", "u64", "u64", "ptr" }, "u64" },
-	fseek   = { { "ptr", "i64", "i32" }, "i32" }, ftell = { { "ptr" }, "i64" },
-	fflush  = { { "ptr" }, "i32" }, fgetc = { { "ptr" }, "i32" },
-	setvbuf = { { "ptr", "ptr", "i32", "u64" }, "i32" },
-	malloc  = { { "u64" }, "ptr" }, realloc = { { "ptr", "u64" }, "ptr" },
-	free    = { { "ptr" }, "void" }, memcpy = { { "ptr", "ptr", "u64" }, "ptr" },
+	fopen   = ffi.fn({ ffi.str, ffi.str }, ffi.ptr),
+	fdopen  = ffi.fn({ ffi.i32, ffi.str }, ffi.ptr),
+	fclose  = ffi.fn({ ffi.ptr }, ffi.i32),
+	fread   = ffi.fn({ ffi.ptr, ffi.u64, ffi.u64, ffi.ptr }, ffi.u64),
+	fwrite  = ffi.fn({ ffi.ptr, ffi.u64, ffi.u64, ffi.ptr }, ffi.u64),
+	fseek   = ffi.fn({ ffi.ptr, ffi.i64, ffi.i32 }, ffi.i32),
+	ftell   = ffi.fn({ ffi.ptr }, ffi.i64),
+	fflush  = ffi.fn({ ffi.ptr }, ffi.i32),
+	fgetc   = ffi.fn({ ffi.ptr }, ffi.i32),
+	setvbuf = ffi.fn({ ffi.ptr, ffi.ptr, ffi.i32, ffi.u64 }, ffi.i32),
+	malloc  = ffi.fn({ ffi.u64 }, ffi.ptr),
+	realloc = ffi.fn({ ffi.ptr, ffi.u64 }, ffi.ptr),
+	free    = ffi.fn({ ffi.ptr }, ffi.void),
+	memcpy  = ffi.fn({ ffi.ptr, ffi.ptr, ffi.u64 }, ffi.ptr),
 })
 
 -- ============================================================================
@@ -138,7 +146,7 @@ Buffer.__index = Buffer
 -- addresses for ptr parameters.
 local function bufferSetPtr(b, p)
 	b.ptr = p
-	b.addr = tonumber(ffi.cast("u64", p))
+	b.addr = tonumber(ffi.u64(p))
 end
 
 --- Ensures room for `n` more bytes.
@@ -707,7 +715,7 @@ end
 
 bit = {}
 
-local u32ct, i32ct = ffi.type("u32"), ffi.type("i32")
+local u32ct, i32ct = ffi.u32, ffi.i32
 
 --- A u32 cdata as a signed 32-bit Lua number.
 local function s32(x) return tonumber(i32ct(x)) end

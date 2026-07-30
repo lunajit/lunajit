@@ -223,8 +223,8 @@ NAT(natFfiLib) {
         Table *d = checkTab(defs, "ffi.lib defs must be a table");
         for (uint32_t i = 0; i < d->cap; i++) {
             Slot s = d->slots[i];
-            if (isKind(s.key, O_STR) && isKind(s.val, O_TAB))
-                ffiDefInto(ffiHandles[hi], lib, s.key, asObj(s.val));
+            if (isKind(s.key, O_STR) && (isKind(s.val, O_TAB) || isKind(s.val, O_CT)))
+                ffiDefInto(ffiHandles[hi], lib, s.key, s.val);
         }
     }
     RET(0, obj(lib));
@@ -240,8 +240,7 @@ NAT(natFfiBind) {
     if (!isNum(hv)) fail("ffi: bind on something that is not an ffi library");
     Str *name = checkStr(ARG(1), "ffi: bind expects a function name");
     Table *argsT = isNil(ARG(2)) ? NULL : checkTab(ARG(2), "ffi: bind args must be a table");
-    const char *ret = isNil(ARG(3)) ? "void" : checkStr(ARG(3), "ffi: bind ret must be a string")->data;
-    Value f = ffiBind(ffiHandles[(int)asNum(hv)], name->data, argsT, ret);
+    Value f = ffiBind(ffiHandles[(int)asNum(hv)], name->data, argsT, ARG(3));
     tabSet(lib, ARG(1), f);
     r[0] = f;
     return 1;
@@ -256,79 +255,50 @@ NAT(natFfiType) {
     return 1;
 }
 
+// ffi.fn(args, ret?): a function-pointer type. args is an array of type
+// specs (names or ctypes), ret a type spec (nil is void). Calling the type
+// with a code pointer (a ptr cdata or a raw address) returns a callable
+// function — this is how JIT-compiled code becomes callable.
+NAT(natFfiFn) {
+    Table *argsT = isNil(ARG(0)) ? NULL : checkTab(ARG(0), "ffi.fn args must be a table");
+    int nargs = argsT ? (int)tabLen(argsT) : 0;
+    if (nargs > 255) fail("ffi.fn: too many arguments");
+    CType *ct = gcAlloc(sizeof(CType), O_CT);
+    ct->ct = CT_FN;
+    ct->nfields = (uint16_t)nargs;
+    ct->size = 8;
+    ct->align = 8;
+    Value tn = str("function");
+    ct->tname = asObj(tn);   // interned: rooted by the intern table
+    ct->sig = malloc((size_t)nargs + 1);
+    if (!ct->sig) fail("out of memory");
+    ct->sig[0] = (uint8_t)ffiTypeSpec(ARG(1));
+    for (int i = 0; i < nargs; i++)
+        ct->sig[i + 1] = (uint8_t)ffiTypeSpec(tabGet(argsT, num(i + 1)));
+    RET(0, obj(ct));
+    return 1;
+}
+
 static void ffiAddField(CField *fields, int *nf, Str *name, Value ty) {
     if (*nf == 64) fail("ffi.struct: too many fields");
-    const CType *ft;
-    if (isKind(ty, O_CT)) ft = asObj(ty);
-    else if (isKind(ty, O_STR)) ft = ctypeByName(((Str *)asObj(ty))->data);
-    else { fail("ffi.struct: a field type must be a type name or ctype"); return; }
     fields[*nf].name = name;
-    fields[*nf].type = ft;
+    fields[*nf].type = ctypeOf(ty);
     fields[*nf].offset = 0;
     (*nf)++;
 }
 
-static bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
-
-// Trims surrounding whitespace in place and returns the start.
-static char *trim(char *s) {
-    while (isSpace(*s)) s++;
-    char *end = s + strlen(s);
-    while (end > s && isSpace(end[-1])) *--end = 0;
-    return s;
-}
-
-// Parses one "name: type" entry (ws-tolerant).
-static void ffiParseField(char *s, CField *fields, int *nf) {
-    char *colon = strchr(s, ':');
-    if (!colon) fail("ffi.struct: expected 'name: type'");
-    *colon = 0;
-    char *nm = trim(s), *ty = trim(colon + 1);
-    if (!*nm || !*ty) fail("ffi.struct: expected 'name: type'");
-    ffiAddField(fields, nf, asObj(newStr(nm, (uint32_t)strlen(nm))), str(ty));
-}
-
 // ffi.struct(spec): a new struct ctype. spec is a list of {name, type}
-// tables or "name: type" strings, or one "name: type, ..." string.
+// tables; type is a ctype value.
 NAT(natFfiStruct) {
     ctInitBuiltins();
     CField fields[64];
     int nf = 0;
-    Value spec = ARG(0);
-    if (isKind(spec, O_TAB)) {
-        Table *t = asObj(spec);
-        int len = (int)tabLen(t);
-        for (int i = 1; i <= len; i++) {
-            Value e = tabGet(t, num(i));
-            if (isKind(e, O_TAB)) {
-                Table *et = asObj(e);
-                Str *nm = checkStr(tabGet(et, num(1)), "ffi.struct: a field name must be a string");
-                ffiAddField(fields, &nf, nm, tabGet(et, num(2)));
-            } else if (isKind(e, O_STR)) {
-                Str *es = asObj(e);
-                char *copy = malloc(es->len + 1);
-                if (!copy) fail("out of memory");
-                memcpy(copy, es->data, es->len + 1);
-                ffiParseField(copy, fields, &nf);
-                free(copy);
-            } else {
-                fail("ffi.struct: entries must be {name, type} tables or 'name: type' strings");
-            }
-        }
-    } else if (isKind(spec, O_STR)) {
-        Str *ss = asObj(spec);
-        char *copy = malloc(ss->len + 1);
-        if (!copy) fail("out of memory");
-        memcpy(copy, ss->data, ss->len + 1);
-        for (char *p = copy; p;) {
-            char *sep = strpbrk(p, ",\n");
-            if (sep) *sep = 0;
-            if (*trim(p)) ffiParseField(p, fields, &nf);
-            p = sep ? sep + 1 : NULL;
-        }
-        free(copy);
-    } else {
-        fail("ffi.struct expects a table or a string");
+    Table *t = checkTab(ARG(0), "ffi.struct expects a list of {name, type} tables");
+    int len = (int)tabLen(t);
+    for (int i = 1; i <= len; i++) {
+        Table *et = checkTab(tabGet(t, num(i)), "ffi.struct: entries must be {name, type} tables");
+        Str *nm = checkStr(tabGet(et, num(1)), "ffi.struct: a field name must be a string");
+        ffiAddField(fields, &nf, nm, tabGet(et, num(2)));
     }
 
     // C layout rules: each field aligned to its type, the struct to the max.
@@ -355,12 +325,43 @@ NAT(natFfiStruct) {
     return 1;
 }
 
-// The __call behind every ctype: constructs a cdata. Structs take an optional
-// initializer table (or a cdata of the same type, copied); scalars a value.
+// The __call behind every ctype. Scalars take a value; structs an optional
+// initializer table (or a cdata of the same type, copied). Three special
+// cases: void cannot be constructed, a function type called with a code
+// pointer returns a callable function, and a ptr type called with a type
+// returns a refined ptr type (or itself when called with no arguments).
 NAT(natCdataNew) {
     if (!isKind(ARG(0), O_CT)) fail("attempt to call a non-ctype value");
     const CType *ct = asObj(ARG(0));
     Value init = ARG(1);
+    if (ct->ct == CT_VOID || ct->ct == CT_STR || ct->ct == CT_BOOL)
+        fail("ffi: this type is only valid in function signatures");
+    if (ct->ct == CT_FN) {
+        void *p = valueToPtr(init);
+        if (!p) fail("ffi: a function type expects a code pointer");
+        FFun *f = gcAlloc(sizeof(FFun) + ct->nfields, O_FFN);
+        f->fn = p;
+        f->ret = ct->sig[0];
+        f->nargs = ct->nfields;
+        memcpy(f->args, ct->sig + 1, ct->nfields);
+        r[0] = obj(f);
+        return 1;
+    }
+    if (ct->ct == CT_PTR) {
+        if (n == 1) { r[0] = ARG(0); return 1; }   // ffi.ptr() is ffi.ptr
+        if (isKind(init, O_CT) ||
+            (isKind(init, O_STR) && ctypeNameExists(((Str *)asObj(init))->data))) {
+            CType *p = gcAlloc(sizeof(CType), O_CT);
+            p->ct = CT_PTR;
+            p->size = 8;
+            p->align = 8;
+            Value tn = str("ptr");
+            p->tname = asObj(tn);
+            p->base = ctypeOf(init);
+            r[0] = obj(p);
+            return 1;
+        }
+    }
     Value v = newCdata(ct);
     CData *c = asObj(v);
     if (ct->ct == CT_STRUCT) {
@@ -442,6 +443,7 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { NULL, "load", natLoad },
     { "ffi", "lib", natFfiLib },
     { "ffi", "type", natFfiType },
+    { "ffi", "fn", natFfiFn },
     { "ffi", "struct", natFfiStruct },
     { "ffi", "gc", natFfiGc },
     { "ffi", "sizeof", natFfiSizeof },

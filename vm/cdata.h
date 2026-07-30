@@ -16,6 +16,8 @@ extern Value ctypeMetaTab;
 
 void ctInitBuiltins(void);
 const CType *ctypeByName(const char *name);
+const CType *ctypeOf(Value v);   // type name or ctype to ctype
+bool ctypeNameExists(const char *name);
 
 Value newCdata(const CType *ct);    // zero-initialized payload
 Value newPtrCdata(void *p);

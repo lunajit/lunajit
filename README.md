@@ -13,6 +13,8 @@ lj has three parts:
 
 The VM also has an FFI library. It calls C functions directly, with no wrapper code. Types are parsed one time at bind. Calls do no parsing. It supports the types `f32`, `f64`, `i8` to `i64`, `u8` to `u64`, `ptr`, `bool`, `void`, and `str`. It supports cdata and C structs. Pointers coerce to their address, so pointer arithmetic (`p + 4`) works like C.
 
+Types are values: `ffi.u64`, `ffi.i32`, `ffi.f64`, `ffi.ptr`, `ffi.void`, ... are the ctype objects. They work anywhere a type is expected — `ffi.cast`, struct fields, signatures — and calling one constructs a cdata. `ffi.fn(args, ret)` makes a function-pointer type; calling the type with a code pointer returns a callable function. This is how JIT-compiled machine code becomes callable. `ffi.ptr(ty)` makes a refined pointer type; `ffi.ptr()` and `ffi.ptr` are the generic pointer.
+
 `string.buffer` (like [LuaJIT's buffer extension](https://luajit.org/ext_buffer.html)) is pure Lua on the FFI. Use it to build strings in loops: it reserves space up front and allocates one string at the end. `table.concat` and `string.gsub` use it internally.
 
 ## The plan
@@ -65,13 +67,13 @@ Call C through the FFI:
 ```lua
 local ffi = require("ffi")
 local libc = ffi.lib("c", {
-    strlen = { { "str" }, "u64" },
-    puts   = { { "str" }, "i32" },
+    strlen = ffi.fn({ ffi.str }, ffi.u64),
+    puts   = ffi.fn({ ffi.str }, ffi.i32),
 })
 libc.puts("hello")
 print(libc.strlen("hello"))  --> 5
 
-local Point = ffi.struct({ { "x", "f64" }, { "y", "f64" } })
+local Point = ffi.struct({ { "x", ffi.f64 }, { "y", ffi.f64 } })
 local p = Point({ x = 1, y = 2 })
 print(p.x + p.y)  --> 3
 ```

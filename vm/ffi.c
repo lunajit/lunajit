@@ -62,25 +62,22 @@ __asm__(
 #endif
 );
 
-enum {
-    F_VOID, F_BOOL, F_INT, F_I64, F_U64, F_F32, F_DOUBLE, F_STR, F_PTR
-};
-
-// Signature types for ffi functions. Canonical names only; void/bool/str are
-// valid here but not as cdata (str is a borrowed char*, not a ctype).
-static int ffiType(const char *s) {
-    static const struct { const char *name; int type; } TYPES[] = {
-        { "void", F_VOID }, { "bool", F_BOOL }, { "str", F_STR },
-        { "f32", F_F32 }, { "f64", F_DOUBLE },
-        { "i8", F_INT }, { "i16", F_INT }, { "i32", F_INT }, { "i64", F_I64 },
-        { "u8", F_INT }, { "u16", F_INT }, { "u32", F_INT }, { "u64", F_U64 },
-        { "ptr", F_PTR },
-    };
-    for (size_t i = 0; i < sizeof TYPES / sizeof *TYPES; i++)
-        if (!strcmp(s, TYPES[i].name)) return TYPES[i].type;
-    char msg[128];
-    snprintf(msg, sizeof msg, "ffi: unknown type '%s'", s);
-    fail(msg);
+int ffiTypeSpec(Value v) {
+    if (isNil(v)) return F_VOID;
+    if (isKind(v, O_CT)) {
+        switch (((CType *)asObj(v))->ct) {
+        case CT_F32: return F_F32;
+        case CT_F64: return F_DOUBLE;
+        case CT_I64: return F_I64;
+        case CT_U64: return F_U64;
+        case CT_PTR: case CT_STRUCT: case CT_FN: return F_PTR;
+        case CT_VOID: return F_VOID;
+        case CT_STR: return F_STR;
+        case CT_BOOL: return F_BOOL;
+        default: return F_INT;   // i8-u32
+        }
+    }
+    fail("ffi: a type must be a ctype (ffi.u64, ffi.ptr, ...)");
     return 0;
 }
 
@@ -182,33 +179,35 @@ int ffiOpen(const char *name) {
     return ffiHandleCount++;
 }
 
-Value ffiBind(void *h, const char *name, Table *argsT, const char *retName) {
+Value ffiBindSig(void *h, const char *name, const uint8_t *sig, int nargs) {
     void *sym = dlsym(h, name);
     if (!sym) {
         char msg[300];
         snprintf(msg, sizeof msg, "ffi: symbol '%s' not found", name);
         fail(msg);
     }
-    int nargs = argsT ? (int)tabLen(argsT) : 0;
     FFun *f = gcAlloc(sizeof(FFun) + (size_t)nargs, O_FFN);
     f->fn = sym;
-    f->ret = (uint8_t)ffiType(retName);
+    f->ret = sig[0];
     f->nargs = (uint16_t)nargs;
-    for (int i = 0; i < nargs; i++) {
-        Str *t = checkStr(tabGet(argsT, num(i + 1)), "ffi: argument types must be strings");
-        f->args[i] = (uint8_t)ffiType(t->data);
-    }
+    memcpy(f->args, sig + 1, (size_t)nargs);
     return obj(f);
 }
 
-void ffiDefInto(void *h, Table *lib, Value key, Table *def) {
-    Value k = str("args");
-    Value args = tabGet(def, k);
-    if (isNil(args)) args = tabGet(def, num(1));
-    k = str("ret");
-    Value ret = tabGet(def, k);
-    if (isNil(ret)) ret = tabGet(def, num(2));
-    Table *argsT = isNil(args) ? NULL : checkTab(args, "ffi: def args must be a table");
-    const char *retName = isNil(ret) ? "void" : checkStr(ret, "ffi: def ret must be a string")->data;
-    tabSet(lib, key, ffiBind(h, ((Str *)asObj(key))->data, argsT, retName));
+Value ffiBind(void *h, const char *name, Table *argsT, Value retSpec) {
+    int nargs = argsT ? (int)tabLen(argsT) : 0;
+    if (nargs > 255) fail("ffi: too many arguments");
+    uint8_t sig[256];
+    sig[0] = (uint8_t)ffiTypeSpec(retSpec);
+    for (int i = 0; i < nargs; i++)
+        sig[i + 1] = (uint8_t)ffiTypeSpec(tabGet(argsT, num(i + 1)));
+    return ffiBindSig(h, name, sig, nargs);
+}
+
+void ffiDefInto(void *h, Table *lib, Value key, Value def) {
+    const char *name = ((Str *)asObj(key))->data;
+    if (!isKind(def, O_CT) || ((CType *)asObj(def))->ct != CT_FN)
+        fail("ffi: a def must be a function type (ffi.fn)");
+    CType *ct = asObj(def);
+    tabSet(lib, key, ffiBindSig(h, name, ct->sig, ct->nfields));
 }

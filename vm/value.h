@@ -123,17 +123,19 @@ typedef struct {
 // payload inline: 8 bytes for scalars and pointers, ctype size for structs.
 
 enum { CT_F32, CT_F64, CT_I8, CT_U8, CT_I16, CT_U16, CT_I32, CT_U32,
-       CT_I64, CT_U64, CT_PTR, CT_STRUCT };
+       CT_I64, CT_U64, CT_PTR, CT_STRUCT, CT_VOID, CT_FN, CT_STR, CT_BOOL };
 
 typedef struct CType CType;
 typedef struct { Str *name; uint32_t offset; const CType *type; } CField;
 struct CType {
     OBJ_HEADER;
     uint8_t ct;        // CT_*
-    uint16_t nfields;
+    uint16_t nfields;  // struct fields, or fn arguments
     uint32_t size, align;
     Str *tname;
     CField *fields;    // structs only
+    const CType *base; // refined pointers only: the pointed-to type
+    uint8_t *sig;      // CT_FN only: sig[0] is the return F_*, sig[1..] the args
 };
 
 typedef struct {

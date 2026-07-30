@@ -13,7 +13,9 @@ static const struct { const char *name; uint8_t ct; uint32_t size, align; } CT_D
     { "i16", CT_I16, 2, 2 }, { "u16", CT_U16, 2, 2 },
     { "i32", CT_I32, 4, 4 }, { "u32", CT_U32, 4, 4 },
     { "i64", CT_I64, 8, 8 }, { "u64", CT_U64, 8, 8 },
-    { "ptr", CT_PTR, 8, 8 },
+    { "ptr", CT_PTR, 8, 8 }, { "void", CT_VOID, 0, 1 },
+    // Signature-only types: valid in ffi.fn, not constructible.
+    { "str", CT_STR, 8, 8 }, { "bool", CT_BOOL, 1, 1 },
 };
 #define NCT ((int)(sizeof CT_DEFS / sizeof *CT_DEFS))
 
@@ -43,6 +45,21 @@ const CType *ctypeByName(const char *name) {
     char msg[128];
     snprintf(msg, sizeof msg, "ffi: unknown type '%s'", name);
     fail(msg);
+    return NULL;
+}
+
+// True when `name` names a built-in type; used to tell ffi.ptr("u8") (a
+// refined type) from ffi.ptr("hello") (a string value cast to a pointer).
+bool ctypeNameExists(const char *name) {
+    ctInitBuiltins();
+    for (int i = 0; i < NCT; i++)
+        if (!strcmp(name, CT_DEFS[i].name)) return true;
+    return false;
+}
+
+const CType *ctypeOf(Value v) {
+    if (isKind(v, O_CT)) return asObj(v);
+    fail("ffi: a type must be a ctype (ffi.u64, ffi.ptr, ...)");
     return NULL;
 }
 

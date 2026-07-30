@@ -9,27 +9,30 @@ The JIT is written in Lua. Only the parts that Lua cannot do are in C.
 - **Done: the assembler.** `src/asm/init.lua` emits x86-64 machine code.
   It is standalone and has no dependencies. `tests/asm.test.lua` checks
   every encoding against known bytes and executes generated code.
-- **Not done: everything else.** The stages below are the draft.
+- **Done: calling machine code.** `ffi.fn(args, ret)` makes a
+  function-pointer type. Calling the type with a code pointer (a ptr
+  cdata or a raw address) returns a callable function. With `mmap`,
+  `mprotect`, and `memcpy` from libc, machine code becomes callable with
+  no new C. See the test "a function type called with a code pointer
+  calls machine code" in `tests/ffi.test.lua`.
+- **Not done: the compiler from bytecode to machine code.** The stages
+  below are the draft.
 
 ## The shape of the JIT
 
 The JIT is a method JIT, not a tracing JIT. A tracing JIT is faster but
 much larger. The plan has four stages. Each stage is useful on its own.
 
-### Stage 1: call machine code from Lua (C work)
+### Stage 1: call machine code from Lua (done)
 
-Lua must be able to call generated code. The FFI cannot do this today:
-it binds symbols by name. Add the smallest possible C support:
+`ffi.fn(args, ret)` is a function-pointer type. Calling the type with a
+code pointer returns a callable function; the call goes through the FFI
+trampoline. Executable memory comes from libc (`mmap` + `mprotect`) and
+the code is copied with `memcpy`. A pure-Lua helper in the stdlib or the
+JIT module will wrap these steps (`jit.exec(code, fntype)`), including a
+finalizer that `munmap`s when the function dies.
 
-- `ffi.jit(code, sig)`: takes a code string and a signature, copies the
-  code into executable memory (`mmap` + `mprotect`), and returns a
-  callable object. The call path reuses the existing FFI trampoline.
-- The object is a cdata with a finalizer: the GC frees the memory when
-  the function dies. No other GC work is needed in stage 1.
-
-This is the only new C the whole plan needs. Everything above it is Lua.
-
-### Stage 2: leaf functions on doubles (Lua work)
+### Stage 2: leaf functions on doubles (Lua work, next)
 
 Compile the smallest useful subset: functions that only do arithmetic on
 numbers and return. No calls, no loops, no tables, no strings.

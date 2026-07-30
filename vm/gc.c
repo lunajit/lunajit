@@ -121,7 +121,8 @@ void gcMarkObj(void *p) {
     case O_CT: {
         CType *ct = (CType *)o;
         gcMark(obj(ct->tname));
-        for (int i = 0; i < ct->nfields; i++) gcMarkObj((void *)ct->fields[i].type);
+        if (ct->base) gcMarkObj((void *)ct->base);
+        for (int i = 0; ct->fields && i < ct->nfields; i++) gcMarkObj((void *)ct->fields[i].type);
         break;
     }
     case O_CD:
@@ -160,7 +161,7 @@ static void gcFinalize(GcLink *o) {
     case O_TAB:   free(((Table *)o)->slots); break;
     case O_CLO:   free(((Closure *)o)->upvals); break;
     case O_PRO:   free(((Proto *)o)->upvals); free(((Proto *)o)->consts); free(((Proto *)o)->code); break;
-    case O_CT:    free(((CType *)o)->fields); break;
+    case O_CT:    free(((CType *)o)->fields); free(((CType *)o)->sig); break;
     case O_NAT: case O_FFN: case O_CD: case O_UPV: break;
     }
 }
