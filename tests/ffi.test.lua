@@ -201,6 +201,10 @@ test.it("ptr cdata from strings, numbers and nil", function()
 	test.equal(p("type(ffi.cast('ptr', 'hello')), type(ffi.cast('ptr', 0)), ffi.cast('ptr', nil) ~= nil"), "cdata\tcdata\ttrue")
 end)
 
+test.it("ptr cdata supports pointer arithmetic", function()
+	test.equal(p("ffi.string(p + 1, 3)", "local p = ffi.cast('ptr', 'hello')"), "ell")
+end)
+
 test.it("ffi.cast accepts an already-resolved ctype", function()
 	test.equal(p("ffi.cast(ffi.type('i32'), 7) + 0"), "7")
 end)

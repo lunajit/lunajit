@@ -73,6 +73,20 @@ be implemented:
 
 A C API can be added later if it is necessary. It is not a goal.
 
+## Rules for Lua code
+
+- **Use named varargs when you must index the arguments.** Write
+  `function f(...xs)` and use `xs[i]` and `xs.n`. This packs the arguments
+  into a table one time. `select(i, ...)` in a loop is slow.
+- **Use plain `...` when you only pass the arguments through.** Write
+  `function f(...) return g(...) end`. Do not pack the arguments into a
+  table only to unpack them again. That is waste.
+- **Build strings with `string.buffer`, not with `..`.** The `..`
+  operator allocates a new string for each step. In a loop this cost grows
+  with the square of the length. `string.buffer` keeps the bytes in a C
+  buffer and allocates one string at the end. It is pure Lua on top of the
+  FFI.
+
 ## Benchmarks
 
 The directory `benchmarks/` has small programs that compare lj with

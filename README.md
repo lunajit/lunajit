@@ -8,9 +8,11 @@ lj has three parts:
 
 - A bytecode interpreter written in C (`vm/vm.c`). It is small and fast. Values use NaN boxing. Memory comes from an arena. The system does not free memory during a run.
 - A compiler written in Lua (`src/compiler/`). It changes Lua source code into bytecode. The compiler runs on the lj VM itself. Its bytecode is embedded in the `lj` binary. This makes `load()`, `loadstring()`, and source files work at runtime.
-- A standard library written in Lua (`src/stdlib/init.lua`). It has the base functions, `string`, `table`, `math`, `io`, `os`, `bit`, and `package` with `require`. The C code gives only the primitives that Lua cannot do.
+- A standard library written in Lua (`src/stdlib/init.lua`). It has the base functions, `string`, `table`, `math`, `io`, `os`, `bit`, `string.buffer`, and `package` with `require`. The C code gives only the primitives that Lua cannot do.
 
-The VM also has an FFI library. It calls C functions directly, with no wrapper code. Types are parsed one time at bind. Calls do no parsing. It supports the types `f32`, `f64`, `i8` to `i64`, `u8` to `u64`, `ptr`, `bool`, `void`, and `str`. It supports cdata and C structs.
+The VM also has an FFI library. It calls C functions directly, with no wrapper code. Types are parsed one time at bind. Calls do no parsing. It supports the types `f32`, `f64`, `i8` to `i64`, `u8` to `u64`, `ptr`, `bool`, `void`, and `str`. It supports cdata and C structs. Pointers coerce to their address, so pointer arithmetic (`p + 4`) works like C.
+
+`string.buffer` (like [LuaJIT's buffer extension](https://luajit.org/ext_buffer.html)) is pure Lua on the FFI. Use it to build strings in loops: it reserves space up front and allocates one string at the end. `table.concat` and `string.gsub` use it internally.
 
 ## The plan
 

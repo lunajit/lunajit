@@ -60,7 +60,7 @@ local libc = ffi.lib("c", {
 	fflush  = { { "ptr" }, "i32" }, fgetc = { { "ptr" }, "i32" },
 	setvbuf = { { "ptr", "ptr", "i32", "u64" }, "i32" },
 	malloc  = { { "u64" }, "ptr" }, realloc = { { "ptr", "u64" }, "ptr" },
-	free    = { { "ptr" }, "void" },
+	free    = { { "ptr" }, "void" }, memcpy = { { "ptr", "ptr", "u64" }, "ptr" },
 })
 
 -- ============================================================================
@@ -114,11 +114,61 @@ function pairs(t)
 	return next, t, nil
 end
 
-function xpcall(f, handler, ...xs)
-	local ok, err = pcall(f, unpack(xs, 1, xs.n))
+function xpcall(f, handler, ...)
+	local ok, err = pcall(f, ...)
 	if ok then return true, err end
 	return false, handler(err)
 end
+
+-- ============================================================================
+-- string.buffer
+--
+-- A growable byte buffer on libc memory, like LuaJIT's string.buffer.
+-- Building a string with `..` allocates a fresh interned string per step,
+-- which is quadratic; a buffer reserves space up front and allocates one
+-- string at the end. table.concat and string.gsub build on it.
+-- ============================================================================
+
+local Buffer = {}
+Buffer.__index = Buffer
+
+--- Ensures room for `n` more bytes.
+local function bufferReserve(b, n)
+	if b.cap - b.len >= n then return end
+	local cap = b.cap * 2
+	while cap < b.len + n do cap *= 2 end
+	ffi.gc(b.ptr, nil)   -- disarm before realloc frees the old block
+	b.ptr = ffi.gc(libc.realloc(b.ptr, cap), libc.free)
+	b.cap = cap
+end
+
+local function bufferNew(size)
+	size = size ?? 256
+	return setmetatable({ ptr = ffi.gc(libc.malloc(size), libc.free), len = 0, cap = size }, Buffer)
+end
+
+function Buffer:reserve(n)
+	bufferReserve(self, n)
+	return self
+end
+
+function Buffer:put(...xs)
+	for i = 1, xs.n do
+		local s = tostring(xs[i])
+		bufferReserve(self, #s)
+		libc.memcpy(self.ptr + self.len, s, #s)
+		self.len += #s
+	end
+	return self
+end
+
+function Buffer:len() return self.len end
+function Buffer:reset() self.len = 0 return self end
+function Buffer:tostring() return ffi.string(self.ptr, self.len) end
+Buffer.__len = Buffer.len
+Buffer.__tostring = Buffer.tostring
+
+string.buffer = { new = bufferNew }
 
 -- ============================================================================
 -- table
@@ -149,12 +199,13 @@ end
 
 function table.concat(t, sep, i, j)
 	sep = sep ?? ""
-	local out = ""
-	for k = i ?? 1, j ?? #t do
-		if k > (i ?? 1) then out ..= sep end
-		out ..= tostring(t[k])
+	i = i ?? 1
+	local b = bufferNew(256)
+	for k = i, j ?? #t do
+		if k > i then b:put(sep) end
+		b:put(tostring(t[k]))
 	end
-	return out
+	return b:tostring()
 end
 
 local function defaultLess(a, b) return a < b end
@@ -493,7 +544,7 @@ end
 
 function string.gsub(s, p, repl, limit)
 	limit = limit ?? -1
-	local out, pos, count = "", 1, 0
+	local out, pos, count = bufferNew(#s), 1, 0
 	while count ~= limit do
 		local from, to, caps = doFind(s, p, pos)
 		if not from then break end
@@ -506,32 +557,34 @@ function string.gsub(s, p, repl, limit)
 		elseif type(repl) == "table" then
 			piece = repl[vals[1]]
 		else
-			piece = ""
+			local pb = bufferNew(#repl)
 			local i = 1
 			while i <= #repl do
 				local c = byte(repl, i)
 				if c == 37 then
 					local d = byte(repl, i + 1)
-					piece ..= d == 48 ? whole : (d == 37 ? "%" : tostring(vals[d - 48]))
+					pb:put(d == 48 ? whole : (d == 37 ? "%" : tostring(vals[d - 48])))
 					i += 2
 				else
-					piece ..= sub(repl, i, i)
+					pb:put(sub(repl, i, i))
 					i += 1
 				end
 			end
+			piece = pb:tostring()
 		end
 
-		out ..= sub(s, pos, from - 1) .. (piece == nil or piece == false ? whole : tostring(piece))
+		out:put(sub(s, pos, from - 1), piece == nil or piece == false ? whole : tostring(piece))
 		count += 1
 		if to < from then
-			out ..= sub(s, from, from)
+			out:put(sub(s, from, from))
 			pos = from + 1
 		else
 			pos = to + 1
 		end
 		if pos > #s + 1 then break end
 	end
-	return out .. sub(s, pos), count
+	out:put(sub(s, pos))
+	return out:tostring(), count
 end
 
 -- ============================================================================
@@ -872,8 +925,8 @@ function io.output(f)
 	return defaultOut
 end
 
-function io.read(...xs) return defaultIn:read(unpack(xs, 1, xs.n)) end
-function io.write(...xs) return defaultOut:write(unpack(xs, 1, xs.n)) end
+function io.read(...) return defaultIn:read(...) end
+function io.write(...) return defaultOut:write(...) end
 function io.close(f) return (f ?? defaultOut):close() end
 function io.flush() return defaultOut:flush() end
 
@@ -915,7 +968,7 @@ end
 
 package = {
 	path = "./?.ljbc;./?/init.ljbc",
-	loaded = { bit = bit, ffi = ffi },
+	loaded = { bit = bit, ffi = ffi, ["string.buffer"] = string.buffer },
 	preload = {},
 }
 

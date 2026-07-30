@@ -15,7 +15,8 @@ bool coerce(Value v, double *out) {
     }
     if (isKind(v, O_CD)) {
         CData *c = asObj(v);
-        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_PTR) return false;
+        if (c->ct->ct == CT_STRUCT) return false;
+        // Pointers coerce to their address, which gives pointer arithmetic.
         *out = scalarLoad(c->data, c->ct->ct);
         return true;
     }

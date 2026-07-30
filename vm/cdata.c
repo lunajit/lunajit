@@ -58,6 +58,7 @@ double scalarLoad(const uint8_t *p, int ct) {
     case CT_U32: { uint32_t x; memcpy(&x, p, 4); return x; }
     case CT_I64: { int64_t x; memcpy(&x, p, 8); return (double)x; }
     case CT_U64: { uint64_t x; memcpy(&x, p, 8); return (double)x; }
+    case CT_PTR: { void *x; memcpy(&x, p, 8); return (double)(uintptr_t)x; }
     default: return 0;
     }
 }
@@ -86,6 +87,7 @@ void scalarStore(uint8_t *p, int ct, double d) {
     case CT_U32: { uint32_t x = (uint32_t)(uint64_t)(int64_t)d; memcpy(p, &x, 4); break; }
     case CT_I64: { int64_t x = (int64_t)d; memcpy(p, &x, 8); break; }
     case CT_U64: { uint64_t x = (uint64_t)(int64_t)d; memcpy(p, &x, 8); break; }
+    case CT_PTR: { void *x = (void *)(uintptr_t)(uint64_t)(int64_t)d; memcpy(p, &x, 8); break; }
     default: break;
     }
 }
@@ -198,7 +200,7 @@ void cdataInit(CData *c, Value v) {
     }
     if (isKind(v, O_CD)) {
         CData *s = asObj(v);
-        if (s->ct->ct == CT_STRUCT || s->ct->ct == CT_PTR)
+        if (s->ct->ct == CT_STRUCT)
             fail("ffi: cannot convert this cdata to a number");
         scalarStore(c->data, c->ct->ct, scalarLoad(s->data, s->ct->ct));
         return;

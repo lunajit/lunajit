@@ -294,6 +294,30 @@ test.it("table.concat of an empty table is empty", function()
 	test.equal(p("'[' .. table.concat({}) .. ']'"), "[]")
 end)
 
+test.it("string.buffer builds a string with put", function()
+	test.equal(p("string.buffer.new():put('a', 1, 'b'):tostring()"), "a1b")
+end)
+
+test.it("string.buffer reports its length", function()
+	test.equal(p("#string.buffer.new():put('abc')"), "3")
+end)
+
+test.it("string.buffer reset reuses the buffer", function()
+	test.equal(p("b:reset():put('ab'):tostring()", "local b = string.buffer.new() b:put('xyz')"), "ab")
+end)
+
+test.it("string.buffer grows past its initial size", function()
+	test.equal(p("#b:tostring()", "local b = string.buffer.new(4) b:put(('x'):rep(1000))"), "1000")
+end)
+
+test.it("string.buffer tostring works through __tostring", function()
+	test.equal(p("tostring(string.buffer.new():put('hi'))"), "hi")
+end)
+
+test.it("require('string.buffer') returns the library", function()
+	test.equal(p("require('string.buffer').new():put('q'):tostring()"), "q")
+end)
+
 test.it("table.sort orders numbers", function()
 	test.equal(out("local t = {3, 1, 2} table.sort(t) print(table.concat(t, ','))"), "1,2,3")
 end)
