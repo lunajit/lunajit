@@ -165,20 +165,16 @@ end)
 -- cdata and ctypes
 -- ============================================================================
 
-test.it("ffi.type returns the interned ctype", function()
-	test.equal(p("ffi.type('f64') == ffi.type('f64'), type(ffi.type('f64'))"), "true\tcdata")
-end)
-
-test.it("ffi.type rejects unknown names", function()
-	test.equal(p("select(2, pcall(ffi.type, 'int'))"), "ffi: unknown type 'int'")
+test.it("built-in types are values with identity by equality", function()
+	test.equal(p("ffi.f64 == ffi.f64, ffi.f64 == ffi.f32, type(ffi.f64)"), "true\tfalse\tcdata")
 end)
 
 test.it("calling a ctype constructs cdata", function()
-	test.equal(p("type(ffi.type('f64')(1.5))"), "cdata")
+	test.equal(p("type(ffi.f64(1.5))"), "cdata")
 end)
 
 test.it("numeric cdata works in arithmetic via coercion", function()
-	test.equal(p("ffi.type('f64')(1.5) + 1, ffi.type('i32')(40) + 2"), "2.5\t42")
+	test.equal(p("ffi.f64(1.5) + 1, ffi.i32(40) + 2"), "2.5\t42")
 end)
 
 test.it("casts truncate like C", function()
@@ -249,11 +245,11 @@ test.it("ptr cdata supports pointer arithmetic", function()
 end)
 
 test.it("ffi.cast accepts an already-resolved ctype", function()
-	test.equal(p("ffi.cast(ffi.type('i32'), 7) + 0"), "7")
+	test.equal(p("ffi.cast(ffi.i32, 7) + 0"), "7")
 end)
 
 test.it("tostring shows ctype and cdata types", function()
-	test.equal(p("tostring(ffi.type('f64'))"), "ctype<f64>")
+	test.equal(p("tostring(ffi.f64)"), "ctype<f64>")
 	test.includes(out("print(tostring(ffi.cast(ffi.ptr, 'x')))"), "cdata<ptr>:")
 end)
 

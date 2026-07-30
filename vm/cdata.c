@@ -32,29 +32,23 @@ void ctInitBuiltins(void) {
         ctBuiltins[i].nfields = 0;
         ctBuiltins[i].size = CT_DEFS[i].size;
         ctBuiltins[i].align = CT_DEFS[i].align;
-        // Interned strings are rooted by the intern table.
-        ctBuiltins[i].tname = asObj(str(CT_DEFS[i].name));
         ctBuiltins[i].fields = NULL;
     }
 }
 
-const CType *ctypeByName(const char *name) {
-    ctInitBuiltins();
-    for (int i = 0; i < NCT; i++)
-        if (!strcmp(name, CT_DEFS[i].name)) return &ctBuiltins[i];
-    char msg[128];
-    snprintf(msg, sizeof msg, "ffi: unknown type '%s'", name);
-    fail(msg);
-    return NULL;
-}
+int ctBuiltinCount(void) { return NCT; }
 
-// True when `name` names a built-in type; used to tell ffi.ptr("u8") (a
-// refined type) from ffi.ptr("hello") (a string value cast to a pointer).
-bool ctypeNameExists(const char *name) {
-    ctInitBuiltins();
+const CType *ctBuiltin(int i) { ctInitBuiltins(); return &ctBuiltins[i]; }
+
+const char *ctBuiltinName(int i) { return CT_DEFS[i].name; }
+
+// A short label for tostring; not part of the type's identity.
+const char *ctKindName(int ct) {
     for (int i = 0; i < NCT; i++)
-        if (!strcmp(name, CT_DEFS[i].name)) return true;
-    return false;
+        if (CT_DEFS[i].ct == ct) return CT_DEFS[i].name;
+    if (ct == CT_STRUCT) return "struct";
+    if (ct == CT_FN) return "function";
+    return "?";
 }
 
 const CType *ctypeOf(Value v) {

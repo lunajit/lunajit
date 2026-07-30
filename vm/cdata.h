@@ -15,9 +15,15 @@
 extern Value ctypeMetaTab;
 
 void ctInitBuiltins(void);
-const CType *ctypeByName(const char *name);
-const CType *ctypeOf(Value v);   // type name or ctype to ctype
-bool ctypeNameExists(const char *name);
+
+// The built-in types, for registering them in the ffi table and for
+// tostring labels.
+int ctBuiltinCount(void);
+const CType *ctBuiltin(int i);
+const char *ctBuiltinName(int i);
+const char *ctKindName(int ct);
+
+const CType *ctypeOf(Value v);   // ctype value to ctype
 
 Value newCdata(const CType *ct);    // zero-initialized payload
 Value newPtrCdata(void *p);

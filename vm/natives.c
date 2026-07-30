@@ -246,15 +246,6 @@ NAT(natFfiBind) {
     return 1;
 }
 
-// ffi.type(name): the interned ctype object for a built-in type. Calling it
-// constructs a cdata; structs come from ffi.struct().
-NAT(natFfiType) {
-    (void)n;
-    Str *s = checkStr(ARG(0), "ffi.type expects a type name");
-    RET(0, obj((void *)ctypeByName(s->data)));
-    return 1;
-}
-
 // ffi.fn(args, ret?): a function-pointer type. args is an array of type
 // specs (names or ctypes), ret a type spec (nil is void). Calling the type
 // with a code pointer (a ptr cdata or a raw address) returns a callable
@@ -268,8 +259,6 @@ NAT(natFfiFn) {
     ct->nfields = (uint16_t)nargs;
     ct->size = 8;
     ct->align = 8;
-    Value tn = str("function");
-    ct->tname = asObj(tn);   // interned: rooted by the intern table
     ct->sig = malloc((size_t)nargs + 1);
     if (!ct->sig) fail("out of memory");
     ct->sig[0] = (uint8_t)ffiTypeSpec(ARG(1));
@@ -316,8 +305,6 @@ NAT(natFfiStruct) {
     st->nfields = (uint16_t)nf;
     st->align = align;
     st->size = (off + align - 1) & ~(align - 1);
-    Value tn = str("struct");
-    st->tname = asObj(tn);   // interned: rooted by the intern table
     st->fields = malloc((size_t)(nf ? nf : 1) * sizeof(CField));
     if (!st->fields) fail("out of memory");
     memcpy(st->fields, fields, (size_t)nf * sizeof(CField));
@@ -349,14 +336,12 @@ NAT(natCdataNew) {
     }
     if (ct->ct == CT_PTR) {
         if (n == 1) { r[0] = ARG(0); return 1; }   // ffi.ptr() is ffi.ptr
-        if (isKind(init, O_CT) ||
-            (isKind(init, O_STR) && ctypeNameExists(((Str *)asObj(init))->data))) {
+        if (isKind(init, O_CT)) {
+            // Refined pointer type: ffi.ptr(ffi.u8) is a pointer to u8.
             CType *p = gcAlloc(sizeof(CType), O_CT);
             p->ct = CT_PTR;
             p->size = 8;
             p->align = 8;
-            Value tn = str("ptr");
-            p->tname = asObj(tn);
             p->base = ctypeOf(init);
             r[0] = obj(p);
             return 1;
@@ -442,7 +427,6 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "string", "char", natChar },
     { NULL, "load", natLoad },
     { "ffi", "lib", natFfiLib },
-    { "ffi", "type", natFfiType },
     { "ffi", "fn", natFfiFn },
     { "ffi", "struct", natFfiStruct },
     { "ffi", "gc", natFfiGc },
@@ -478,9 +462,16 @@ Value openLibs(void) {
         tabSet(dst, k, obj(fn));
     }
 
-    // ffi.os names the host operating system.
+    // The built-in types live in the ffi table: ffi.u64, ffi.ptr, ...
     k = str("ffi");
     Value ffiLib = tabGet(g, k);
+    for (int i = 0; i < ctBuiltinCount(); i++) {
+        k = str(ctBuiltinName(i));
+        tabSet(asObj(ffiLib), k, obj((void *)ctBuiltin(i)));
+        k = str("ffi");
+    }
+
+    // ffi.os names the host operating system.
 #if defined(_WIN32)
     Value os = str("windows");
 #elif defined(__APPLE__)

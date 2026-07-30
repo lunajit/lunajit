@@ -120,7 +120,6 @@ void gcMarkObj(void *p) {
     }
     case O_CT: {
         CType *ct = (CType *)o;
-        gcMark(obj(ct->tname));
         if (ct->base) gcMarkObj((void *)ct->base);
         for (int i = 0; ct->fields && i < ct->nfields; i++) gcMarkObj((void *)ct->fields[i].type);
         break;

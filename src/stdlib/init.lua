@@ -19,7 +19,7 @@ local byte, char, sub = string.byte, string.char, string.sub
 -- ============================================================================
 -- ffi
 --
--- The foreign function interface: ffi.lib() / lib:bind() / ffi.type() /
+-- The foreign function interface: ffi.lib() / lib:bind() / ffi.fn() /
 -- ffi.struct() in vm.c. ctypes are callable and construct cdata. Arithmetic
 -- on cdata keeps the cdata's type, so u32 math wraps like C. Everything below
 -- this section is pure Lua on top of it.
@@ -27,19 +27,15 @@ local byte, char, sub = string.byte, string.char, string.sub
 
 ffi = raw.ffi
 
+-- The built-in types (ffi.f64, ffi.u32, ffi.ptr, ffi.str, ffi.void, ...)
+-- come from the C side. Types are values: they work anywhere a type is
+-- expected — ffi.cast, struct fields, ffi.fn signatures — and calling one
+-- constructs a cdata. Type identity is value equality; types have no names.
+
 --- Casts `val` to the ctype `ty` (ffi.u32, ffi.ptr, a struct type, ...).
 --- Same as calling the type directly; exists for LuaJIT familiarity.
 function ffi.cast(ty, val)
 	return ty(val)
-end
-
--- Type aliases: ffi.f64, ffi.u32, ffi.ptr, ... are the ctype values
--- themselves, so they work anywhere a type is expected — ffi.cast, struct
--- fields, ffi.fn signatures — and calling one constructs a cdata.
-local ffiTypes = { "f32", "f64", "i8", "u8", "i16", "u16", "i32", "u32",
-                   "i64", "u64", "ptr", "void", "str", "bool" }
-for i = 1, #ffiTypes do
-	ffi[ffiTypes[i]] = ffi.type(ffiTypes[i])
 end
 
 -- The one libc handle the whole standard library shares (math, os, io).

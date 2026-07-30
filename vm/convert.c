@@ -47,9 +47,9 @@ const char *toStr(Value v, char *buf, uint32_t *len) {
         // it prints. Structs and pointers keep the cdata<...> form.
         CData *c = asObj(v);
         if (c->ct->ct != CT_STRUCT && c->ct->ct != CT_PTR) n = snprintf(buf, 32, "%.14g", scalarLoad(c->data, c->ct->ct));
-        else n = snprintf(buf, 32, "cdata<%s>: %p", c->ct->tname->data, asObj(v));
+        else n = snprintf(buf, 32, "cdata<%s>: %p", ctKindName(c->ct->ct), asObj(v));
     }
-    else if (kindOf(v) == O_CT) n = snprintf(buf, 32, "ctype<%s>", ((CType *)asObj(v))->tname->data);
+    else if (kindOf(v) == O_CT) n = snprintf(buf, 32, "ctype<%s>", ctKindName(((CType *)asObj(v))->ct));
     else n = snprintf(buf, 32, "%s: %p", kindOf(v) == O_TAB ? "table" : "function", asObj(v));
     *len = (uint32_t)n;
     return buf;
