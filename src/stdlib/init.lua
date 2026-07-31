@@ -70,6 +70,9 @@ local libc = ffi.lib("c", {
 	realloc = ffi.fn({ ffi.ptr, ffi.u64 }, ffi.ptr),
 	free    = ffi.fn({ ffi.ptr }, ffi.void),
 	memcpy  = ffi.fn({ ffi.ptr, ffi.ptr, ffi.u64 }, ffi.ptr),
+	-- GNU libc's bounded byte search.  The explicit lengths make it safe for
+	-- Lua strings containing NUL bytes.
+	memmem  = ffi.fn({ ffi.ptr, ffi.u64, ffi.ptr, ffi.u64 }, ffi.ptr),
 })
 
 --- Returns an array type: `n` elements of `ty` laid out contiguously, like
@@ -578,10 +581,18 @@ end
 function string.find(s, p, init, plain)
 	init = normInit(init, #s)
 	if plain then
-		for i = init, #s - #p + 1 do
-			if sub(s, i, i + #p - 1) == p then return i, i + #p - 1 end
-		end
-		return nil
+		-- Keep this in Lua rather than making it a VM primitive: libc is already
+		-- available through ffi and a byte pointer preserves embedded NULs.
+		local plen = #p
+		if init > #s + 1 or plen > #s - init + 1 then return nil end
+		local base = ffi.cast(ffi.ptr, s)
+		local start = base + (init - 1)
+		local hit = libc.memmem(start, #s - init + 1, p, plen)
+		if not hit then return nil end
+		-- Pointer subtraction returns a small byte offset directly, preserving
+		-- ASLR bits internally instead of converting either address to a number.
+		local from = init + (hit - start)
+		return from, from + plen - 1
 	end
 	local from, to, caps = doFind(s, p, init)
 	if not from then return nil end

@@ -212,10 +212,22 @@ static const CType *cdataResultType(Value x, Value y) {
 }
 
 Value arithResult(Value xv, Value yv, double res) {
+    // The difference of two pointers is a small integer offset, unlike each
+    // address itself, so return it as a Lua number without losing ASLR bits.
+    // This also lets Lua-side FFI wrappers turn a libc result pointer into an
+    // index without inspecting VM object layouts.
+    CData *px = isKind(xv, O_CD) ? asObj(xv) : NULL;
+    CData *py = isKind(yv, O_CD) ? asObj(yv) : NULL;
+    if (px && py && px->ct->ct == CT_PTR && py->ct->ct == CT_PTR) {
+        uintptr_t x, y;
+        memcpy(&x, px->data, 8);
+        memcpy(&y, py->data, 8);
+        return num((double)((intptr_t)x - (intptr_t)y));
+    }
     // Pointer arithmetic must not pass through `res`: a double cannot retain
     // the low bits of an ASLR address. Keep the pointer payload exact and
     // apply the numeric offset directly.
-    CData *p = isKind(xv, O_CD) ? asObj(xv) : NULL;
+    CData *p = px;
     Value offset = yv;
     if (!p || p->ct->ct != CT_PTR) {
         p = isKind(yv, O_CD) ? asObj(yv) : NULL;

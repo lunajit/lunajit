@@ -41,4 +41,8 @@ Value jitRtStrbox(const char *p);
 // results into `ret` (nres < 0 means "all of them") and returning how many
 // results there were.
 int call(Value fn, Value *args, int nargs, Value *ret, int nres);
+// Allocates the closure and its upvalue-pointer array in one GC object.
+// The `upvals` field remains a pointer to preserve the JIT's reflected layout.
+Closure *newClosure(Proto *proto);
+
 int run(Closure *cl, Value *args, int nargs, Value *ret, int nres);

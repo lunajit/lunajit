@@ -296,17 +296,24 @@ void jitRtSetlist(Value t, Value idx, const Value *slotB, int count) {
 // descriptors < 0 refer to the parent closure's upvalues. Open upvalues are
 // tracked in a list whose head lives in a frame slot (*open), and are
 // closed by jitRtClose before the frame goes away.
+Closure *newClosure(Proto *proto) {
+    // A closure and its fixed-size upvalue pointer array always have the
+    // same lifetime. Keeping them contiguous removes an allocator call from
+    // every CLOSURE and improves locality for GETUPV/SETUPV.
+    size_t bytes = sizeof(Closure) + (size_t)proto->numUpvals * sizeof(Upval *);
+    Closure *cl = gcAlloc(bytes, O_CLO);
+    cl->proto = proto;
+    cl->upvals = (Upval **)(cl + 1);
+    cl->jit = NIL;
+    cl->calls = 0;
+    cl->region = NIL;
+    cl->regionPc = -1;
+    return cl;
+}
+
 Value jitRtClosure(Value proto, Closure *parent, Value *slot0, Upval **open) {
     Proto *sub = asObj(proto);
-    Closure *n = gcAlloc(sizeof(Closure), O_CLO);
-    n->proto = sub;
-    n->jit = NIL;
-    n->calls = 0;
-    n->region = NIL;
-    n->regionPc = -1;
-    // calloc: the GC can run mid-loop and marks the filled prefix.
-    n->upvals = calloc(sub->numUpvals + 1, sizeof(Upval *));
-    if (!n->upvals) fail("out of memory");
+    Closure *n = newClosure(sub);
     for (int j = 0; j < sub->numUpvals; j++) {
         int16_t d = sub->upvals[j];
         if (d < 0) { n->upvals[j] = parent->upvals[-d - 1]; continue; }
@@ -475,15 +482,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
             goto done;
         case CLOSURE: {
             Proto *sub = asObj(p->consts[bc]);
-            Closure *n = gcAlloc(sizeof(Closure), O_CLO);
-            n->proto = sub;
-            n->jit = NIL;
-            n->calls = 0;
-            n->region = NIL;
-            n->regionPc = -1;
-            // calloc: the GC can run mid-loop and marks the filled prefix.
-            n->upvals = calloc(sub->numUpvals + 1, sizeof(Upval *));
-            if (!n->upvals) fail("out of memory");
+            Closure *n = newClosure(sub);
             for (int j = 0; j < sub->numUpvals; j++) {
                 int16_t d = sub->upvals[j];
                 if (d < 0) { n->upvals[j] = cl->upvals[-d - 1]; continue; }

@@ -218,14 +218,9 @@ NAT(natLoad) {
     if (isNil(bc)) { RET(0, NIL); RET(1, err); return 2; }
     Str *b = asObj(bc);
     Reader rd = { (const uint8_t *)b->data + 4, (const uint8_t *)b->data + b->len };
-    Closure *cl = gcAlloc(sizeof(Closure), O_CLO);
-    cl->proto = readProto(&rd);   // the closure takes readProto's reference
-    tagProto(cl->proto, "=(load)");
-    cl->upvals = NULL;
-    cl->jit = NIL;
-    cl->calls = 0;
-    cl->region = NIL;
-    cl->regionPc = -1;
+    Proto *proto = readProto(&rd);
+    Closure *cl = newClosure(proto);   // the closure takes readProto's reference
+    tagProto(proto, "=(load)");
     RET(0, obj(cl));
     return 1;
 }

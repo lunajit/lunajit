@@ -63,14 +63,9 @@ static int runImage(const uint8_t *data, size_t size, const char *name, Value *a
         size = b->len;
     }
     Reader r = { data + 4, data + size };
-    Closure *cl = gcAlloc(sizeof(Closure), O_CLO);
-    cl->proto = readProto(&r);
-    tagProto(cl->proto, name);
-    cl->upvals = NULL;
-    cl->jit = NIL;
-    cl->calls = 0;
-    cl->region = NIL;
-    cl->regionPc = -1;
+    Proto *proto = readProto(&r);
+    Closure *cl = newClosure(proto);
+    tagProto(proto, name);
     return run(cl, args, nargs, ret, 1);
 }
 
