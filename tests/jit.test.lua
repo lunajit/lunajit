@@ -661,6 +661,16 @@ test.it("a hot for-loop compiles itself (on-stack replacement)", function()
 	]]), "5050\ttrue")
 end)
 
+test.it("a hot parameterized recursive function compiles itself", function()
+	test.equal(out([[
+		local function fib(n)
+			if n < 2 then return n end
+			return fib(n - 1) + fib(n - 2)
+		end
+		print(fib(20), jit.iscompiled(fib))
+	]]), "6765\ttrue")
+end)
+
 test.it("jit.off() keeps hot loops interpreted; jit.on() re-enables", function()
 	test.equal(out([[
 		local function f()

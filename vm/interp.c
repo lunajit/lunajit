@@ -85,9 +85,9 @@ static void jitHot(Closure *cl, int fromLoop) {
     Value h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hot")) : NIL;
     if (!isKind(h, O_CLO)) { cl->calls = 0; return; }   // not loaded yet: retry later
     cl->jit = FALSE;   // blacklist first: a failing compile never retries
-    // Ordinary call hotness keeps the established parameterless subset.
-    // A rejected loop region may instead compile its whole function, where
-    // parameter slots are required to preserve the loop's values.
+    // The Lua-side compiler lowers declared parameters into its generated
+    // frame, so ordinary hot calls and whole-function fallbacks may compile
+    // parameterized closures too.
     Value args[2] = { obj(cl), boo(fromLoop) }, ret[1];
     int n = fromLoop ? 2 : 1;
     jitCompiling++;

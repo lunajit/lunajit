@@ -1513,20 +1513,12 @@ function M._hot(closure, fromLoop)
 	local ok, fn = pcall(function()
 		setup()
 		local proto = reflectProto(peekPtr(ffi.addr(closure), 16))
-		-- Keep ordinary call-hot compilation to the original parameterless
-		-- subset. This prevents the compiler/JIT implementation's own
-		-- parameterized helpers from becoming hot while compiling a program.
 		if M.debug then
 			io.stderr:write("jit: hot fromLoop=", tostring(fromLoop), " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")
 			for i = 1, #proto.ops do
 				local o = proto.ops[i]
 				io.stderr:write("  ", i, " ", NAMES[o[1]] or o[1], " ", o[2], " ", o[3], " ", o[4], "\n")
 			end
-		end
-		-- A rejected loop region explicitly opts into whole-function parameter
-		-- lowering, which is required for user functions such as sum(t).
-		if not fromLoop and proto.numParams > 0 then
-			error("jit: only chunks without parameters are supported", 0)
 		end
 		local code, consts = compileProto(proto)
 		local page, size, coff = exec(code, consts)
