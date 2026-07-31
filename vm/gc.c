@@ -117,6 +117,7 @@ void gcMarkObj(void *p) {
     case O_PRO: {
         Proto *pr = (Proto *)o;
         for (int i = 0; i <= pr->numConsts; i++) gcMark(pr->consts[i]);
+        gcMark(pr->jit);
         break;
     }
     case O_UPV: {

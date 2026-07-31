@@ -129,46 +129,71 @@ void *valueToPtr(Value v) {
     return (void *)(uintptr_t)toInt(v, "ffi: a pointer must be a string, cdata, number or nil");
 }
 
+// The payload at p as a Value: numbers for scalars, a fresh ptr cdata for
+// pointers, a copy for nested structs.
+static Value elemLoad(const CType *t, const uint8_t *p) {
+    if (t->ct == CT_STRUCT) {
+        Value sub = newCdata(t);
+        memcpy(((CData *)asObj(sub))->data, p, t->size);
+        return sub;
+    }
+    if (t->ct == CT_PTR) {
+        void *ptr;
+        memcpy(&ptr, p, 8);
+        return newPtrCdata(ptr);
+    }
+    return num(scalarLoad(p, t->ct));
+}
+
 bool cdataGet(CData *c, Value k, Value *out) {
+    // p[i] on a refined pointer: the i-th element of the pointed-to type,
+    // with C's pointer arithmetic and C's (lack of) bounds checking.
+    if (c->ct->ct == CT_PTR && c->ct->base && isNum(k)) {
+        const CType *t = c->ct->base;
+        void *ptr;
+        memcpy(&ptr, c->data, 8);
+        *out = elemLoad(t, (const uint8_t *)ptr + (int64_t)asNum(k) * (int64_t)t->size);
+        return true;
+    }
     if (c->ct->ct != CT_STRUCT || !isKind(k, O_STR)) return false;
     Str *name = asObj(k);
     for (int i = 0; i < c->ct->nfields; i++) {
         CField *f = &c->ct->fields[i];
         if (f->name != name) continue;   // interned strings: pointer compare
-        const uint8_t *p = c->data + f->offset;
-        if (f->type->ct == CT_STRUCT) {
-            Value sub = newCdata(f->type);
-            memcpy(((CData *)asObj(sub))->data, p, f->type->size);
-            *out = sub;
-        } else if (f->type->ct == CT_PTR) {
-            void *ptr;
-            memcpy(&ptr, p, 8);
-            *out = newPtrCdata(ptr);
-        } else {
-            *out = num(scalarLoad(p, f->type->ct));
-        }
+        *out = elemLoad(f->type, c->data + f->offset);
         return true;
     }
     return false;
 }
 
+// Stores v into the payload at p, with the same shape rules as elemLoad.
+static void elemStore(const CType *t, uint8_t *p, Value v) {
+    if (t->ct == CT_STRUCT) {
+        if (!isKind(v, O_CD) || ((CData *)asObj(v))->ct != t)
+            fail("ffi: incompatible struct field assignment");
+        memcpy(p, ((CData *)asObj(v))->data, t->size);
+    } else if (t->ct == CT_PTR) {
+        void *ptr = valueToPtr(v);
+        memcpy(p, &ptr, 8);
+    } else {
+        scalarStore(p, t->ct, toNum(v, "ffi: a number expected for this field"));
+    }
+}
+
 bool cdataSet(CData *c, Value k, Value v) {
+    if (c->ct->ct == CT_PTR && c->ct->base && isNum(k)) {
+        const CType *t = c->ct->base;
+        void *ptr;
+        memcpy(&ptr, c->data, 8);
+        elemStore(t, (uint8_t *)ptr + (int64_t)asNum(k) * (int64_t)t->size, v);
+        return true;
+    }
     if (c->ct->ct != CT_STRUCT || !isKind(k, O_STR)) return false;
     Str *name = asObj(k);
     for (int i = 0; i < c->ct->nfields; i++) {
         CField *f = &c->ct->fields[i];
         if (f->name != name) continue;
-        uint8_t *p = c->data + f->offset;
-        if (f->type->ct == CT_STRUCT) {
-            if (!isKind(v, O_CD) || ((CData *)asObj(v))->ct != f->type)
-                fail("ffi: incompatible struct field assignment");
-            memcpy(p, ((CData *)asObj(v))->data, f->type->size);
-        } else if (f->type->ct == CT_PTR) {
-            void *ptr = valueToPtr(v);
-            memcpy(p, &ptr, 8);
-        } else {
-            scalarStore(p, f->type->ct, toNum(v, "ffi: a number expected for this field"));
-        }
+        elemStore(f->type, c->data + f->offset, v);
         return true;
     }
     return false;

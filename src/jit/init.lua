@@ -26,6 +26,7 @@
 -- therefore only happens on the lj VM, as does jit.compile itself.
 
 local asm = require("lj.asm")
+local ffi = require("ffi")
 
 local M = {}
 
@@ -85,6 +86,24 @@ local TRUE_BYTES  = "\3\0\0\0\0\0\xFC\x7F"
 ---@field strs (string|nil)[]
 ---@field ops lj.Instruction[]
 
+--- Decodes nops instructions from s starting at the byte offset off
+--- (1-based). Shared by the ljbc image reader and the proto reflection.
+local function decodeOps(s, off, nops)
+	local ops = {}
+	for i = 1, nops do
+		local o = off + 4 * (i - 1)
+		local op, a, b, c = s:byte(o, o + 3)
+		if WIDE[op] then
+			local w = b + c * 256
+			if SIGNED[op] and w >= 32768 then w = w - 65536 end
+			ops[i] = { op, a, w, 0 }
+		else
+			ops[i] = { op, a, b, c }
+		end
+	end
+	return ops
+end
+
 ---@param img string  a complete ljbc image
 ---@return lj.jit.Proto
 local function readChunk(img)
@@ -124,18 +143,8 @@ local function readChunk(img)
 				consts[i] = tag == 0 and NIL_BYTES or tag == 1 and FALSE_BYTES or TRUE_BYTES
 			end
 		end
-		local ops = {}
-		for i = 1, nops do
-			local op, a, b, c = img:byte(p, p + 3)
-			p = p + 4
-			if WIDE[op] then
-				local w = b + c * 256
-				if SIGNED[op] and w >= 32768 then w = w - 65536 end
-				ops[i] = { op, a, w, 0 }
-			else
-				ops[i] = { op, a, b, c }
-			end
-		end
+		local ops = decodeOps(img, p, nops)
+		p = p + nops * 4
 		return {
 			numParams = numParams, hasVararg = hasVararg, numUpvals = nupv,
 			consts = consts, strs = strs, ops = ops,
@@ -160,20 +169,33 @@ end
 -- stays a compile error, never a wrong result.
 -- ============================================================================
 
--- The FFun layout (vm/value.h), read through ffi.addr. The F_* type codes
--- come from vm/ffi.h: f64 is 6; O_FFN is 5 (vm/value.h).
-local FFunRef, ArgsRef
+-- Reflection reads VM objects through ffi.addr at explicit byte offsets
+-- (ffi.struct does not reproduce C's natural layout, so no struct mirrors).
+-- Reads index refined pointers; u32 words are exactly representable in a
+-- double, pointers are read as two u32 halves. The pointer types are built
+-- lazily: this module also loads on the host toolchain, where lj's ffi
+-- does not exist.
+local u8p, u32p
+local function ptrTypes()
+	if not u8p then u8p, u32p = ffi.ptr(ffi.u8), ffi.ptr(ffi.u32) end
+end
 
-local function ffiStructs()
-	if FFunRef then return end
-	FFunRef = ffi.struct({
-		{ "kind", ffi.u8 }, { "gcMark", ffi.u8 }, { "gcNext", ffi.ptr },
-		{ "ret", ffi.u8 }, { "nargs", ffi.u16 }, { "fn", ffi.ptr },
-	})
-	ArgsRef = ffi.struct({
-		{ "a0", ffi.u8 }, { "a1", ffi.u8 }, { "a2", ffi.u8 }, { "a3", ffi.u8 },
-		{ "a4", ffi.u8 }, { "a5", ffi.u8 }, { "a6", ffi.u8 }, { "a7", ffi.u8 },
-	})
+--- 4 bytes at base+off as a number.
+local function peek4(base, off)
+	ptrTypes()
+	return ffi.cast(u32p, base + off)[0]
+end
+
+--- The pointer (48-bit) at base+off as a number.
+local function peekPtr(base, off)
+	ptrTypes()
+	local p = ffi.cast(u32p, base + off)
+	return p[0] + p[1] * 2 ^ 32
+end
+
+--- n bytes at addr as a string.
+local function peekStr(addr, n)
+	return ffi.string(ffi.cast(ffi.ptr, addr), n)
 end
 
 --- The current value of a global, read at compile time. Names that are not
@@ -189,25 +211,24 @@ local function resolveGlobal(name)
 end
 
 --- If fn is a bound foreign function with an all-f64 signature, returns its
---- code address and arity. Anything else: nil.
+--- code address and arity. Anything else: nil. The FFun layout is in
+--- vm/value.h; the F_* type codes are in vm/ffi.h (f64 is 6).
 ---@return number? addr, number? nargs
 local function ffunTarget(fn)
 	if type(fn) ~= "function" then return nil end
-	ffiStructs()
 	local base = tonumber(ffi.addr(fn))
-	local ref = FFunRef()
-	ffi.copy(ref, ffi.cast(ffi.ptr, base), 32)
-	if ref.kind ~= 5 then return nil end   -- not O_FFN
-	local na = ref.nargs
-	if ref.ret ~= 6 or na > 8 then return nil end
-	local args = ArgsRef()
-	if na > 0 then
-		ffi.copy(args, ffi.cast(ffi.ptr, base + 32), na)
-		for i = 0, na - 1 do
-			if args["a" .. i] ~= 6 then return nil end
+	if peek4(base, 0) % 256 ~= 5 then return nil end   -- not O_FFN
+	local sig = peek4(base, 16)
+	local ret, na = sig % 256, math.floor(sig / 65536) % 65536
+	if ret ~= 6 or na > 8 then return nil end
+	local args = ffi.cast(u32p, base + 32)   -- sig[1..na], 4 arg types per word
+	for i = 0, na - 1, 4 do
+		local v = args[i / 4]
+		for j = 0, math.min(4, na - i) - 1 do
+			if math.floor(v / 256 ^ j) % 256 ~= 6 then return nil end
 		end
 	end
-	return tonumber(ref.fn), na
+	return peekPtr(base, 24), na
 end
 
 --- Traces a CALL op back through its callee chain. Returns the resolution
@@ -230,6 +251,49 @@ local function traceCall(ops, strs, i)
 	if not (g1[1] == Op.GETTAB and g1[2] == a + 1 and g1[3] == 0 and g1[4] == a + 2) then return nil end
 	if not (k1[1] == Op.LOADK and k1[2] == a + 2 and strs[k1[3]]) then return nil end
 	return { lib = strs[k1[3]], name = strs[k2[3]], first = j - 3, last = j }
+end
+
+--- Reads a live Proto (handed over by the VM's hot counter) into the same
+--- decoded shape readChunk produces for an ljbc image. The Proto layout is
+--- in vm/value.h.
+---@param pv any  the proto as a Lua value
+---@return lj.jit.Proto
+local function reflectProto(pv)
+	local base = tonumber(ffi.addr(pv))
+	local heads = peek4(base, 16)   -- numParams, hasVararg, numRegs, pad
+	local counts = peek4(base, 20)  -- numUpvals | numConsts << 16
+	local nconsts = math.floor(counts / 65536)
+	local nops = peek4(base, 24) % 65536
+	-- The constant Values as raw bytes; consts[0] (nil) sits at offset 1.
+	ptrTypes()
+	local caddr = peekPtr(base, 40)
+	local raw = ffi.cast(u8p, caddr)
+	local consts, strs = {}, {}
+	for i = 1, nconsts do
+		local o = i * 8   -- byte offset of consts[i] in the buffer
+		if raw[o + 6] ~= 0xFC or raw[o + 7] ~= 0x7F then
+			consts[i] = peekStr(caddr + o, 8)   -- a number: the bytes are the Value
+		else
+			local lo = raw[o]
+			if lo == 1 or lo == 2 or lo == 3 then
+				consts[i] = lo == 1 and NIL_BYTES or lo == 2 and FALSE_BYTES or TRUE_BYTES
+			else
+				-- An object (SIGN|QNAN|ptr48): strings are usable, as text for
+				-- the call-chain tracer.
+				local addr = 0
+				for j = 5, 0, -1 do addr = addr * 256 + raw[o + j] end
+				if peek4(addr, 0) % 256 == 0 then   -- O_STR
+					strs[i] = peekStr(peekPtr(addr, 24), peek4(addr, 16))
+				end
+				consts[i] = false
+			end
+		end
+	end
+	return {
+		numParams = heads % 256, hasVararg = math.floor(heads / 256) % 256 ~= 0,
+		numUpvals = counts % 65536, consts = consts, strs = strs,
+		ops = decodeOps(peekStr(peekPtr(base, 48), nops * 4), 1, nops),
+	}
 end
 
 -- ============================================================================
@@ -270,6 +334,7 @@ local SAVED = 40               -- rbx, r12, r13, r14, r15
 local SUPPORTED = {
 	[Op.MOVE] = true, [Op.LOADK] = true,
 	[Op.ADD] = true, [Op.SUB] = true, [Op.MUL] = true, [Op.DIV] = true,
+	[Op.IDIV] = true, [Op.MOD] = true,
 	[Op.UNM] = true, [Op.NOT] = true, [Op.EQ] = true, [Op.LT] = true,
 	[Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] = true,
 	[Op.VARARG] = true, [Op.RET] = true,
@@ -362,6 +427,8 @@ local function compileProto(proto)
 			targets[i + 1 + b] = true
 		elseif op == Op.NOT then
 			touch(a) touch(b)
+		elseif op == Op.IDIV or op == Op.MOD then
+			touch(a) touch(b) touch(c)
 		elseif op == Op.EQ or op == Op.LT then
 			touch(a) touch(b) touch(c)
 		else
@@ -479,6 +546,23 @@ local function compileProto(proto)
 			m:load(rax, rbp, slot(b))
 			m:bxor(rax, r10)
 			m:store(rbp, slot(a), rax)
+		elseif op == Op.IDIV or op == Op.MOD then
+			-- floor(x/y), and x - floor(x/y)*y: exactly the interpreter's
+			-- formulas, so the results are bit-identical.
+			guardNum(slot(b))
+			guardNum(slot(c))
+			m:loadsd(xmm0, rbp, slot(b))
+			m:loadsd(xmm1, rbp, slot(c))
+			m:divsd(xmm0, xmm1)
+			m:roundsd(xmm0, xmm0, 1)   -- toward -inf
+			if op == Op.MOD then
+				m:mulsd(xmm0, xmm1)
+				m:loadsd(xmm2, rbp, slot(b))
+				m:subsd(xmm2, xmm0)
+				m:storesd(rbp, slot(a), xmm2)
+			else
+				m:storesd(rbp, slot(a), xmm0)
+			end
 		elseif op == Op.NOT then
 			falsy(b)
 			m:jbe("not" .. i)   -- falsy -> true
@@ -666,6 +750,41 @@ function M.compile(src)
 	-- and hands it back to the OS when the function dies.
 	ffi.gc(fn, function() C.munmap(page, size) end)
 	return fn
+end
+
+--- The VM's hot-call trigger (see jitHot in vm/interp.c): compiles a live
+--- proto and returns the callable jit struct, with the triggering closure as
+--- the interpreted fallback. Returns nil when the proto is outside the
+--- supported subset — the VM then blacklists it and stays interpreted.
+---@return cdata?
+function M._hot(proto, closure)
+	if not onLj then return nil end
+	local ok, fn = pcall(function()
+		setup()
+		local code, consts = compileProto(reflectProto(proto))
+		local page, size, coff = exec(code, consts)
+		local f = JitFn()
+		f.code = page
+		f.consts = page + coff
+		ffi.jitbind(f, closure)
+		ffi.gc(f, function() C.munmap(page, size) end)
+		return f
+	end)
+	if ok then return fn end
+	return nil
+end
+
+--- True when the function's proto has been hot-compiled by the VM.
+---@return boolean
+function M.iscompiled(fn)
+	if not onLj or type(fn) ~= "function" then return false end
+	local base = tonumber(ffi.addr(fn))
+	if peek4(base, 0) % 256 ~= 2 then return false end   -- O_CLO
+	-- The proto's jit Value at offset 56 (see vm/value.h): NIL and FALSE are
+	-- QNAN|1 and QNAN|2; anything else is the compiled struct.
+	ptrTypes()
+	local v = ffi.cast(u8p, peekPtr(base, 16) + 56)
+	return not (v[6] == 0xFC and v[7] == 0x7F and (v[0] == 1 or v[0] == 2))
 end
 
 --- The compilation counter (stage 3): returns a wrapper that interprets the

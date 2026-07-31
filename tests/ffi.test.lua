@@ -233,6 +233,52 @@ test.it("ffi.ptr() is the generic ptr type, ffi.ptr(ty) refines", function()
 	test.equal(p("type(ffi.ptr(ffi.f64))"), "cdata")
 end)
 
+test.it("refined pointers index elements like C", function()
+	test.equal(p("p[0], p[1], p[2]", "local p = ffi.cast(ffi.ptr(ffi.u8), 'hello')"), "104\t101\t108")
+	test.equal(p("type(p[0])", "local p = ffi.cast(ffi.ptr(ffi.u8), 'hello')"), "number")
+end)
+
+test.it("refined pointer writes store through the pointer", function()
+	test.equal(p("s.x, s.y", table.concat({
+		"local S = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })",
+		"local s = S()",
+		"local p = ffi.cast(ffi.ptr(ffi.i32), s)",
+		"p[0] = 11",
+		"p[1] = 22",
+	}, " ")), "11\t22")
+end)
+
+test.it("refined pointer arithmetic indexes", function()
+	test.equal(p("p[1], (p + 1)[0]", "local p = ffi.cast(ffi.ptr(ffi.u8), 'hello')"), "101\t101")
+end)
+
+test.it("ffi.array allocates zeroed bounds-checked memory", function()
+	test.equal(p("a[0], a[15], #a", "local a = ffi.array(ffi.u8, 16)()"), "0\t0\t16")
+	test.equal(p("select(2, pcall(function() return a[16] end))", "local a = ffi.array(ffi.u8, 16)()"),
+		"ffi: array index out of bounds")
+	test.equal(p("select(2, pcall(function() a[-1] = 1 end))", "local a = ffi.array(ffi.u8, 16)()"),
+		"ffi: array index out of bounds")
+end)
+
+test.it("ffi.array reads and writes through the bounds check", function()
+	test.equal(p("a[0] + a[1] + a[2] + a[3]", table.concat({
+		"local a = ffi.array(ffi.u32, 4)()",
+		"a[0], a[1], a[2], a[3] = 10, 20, 30, 40",
+	}, " ")), "100")
+end)
+
+test.it("ffi.array initializes elements from a table", function()
+	test.equal(p("a[0] + a[1] + a[2] + a[3]", "local a = ffi.array(ffi.i32, 4)({ 1, 2, 3 })"), "6")
+end)
+
+test.it("ffi.array called with a pointer views that memory", function()
+	test.equal(p("a[0], a[4]", table.concat({
+		"local bytes = ffi.array(ffi.u8, 8)()",
+		"bytes[0], bytes[4] = 7, 9",
+		"local a = ffi.array(ffi.u8, 8)(rawget(bytes, '_ptr'))",
+	}, " ")), "7\t9")
+end)
+
 test.it("a function type called with a code pointer calls machine code", function()
 	-- int64_t f(int64_t x) { return x + 1 }: mov rax, rdi; inc rax; ret
 	local prelude = table.concat({

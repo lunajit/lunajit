@@ -89,6 +89,11 @@ typedef struct Proto {
     int16_t *upvals;   // >0: enclosing register, <0: enclosing upvalue index
     Value *consts;     // 1-based; consts[0] is nil
     uint8_t *code;
+    // The JIT's hot-compilation state (see jitHot in interp.c). The Lua-side
+    // reflection in src/jit mirrors this layout; the field order must not
+    // change.
+    Value jit;         // NIL: not compiled; FALSE: blacklisted; else the jit struct cdata
+    int32_t calls;     // the hot counter: calls until compilation triggers
 } Proto;
 
 typedef struct Upval {

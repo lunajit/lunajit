@@ -68,6 +68,53 @@ local libc = ffi.lib("c", {
 	memcpy  = ffi.fn({ ffi.ptr, ffi.ptr, ffi.u64 }, ffi.ptr),
 })
 
+--- Returns an array type: `n` elements of `ty` laid out contiguously, like
+--- a C `ty[n]`. Calling the type allocates zeroed owned memory (freed when
+--- the array becomes unreachable) or, given a table, initializes elements
+--- 0..#init-1 from it; calling it with a pointer or address views that
+--- memory instead, like ffi.cast. Indexing is 0-based and bounds-checked —
+--- for unchecked access, index a refined pointer (ffi.ptr(ty)) directly.
+function ffi.array(ty, n)
+	if type(n) ~= "number" or n < 0 or n % 1 ~= 0 then
+		error("ffi.array expects a length", 2)
+	end
+	local ptrty = ffi.ptr(ty)
+	local size = ffi.sizeof(ty) * n
+	local arraymt
+	arraymt = {
+		__index = function(self, i)
+			if type(i) ~= "number" or i % 1 ~= 0 or i < 0 or i >= n then
+				error("ffi: array index out of bounds", 2)
+			end
+			return rawget(self, "_ptr")[i]
+		end,
+		__newindex = function(self, i, v)
+			if type(i) ~= "number" or i % 1 ~= 0 or i < 0 or i >= n then
+				error("ffi: array index out of bounds", 2)
+			end
+			rawget(self, "_ptr")[i] = v
+		end,
+		__len = function() return n end,
+	}
+	return setmetatable({ _type = ty, _n = n }, {
+		__call = function(_, init)
+			local p
+			if init == nil or type(init) == "table" then
+				p = ffi.cast(ptrty, libc.malloc(size > 0 and size or 1))
+				ffi.gc(p, libc.free)
+				ffi.fill(p, size, 0)
+				if type(init) == "table" then
+					local m = #init < n and #init or n
+					for i = 1, m do p[i - 1] = init[i] end
+				end
+			else
+				p = ffi.cast(ptrty, init)
+			end
+			return setmetatable({ _ptr = p }, arraymt)
+		end,
+	})
+end
+
 -- ============================================================================
 -- Base
 -- ============================================================================

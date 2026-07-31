@@ -23,6 +23,8 @@ Proto *readProto(Reader *r) {
     p->numConsts = r16(r);
     p->numOps = r16(r);
 
+    p->jit = NIL;
+    p->calls = 0;
     p->upvals = malloc(p->numUpvals * sizeof(int16_t) + 1);
     if (!p->upvals) fail("out of memory");
     for (int i = 0; i < p->numUpvals; i++) p->upvals[i] = (int16_t)r16(r);

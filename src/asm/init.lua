@@ -310,6 +310,15 @@ function M.divsd(a, dst, src) sserr(a, 0xF2, 0x5E, dst, src) end
 function M.sqrtsd(a, dst, src) sserr(a, 0xF2, 0x51, dst, src) end
 function M.ucomisd(a, dst, src) sserr(a, 0x66, 0x2E, dst, src) end
 
+--- roundsd dst, src, imm (SSE4.1; imm: 0 nearest, 1 floor, 2 ceil, 3 trunc).
+function M.roundsd(a, dst, src, imm)
+	u8(a, 0x66)
+	rex(a, false, dst, src)
+	u8(a, 0x0F) u8(a, 0x3A) u8(a, 0x0B)
+	u8(a, modrm(3, dst, src))
+	u8(a, imm)
+end
+
 --- loadsd dst, [base + disp].
 function M.loadsd(a, dst, base, disp)
 	u8(a, 0xF2)

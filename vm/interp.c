@@ -32,6 +32,45 @@ typedef int (*JitFn)(Value *args, int nargs, Value *ret, const void *consts);
 
 #define JIT_MAX_BAILS 16
 
+// ---------------------------------------------------------------- hot calls
+//
+// Like every method JIT (and LuaJIT's and V8's counters), a closure's proto
+// counts its calls; when the count crosses the threshold, the VM hands the
+// proto to the Lua-side jit (jit._hot), which compiles it or fails. The
+// result lives on the proto: future call()s of any closure sharing it go
+// straight to the machine code. LJ_NOJIT turns the counters off;
+// LJ_JIT_HOT tunes the threshold.
+
+#define JIT_HOT 56
+
+static int jitThreshold = -1;   // <0: unresolved; 0: counters off
+static Value jitHotFn = NIL;    // jit._hot, resolved lazily; FALSE = unavailable
+
+static int jitThresholdGet(void) {
+    if (jitThreshold < 0) {
+        const char *s = getenv("LJ_JIT_HOT");
+        jitThreshold = getenv("LJ_NOJIT") ? 0 : (s ? atoi(s) : JIT_HOT);
+    }
+    return jitThreshold;
+}
+
+static void jitHot(Closure *cl) {
+    Proto *p = cl->proto;
+    p->jit = FALSE;   // blacklist first: a failing compile never retries
+    if (isNil(jitHotFn)) {
+        Value m = tabGet(asObj(globals), str("jit"));
+        jitHotFn = FALSE;
+        if (isKind(m, O_TAB)) {
+            Value h = tabGet(asObj(m), str("_hot"));
+            if (isKind(h, O_CLO)) jitHotFn = h;
+        }
+    }
+    if (!isKind(jitHotFn, O_CLO)) return;
+    Value args[2] = { obj(p), obj(cl) }, ret[1];
+    if (call(jitHotFn, args, 2, ret, 1) == 1 && isKind(ret[0], O_CD))
+        p->jit = ret[0];
+}
+
 // no_sanitize("function"): the call target is raw machine code on an mmap'd
 // page; clang's function sanitizer would look for a CFI cookie in front of it.
 #if defined(__clang__)
@@ -347,7 +386,14 @@ done:
 }
 
 int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
-    if (isKind(fn, O_CLO)) return run(asObj(fn), args, nargs, ret, nres);
+    if (isKind(fn, O_CLO)) {
+        Closure *c = asObj(fn);
+        Value j = c->proto->jit;
+        if (isKind(j, O_CD)) return callJit(asObj(j), args, nargs, ret, nres);
+        int hot = jitThresholdGet();
+        if (isNil(j) && hot > 0 && ++c->proto->calls >= hot) jitHot(c);
+        return run(c, args, nargs, ret, nres);
+    }
     if (isKind(fn, O_FFN)) return callForeign(asObj(fn), args, nargs, ret, nres);
     if (isKind(fn, O_NAT)) {
         Value out[NRET];

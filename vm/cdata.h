@@ -33,7 +33,9 @@ Value newPtrCdata(void *p);
 // addresses.
 void *valueToPtr(Value v);
 
-// Struct field access; each returns false when the field does not exist.
+// Element access. Structs take string keys; a refined pointer (ffi.ptr(T))
+// takes numeric ones and indexes like C, with no bounds check. Each
+// returns false when the field does not exist.
 bool cdataGet(CData *c, Value k, Value *out);
 bool cdataSet(CData *c, Value k, Value v);
 

@@ -336,7 +336,7 @@ end)
 
 test.it("jit.compile rejects chunks outside the supported subset", function()
 	test.includes(p("select(2, pcall(jit.compile, 'return {}'))"), "jit: unsupported op")
-	test.includes(p("select(2, pcall(jit.compile, 'return 1 + 1 // 2'))"), "jit: unsupported op")
+	test.includes(p("select(2, pcall(jit.compile, 'return 2^3'))"), "jit: unsupported op")
 	test.includes(p("select(2, pcall(jit.compile, 'return ...'))"), "jit: dynamic varargs")
 	test.includes(p("select(2, pcall(jit.compile, 'return \"x\"'))"), "jit: only number, boolean and nil constants")
 end)
