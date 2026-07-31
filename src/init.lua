@@ -18,6 +18,7 @@ commands:
   dis <file>       Disassemble <file>
   embed <out.h>    Compile the Lua stdlib into a C header
   embed-compiler <out.h>  Compile the compiler itself into a C header
+  embed-jit <out.h>     Compile the JIT compiler into a C header
 
 ]])
 	os.exit(1)
@@ -151,6 +152,31 @@ local function embedCompiler(out)
 	writeHeader("COMPILER", compileSource(compilerBundle(), "<compiler>"):bytecode(), out)
 end
 
+--- The modules that make up the JIT, in dependency order.
+local JIT_MODULES = {
+	{ "lj.asm", "src/asm/init.lua" },
+	{ "lj.jit", "src/jit/init.lua" },
+}
+
+--- Bundles the JIT into a single chunk that publishes the `jit` global.
+---@return string source of the bundle
+local function jitBundle()
+	local parts = { "-- The lj JIT, bundled into one chunk; generated, do not edit.\n" }
+	for _, mod in ipairs(JIT_MODULES) do
+		parts[#parts + 1] = "package.preload['" .. mod[1] .. "'] = function()\n"
+		parts[#parts + 1] = readFile(mod[2])
+		parts[#parts + 1] = "\nend\n"
+	end
+	parts[#parts + 1] = "jit = require('lj.jit')\n"
+	return table.concat(parts)
+end
+
+--- Compiles the JIT bundle into a C array the VM embeds and runs at startup.
+---@param out string
+local function embedJit(out)
+	writeHeader("JIT", compileSource(jitBundle(), "<jit>"):bytecode(), out)
+end
+
 local args = { ... }
 
 if #args == 0 then
@@ -164,6 +190,9 @@ elseif args[1] == "embed" then
 elseif args[1] == "embed-compiler" then
 	if #args < 2 then usage() end
 	embedCompiler(args[2])
+elseif args[1] == "embed-jit" then
+	if #args < 2 then usage() end
+	embedJit(args[2])
 elseif args[1] == "dis" then
 	if #args < 2 then usage() end
 	print(protoOf(args[2]):disasm(args[2]))

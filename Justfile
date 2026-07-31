@@ -8,6 +8,7 @@ default: test
 stdlib:
     lde run -- embed vm/stdlib.h
     lde run -- embed-compiler vm/compiler.h
+    lde run -- embed-jit vm/jit.h
 
 # Compile the C interpreter.
 # libdl for ffi's dlopen (glibc only; folded into libc elsewhere).
@@ -21,7 +22,8 @@ build: stdlib
 # Compile with sanitizers, for debugging the interpreter.
 debug: stdlib
     mkdir -p vm/target
-    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -o {{vm}} vm/*.c -lm {{dl}}
+    # -fno-sanitize=function: callJit calls raw machine code, which has no CFI cookie.
+    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -fno-sanitize=function -o {{vm}} vm/*.c -lm {{dl}}
 
 # Run the whole test suite (compiler tests + the C VM through lde-test).
 test: build

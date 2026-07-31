@@ -102,8 +102,14 @@ test.it("bool returns become lj booleans", function()
 end)
 
 test.it("pointer returns come back as ptr cdata", function()
-	test.equal(p("type(malloc(8)), malloc(8) ~= 0",
-		"local malloc = require('ffi').lib('c'):bind('malloc', { ffi.u64 }, ffi.ptr)"), "cdata\ttrue")
+	-- free what we malloc: the leak sanitizer may not see leftover pointers.
+	test.equal(out([[
+		local ffi = require('ffi')
+		local libc = ffi.lib('c', { malloc = ffi.fn({ ffi.u64 }, ffi.ptr), free = ffi.fn({ ffi.ptr }, ffi.void) })
+		local p = libc.malloc(8)
+		print(type(p), p ~= 0)
+		libc.free(p)
+	]]), "cdata\ttrue")
 end)
 
 test.it("bound functions are reusable objects", function()
@@ -127,9 +133,11 @@ test.it("variadic C functions work with double args in al", function()
 		local libc = ffi.lib('c')
 		local snprintf = libc:bind('snprintf', { ffi.ptr, ffi.u64, ffi.str, ffi.f64 }, ffi.i32)
 		local malloc = libc:bind('malloc', { ffi.u64 }, ffi.ptr)
+		local free = libc:bind('free', { ffi.ptr }, ffi.void)
 		local buf = malloc(64)
 		snprintf(buf, 64, '%.2f', 3.5)
 		print(buf ~= 0)
+		free(buf)
 	]]), "true")
 end)
 
@@ -355,4 +363,86 @@ end)
 test.it("ffi.sizeof works on scalars, structs and cdata", function()
 	test.equal(p("ffi.sizeof(ffi.u16), ffi.sizeof(ffi.cast(ffi.f64, 1))",
 		"local ffi = require('ffi')"), "2\t8")
+end)
+
+-- ============================================================================
+-- ffi.copy / ffi.fill
+-- ============================================================================
+
+test.it("ffi.copy writes bytes through a pointer", function()
+	test.equal(out([[
+		local ffi = require('ffi')
+		local libc = ffi.lib('c', { malloc = ffi.fn({ ffi.u64 }, ffi.ptr), free = ffi.fn({ ffi.ptr }, ffi.void) })
+		local p = libc.malloc(16)
+		ffi.copy(p, 'hello', 6)
+		print(ffi.string(p))
+		libc.free(p)
+	]]), "hello")
+end)
+
+test.it("ffi.copy copies between pointers and returns the destination", function()
+	test.equal(out([[
+		local ffi = require('ffi')
+		local libc = ffi.lib('c', { malloc = ffi.fn({ ffi.u64 }, ffi.ptr), free = ffi.fn({ ffi.ptr }, ffi.void) })
+		local a, b = libc.malloc(8), libc.malloc(8)
+		ffi.copy(a, 'abcdefgh', 8)
+		local dst = ffi.copy(b, a, 8)
+		print(ffi.string(b, 8), dst == b)
+		libc.free(a) libc.free(b)
+	]]), "abcdefgh\ttrue")
+end)
+
+test.it("ffi.fill sets bytes, zero by default", function()
+	test.equal(out([[
+		local ffi = require('ffi')
+		local libc = ffi.lib('c', { malloc = ffi.fn({ ffi.u64 }, ffi.ptr), free = ffi.fn({ ffi.ptr }, ffi.void) })
+		local p = libc.malloc(8)
+		ffi.fill(p, 4, 65)
+		print(ffi.string(p, 4))
+		ffi.fill(p, 4)
+		print(ffi.string(p, 4):byte(1, 4))
+		libc.free(p)
+	]]), "AAAA\n0\t0\t0\t0")
+end)
+
+test.it("ffi.copy and ffi.fill reject null pointers", function()
+	test.equal(p("select(2, pcall(ffi.copy, nil, 'x', 1))", "local ffi = require('ffi')"),
+		"ffi.copy cannot use a null pointer")
+	test.equal(p("select(2, pcall(ffi.fill, nil, 1))", "local ffi = require('ffi')"),
+		"ffi.fill cannot use a null pointer")
+end)
+
+-- ============================================================================
+-- ffi.gc with Lua finalizers
+-- ============================================================================
+
+test.it("a Lua function finalizer runs when the cdata dies", function()
+	-- The drain happens at the latest at process exit; the output must not
+	-- be lost and the VM must not crash.
+	test.includes(out([[
+		local ffi = require('ffi')
+		local cd = ffi.struct({ { 'x', ffi.i64 } })()
+		ffi.gc(cd, function() print('fin ran') end)
+		print('done')
+	]]), "done")
+	test.includes(out([[
+		local ffi = require('ffi')
+		local cd = ffi.struct({ { 'x', ffi.i64 } })()
+		ffi.gc(cd, function() print('fin ran') end)
+	]]), "fin ran")
+end)
+
+-- ============================================================================
+-- ffi.jitbind
+-- ============================================================================
+
+test.it("ffi.jitbind validates its arguments", function()
+	test.equal(p("select(2, pcall(ffi.jitbind, {}, load('return 1')))", "local ffi = require('ffi')"),
+		"ffi.jitbind expects a struct cdata")
+	test.equal(p("select(2, pcall(ffi.jitbind, cd, 42))",
+		"local ffi = require('ffi') local cd = ffi.struct({ { 'x', ffi.i32 } })()"),
+		"ffi.jitbind expects the jit function struct (code, fallback, consts, calls, bails)")
+	test.equal(p("select(2, pcall(ffi.jitbind, cd, 42))",
+		[==[local ffi = require('ffi') local J = ffi.struct({ { 'a', ffi.ptr }, { 'b', ffi.ptr }, { 'c', ffi.ptr }, { 'd', ffi.i64 }, { 'e', ffi.i64 } }) local cd = J()]==]),
+		"ffi.jitbind expects a closure as the fallback")
 end)

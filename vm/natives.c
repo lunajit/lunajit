@@ -384,6 +384,59 @@ NAT(natFfiGc) {
     return 1;
 }
 
+// ffi.copy(dst, src, len): raw memcpy through pointers. dst is any writable
+// pointer (a cdata's payload counts); src may also be a string.
+NAT(natFfiCopy) {
+    void *dst = valueToPtr(ARG(0));
+    void *src = valueToPtr(ARG(1));
+    size_t len = (size_t)toNum(ARG(2), "ffi.copy expects a length");
+    if (!dst || !src) fail("ffi.copy cannot use a null pointer");
+    memcpy(dst, src, len);
+    RET(0, ARG(0));
+    return 1;
+}
+
+// ffi.fill(dst, len, byte?): raw memset through a pointer; byte defaults to 0.
+NAT(natFfiFill) {
+    void *dst = valueToPtr(ARG(0));
+    size_t len = (size_t)toNum(ARG(1), "ffi.fill expects a length");
+    int byte = isNil(ARG(2)) ? 0 : (int)toNum(ARG(2), "ffi.fill expects a byte");
+    if (!dst) fail("ffi.fill cannot use a null pointer");
+    memset(dst, byte, len);
+    RET(0, ARG(0));
+    return 1;
+}
+
+// ffi.jitbind(fn, fallback): marks a struct cdata as a JIT-compiled function
+// and stores the interpreted closure it falls back to. The first cdata bound
+// registers its struct type: from then on the VM's call() runs fn.code
+// directly and the GC traces fn.fallback.
+NAT(natJitBind) {
+    if (!isKind(ARG(0), O_CD)) fail("ffi.jitbind expects a struct cdata");
+    CData *c = asObj(ARG(0));
+    if (c->ct->ct != CT_STRUCT || c->ct->size < 40)
+        fail("ffi.jitbind expects the jit function struct (code, fallback, consts, calls, bails)");
+    if (!isKind(ARG(1), O_CLO)) fail("ffi.jitbind expects a closure as the fallback");
+    if (!jitType) jitType = c->ct;
+    else if (c->ct != jitType)
+        fail("ffi.jitbind: a different struct type is already registered as the jit type");
+    Value fb = ARG(1);
+    memcpy(c->data + 8, &fb, 8);
+    RET(0, ARG(0));
+    return 1;
+}
+
+// loadbc(src, name?): like load, but returns the ljbc image instead of a
+// callable chunk. The JIT compiles machine code from these bytes.
+NAT(natLoadBc) {
+    checkStr(ARG(0), "loadbc expects a string");
+    Value err = NIL;
+    Value bc = toBytecode(ARG(0), ARG(1), &err);
+    if (isNil(bc)) { RET(0, NIL); RET(1, err); return 2; }
+    RET(0, bc);
+    return 1;
+}
+
 // ffi.sizeof(ctype or cdata): the byte size.
 NAT(natFfiSizeof) {
     (void)n;
@@ -426,7 +479,11 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "string", "byte", natByte },
     { "string", "char", natChar },
     { NULL, "load", natLoad },
+    { NULL, "loadbc", natLoadBc },
     { "ffi", "lib", natFfiLib },
+    { "ffi", "copy", natFfiCopy },
+    { "ffi", "fill", natFfiFill },
+    { "ffi", "jitbind", natJitBind },
     { "ffi", "fn", natFfiFn },
     { "ffi", "struct", natFfiStruct },
     { "ffi", "gc", natFfiGc },

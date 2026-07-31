@@ -124,10 +124,18 @@ void gcMarkObj(void *p) {
         for (int i = 0; ct->fields && i < ct->nfields; i++) gcMarkObj((void *)ct->fields[i].type);
         break;
     }
-    case O_CD:
-        gcMarkObj((void *)((CData *)o)->ct);
-        gcMark(((CData *)o)->fin);
+    case O_CD: {
+        CData *c = (CData *)o;
+        gcMarkObj((void *)c->ct);
+        gcMark(c->fin);
+        // A JIT-compiled function holds its fallback closure as a raw Value.
+        if (jitType && c->ct == jitType) {
+            Value fb;
+            memcpy(&fb, c->data + 8, 8);
+            gcMark(fb);
+        }
         break;
+    }
     }
 }
 
@@ -208,6 +216,20 @@ void gcCollect(void) {
     for (FinNode *n = finQueue; n; n = n->next) { gcMark(n->fin); gcMark(n->target); }
     markCStack();
 
+    // A dead cdata with an armed finalizer stays alive (disarmed and
+    // queued) until gcDrainFinalizers runs the callback. Queueing is a
+    // separate pass before the sweep, and the callback is marked as well:
+    // it is reachable only through the dead cdata, so the same collection
+    // would otherwise free it — in any heap-list order.
+    for (GcLink *o = heapHead; o; o = o->next) {
+        if (!o->gcMark && o->kind == O_CD && !isNil(((CData *)o)->fin)) {
+            Value fin = ((CData *)o)->fin;
+            o->gcMark = 1;
+            queueFinalizer(o);
+            gcMark(fin);
+        }
+    }
+
     free(heapSet);
     heapSet = NULL;
 
@@ -215,12 +237,6 @@ void gcCollect(void) {
     GcLink **link = &heapHead;
     while (*link) {
         GcLink *o = *link;
-        // A dead cdata with an armed finalizer stays alive (disarmed and
-        // queued) until gcDrainFinalizers runs the callback.
-        if (!o->gcMark && o->kind == O_CD && !isNil(((CData *)o)->fin)) {
-            o->gcMark = 1;
-            queueFinalizer(o);
-        }
         if (o->gcMark) {
             o->gcMark = 0;
             live++;

@@ -17,6 +17,51 @@ Value stack[STACK];
 size_t stackTop;
 Value globals = NIL;
 Value compilerFn = NIL;
+const CType *jitType;
+
+// A JIT-compiled function is a struct cdata (see src/jit):
+//   +0  code      machine code: int fn(Value *args, int nargs, Value *ret, const void *consts)
+//   +8  fallback  the interpreted closure as a raw Value (traced by the GC)
+//   +16 consts    the constant Values the generated code loads
+//   +24 calls     how often the machine code ran
+//   +32 bails     how often it bailed out to the interpreter
+// The code returns the number of results, or -1 when a guard fails; the
+// call then falls back to the interpreted closure. A function that keeps
+// bailing is blacklisted and stays in the interpreter.
+typedef int (*JitFn)(Value *args, int nargs, Value *ret, const void *consts);
+
+#define JIT_MAX_BAILS 16
+
+// no_sanitize("function"): the call target is raw machine code on an mmap'd
+// page; clang's function sanitizer would look for a CFI cookie in front of it.
+#if defined(__clang__)
+__attribute__((no_sanitize("function")))
+#endif
+static int callJit(CData *j, Value *args, int nargs, Value *ret, int nres) {
+    int64_t calls, bails;
+    memcpy(&calls, j->data + 24, 8);
+    memcpy(&bails, j->data + 32, 8);
+    int got = -1;
+    if (bails <= JIT_MAX_BAILS) {
+        void *code, *consts;
+        memcpy(&code, j->data, 8);
+        memcpy(&consts, j->data + 16, 8);
+        calls++;
+        memcpy(j->data + 24, &calls, 8);
+        got = ((JitFn)code)(args, nargs, ret, consts);
+        if (got < 0) {
+            bails++;
+            memcpy(j->data + 32, &bails, 8);
+        }
+    }
+    if (got >= 0) {
+        if (nres >= 0 && got > nres) got = nres;
+        return got;
+    }
+    Value fb;
+    memcpy(&fb, j->data + 8, 8);
+    return call(fb, args, nargs, ret, nres);
+}
 
 int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     Proto *p = cl->proto;
@@ -236,6 +281,8 @@ int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
         for (int i = 0; i < got; i++) ret[i] = out[i];
         return got;
     }
+    if (isKind(fn, O_CD) && jitType && ((CData *)asObj(fn))->ct == jitType)
+        return callJit(asObj(fn), args, nargs, ret, nres);
     Value h = getmeta(fn, MM_CALL);
     if (!isNil(h)) {
         Value buf[REGS];

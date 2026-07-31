@@ -359,14 +359,20 @@ local function resolve(a)
 	a.fixups = {}
 end
 
+-- Single-character strings for every byte value: bytes() concatenates them
+-- instead of calling string.char(unpack(...)), because lj's native unpack
+-- caps at 64 values and would silently truncate larger code.
+local CHAR = {}
+for i = 0, 255 do CHAR[i] = string.char(i) end
+
 --- Applies label fixups and returns the code as a string.
 function M.bytes(a)
 	resolve(a)
-	local out = {}
-	for i = 1, #a.b, 8000 do
-		out[#out + 1] = string.char(unpack(a.b, i, math.min(i + 7999, #a.b)))
+	local t = {}
+	for i = 1, #a.b do
+		t[i] = CHAR[a.b[i]]
 	end
-	return table.concat(out)
+	return table.concat(t)
 end
 
 --- The code as spaced hex, for tests and debugging.

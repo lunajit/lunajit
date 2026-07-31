@@ -34,6 +34,7 @@
 
 #include "stdlib.h"    // generated from src/stdlib/init.lua by `just build`
 #include "compiler.h"  // generated from the src/compiler bundle by `just build`
+#include "jit.h"       // generated from the src/jit bundle by `just build`
 
 static uint8_t *readAll(FILE *f, size_t *outLen) {
     size_t cap = 1 << 16, len = 0;
@@ -92,6 +93,7 @@ int main(int argc, char **argv) {
     runImage(STDLIB, sizeof STDLIB, &prims, 1, &ret);
     if (runImage(COMPILER, sizeof COMPILER, NULL, 0, &ret) > 0)
         compilerFn = ret;
+    runImage(JIT, sizeof JIT, NULL, 0, &ret);   // publishes the `jit` global
 
     if (runImage(data, size, NULL, 0, &ret) > 0) {
         writeValue(stdout, ret);

@@ -10,6 +10,7 @@ local raw = ...
 string = raw.string
 type, next, unpack, error, pcall, load = raw.type, raw.next, raw.unpack, raw.error, raw.pcall, raw.load
 loadstring = raw.load  -- the C load accepts both ljbc images and source
+loadbc = raw.loadbc    -- like load, but returns the ljbc image (the JIT's input)
 setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.tonumber
 rawget, rawset, rawlen, rawequal = raw.rawget, raw.rawset, raw.rawlen, raw.rawequal
 
