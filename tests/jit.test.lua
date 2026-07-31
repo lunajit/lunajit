@@ -73,19 +73,19 @@ end)
 
 test.it("rejects unsupported ops", function()
 	local ok, err = pcall(function()
-		return jitm._compileProto(jitm._decode(bytecode("for i = 1, 10 do end")))
+		return jitm._compileProto(jitm._decode(bytecode("local t = {} return t")))
 	end)
 	test.falsy(ok)
 	test.includes(err, "jit: unsupported op")
 end)
 
-test.it("rejects non-number constants", function()
+test.it("rejects string and function constants", function()
 	local ok, err = pcall(function()
 		return jitm._compileProto(jitm._decode(bytecode("return 'x'"))
 		)
 	end)
 	test.falsy(ok)
-	test.includes(err, "jit: non-number constants")
+	test.includes(err, "jit: only number, boolean and nil constants")
 end)
 
 -- ------------------------------------------------------------ host execution
@@ -105,11 +105,13 @@ if canExec then
 	canExec = ok and pcall(function() ffi.C.mmap(nil, 4096, 3, 0x22, -1, 0) end)
 end
 
-local NIL_BOX = 0x7FFC000000000001ULL   -- the NaN-boxed nil
+local NIL_BOX   = 0x7FFC000000000001ULL   -- the NaN-boxed nil
+local FALSE_BOX = 0x7FFC000000000002ULL
+local TRUE_BOX  = 0x7FFC000000000003ULL
 
 --- Compiles `src` with the jit and calls the code with the given numbers.
---- Returns the result count and the first two results.
-local function run(src, ...)
+--- Returns the result count and the raw 64-bit result Values.
+local function call(src, ...)
 	local proto = jitm._decode(bytecode(src))
 	local code, consts = jitm._compileProto(proto)
 	local p = ffi.C.mmap(nil, 4096, 3, 0x22, -1, 0)
@@ -123,8 +125,20 @@ local function run(src, ...)
 	local cbuf = ffi.new("uint8_t[?]", math.max(#consts, 1))
 	ffi.copy(cbuf, consts, #consts)
 	local n = fn(ffi.cast("uint64_t*", dargs), #vals, ret, cbuf)
+	return n, ret
+end
+
+--- Like call, but the results read as numbers.
+local function run(src, ...)
+	local n, ret = call(src, ...)
 	local dout = ffi.cast("double*", ret)
 	return n, dout[0], dout[1]
+end
+
+--- Like call, but returns the first raw result Values (for booleans/nil).
+local function runBits(src, ...)
+	local n, ret = call(src, ...)
+	return n, ret[0], ret[1], ret[2]
 end
 
 local it = test.skipIf(not canExec)
@@ -160,6 +174,79 @@ it("executes: unary minus flips the sign bit exactly", function()
 	test.equal(1 / r, -math.huge)   -- -0, not 0
 	local _, r2 = run("local a = ... return -a", 5)
 	test.equal(r2, -5)
+end)
+
+it("executes: numeric for loops", function()
+	local n, r = run("local s = 0 for i = 1, 10 do s = s + i end return s")
+	test.equal(n, 1)
+	test.equal(r, 55)
+
+	local _, r2 = run("local s = 0 for i = 10, 1, -2 do s = s + i end return s")
+	test.equal(r2, 10 + 8 + 6 + 4 + 2)
+
+	local _, r3 = run("local s = 0 for i = 1, 2, 0.5 do s = s + i end return s")
+	test.equal(r3, 1 + 1.5 + 2)
+
+	-- A NaN step runs the body once, exactly like the interpreter.
+	local _, r4 = run("local s = 0 for i = 1, 3, 0/0 do s = s + i end return s")
+	test.equal(r4, 1)
+end)
+
+it("executes: an empty range never runs the body", function()
+	local n, r = run("local s = 7 for i = 1, 0 do s = s + i end return s")
+	test.equal(n, 1)
+	test.equal(r, 7)
+	local _, r2 = run("local s = 7 for i = 1, 3, -1 do s = s + i end return s")
+	test.equal(r2, 7)
+end)
+
+it("executes: while loops with comparisons and break", function()
+	local n, r = run("local i = 1 while i <= 10 do i = i + 1 end return i")
+	test.equal(n, 1)
+	test.equal(r, 11)
+	local _, r2 = run("local a = ... while true do a = a - 1 if a == 0 then break end end return a", 5)
+	test.equal(r2, 0)
+end)
+
+it("executes: if/else through LT and JF", function()
+	local _, r = run("local a, b = ... if a < b then return a else return b end", 3, 9)
+	test.equal(r, 3)
+	local _, r2 = run("local a, b = ... if a < b then return a else return b end", 9, 3)
+	test.equal(r2, 3)
+end)
+
+it("executes: comparisons and NOT produce boxed booleans", function()
+	local n, eq, lt, nt = runBits("return 1 == 1, 1 < 2, not 0")
+	test.equal(n, 3)
+	test.equal(eq, TRUE_BOX)
+	test.equal(lt, TRUE_BOX)
+	-- 0 is truthy, so not 0 is false.
+	test.equal(nt, FALSE_BOX)
+end)
+
+it("executes: EQ is lj's bit equality", function()
+	-- -0.0 and 0.0 differ in bits, so they are unequal without bailing.
+	local n, r = runBits("return 0 == -0.0")
+	test.equal(n, 1)
+	test.equal(r, FALSE_BOX)
+	local n2, r2 = runBits("return nil == nil")
+	test.equal(n2, 1)
+	test.equal(r2, TRUE_BOX)
+end)
+
+it("bails when arithmetic meets a boolean", function()
+	local n = run("local a = ... return a + (a < 2)", 1)
+	test.equal(n, -1)
+end)
+
+it("bails when a for bound is not a number", function()
+	local n = run("for i = 1, 1 == 1 do end return 0")
+	test.equal(n, -1)
+end)
+
+it("bails when the loop counter turns non-numeric", function()
+	local n = run("for i = 1, 3 do i = i == 2 end return 1")
+	test.equal(n, -1)
 end)
 
 it("executes: a non-number argument bails out with -1", function()
@@ -248,10 +335,10 @@ test.it("jit.compile accepts an ljbc image directly", function()
 end)
 
 test.it("jit.compile rejects chunks outside the supported subset", function()
-	test.includes(p("select(2, pcall(jit.compile, 'for i = 1, 10 do end'))"), "jit: unsupported op")
 	test.includes(p("select(2, pcall(jit.compile, 'return {}'))"), "jit: unsupported op")
+	test.includes(p("select(2, pcall(jit.compile, 'return 1 + 1 // 2'))"), "jit: unsupported op")
 	test.includes(p("select(2, pcall(jit.compile, 'return ...'))"), "jit: dynamic varargs")
-	test.includes(p("select(2, pcall(jit.compile, 'return \"x\"'))"), "jit: non-number constants")
+	test.includes(p("select(2, pcall(jit.compile, 'return \"x\"'))"), "jit: only number, boolean and nil constants")
 end)
 
 test.it("jit.compile reports syntax errors", function()
@@ -266,4 +353,80 @@ test.it("compiled functions work through pcall and multiple assignment", functio
 		local ok, res = pcall(f, 2, 3)
 		print(ok, res)
 	]]), "9\t20\ntrue\t5")
+end)
+
+-- ============================================================================
+-- End-to-end: loops (stage 3)
+-- ============================================================================
+
+test.it("compiled numeric for loops compute like the interpreter", function()
+	test.equal(p("f()", "local f = jit.compile('local s = 0 for i = 1, 10 do s = s + i end return s')"), "55")
+	test.equal(p("f()", "local f = jit.compile('local s = 0 for i = 10, 1, -2 do s = s + i end return s')"), "30")
+	test.equal(p("f()", "local f = jit.compile('local s = 0 for i = 1, 2, 0.5 do s = s + i end return s')"), "4.5")
+	-- An empty range never runs the body.
+	test.equal(p("f()", "local f = jit.compile('local s = 0 for i = 1, 0 do s = 99 end return s')"), "0")
+	-- A NaN step runs the body once, exactly like the interpreter.
+	test.equal(p("f()", "local f = jit.compile('local s = 0 for i = 1, 3, 0/0 do s = s + i end return s')"), "1")
+	-- Fibonacci through a loop with several live registers.
+	test.equal(p("f(10)",
+		"local f = jit.compile('local n = ... local a, b = 0, 1 for i = 1, n do a, b = b, a + b end return a')"), "55")
+end)
+
+test.it("compiled while loops compute like the interpreter", function()
+	test.equal(p("f()", "local f = jit.compile('local i = 1 while i <= 10 do i = i + 1 end return i')"), "11")
+	test.equal(p("f(100)",
+		"local f = jit.compile('local a = ... while true do a = a - 1 if a == 0 then break end end return a')"), "0")
+	-- Collatz through float division: 27/2*2 == 27 is exactly true, so the
+	-- halving branch runs more often than integer arithmetic would suggest;
+	-- the point is that the jit follows the interpreter bit for bit.
+	local collatz = "local f = jit.compile('local n = ... "
+		.. "local steps = 0 while n ~= 1 do "
+		.. "if n / 2 * 2 == n then n = n / 2 else n = 3 * n + 1 end "
+		.. "steps = steps + 1 end return steps')"
+	test.equal(p("f(27)", collatz), "1075")
+end)
+
+test.it("compiled comparisons produce lj booleans", function()
+	test.equal(p("f(1, 2)", "local f = jit.compile('local a, b = ... return a < b, a == b, not a')"), "true\tfalse\tfalse")
+	-- Bit equality: -0.0 and 0.0 are unequal, and nil equals itself.
+	test.equal(p("f()", "local f = jit.compile('return 0 == -0.0, nil == nil')"), "false\ttrue")
+end)
+
+test.it("compiled if/else picks the right branch", function()
+	test.equal(p("f(3, 9), f(9, 3)",
+		"local f = jit.compile('local a, b = ... if a < b then return a else return b end')"), "3\t3")
+end)
+
+test.it("a non-numeric for bound bails out to the interpreter's error", function()
+	test.includes(
+		p("select(2, pcall(f))", "local f = jit.compile('for i = 1, 1 == 1 do end')"),
+		"'for' limit must be a number")
+	test.includes(
+		p("select(2, pcall(f, 'x'))", "local f = jit.compile('local x = ... for i = x, 3 do end')"),
+		"'for' initial value must be a number")
+end)
+
+test.it("a loop counter that turns non-numeric bails out", function()
+	test.includes(
+		p("select(2, pcall(f))", "local f = jit.compile('for i = 1, 3 do i = i == 2 end')"),
+		"'for' counter must be a number")
+end)
+
+test.it("a bailing loop counts bails and gets blacklisted, staying correct", function()
+	test.equal(out([[
+		local f = jit.compile('local a = ... return a + (a < 2)')
+		for i = 1, 30 do pcall(f, 1) end
+		print(f.bails)
+		print(select(2, pcall(f, 1)))
+	]]), "17\nattempt to perform arithmetic on a non-number")
+end)
+
+test.it("loops give the same answers compiled and interpreted", function()
+	test.equal(out([[
+		local src = 'local n = ... local s = 0 for i = 1, n, 3 do s = s + i * 2 end return s'
+		local f = jit.compile(src)
+		local g = load(src)
+		print(f(20), g(20))
+		print(f.calls, f.bails)
+	]]), "140\t140\n1\t0")
 end)
