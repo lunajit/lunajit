@@ -6,33 +6,37 @@
 
 Table *newTable(void) {
     Table *t = gcAlloc(sizeof(Table), O_TAB);
-    return t;   // gcAlloc zeroes n/cap/slots/meta
-}
-
-Value normKey(Value k) { return isNum(k) && asNum(k) == 0 ? num(0) : k; }
-
-static uint32_t hashValue(Value k) {
-    if (isKind(k, O_STR)) return ((Str *)asObj(k))->hash;
-    uint64_t x = k;
-    x ^= x >> 33; x *= 0xFF51AFD7ED558CCDULL; x ^= x >> 33;
-    return (uint32_t)x;
-}
-
-// Returns the slot for `k`: either the one holding it or the first free one.
-Slot *findSlot(Slot *slots, uint32_t cap, Value k) {
-    uint32_t i = hashValue(k) & (cap - 1);
-    while (!isNil(slots[i].key) && slots[i].key != k) i = (i + 1) & (cap - 1);
-    return &slots[i];
-}
-
-Value tabGet(Table *t, Value k) {
-    if (!t->cap || isNil(k)) return NIL;
-    return findSlot(t->slots, t->cap, normKey(k))->val;
+    return t;   // gcAlloc zeroes n/cap/acap/arr/slots/meta
 }
 
 void tabSet(Table *t, Value key, Value v) {
     if (isNil(key)) fail("table index is nil");
     if (isNum(key) && asNum(key) != asNum(key)) fail("table index is NaN");
+    uint32_t ai;
+    if (arrayKey(key, &ai)) {
+        if (ai <= t->alen) { gcSet(&t->arr[ai - 1], v); return; }
+        // A key already in the hash part stays there.
+        if (t->cap) {
+            Slot *s = findSlot(t->slots, t->cap, key);
+            if (!isNil(s->key)) { gcSet(&s->val, v); return; }
+        }
+        // Appending at alen+1 keeps sequential integer keys dense in the
+        // array part.  Anything sparser goes to the hash part.
+        if (ai == t->alen + 1 && !isNil(v)) {
+            if (ai > t->acap) {
+                uint32_t cap = t->acap ? t->acap : 1;
+                while (cap < ai) cap *= 2;
+                Value *arr = realloc(t->arr, cap * sizeof(Value));
+                if (!arr) fail("out of memory");
+                for (uint32_t i = t->acap; i < cap; i++) arr[i] = NIL;
+                t->arr = arr;
+                t->acap = cap;
+            }
+            gcSet(&t->arr[ai - 1], v);
+            t->alen = ai;
+            return;
+        }
+    }
     Value k = normKey(key);
     if (t->n * 2 >= t->cap) {
         // Rehash into a bigger table.  Slots whose value went back to nil are
@@ -58,7 +62,23 @@ void tabSet(Table *t, Value key, Value v) {
 }
 
 double tabLen(Table *t) {
-    double n = 0;
+    uint32_t n = 0;
+    if (t->alen) {
+        if (!isNil(t->arr[t->alen - 1])) n = t->alen;
+        else {
+            // Binary search a border: i sits below a non-nil slot, j above a
+            // nil one (arr[alen-1] is known nil, so j stays in bounds).
+            uint32_t i = 0, j = t->alen - 1;
+            while (j - i > 0) {
+                uint32_t m = (i + j + 1) / 2;
+                if (isNil(t->arr[m - 1])) j = m - 1;
+                else i = m;
+            }
+            // i is the first nil index (or 0); anything above a non-border is
+            // still a valid Lua border, so report it directly.
+            return i;
+        }
+    }
     while (!isNil(tabGet(t, num(n + 1)))) n++;
     return n;
 }

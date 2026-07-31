@@ -32,6 +32,7 @@ local function makeContext(chunk)
 		locals = {},
 		constLocals = {},
 		regCount = ENV_REG + 1,
+		maxReg = ENV_REG + 1,
 		liveTop = ENV_REG + 1,
 		labels = {},
 		labelSeq = 0,
@@ -94,6 +95,7 @@ end
 local function allocReg(ctx)
 	local reg = ctx.regCount
 	ctx.regCount = reg + 1
+	if ctx.regCount > ctx.maxReg then ctx.maxReg = ctx.regCount end
 	if reg > 250 then error("codegen: out of registers") end
 	return reg
 end
@@ -106,6 +108,12 @@ local function allocRegs(ctx, n)
 	local base = ctx.regCount
 	for _ = 1, n do allocReg(ctx) end
 	return base
+end
+
+--- After a direct regCount assignment: keep the high-water mark in sync.
+---@param ctx lj.Codegen.Context
+local function markReg(ctx)
+	if ctx.regCount > ctx.maxReg then ctx.maxReg = ctx.regCount end
 end
 
 --- Bind names to already-reserved consecutive registers starting at `base`.
@@ -352,6 +360,20 @@ local BINOPS = {
 	[">="] = { fn = "lessThan", invert = true },
 }
 
+--- Expression types that write dst exactly once, after every operand has
+--- been read. Only these may compile straight into a live local's register;
+--- control-flow expressions (?:, and, or, ??, safe-ops) write dst on their
+--- short-circuit paths, a table constructor reads dst while filling it, and
+--- a call may run in place at dst, clobbering it before its arguments read
+--- the value that was there.
+local DIRECT = {
+	number = true, string = true, bool = true,
+	vararg = true, ident = true, func = true,
+	["not"] = true, unm = true, len = true, bnot = true,
+	dot = true, index = true,
+}
+for t in pairs(BINOPS) do DIRECT[t] = true end
+
 ---@param ctx lj.Codegen.Context
 ---@param dst number
 ---@param a number
@@ -363,19 +385,39 @@ local function emitBinop(ctx, dst, a, b, bo)
 	if bo.invert then ctx.chunk:logicalNot(dst, dst) end
 end
 
+--- If `node` is a name bound to an uncaptured local, return its register.
+--- Uncaptured locals cannot be written through a closure or a metamethod, so
+--- the register can be used as an operand in place: no MOVE to a scratch
+--- register, and no risk of observing a side effect in the other operand.
+---@param ctx lj.Codegen.Context
+---@param node Node
+---@return number?
+local function plainLocalReg(ctx, node)
+	if node.type ~= "ident" then return nil end
+	local reg = resolveLocal(ctx, node.value)
+	if reg and not (ctx.capturedRegs and ctx.capturedRegs[reg]) then return reg end
+	return nil
+end
+
 ---@param ctx lj.Codegen.Context
 ---@param node Node
 ---@param dst number
 ---@param bo { fn: string, flip?: boolean, invert?: boolean }
 local function compileBinaryOp(ctx, node, dst, bo)
 	local save = ctx.regCount
-	local aReg = dst
-	-- The result register may alias a live local, so evaluate into a scratch
-	-- register unless dst is already the top of the register stack.
-	if dst < save - 1 then aReg = allocReg(ctx) end
-	compileExpr(ctx, node.lhs, aReg)
-	local bReg = allocReg(ctx)
-	compileExpr(ctx, node.rhs, bReg)
+	local aReg = plainLocalReg(ctx, node.lhs)
+	if not aReg then
+		aReg = dst
+		-- The result register may alias a live local, so evaluate into a scratch
+		-- register unless dst is already the top of the register stack.
+		if dst < save - 1 then aReg = allocReg(ctx) end
+		compileExpr(ctx, node.lhs, aReg)
+	end
+	local bReg = plainLocalReg(ctx, node.rhs)
+	if not bReg then
+		bReg = allocReg(ctx)
+		compileExpr(ctx, node.rhs, bReg)
+	end
 	emitBinop(ctx, dst, aReg, bReg, bo)
 	ctx.regCount = save
 end
@@ -394,6 +436,7 @@ local function emitCall(ctx, args, base, argBase, nres)
 	for i, a in ipairs(args) do
 		local reg = argBase + i - 1
 		ctx.regCount = reg + 1
+		markReg(ctx)
 		if i == n and isMulti(a) then
 			compileExpr(ctx, a, reg, MULTI)
 			nargs = MULTI
@@ -402,6 +445,7 @@ local function emitCall(ctx, args, base, argBase, nres)
 		end
 	end
 	ctx.regCount = math.max(ctx.regCount, base + 1)
+	markReg(ctx)
 	ctx.chunk:call(base, nargs, nres)
 end
 
@@ -419,6 +463,7 @@ local function emitCallOn(ctx, node, base, recv, nres)
 	end
 	if node.method then
 		ctx.regCount = math.max(ctx.regCount, argBase + 1)
+		markReg(ctx)
 		ctx.chunk:move(argBase, recv)
 		argBase = argBase + 1
 	end
@@ -432,6 +477,7 @@ end
 ---@param nres number  wanted result count, or MULTI
 local function compileCallAt(ctx, node, base, nres)
 	ctx.regCount = math.max(ctx.regCount, base + 1)
+	markReg(ctx)
 	if node.method then
 		-- t:m(...) evaluates t once, then passes it as the first argument.
 		local recv = allocReg(ctx)
@@ -626,6 +672,7 @@ end
 local function compileExprList(ctx, exprs, base, want)
 	local n = #exprs
 	ctx.regCount = math.max(ctx.regCount, base + want)
+	markReg(ctx)
 	for i, e in ipairs(exprs) do
 		if i > want then
 			-- Surplus expression: evaluate for its side effects only.
@@ -770,6 +817,20 @@ local function compileAssign(ctx, stmt)
 
 	local save = ctx.regCount
 	local n = #stmt.vars
+	if n == 1 and #stmt.exprs == 1 and DIRECT[stmt.exprs[1].type] then
+		local v = stmt.vars[1]
+		if v.type == "ident" and ctx.constLocals[v.value] then
+			error("cannot assign to const variable '" .. v.value .. "'")
+		end
+		-- A single store into an uncaptured local compiles straight into the
+		-- local's register: nothing else can observe the intermediate states.
+		local reg = v.type == "ident" and plainLocalReg(ctx, v)
+		if reg then
+			compileExpr(ctx, stmt.exprs[1], reg, 1)
+			ctx.regCount = save
+			return
+		end
+	end
 	-- Evaluate the whole RHS before storing, so `a, b = b, a` swaps.
 	local base = allocRegs(ctx, n)
 	compileExprList(ctx, stmt.exprs, base, n)
@@ -784,8 +845,6 @@ end
 local function compileNumericFor(ctx, stmt)
 	local labelStart = newLabel(ctx, "for_start")
 	local labelEnd = newLabel(ctx, "for_end")
-	local labelPos = newLabel(ctx, "for_pos")
-	local labelBody = newLabel(ctx, "for_body")
 	-- `continue` must still run the increment, so it targets its own label.
 	local labelCont = newLabel(ctx, "for_cont")
 
@@ -809,30 +868,19 @@ local function compileNumericFor(ctx, stmt)
 		ctx.chunk:loadConstant(stepReg, constIdx(ctx, 1))
 	end
 	bindLocals(ctx, { stmt.idents[1] }, iterReg)
-
-	-- The direction of the comparison depends on the sign of the step, which is
-	-- loop-invariant, so test it once up front.
-	local negReg = allocReg(ctx)
-	local cmpReg = allocReg(ctx)
-	ctx.chunk:loadConstant(cmpReg, constIdx(ctx, 0))
-	ctx.chunk:lessThan(negReg, stepReg, cmpReg)
 	-- These live for the whole loop, so keep the body from reusing them.
 	ctx.liveTop = ctx.regCount
 
-	defineLabel(ctx, labelStart)
-	jumpIfFalseTo(ctx, negReg, labelPos)
-	-- Counting down: stop once iter < fin.
-	ctx.chunk:lessThan(cmpReg, iterReg, finReg)
-	ctx.chunk:logicalNot(cmpReg, cmpReg)
-	jumpIfFalseTo(ctx, cmpReg, labelEnd)
-	jumpTo(ctx, labelBody)
-	-- Counting up: stop once iter > fin.
-	defineLabel(ctx, labelPos)
-	ctx.chunk:lessThan(cmpReg, finReg, iterReg)
-	ctx.chunk:logicalNot(cmpReg, cmpReg)
-	jumpIfFalseTo(ctx, cmpReg, labelEnd)
-	defineLabel(ctx, labelBody)
+	-- The FPREP/FLOOP pair keeps the whole loop test in the VM: FPREP skips
+	-- an empty range, FLOOP steps the counter and re-tests it in one op.
+	ctx.chunk:fprep(iterReg, 0)
+	do
+		local pos = patchPos(ctx)
+		ctx.patches[labelEnd] = ctx.patches[labelEnd] or {}
+		ctx.patches[labelEnd][#ctx.patches[labelEnd] + 1] = { pos = pos }
+	end
 
+	defineLabel(ctx, labelStart)
 	compileStmt(ctx, stmt.body)
 
 	defineLabel(ctx, labelCont)
@@ -841,8 +889,12 @@ local function compileNumericFor(ctx, stmt)
 	if ctx.capturedRegs and ctx.capturedRegs[iterReg] then
 		ctx.chunk:closeUpval(iterReg)
 	end
-	ctx.chunk:add(iterReg, iterReg, stepReg)
-	jumpTo(ctx, labelStart)
+	ctx.chunk:floop(iterReg, 0)
+	do
+		local pos = patchPos(ctx)
+		ctx.patches[labelStart] = ctx.patches[labelStart] or {}
+		ctx.patches[labelStart][#ctx.patches[labelStart] + 1] = { pos = pos }
+	end
 	defineLabel(ctx, labelEnd)
 
 	ctx.loopStack[#ctx.loopStack] = nil
@@ -869,6 +921,7 @@ local function compileGenericFor(ctx, stmt)
 	local base = allocRegs(ctx, 3)
 	compileExprList(ctx, stmt.exprs, base, 3)
 	ctx.regCount = base + 3
+	markReg(ctx)
 
 	local nvars = #stmt.idents
 	local varBase = allocRegs(ctx, nvars)
@@ -920,6 +973,7 @@ local function compileReturn(ctx, stmt)
 	for i, e in ipairs(stmt.exprs) do
 		local reg = base + i - 1
 		ctx.regCount = math.max(ctx.regCount, reg + 1)
+		markReg(ctx)
 		if i == n and isMulti(e) then
 			compileExpr(ctx, e, reg, MULTI)
 			count = MULTI
@@ -1054,6 +1108,7 @@ compileChunk = function(node, params, vararg, outerCtx, varargName)
 			ctx.locals[name] = i
 		end
 		ctx.regCount = #params + 1
+		markReg(ctx)
 		ctx.liveTop = ctx.regCount
 		if varargName then
 			local vaReg = allocReg(ctx)
@@ -1068,6 +1123,9 @@ compileChunk = function(node, params, vararg, outerCtx, varargName)
 
 	-- Ensure every chunk ends with a RETURN so the VM terminates.
 	chunk:ret(0, 0)
+
+	-- The number of registers this chunk can touch; the VM clears only these.
+	chunk.numRegs = ctx.maxReg
 
 	applyPatches(ctx)
 

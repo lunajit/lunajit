@@ -101,6 +101,8 @@ local Op = {
 	CLOSE   = 32, -- close every open upvalue pointing at R[a] or above
 	VARARG  = 33, -- R[a],... = ...; b biased, see :vararg
 	SETLIST = 34, -- R[a][R[c] + i] = R[b + i] for every value up to the stack top
+	FPREP   = 35, -- numeric-for entry: if R[a] crosses limit R[a+1] (step R[a+2]), pc += b  (WIDE, signed)
+	FLOOP   = 36, -- R[a] += R[a+2]; while R[a] has not crossed R[a+1], pc += b  (WIDE, signed)
 }
 
 --- Ops whose b operand is a 16-bit field spanning encoded bytes 3-4.
@@ -108,6 +110,8 @@ local WIDE = {
 	[Op.LOADK] = true,
 	[Op.JMP] = true,
 	[Op.JF] = true,
+	[Op.FPREP] = true,
+	[Op.FLOOP] = true,
 	[Op.CLOSURE] = true,
 }
 
@@ -120,6 +124,7 @@ for name, code in pairs(Op) do NAMES[code] = name end
 ---@field opCount number
 ---@field numParams number
 ---@field hasVararg boolean
+---@field numRegs? number  registers the chunk can touch (0 = unknown, VM clears all)
 ---@field upvalues number[]  positive = enclosing register, negative = enclosing upvalue index
 local Proto = {}
 Proto.__index = Proto
@@ -182,6 +187,14 @@ end
 
 --- pc += offset
 function Proto:jmp(offset) return self:emit(Op.JMP, 0, offset) end
+
+--- Numeric-for entry: R[a] is the counter, R[a+1] the limit, R[a+2] the step;
+--- skip the body (pc += offset) when the range is empty.
+function Proto:fprep(a, offset) return self:emit(Op.FPREP, a, offset) end
+
+--- Numeric-for step: R[a] += R[a+2] and loop back (pc += offset) while the
+--- limit R[a+1] has not been crossed.
+function Proto:floop(a, offset) return self:emit(Op.FLOOP, a, offset) end
 
 --- if not R[cond] then pc += offset end
 function Proto:jmpIfFalse(cond, offset) return self:emit(Op.JF, cond, offset) end
@@ -246,6 +259,7 @@ local function write(v, out)
 		end
 		out[#out + 1] = '},opCount=' .. v.opCount .. ',numParams=' .. (v.numParams or 0)
 		out[#out + 1] = ',hasVararg=' .. tostring(v.hasVararg or false)
+		out[#out + 1] = ',numRegs=' .. (v.numRegs or 0)
 		if v.upvalues and #v.upvalues > 0 then
 			out[#out + 1] = ',upvalues={' .. table.concat(v.upvalues, ',') .. '}'
 		end
@@ -257,7 +271,7 @@ end
 
 --- Serialize this proto to the ljbc binary format (without the leading magic).
 ---
----   proto := u8 numParams, u8 hasVararg, u16 nupvals, u16 nconsts, u16 nops,
+---   proto := u8 numParams, u8 hasVararg, u8 numRegs, u16 nupvals, u16 nconsts, u16 nops,
 ---            nupvals * i16, nconsts * const, nops * 4 bytes
 ---   const := u8 tag  -- 0 nil, 1 false, 2 true, 3 f64, 4 string (u16 len), 5 proto
 ---
@@ -278,7 +292,7 @@ function Proto:serialize()
 	end
 
 	local function writeProto(p)
-		w8(p.numParams or 0) w8(p.hasVararg and 1 or 0)
+		w8(p.numParams or 0) w8(p.hasVararg and 1 or 0) w8(p.numRegs or 0)
 		w16(#(p.upvalues or {})) w16(#(p.constants or {})) w16(p.opCount or 0)
 
 		for _, uv in ipairs(p.upvalues or {}) do

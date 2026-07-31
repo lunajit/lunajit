@@ -12,7 +12,8 @@ enum {
     ADD, SUB, MUL, DIV, IDIV, MOD, POW,
     BAND, BOR, BXOR, SHL, SHR, SAR,
     CONCAT, EQ, LT, JMP, JF, CALL, RET,
-    CLOSURE, GETUPV, SETUPV, CLOSE, VARARG, SETLIST
+    CLOSURE, GETUPV, SETUPV, CLOSE, VARARG, SETLIST,
+    FPREP, FLOOP
 };
 
 typedef struct { const uint8_t *p, *end; } Reader;

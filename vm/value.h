@@ -74,7 +74,9 @@ typedef struct Table Table;
 typedef struct { Value key, val; } Slot;
 struct Table {
     OBJ_HEADER;
-    uint32_t n, cap;   // n counts occupied slots, including nil-valued ones
+    uint32_t n, cap;     // hash part; n counts occupied slots, including nil-valued ones
+    uint32_t alen, acap; // array part: keys 1..alen used, capacity acap
+    Value *arr;
     Slot *slots;
     Table *meta;
 };
@@ -82,6 +84,7 @@ struct Table {
 typedef struct Proto {
     OBJ_HEADER;
     uint8_t numParams, hasVararg;
+    uint8_t numRegs;   // registers the chunk can touch; 0 = unknown (clear all)
     uint16_t numUpvals, numConsts, numOps;
     int16_t *upvals;   // >0: enclosing register, <0: enclosing upvalue index
     Value *consts;     // 1-based; consts[0] is nil

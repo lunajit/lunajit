@@ -18,6 +18,7 @@ Proto *readProto(Reader *r) {
     Proto *p = gcAlloc(sizeof(Proto), O_PRO);
     p->numParams = r8(r);
     p->hasVararg = r8(r);
+    p->numRegs = r8(r);
     p->numUpvals = r16(r);
     p->numConsts = r16(r);
     p->numOps = r16(r);

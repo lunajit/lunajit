@@ -65,19 +65,40 @@ NAT(natTonumber) {
     return 1;
 }
 
-// next(t, k): walks the hash slots, skipping keys whose value is nil.
+// next(t, k): walks the array part, then the hash slots, skipping keys
+// whose value is nil.
 NAT(natNext) {
     Table *t = checkTab(ARG(0), "next expects a table");
     Value k = ARG(1);
     uint32_t i = 0;
     if (!isNil(k)) {
-        if (!t->cap) { RET(0, NIL); return 1; }
-        i = (uint32_t)(findSlot(t->slots, t->cap, normKey(k)) - t->slots) + 1;
+        double d = isNum(k) ? asNum(k) : 0;
+        uint32_t ik = (uint32_t)d;
+        if (ik >= 1 && (double)ik == d && ik <= t->alen) {
+            i = ik;   // resume after this array slot
+        } else {
+            if (!t->cap) { RET(0, NIL); return 1; }
+            uint32_t h = (uint32_t)(findSlot(t->slots, t->cap, normKey(k)) - t->slots) + 1;
+            for (; h < t->cap; h++) {
+                if (isNil(t->slots[h].key) || isNil(t->slots[h].val)) continue;
+                RET(0, t->slots[h].key);
+                RET(1, t->slots[h].val);
+                return 2;
+            }
+            RET(0, NIL);
+            return 1;
+        }
     }
-    for (; i < t->cap; i++) {
-        if (isNil(t->slots[i].key) || isNil(t->slots[i].val)) continue;
-        RET(0, t->slots[i].key);
-        RET(1, t->slots[i].val);
+    for (; i < t->alen; i++) {
+        if (isNil(t->arr[i])) continue;
+        RET(0, num(i + 1));
+        RET(1, t->arr[i]);
+        return 2;
+    }
+    for (uint32_t h = 0; h < t->cap; h++) {
+        if (isNil(t->slots[h].key) || isNil(t->slots[h].val)) continue;
+        RET(0, t->slots[h].key);
+        RET(1, t->slots[h].val);
         return 2;
     }
     RET(0, NIL);
@@ -357,6 +378,10 @@ NAT(natCdataNew) {
             return 1;
         }
         Table *t = checkTab(init, "a struct constructor expects a table or cdata");
+        for (uint32_t i = 0; i < t->alen; i++) {
+            if (isNil(t->arr[i])) continue;
+            if (!cdataSet(c, num(i + 1), t->arr[i])) fail("ffi: unknown struct field in constructor");
+        }
         for (uint32_t i = 0; i < t->cap; i++) {
             if (isNil(t->slots[i].key) || isNil(t->slots[i].val)) continue;
             if (!cdataSet(c, t->slots[i].key, t->slots[i].val)) fail("ffi: unknown struct field in constructor");

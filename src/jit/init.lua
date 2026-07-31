@@ -69,6 +69,7 @@ local function readChunk(img)
 	local function readProto()
 		local numParams = u8()
 		local hasVararg = u8() ~= 0
+		u8()               -- numRegs; the jit manages its own frame
 		local nupv, nconsts, nops = u16(), u16(), u16()
 		p = p + nupv * 2   -- upvalue descriptors; the jit rejects upvalues anyway
 		local consts = {}

@@ -31,8 +31,12 @@ typedef struct GcLink {
     struct GcLink *next;
 } GcLink;
 
+// Collect once the heap grows past this many objects (or twice the live
+// set after the last collection, whichever is larger).
+#define GC_MIN_THRESHOLD (1 << 17)
+
 static GcLink *heapHead;
-static size_t heapCount, gcThreshold = 1024;
+static size_t heapCount, gcThreshold = GC_MIN_THRESHOLD;
 static void *stackBottom;
 
 // ---------------------------------------------------------------- roots
@@ -63,6 +67,8 @@ static FinNode *finQueue;
 
 // Heap membership set, built at the start of each collection, so the
 // conservative C-stack scan can tell heap objects from lookalike words.
+// The buffer persists across collections; it is only reallocated when the
+// heap outgrows it, and zeroed per collection.
 static GcLink **heapSet;
 static size_t heapSetCap;
 
@@ -92,6 +98,7 @@ void gcMarkObj(void *p) {
     case O_TAB: {
         Table *t = (Table *)o;
         if (t->meta) gcMarkObj(t->meta);
+        for (uint32_t i = 0; i < t->acap; i++) gcMark(t->arr[i]);
         for (uint32_t i = 0; i < t->cap; i++) {
             gcMark(t->slots[i].key);
             gcMark(t->slots[i].val);
@@ -165,7 +172,7 @@ static void markCStack(void) {
 static void gcFinalize(GcLink *o) {
     switch (o->kind) {
     case O_STR:   free(((Str *)o)->data); break;
-    case O_TAB:   free(((Table *)o)->slots); break;
+    case O_TAB:   free(((Table *)o)->arr); free(((Table *)o)->slots); break;
     case O_CLO:   free(((Closure *)o)->upvals); break;
     case O_PRO:   free(((Proto *)o)->upvals); free(((Proto *)o)->consts); free(((Proto *)o)->code); break;
     case O_CT:    free(((CType *)o)->fields); free(((CType *)o)->sig); break;
@@ -204,10 +211,15 @@ void gcDrainFinalizers(void) {
 void gcCollect(void) {
     if (!stackBottom) return;   // before gcInit: nothing to do yet
 
-    heapSetCap = 16;
-    while (heapSetCap < heapCount * 2) heapSetCap *= 2;
-    heapSet = calloc(heapSetCap, sizeof(GcLink *));
-    if (!heapSet) fail("out of memory");
+    size_t want = 16;
+    while (want < heapCount * 2) want *= 2;
+    if (want > heapSetCap) {
+        free(heapSet);
+        heapSet = malloc(want * sizeof(GcLink *));
+        if (!heapSet) fail("out of memory");
+        heapSetCap = want;
+    }
+    memset(heapSet, 0, heapSetCap * sizeof(GcLink *));
     for (GcLink *o = heapHead; o; o = o->next) heapSetInsert(o);
 
     for (int i = 0; i < rootCount; i++) gcMark(*roots[i]);
@@ -230,9 +242,6 @@ void gcCollect(void) {
         }
     }
 
-    free(heapSet);
-    heapSet = NULL;
-
     size_t live = 0;
     GcLink **link = &heapHead;
     while (*link) {
@@ -248,7 +257,7 @@ void gcCollect(void) {
         gcFinalize(o);
         free(o);
     }
-    gcThreshold = live * 2 > 1024 ? live * 2 : 1024;
+    gcThreshold = live * 2 > GC_MIN_THRESHOLD ? live * 2 : GC_MIN_THRESHOLD;
 }
 
 // -------------------------------------------------------- allocation
@@ -290,6 +299,9 @@ void gcAtShutdown(void (*fn)(void)) {
 void gcShutdown(void) {
     gcCollect();            // queue everything unreachable
     gcDrainFinalizers();
+    free(heapSet);
+    heapSet = NULL;
+    heapSetCap = 0;
     // Process exit: run the finalizers of everything still reachable too.
     for (GcLink *o = heapHead; o; o = o->next)
         if (o->kind == O_CD && !isNil(((CData *)o)->fin)) queueFinalizer(o);

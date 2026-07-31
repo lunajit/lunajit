@@ -71,7 +71,11 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     size_t frame = stackTop;
     stackTop += REGS;
 
-    for (int i = 0; i < REGS; i++) R[i] = NIL;
+    // Only the registers the compiler says the chunk can touch need clearing;
+    // the rest are unreachable.  numRegs == 0 means an image without the
+    // field, so fall back to clearing the whole frame.
+    int nregs = p->numRegs ? p->numRegs : REGS;
+    for (int i = 0; i < nregs; i++) R[i] = NIL;
     R[0] = globals;
     int np = p->numParams;
     for (int i = 0; i < np && i < nargs; i++) R[i + 1] = args[i];
@@ -93,8 +97,46 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         switch (i[0]) {
         case MOVE: R[a] = R[b]; break;
         case LOADK: R[a] = bc <= p->numConsts ? p->consts[bc] : NIL; break;
-        case GETTAB: R[a] = index(R[b], R[c]); break;
-        case SETTAB: newindex(R[a], R[b], R[c]); break;
+        case GETTAB: {
+            // Fast paths: a plain table answers directly, and so does the
+            // common one-level __index chain (instance -> class table).
+            uint32_t ai;
+            if (isKind(R[b], O_TAB)) {
+                Table *t = asObj(R[b]);
+                if (arrayKey(R[c], &ai) && ai <= t->alen && !isNil(t->arr[ai - 1])) {
+                    R[a] = t->arr[ai - 1];
+                    break;
+                }
+                Value v = tabGet(t, R[c]);
+                if (!isNil(v)) { R[a] = v; break; }
+                if (!t->meta) { R[a] = NIL; break; }
+                Value h = tabGet(t->meta, mmName[MM_INDEX]);
+                if (isKind(h, O_TAB)) {
+                    Table *t2 = asObj(h);
+                    v = tabGet(t2, R[c]);
+                    if (!isNil(v) || !t2->meta) { R[a] = v; break; }
+                }
+            }
+            R[a] = index(R[b], R[c]);
+            break;
+        }
+        case SETTAB: {
+            uint32_t ai;
+            if (isKind(R[a], O_TAB)) {
+                Table *t = asObj(R[a]);
+                // Raw write only when the slot already holds a value or no
+                // metatable could route the store through __newindex.
+                if (arrayKey(R[b], &ai) && ai <= t->alen &&
+                    (!t->meta || !isNil(t->arr[ai - 1]))) {
+                    gcSet(&t->arr[ai - 1], R[c]);
+                    break;
+                }
+                if (!t->meta) { tabSet(t, R[b], R[c]); break; }
+                if (!isNil(tabGet(t, R[b]))) { tabSet(t, R[b], R[c]); break; }
+            }
+            newindex(R[a], R[b], R[c]);
+            break;
+        }
         case NEWTAB: R[a] = obj(newTable()); break;
         case LEN: {
             Value h = getmeta(R[b], MM_LEN);
@@ -107,14 +149,21 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         case NOT: R[a] = boo(isFalsy(R[b])); break;
         case UNM: {
             double x;
-            if (coerce(R[b], &x)) R[a] = arithResult(R[b], R[b], -x);
+            if (isNum(R[b])) R[a] = num(-asNum(R[b]));
+            else if (coerce(R[b], &x)) R[a] = arithResult(R[b], R[b], -x);
             else R[a] = metaBin(MM_UNM, R[b], R[b], "attempt to negate a non-number");
             break;
         }
         case BNOT: R[a] = bitResult(R[b], R[b], ~toInt(R[b], "attempt to complement a non-number")); break;
 
+// Fast path: both operands are plain numbers, so the result is a plain
+// number and no metamethod can apply.  Only the slow path needs the
+// out-of-line coerce/arithResult helpers (strings, cdata, metamethods).
 #define ARITH(expr) { double x, y; \
-                      if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = arithResult(R[b], R[c], (expr)); \
+                      if (isNum(R[b]) && isNum(R[c])) { \
+                          x = asNum(R[b]); y = asNum(R[c]); R[a] = num((expr)); \
+                      } \
+                      else if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = arithResult(R[b], R[c], (expr)); \
                       else R[a] = metaBin(MM_ADD + (i[0] - ADD), R[b], R[c], \
                                           "attempt to perform arithmetic on a non-number"); \
                       break; }
@@ -169,6 +218,8 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                 Str *x = asObj(R[b]), *y = asObj(R[c]);
                 int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
                 R[a] = boo(d ? d < 0 : x->len < y->len);
+            } else if (isNum(R[b]) && isNum(R[c])) {
+                R[a] = boo(asNum(R[b]) < asNum(R[c]));
             } else {
                 double x, y;
                 if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = boo(x < y);
@@ -246,6 +297,30 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
             if (!b) top = a + nva;
             break;
         }
+        case FPREP: {
+            // Coerce once and write back, so FLOOP stays on the number path.
+            double it = toNum(R[a], "'for' initial value must be a number");
+            double fin = toNum(R[a + 1], "'for' limit must be a number");
+            double step = toNum(R[a + 2], "'for' step must be a number");
+            R[a] = num(it); R[a + 1] = num(fin); R[a + 2] = num(step);
+            if (step < 0 ? it < fin : it > fin) pc += (int16_t)bc;
+            break;
+        }
+        case FLOOP:
+            if (isNum(R[a]) && isNum(R[a + 1]) && isNum(R[a + 2])) {
+                double fin = asNum(R[a + 1]), step = asNum(R[a + 2]);
+                double it = asNum(R[a]) + step;
+                R[a] = num(it);
+                if (step < 0 ? it >= fin : it <= fin) pc += (int16_t)bc;
+            } else {
+                double it = toNum(R[a], "'for' counter must be a number");
+                double fin = toNum(R[a + 1], "'for' limit must be a number");
+                double step = toNum(R[a + 2], "'for' step must be a number");
+                it += step;
+                R[a] = num(it);
+                if (step < 0 ? it >= fin : it <= fin) pc += (int16_t)bc;
+            }
+            break;
         case SETLIST: {
             if (!isKind(R[a], O_TAB)) fail("attempt to index a non-table value");
             Table *t = asObj(R[a]);

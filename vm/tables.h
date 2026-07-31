@@ -1,8 +1,12 @@
 // lj — hash tables.
 //
-// Keys are compared bitwise, so -0.0 folds into 0.0 before lookup.  Deleted
-// keys (values set back to nil) are reclaimed on rehash, the only time the
-// table shrinks its key set.
+// Tables have an array part for dense integer keys 1..alen and an open-
+// addressing hash part for everything else.  Keys are compared bitwise, so
+// -0.0 folds into 0.0 before lookup.  Deleted keys (values set back to nil)
+// are reclaimed on rehash, the only time the table shrinks its key set.
+//
+// The lookup pieces are static inline: the interpreter's GETTAB fast path
+// and next() share them with tables.c.
 
 #pragma once
 
@@ -10,12 +14,44 @@
 
 Table *newTable(void);
 
-Value tabGet(Table *t, Value k);           // NIL when absent
 void tabSet(Table *t, Value key, Value v);
 
 // Lua's `#` on a table: the length of the sequence starting at 1.
 double tabLen(Table *t);
 
-// Internals, shared with the iterator native.
-Value normKey(Value k);
-Slot *findSlot(Slot *slots, uint32_t cap, Value k);
+static inline Value normKey(Value k) { return isNum(k) && asNum(k) == 0 ? num(0) : k; }
+
+// If `k` is a positive integer that fits the array part's indexing, store it
+// (1-based) in `out` and return true.
+static inline bool arrayKey(Value k, uint32_t *out) {
+    if (!isNum(k)) return false;
+    double d = asNum(k);
+    uint32_t i = (uint32_t)d;
+    if (i < 1 || (double)i != d) return false;
+    *out = i;
+    return true;
+}
+
+static inline uint32_t hashValue(Value k) {
+    if (isKind(k, O_STR)) return ((Str *)asObj(k))->hash;
+    uint64_t x = k;
+    x ^= x >> 33; x *= 0xFF51AFD7ED558CCDULL; x ^= x >> 33;
+    return (uint32_t)x;
+}
+
+// Returns the slot for `k`: either the one holding it or the first free one.
+static inline Slot *findSlot(Slot *slots, uint32_t cap, Value k) {
+    uint32_t i = hashValue(k) & (cap - 1);
+    while (!isNil(slots[i].key) && slots[i].key != k) i = (i + 1) & (cap - 1);
+    return &slots[i];
+}
+
+static inline Value tabGet(Table *t, Value k) {
+    uint32_t i;
+    if (arrayKey(k, &i) && i <= t->alen) {
+        Value v = t->arr[i - 1];
+        if (!isNil(v)) return v;
+    }
+    if (!t->cap || isNil(k)) return NIL;
+    return findSlot(t->slots, t->cap, normKey(k))->val;
+}
