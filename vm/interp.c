@@ -59,7 +59,7 @@ static int jitThresholdGet(void) {
 // counters and dispatch into already-compiled machine code.
 void jitSetEnabled(int on) { jitEnabled = on != 0; }
 
-static void jitHot(Closure *cl) {
+static void jitHot(Closure *cl, int fromLoop) {
     // jit._hot is resolved fresh: at startup the counters can cross the
     // threshold before the jit bundle has published the global, and a cached
     // failure would turn the jit off for the whole process.
@@ -67,8 +67,12 @@ static void jitHot(Closure *cl) {
     Value h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hot")) : NIL;
     if (!isKind(h, O_CLO)) { cl->calls = 0; return; }   // not loaded yet: retry later
     cl->jit = FALSE;   // blacklist first: a failing compile never retries
-    Value args[1] = { obj(cl) }, ret[1];
-    if (call(h, args, 1, ret, 1) == 1 && isKind(ret[0], O_CD))
+    // Ordinary call hotness keeps the established parameterless subset.
+    // A rejected loop region may instead compile its whole function, where
+    // parameter slots are required to preserve the loop's values.
+    Value args[2] = { obj(cl), boo(fromLoop) }, ret[1];
+    int n = fromLoop ? 2 : 1;
+    if (call(h, args, n, ret, 1) == 1 && isKind(ret[0], O_CD))
         cl->jit = ret[0];
 }
 
@@ -87,6 +91,11 @@ static void jitHotLoop(Closure *cl, int floopPc) {
     if (call(h, args, 2, ret, 1) == 1 && isKind(ret[0], O_CD)) {
         cl->region = ret[0];
         cl->regionPc = floopPc;
+    } else {
+        // A region containing runtime calls cannot safely restart after a
+        // bail, but the whole-function compiler supports those calls and
+        // can restart the complete invocation exactly.
+        jitHot(cl, 1);
     }
 }
 
@@ -118,7 +127,96 @@ static int callJit(CData *j, Value *args, int nargs, Value *ret, int nres) {
     }
     Value fb;
     memcpy(&fb, j->data + 8, 8);
-    return call(fb, args, nargs, ret, nres);
+    // A hot-compiled closure stores this same JIT cdata in its `jit` field.
+    // Dispatching through call(fb) would therefore re-enter callJit forever
+    // after a guard failure; the fallback is guaranteed to be a closure.
+    return run(asObj(fb), args, nargs, ret, nres);
+}
+
+// ---------------------------------------------------------------- jit runtime
+//
+// The helpers below are the generated code's window into the VM: the
+// Lua-side jit reads their addresses through the jit.rt native (see
+// natJitRt in natives.c) and emits bare SysV calls to them for the ops
+// that need VM services (tables, strings, globals). Signatures take and
+// return Values by value, so a call needs no marshalling. A helper may
+// allocate or run metamethods; a collection triggered under it stays safe
+// because the GC scans the C stack conservatively, and the generated
+// code's register slots live in an ordinary stack frame on it.
+// The interpreter's own op cases call the same helpers, so the two never
+// drift apart.
+
+Value jitRtGettab(Value t, Value k) {
+    // Fast paths: a plain table answers directly, and so does the common
+    // one-level __index chain (instance -> class table).
+    uint32_t ai;
+    if (isKind(t, O_TAB)) {
+        Table *tt = asObj(t);
+        if (arrayKey(k, &ai) && ai <= tt->alen && !isNil(tt->arr[ai - 1]))
+            return tt->arr[ai - 1];
+        Value v = tabGet(tt, k);
+        if (!isNil(v)) return v;
+        if (!tt->meta) return NIL;
+        Value h = tabGet(tt->meta, mmName[MM_INDEX]);
+        if (isKind(h, O_TAB)) {
+            Table *t2 = asObj(h);
+            v = tabGet(t2, k);
+            if (!isNil(v) || !t2->meta) return v;
+        }
+    }
+    return index(t, k);
+}
+
+void jitRtSettab(Value t, Value k, Value v) {
+    uint32_t ai;
+    if (isKind(t, O_TAB)) {
+        Table *tt = asObj(t);
+        // Raw write only when the slot already holds a value or no
+        // metatable could route the store through __newindex.
+        if (arrayKey(k, &ai) && ai <= tt->alen &&
+            (!tt->meta || !isNil(tt->arr[ai - 1]))) {
+            gcSet(&tt->arr[ai - 1], v);
+            return;
+        }
+        if (!tt->meta) { tabSet(tt, k, v); return; }
+        if (!isNil(tabGet(tt, k))) { tabSet(tt, k, v); return; }
+    }
+    newindex(t, k, v);
+}
+
+Value jitRtNewtab(void) { return obj(newTable()); }
+
+Value jitRtConcat(Value x, Value y) {
+    char xb[32], yb[32];
+    uint32_t xl, yl;
+    if ((!isNum(x) && !isKind(x, O_STR) && !isKind(x, O_CD)) ||
+        (!isNum(y) && !isKind(y, O_STR) && !isKind(y, O_CD)))
+        return metaBin(MM_CONCAT, x, y, "attempt to concatenate a non-string value");
+    const char *xs = toStr(x, xb, &xl), *ys = toStr(y, yb, &yl);
+    char *buf = malloc(xl + yl + 1);
+    if (!buf) fail("out of memory");
+    memcpy(buf, xs, xl);
+    memcpy(buf + xl, ys, yl);
+    Value v = newStr(buf, xl + yl);
+    free(buf);
+    return v;
+}
+
+Value jitRtGlobals(void) { return globals; }
+
+// pow for the POW op: not a Value helper like the others but a bare f64
+// function the generated code calls with its operands already in xmm
+// registers, exactly like an inlined foreign call. Calling the same libm
+// pow the interpreter's ARITH macro calls keeps results bit-identical.
+double jitRtPow(double x, double y) { return pow(x, y); }
+
+Value jitRtLen(Value x) {
+    Value h = getmeta(x, MM_LEN);
+    if (!isNil(h)) return call1(h, x, x);
+    if (isKind(x, O_STR)) return num(((Str *)asObj(x))->len);
+    if (isKind(x, O_TAB)) return num(tabLen(asObj(x)));
+    fail("attempt to get length of a non-string/table value");
+    return NIL;   // unreachable: fail longjmps
 }
 
 int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
@@ -155,55 +253,10 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         switch (i[0]) {
         case MOVE: R[a] = R[b]; break;
         case LOADK: R[a] = bc <= p->numConsts ? p->consts[bc] : NIL; break;
-        case GETTAB: {
-            // Fast paths: a plain table answers directly, and so does the
-            // common one-level __index chain (instance -> class table).
-            uint32_t ai;
-            if (isKind(R[b], O_TAB)) {
-                Table *t = asObj(R[b]);
-                if (arrayKey(R[c], &ai) && ai <= t->alen && !isNil(t->arr[ai - 1])) {
-                    R[a] = t->arr[ai - 1];
-                    break;
-                }
-                Value v = tabGet(t, R[c]);
-                if (!isNil(v)) { R[a] = v; break; }
-                if (!t->meta) { R[a] = NIL; break; }
-                Value h = tabGet(t->meta, mmName[MM_INDEX]);
-                if (isKind(h, O_TAB)) {
-                    Table *t2 = asObj(h);
-                    v = tabGet(t2, R[c]);
-                    if (!isNil(v) || !t2->meta) { R[a] = v; break; }
-                }
-            }
-            R[a] = index(R[b], R[c]);
-            break;
-        }
-        case SETTAB: {
-            uint32_t ai;
-            if (isKind(R[a], O_TAB)) {
-                Table *t = asObj(R[a]);
-                // Raw write only when the slot already holds a value or no
-                // metatable could route the store through __newindex.
-                if (arrayKey(R[b], &ai) && ai <= t->alen &&
-                    (!t->meta || !isNil(t->arr[ai - 1]))) {
-                    gcSet(&t->arr[ai - 1], R[c]);
-                    break;
-                }
-                if (!t->meta) { tabSet(t, R[b], R[c]); break; }
-                if (!isNil(tabGet(t, R[b]))) { tabSet(t, R[b], R[c]); break; }
-            }
-            newindex(R[a], R[b], R[c]);
-            break;
-        }
-        case NEWTAB: R[a] = obj(newTable()); break;
-        case LEN: {
-            Value h = getmeta(R[b], MM_LEN);
-            if (!isNil(h)) R[a] = call1(h, R[b], R[b]);
-            else if (isKind(R[b], O_STR)) R[a] = num(((Str *)asObj(R[b]))->len);
-            else if (isKind(R[b], O_TAB)) R[a] = num(tabLen(asObj(R[b])));
-            else fail("attempt to get length of a non-string/table value");
-            break;
-        }
+        case GETTAB: R[a] = jitRtGettab(R[b], R[c]); break;
+        case SETTAB: jitRtSettab(R[a], R[b], R[c]); break;
+        case NEWTAB: R[a] = jitRtNewtab(); break;
+        case LEN: R[a] = jitRtLen(R[b]); break;
         case NOT: R[a] = boo(isFalsy(R[b])); break;
         case UNM: {
             double x;
@@ -242,23 +295,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         case SHL: BITOP((int64_t)((uint64_t)x << (y & 63)))
         case SHR: BITOP((int64_t)((uint64_t)x >> (y & 63)))
         case SAR: BITOP(x >> (y & 63))
-        case CONCAT: {
-            char xb[32], yb[32];
-            uint32_t xl, yl;
-            if ((!isNum(R[b]) && !isKind(R[b], O_STR) && !isKind(R[b], O_CD)) ||
-                (!isNum(R[c]) && !isKind(R[c], O_STR) && !isKind(R[c], O_CD))) {
-                R[a] = metaBin(MM_CONCAT, R[b], R[c], "attempt to concatenate a non-string value");
-                break;
-            }
-            const char *x = toStr(R[b], xb, &xl), *y = toStr(R[c], yb, &yl);
-            char *buf = malloc(xl + yl + 1);
-            if (!buf) fail("out of memory");
-            memcpy(buf, x, xl);
-            memcpy(buf + xl, y, yl);
-            R[a] = newStr(buf, xl + yl);
-            free(buf);
-            break;
-        }
+        case CONCAT: R[a] = jitRtConcat(R[b], R[c]); break;
         case EQ:
             if (R[b] == R[c]) R[a] = TRUE;
             else if ((isKind(R[b], O_CD) || isKind(R[c], O_CD))) {
@@ -449,7 +486,7 @@ int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
         Closure *c = asObj(fn);
         Value j = c->jit;
         if (isKind(j, O_CD)) return callJit(asObj(j), args, nargs, ret, nres);
-        if (jitEnabled && isNil(j) && ++c->calls >= jitThresholdGet()) jitHot(c);
+        if (jitEnabled && isNil(j) && ++c->calls >= jitThresholdGet()) jitHot(c, 0);
         return run(c, args, nargs, ret, nres);
     }
     if (isKind(fn, O_FFN)) return callForeign(asObj(fn), args, nargs, ret, nres);

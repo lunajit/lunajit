@@ -9,12 +9,23 @@
 -- closure, which re-runs the whole call — always safe here because the
 -- supported subset has no observable side effects.
 --
--- Supported subset: MOVE, LOADK of number/boolean/nil constants, VARARG
--- with a fixed count, ADD/SUB/MUL/DIV, UNM, NOT, EQ, LT, JMP, JF,
--- FPREP/FLOOP (numeric for), RET with a fixed count, and CALL of a bound
--- foreign function whose arguments and result are all f64 (the stdlib's
--- math library is exactly that, so `math.floor(x)` becomes a bare call to
--- libc). Anything else is a compile error ("jit: unsupported op ...").
+-- Supported subset: MOVE, LOADK of number/boolean/nil/string constants,
+-- VARARG with a fixed count, all of the arithmetic (ADD/SUB/MUL/DIV/IDIV/
+-- MOD/POW) and bitwise (BAND/BOR/BXOR/BNOT/SHL/SHR/SAR) ops, UNM, NOT, EQ,
+-- LT, JMP, JF, FPREP/FLOOP (numeric for), RET with a fixed count, CALL of
+-- a bound foreign function whose arguments and result are all f64 (the
+-- stdlib's math library is exactly that, so `math.floor(x)` becomes a bare
+-- call to libc; POW likewise becomes a bare call to libm's pow, whose
+-- address the jit.rt native publishes), and — on the lj VM only —
+-- GETTAB/SETTAB/NEWTAB/CONCAT/LEN, which
+-- compile to bare calls into the VM's own runtime helpers (the jitRt*
+-- functions in vm/interp.c, whose addresses the jit.rt native publishes).
+-- Those helpers allocate, intern strings, run metamethods, and raise
+-- errors exactly like the interpreter, because they are the same code the
+-- interpreter's op cases call; a collection triggered under them stays
+-- safe because the GC scans the C stack conservatively and the generated
+-- code's register slots live in an ordinary stack frame on it. Anything
+-- else is a compile error ("jit: unsupported op ...").
 --
 -- jit.watch(src, n) is the compilation counter: it interprets a chunk for
 -- n calls and then compiles it (stage 3's "compile a function after N
@@ -306,8 +317,11 @@ end
 -- interpreter. Every VM register gets a stack slot at [rbp - 40 - 8*(r+1)]
 -- that holds its raw Value; the 40 bytes above the slots are the saved
 -- callee-saved registers, which keep the calling-convention pointers alive
--- across inlined foreign calls (rbx = result slot, r12 = constants,
--- r13 = arguments, r14 = nargs, r15 = the QNAN tag).
+-- across inlined foreign calls and runtime-helper calls (rbx = result
+-- slot, r12 = constants, r13 = arguments, r14 = nargs, r15 = the QNAN
+-- tag). Slot 0 is initialized from the VM's globals table when the chunk
+-- uses a runtime-helper op, so global reads and writes are plain table
+-- operations on it.
 --
 -- Slots that feed arithmetic or the numeric-for ops are tag-checked (a
 -- number's Value bits are the double itself, so a checked slot loads
@@ -332,13 +346,50 @@ local SAVED = 40               -- rbx, r12, r13, r14, r15
 local SUPPORTED = {
 	[Op.MOVE] = true, [Op.LOADK] = true,
 	[Op.ADD] = true, [Op.SUB] = true, [Op.MUL] = true, [Op.DIV] = true,
-	[Op.IDIV] = true, [Op.MOD] = true,
+	[Op.IDIV] = true, [Op.MOD] = true, [Op.POW] = true,
+	[Op.BAND] = true, [Op.BOR] = true, [Op.BXOR] = true, [Op.BNOT] = true,
+	[Op.SHL] = true, [Op.SHR] = true, [Op.SAR] = true,
 	[Op.UNM] = true, [Op.NOT] = true, [Op.EQ] = true, [Op.LT] = true,
 	[Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] = true,
 	[Op.VARARG] = true, [Op.RET] = true,
 }
 
+-- Ops that compile to a call into the VM's runtime helpers (the jitRt*
+-- functions in vm/interp.c). The VM publishes their addresses through the
+-- jit.rt native; the codegen bakes them in as immediates. Available only
+-- on the lj VM.
+local RT_OPS = {
+	[Op.GETTAB] = true, [Op.SETTAB] = true,
+	[Op.NEWTAB] = true, [Op.CONCAT] = true, [Op.LEN] = true,
+}
+
+-- The runtime helper addresses as numbers, resolved lazily (nil on the
+-- host toolchain, where the jit.rt native does not exist). onLj is
+-- assigned where the executable-memory section starts; nativeRt is
+-- captured from the VM's `jit` global at the bottom of this module.
+local onLj, nativeRt
+local rtCache
+local function runtime()
+	if rtCache ~= nil then return rtCache or nil end
+	if not onLj or type(nativeRt) ~= "function" then rtCache = false return nil end
+	local t = nativeRt()
+	rtCache = {
+		gettab = tonumber(t.gettab), settab = tonumber(t.settab),
+		newtab = tonumber(t.newtab), concat = tonumber(t.concat),
+		len = tonumber(t.len), pow = tonumber(t.pow),
+		globals = tonumber(t.globals), str = tonumber(t.str),
+	}
+	return rtCache
+end
+
 local BINARY = { [Op.ADD] = "addsd", [Op.SUB] = "subsd", [Op.MUL] = "mulsd", [Op.DIV] = "divsd" }
+
+-- The bitwise ops: integer ALU ops, and shifts whose count goes in cl.
+-- Both kinds convert their operands double->int64 (cvttsd2si, exactly C's
+-- (int64_t)x) and the result back (cvtsi2sd), matching the interpreter's
+-- BITOP macro bit for bit.
+local BITALU = { [Op.BAND] = "band", [Op.BOR] = "bor", [Op.BXOR] = "bxor" }
+local BITSH = { [Op.SHL] = "shl", [Op.SHR] = "shr", [Op.SAR] = "sar" }
 
 local function slot(r) return -(SAVED + 8 * (r + 1)) end
 
@@ -358,13 +409,29 @@ local function slot(r) return -(SAVED + 8 * (r + 1)) end
 ---@return string code
 ---@return string consts
 local function compileProto(proto, region)
-	if not region and proto.numParams > 0 then error("jit: only chunks without parameters are supported", 0) end
 	if proto.numUpvals > 0 then error("jit: upvalues are not supported", 0) end
 
 	local ops, strs, consts = proto.ops, proto.strs, proto.consts
 	local nops = #ops
 	local first, last = 1, nops
 	if region then first, last = region.lo, region.hi end
+
+	-- The VM's runtime helpers: GETTAB/SETTAB/NEWTAB/CONCAT and string
+	-- constants compile to calls into the interpreter's own C functions.
+	local rt = runtime()
+	local usesRt = false
+	-- String constants live in the consts blob after the Values; strOff[i]
+	-- is the byte offset of consts i's text.
+	local strOff = {}
+	do
+		local off = #consts * 8
+		for i = 1, #consts do
+			if not consts[i] and strs[i] then
+				strOff[i] = off
+				off = off + #strs[i]
+			end
+		end
+	end
 
 	-- Find inlinable foreign calls (lj VM only). inlineInfo[pc] describes
 	-- the call; chainSkip[pc] marks the chain ops that drop out.
@@ -395,6 +462,8 @@ local function compileProto(proto, region)
 	-- RET may use that known top.
 	local maxReg = 0
 	local function touch(r) if r > maxReg then maxReg = r end end
+	-- The prologue writes the parameters into slots 1..numParams.
+	if not region then for p = 1, proto.numParams do touch(p) end end
 	local targets = {}
 	local retN = {}
 	local dynTop = nil
@@ -409,6 +478,16 @@ local function compileProto(proto, region)
 			touch(a)
 			for r = a + 1, a + b - 1 do touch(r) end
 			dynTop = c == 0 and a + 1 or nil
+		elseif RT_OPS[op] then
+			if not rt then error("jit: unsupported op " .. NAMES[op], 0) end
+			-- A runtime call may write a table or run a metamethod, so a bail
+			-- that re-runs the region would duplicate the side effect. Only
+			-- whole-chunk compilation allows them (its bail restarts the call).
+			if region then error("jit: " .. NAMES[op] .. " inside a hot loop is not supported", 0) end
+			usesRt = true
+			touch(a)
+			if op ~= Op.NEWTAB then touch(b) end          -- LEN reads only b
+			if op ~= Op.NEWTAB and op ~= Op.LEN then touch(c) end
 		elseif not SUPPORTED[op] then
 			error("jit: unsupported op " .. (NAMES[op] or tostring(op)), 0)
 		elseif op == Op.VARARG then
@@ -424,8 +503,8 @@ local function compileProto(proto, region)
 				for r = a, a + b - 2 do touch(r) end
 			end
 		elseif op == Op.LOADK then
-			if b >= 1 and b <= #consts and not consts[b] then
-				error("jit: only number, boolean and nil constants are supported", 0)
+			if b >= 1 and b <= #consts and not consts[b] and not (rt and strs[b]) then
+				error("jit: only number, boolean, nil and string constants are supported", 0)
 			end
 			touch(a)
 		elseif op == Op.JMP then
@@ -436,9 +515,15 @@ local function compileProto(proto, region)
 		elseif op == Op.FPREP or op == Op.FLOOP then
 			touch(a) touch(a + 1) touch(a + 2)
 			targets[i + 1 + b] = true
-		elseif op == Op.NOT then
+		elseif op == Op.NOT or op == Op.BNOT then
 			touch(a) touch(b)
-		elseif op == Op.IDIV or op == Op.MOD then
+		elseif op == Op.POW then
+			-- pow is a bare libm call (its address comes from jit.rt, like the
+			-- runtime helpers), but it is pure: no side effects, no errors, so
+			-- loop regions may contain it.
+			if not rt then error("jit: unsupported op POW", 0) end
+			touch(a) touch(b) touch(c)
+		elseif op == Op.IDIV or op == Op.MOD or BITALU[op] or BITSH[op] then
 			touch(a) touch(b) touch(c)
 		elseif op == Op.EQ or op == Op.LT then
 			touch(a) touch(b) touch(c)
@@ -480,6 +565,29 @@ local function compileProto(proto, region)
 	m:mov(r13, rdi)      -- argument Values (region: the register array)
 	m:mov(r14, rsi)      -- nargs
 	m:mov(r15, QNAN)     -- the NaN-box tag, for every number guard
+	if rt and usesRt and not region then
+		-- R[0] is the globals table: fetch it from the VM, so GETTAB/SETTAB
+		-- on globals work exactly like in the interpreter.
+		m:mov(rax, rt.globals)
+		m:call(rax)
+		m:store(rbp, slot(0), rax)
+	end
+	if not region then
+		-- R[1..numParams] are the declared arguments, padded with nil when
+		-- the call passed fewer. Values load unguarded: every use site that
+		-- needs a number checks the tag itself.
+		for p = 1, proto.numParams do
+			m:cmp(r14, p)
+			m:jl("param" .. p)
+			m:load(rax, r13, 8 * (p - 1))
+			m:jmp("paramd" .. p)
+			m:label("param" .. p)
+			m:mov(rax, r15)
+			m:add(rax, 1)   -- the boxed nil
+			m:label("paramd" .. p)
+			m:store(rbp, slot(p), rax)
+		end
+	end
 	if region then
 		-- OSR entry: pull every register the region touches out of the
 		-- interpreter's array into the private slots.
@@ -542,24 +650,63 @@ local function compileProto(proto, region)
 			if info.store then m:storesd(rbp, slot(a), xmm0) end
 		elseif op == Op.VARARG then
 			local n = b - 1
-			-- Fewer arguments than wanted: bail; the interpreter pads with
-			-- nil and raises the proper error.
-			m:cmp(r14, n)
+			-- The varargs are the arguments past the declared parameters.
+			-- Fewer than wanted: bail; the interpreter pads with nil and
+			-- raises the proper error. Values load unguarded: every use site
+			-- that needs a number checks the tag itself.
+			if proto.numParams > 0 then
+				m:mov(r10, r14)
+				m:sub(r10, proto.numParams)
+				m:cmp(r10, n)
+			else
+				m:cmp(r14, n)
+			end
 			m:jl("bail")
 			for j = 0, n - 1 do
-				m:load(rax, r13, 8 * j)
-				m:mov(r10, rax)
-				m:band(r10, r15)
-				m:cmp(r10, r15)
-				m:je("bail")   -- not a number: bail out
+				m:load(rax, r13, 8 * (proto.numParams + j))
 				m:store(rbp, slot(a + j), rax)
 			end
 		elseif op == Op.LOADK then
-			if b >= 1 and b <= #consts then
+			if b >= 1 and b <= #consts and consts[b] then
 				m:load(rax, r12, 8 * (b - 1))
+			elseif b >= 1 and b <= #consts and strs[b] then
+				-- A string constant: intern the text stored after the Values.
+				-- Interned strings are immortal, so the result needs no guard.
+				m:mov(rdi, r12)
+				m:add(rdi, strOff[b])
+				m:mov(rsi, #strs[b])
+				m:mov(rax, rt.str)
+				m:call(rax)
 			else
 				loadBoxed(rax, 1)   -- the VM reads out-of-range constants as nil
 			end
+			m:store(rbp, slot(a), rax)
+		elseif op == Op.GETTAB then
+			m:load(rdi, rbp, slot(b))
+			m:load(rsi, rbp, slot(c))
+			m:mov(rax, rt.gettab)
+			m:call(rax)
+			m:store(rbp, slot(a), rax)
+		elseif op == Op.SETTAB then
+			m:load(rdi, rbp, slot(a))
+			m:load(rsi, rbp, slot(b))
+			m:load(rdx, rbp, slot(c))
+			m:mov(rax, rt.settab)
+			m:call(rax)
+		elseif op == Op.NEWTAB then
+			m:mov(rax, rt.newtab)
+			m:call(rax)
+			m:store(rbp, slot(a), rax)
+		elseif op == Op.CONCAT then
+			m:load(rdi, rbp, slot(b))
+			m:load(rsi, rbp, slot(c))
+			m:mov(rax, rt.concat)
+			m:call(rax)
+			m:store(rbp, slot(a), rax)
+		elseif op == Op.LEN then
+			m:load(rdi, rbp, slot(b))
+			m:mov(rax, rt.len)
+			m:call(rax)
 			m:store(rbp, slot(a), rax)
 		elseif op == Op.MOVE then
 			m:load(rax, rbp, slot(b))
@@ -594,6 +741,46 @@ local function compileProto(proto, region)
 			else
 				m:storesd(rbp, slot(a), xmm0)
 			end
+		elseif op == Op.POW then
+			-- A bare call to libm's pow (rt.pow), the same function the
+			-- interpreter's ARITH macro calls: bit-identical results. The
+			-- operand/result registers are the SysV f64 ones, as for the
+			-- inlined foreign calls.
+			guardNum(slot(b))
+			guardNum(slot(c))
+			m:loadsd(xmm0, rbp, slot(b))
+			m:loadsd(xmm1, rbp, slot(c))
+			m:mov(rax, rt.pow)
+			m:call(rax)
+			m:storesd(rbp, slot(a), xmm0)
+		elseif BITALU[op] or BITSH[op] then
+			-- The interpreter's BITOP: toInt() both operands ((int64_t)x is
+			-- cvttsd2si), operate, box (double)res (cvtsi2sd). A non-number
+			-- operand bails to the interpreter, whose coercion, cdata and
+			-- metamethod paths then apply.
+			guardNum(slot(b))
+			guardNum(slot(c))
+			m:loadsd(xmm0, rbp, slot(b))
+			m:cvttsd2si(rax, xmm0)
+			m:loadsd(xmm1, rbp, slot(c))
+			m:cvttsd2si(r10, xmm1)
+			if BITALU[op] then
+				m[BITALU[op]](m, rax, r10)
+			else
+				-- The count must be in cl; the hardware masks it to 6 bits,
+				-- exactly the interpreter's y & 63.
+				m:mov(rcx, r10)
+				m[BITSH[op]](m, rax, "cl")
+			end
+			m:cvtsi2sd(xmm0, rax)
+			m:storesd(rbp, slot(a), xmm0)
+		elseif op == Op.BNOT then
+			guardNum(slot(b))
+			m:loadsd(xmm0, rbp, slot(b))
+			m:cvttsd2si(rax, xmm0)
+			m:bnot(rax)
+			m:cvtsi2sd(xmm0, rax)
+			m:storesd(rbp, slot(a), xmm0)
 		elseif op == Op.NOT then
 			falsy(b)
 			m:jbe("not" .. i)   -- falsy -> true
@@ -727,6 +914,10 @@ local function compileProto(proto, region)
 	for i = 1, #consts do
 		blob[i] = consts[i] or "\0\0\0\0\0\0\0\0"
 	end
+	-- The string constants' text after the Values, in strOff order.
+	for i = 1, #consts do
+		if not consts[i] and strs[i] then blob[#blob + 1] = strs[i] end
+	end
 	return m:bytes(), table.concat(blob)
 end
 
@@ -736,7 +927,7 @@ end
 
 -- Only lj's ffi has ffi.lib; under a foreign Lua (the host toolchain) the
 -- module still loads, but only the pure half above is usable.
-local onLj = type(ffi) == "table" and type(ffi.lib) == "function"
+onLj = type(ffi) == "table" and type(ffi.lib) == "function"
 
 local JitFn, C, MAP_FAILED
 
@@ -812,12 +1003,20 @@ end
 --- supported subset — the VM then blacklists it and stays interpreted.
 --- The Closure layout is in vm/value.h; the proto pointer sits at offset 16.
 ---@return cdata?
-function M._hot(closure)
+function M._hot(closure, fromLoop)
 	if not onLj then return nil end
 	local ok, fn = pcall(function()
 		setup()
-		local proto = peekPtr(tonumber(ffi.addr(closure)), 16)
-		local code, consts = compileProto(reflectProto(proto))
+		local proto = reflectProto(peekPtr(tonumber(ffi.addr(closure)), 16))
+		-- Keep ordinary call-hot compilation to the original parameterless
+		-- subset. This prevents the compiler/JIT implementation's own
+		-- parameterized helpers from becoming hot while compiling a program.
+		-- A rejected loop region explicitly opts into whole-function parameter
+		-- lowering, which is required for user functions such as sum(t).
+		if not fromLoop and proto.numParams > 0 then
+			error("jit: only chunks without parameters are supported", 0)
+		end
+		local code, consts = compileProto(proto)
 		local page, size, coff = exec(code, consts)
 		local f = JitFn()
 		f.code = page
@@ -895,7 +1094,7 @@ local nativeOn, nativeOff
 do
 	local g = type(jit) == "table" and jit or nil
 	if g and g.version == nil then   -- not LuaJIT's own jit table (host toolchain)
-		nativeOn, nativeOff = g.on, g.off
+		nativeOn, nativeOff, nativeRt = g.on, g.off, g.rt
 	end
 end
 

@@ -119,6 +119,10 @@ test.it("shifts", function()
 	test.equal(h(function(a) a:shl(rax, 3) end), "48 c1 e0 03")
 	test.equal(h(function(a) a:shr(r8, 1) end), "49 c1 e8 01")
 	test.equal(h(function(a) a:sar(rax, 63) end), "48 c1 f8 3f")
+	-- By cl: the D3 form, for variable shift counts.
+	test.equal(h(function(a) a:shl(rax, "cl") end), "48 d3 e0")
+	test.equal(h(function(a) a:shr(rax, "cl") end), "48 d3 e8")
+	test.equal(h(function(a) a:sar(r8, "cl") end), "49 d3 f8")
 end)
 
 -- ------------------------------------------------------- control flow

@@ -85,7 +85,7 @@ test.it("rejects string and function constants", function()
 		)
 	end)
 	test.falsy(ok)
-	test.includes(err, "jit: only number, boolean and nil constants")
+	test.includes(err, "jit: only number, boolean, nil and string constants")
 end)
 
 -- ------------------------------------------------------------ host execution
@@ -258,9 +258,11 @@ it("executes: a non-number argument bails out with -1", function()
 	local fn = ffi.cast("jitfn_t", p)
 	local args = ffi.new("uint64_t[1]", NIL_BOX)
 	local ret = ffi.new("uint64_t[1]")
-	test.equal(fn(args, 1, ret, nil), -1)
+	local cbuf = ffi.new("uint8_t[?]", math.max(#consts, 1))
+	ffi.copy(cbuf, consts, #consts)
+	test.equal(fn(args, 1, ret, cbuf), -1)
 	-- Fewer arguments than the vararg wants also bails.
-	test.equal(fn(args, 0, ret, nil), -1)
+	test.equal(fn(args, 0, ret, cbuf), -1)
 end)
 
 -- ============================================================================
@@ -334,13 +336,6 @@ test.it("jit.compile accepts an ljbc image directly", function()
 	test.equal(p("f(1)", "local bc = loadbc('local a = ... return a + 1') local f = jit.compile(bc)"), "2")
 end)
 
-test.it("jit.compile rejects chunks outside the supported subset", function()
-	test.includes(p("select(2, pcall(jit.compile, 'return {}'))"), "jit: unsupported op")
-	test.includes(p("select(2, pcall(jit.compile, 'return 2^3'))"), "jit: unsupported op")
-	test.includes(p("select(2, pcall(jit.compile, 'return ...'))"), "jit: dynamic varargs")
-	test.includes(p("select(2, pcall(jit.compile, 'return \"x\"'))"), "jit: only number, boolean and nil constants")
-end)
-
 test.it("jit.compile reports syntax errors", function()
 	test.includes(p("select(2, pcall(jit.compile, 'return ('))"), "=(jit)")
 end)
@@ -384,6 +379,55 @@ test.it("compiled while loops compute like the interpreter", function()
 		.. "if n / 2 * 2 == n then n = n / 2 else n = 3 * n + 1 end "
 		.. "steps = steps + 1 end return steps')"
 	test.equal(p("f(27)", collatz), "1075")
+end)
+
+test.it("compiled bitwise ops match the interpreter bit for bit", function()
+	-- band / bor / bxor / bnot on plain integers.
+	test.equal(p("f(12, 10)",
+		"local f = jit.compile('local a, b = ... return a & b, a | b, a ~ b, ~a')"), "8\t14\t6\t-13")
+	-- Shift counts mask to 6 bits: 65 is 1, 69 is 5.
+	test.equal(p("f()",
+		"local f = jit.compile('return 1 << 3, 1 << 65, 256 >> 4, 256 >> 69')"), "8\t2\t16\t8")
+	-- >> is the logical shift, ~>> the arithmetic one.
+	test.equal(p("f(-8)",
+		"local f = jit.compile('local a = ... return a >> 1, a ~>> 1')"), "9.2233720368548e+18\t-4")
+	-- Operands convert like C's (int64_t)x: truncation toward zero, so
+	-- 7.9 becomes 7 and -7.9 becomes -7 (whose two's complement & 7 is 1).
+	test.equal(p("f(7.9, -7.9)", "local f = jit.compile('local a, b = ... return a & 7, b & 7')"), "7\t1")
+	-- A non-number operand bails to the interpreter, whose coercion then
+	-- applies (a numeric string is a valid operand there).
+	test.equal(out([[
+		local f = jit.compile('local a, b = ... return a & b')
+		print(f('10', 3), f.bails)
+	]]), "2\t1")
+end)
+
+test.it("compiled pow is a bare call to libm's pow", function()
+	-- Each result on its own line: a non-final call in an expression list
+	-- truncates to one value, like everywhere else in Lua.
+	test.equal(out([[
+		local f = jit.compile('local a = ... return a ^ 10, a ^ 0.5, a ^ -2, (-a) ^ 3')
+		print(f(2))
+		print(f.bails)
+	]]), "1024\t1.4142135623731\t0.25\t-8\n0")
+end)
+
+test.it("compiled mod and floor division match the interpreter", function()
+	test.equal(out([[
+		local f = jit.compile('local a = ... return a % 3, a // 3')
+		print(f(7))
+		print(f(-7))
+		print(f(7.5))
+	]]), "1\t2\n2\t-3\n1.5\t2")
+end)
+
+test.it("bitwise ops and pow compile inside hot loops", function()
+	-- xorshift: shifts and xors through 100 iterations.
+	test.equal(p("f()",
+		"local f = jit.compile('local x = 88172645463325252 for i = 1, 100 do "
+		.. "x = x ~ (x << 13) x = x ~ (x >> 7) x = x ~ (x << 17) end return x')"), "2.6713342238799e+18")
+	test.equal(p("f()",
+		"local f = jit.compile('local s = 0 for i = 1, 1000 do s = s + (i & 0xFF) ^ 2 end return s')"), "20868380")
 end)
 
 test.it("compiled comparisons produce lj booleans", function()
@@ -493,6 +537,103 @@ test.it("non-f64 ffi signatures are not inlined", function()
 end)
 
 -- ============================================================================
+-- End-to-end: runtime calls (tables, globals, concat, strings)
+--
+-- GETTAB/SETTAB/NEWTAB/CONCAT/LEN compile to bare calls into the VM's jitRt*
+-- helpers, whose addresses the jit.rt native publishes.
+-- ============================================================================
+
+test.it("compiled chunks read and write tables", function()
+	test.equal(out([[
+		local f = jit.compile('local t = ... t[1] = t[1] + 1 return t[1]')
+		local t = { 41 }
+		print(f(t), t[1], f.calls, f.bails)
+	]]), "42\t42\t1\t0")
+	-- Hash-part keys and string constants (t.x is LOADK "x" + GETTAB).
+	test.equal(out([[
+		local f = jit.compile('local t = ... t.x = t.x * 2 return t.x')
+		print(f({ x = 21 }))
+	]]), "42")
+	-- NEWTAB and a field written then read.
+	test.equal(p("f()", "local f = jit.compile('local t = {} t[2] = 19 t.x = 4 return t[2] + t.x')"), "23")
+end)
+
+test.it("compiled chunks read and set globals", function()
+	test.equal(out([[
+		local f = jit.compile('g = (g or 40) + 1 return g')
+		print(f(), f(), g, f.bails)
+	]]), "41\t42\t42\t0")
+end)
+
+test.it("compiled concat produces strings", function()
+	test.equal(out([[
+		local f = jit.compile('local a = ... return a .. "!"')
+		print(f('x'), f(41), f.bails)
+	]]), "x!\t41!\t0")
+	test.equal(p("f()", "local f = jit.compile('local s = \"a\" for i = 1, 3 do s = s .. i end return s')"), "a123")
+end)
+
+test.it("compiled len works on tables, strings and metamethods", function()
+	test.equal(out([[
+		local f = jit.compile('local t = ... return #t + #"abc"')
+		print(f({ 1, 2, 3 }), f.bails)
+	]]), "6\t0")
+	-- __len runs exactly like in the interpreter.
+	test.equal(out([[
+		local f = jit.compile('local t = ... return #t')
+		print(f(setmetatable({}, { __len = function() return 42 end })))
+	]]), "42")
+	-- A non-string/table errors exactly like the interpreter.
+	test.equal(
+		p("select(2, pcall(f, 5))", "local f = jit.compile('local a = ... return #a')"),
+		"attempt to get length of a non-string/table value")
+end)
+
+test.it("compiled table access runs metamethods", function()
+	test.equal(out([[
+		local f = jit.compile('local t = ... return t.missing + t[1]')
+		local t = setmetatable({ 10 }, { __index = function(t, k) return 32 end })
+		print(f(t))
+		local g = jit.compile('local t = ... t.new = 1 return 0')
+		local log = {}
+		local u = setmetatable({}, { __newindex = function(t, k, v) rawset(t, k, v * 2) end })
+		g(u)
+		print(u.new)
+	]]), "42\n2")
+end)
+
+test.it("indexing a non-table errors exactly like the interpreter", function()
+	test.equal(
+		p("select(2, pcall(f, 5))", "local f = jit.compile('local a = ... return a.x')"),
+		"attempt to index a non-table value")
+	test.equal(
+		p("select(2, pcall(f, {}))", "local f = jit.compile('local a = ... return a .. \"x\"')"),
+		"attempt to concatenate a non-string value")
+end)
+
+test.it("compiled runtime calls survive garbage collections", function()
+	test.equal(out([[
+		local f = jit.compile('local t = ... return t.x .. t.y')
+		local t = { x = 'a', y = 'b' }
+		for i = 1, 2000 do local u = { i, i + 1 } end
+		print(f(t))
+	]]), "ab")
+end)
+
+test.it("a hot function with a table loop compiles itself", function()
+	test.equal(out([[
+		local function sum(t)
+			local s = 0
+			for i = 1, 100 do s = s + t[i] end
+			return s
+		end
+		local t = {}
+		for i = 1, 100 do t[i] = i end
+		print(sum(t), jit.iscompiled(sum))
+	]]), "5050\ttrue")
+end)
+
+-- ============================================================================
 -- End-to-end: jit.watch (the compilation counter)
 -- ============================================================================
 
@@ -506,9 +647,9 @@ end)
 
 test.it("jit.watch keeps an uncompilable chunk interpreted", function()
 	test.equal(out([[
-		local f = jit.watch('local a = ... return a .. "!"', 1)
-		print(f('x'), f('y'), f('z'))
-	]]), "x!\ty!\tz!")
+		local f = jit.watch('local a = ... return #a', 1)
+		print(f({1,2}), f({1,2,3}), f({}))
+	]]), "2\t3\t0")
 end)
 
 -- ============================================================================

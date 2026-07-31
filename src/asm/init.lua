@@ -232,11 +232,17 @@ function M.dec(a, r)
 	u8(a, 0xFF) u8(a, modrm(3, 1, r))
 end
 
---- Shifts by an immediate. shl / shr (logical) / sar (arithmetic).
+--- Shifts by an immediate, or by cl when imm == "cl" (the hardware masks
+--- the count to 6 bits, which is exactly C's & 63 on a 64-bit operand).
+--- shl / shr (logical) / sar (arithmetic).
 for name, ext in pairs({ shl = 4, shr = 5, sar = 7 }) do
 	M[name] = function(a, rd, imm)
 		rex(a, true, 0, rd)
-		u8(a, 0xC1) u8(a, modrm(3, ext, rd)) un(a, imm, 1)
+		if imm == "cl" then
+			u8(a, 0xD3) u8(a, modrm(3, ext, rd))
+		else
+			u8(a, 0xC1) u8(a, modrm(3, ext, rd)) un(a, imm, 1)
+		end
 	end
 end
 

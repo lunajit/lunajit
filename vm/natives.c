@@ -463,6 +463,24 @@ NAT(natJitBind) {
     return 1;
 }
 
+// jit.rt(): the addresses of the VM helpers generated code calls (the
+// jitRt* functions in interp.c), as pointer cdata in a table. The Lua-side
+// jit reads them once and bakes them into the machine code it emits.
+NAT(natJitRt) {
+    (void)n;
+    Table *t = newTable();
+    tabSet(t, str("gettab"), newPtrCdata((void *)jitRtGettab));
+    tabSet(t, str("settab"), newPtrCdata((void *)jitRtSettab));
+    tabSet(t, str("newtab"), newPtrCdata((void *)jitRtNewtab));
+    tabSet(t, str("concat"), newPtrCdata((void *)jitRtConcat));
+    tabSet(t, str("len"), newPtrCdata((void *)jitRtLen));
+    tabSet(t, str("pow"), newPtrCdata((void *)jitRtPow));
+    tabSet(t, str("globals"), newPtrCdata((void *)jitRtGlobals));
+    tabSet(t, str("str"), newPtrCdata((void *)newStr));
+    RET(0, obj(t));
+    return 1;
+}
+
 // jit.on()/jit.off(): turn the JIT's hot counters and machine-code dispatch
 // on and off, for before/after benchmark comparisons. The jit bundle
 // republishes these on the Lua-side jit table.
@@ -528,6 +546,7 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "fill", natFfiFill },
     { "jit", "on", natJitOn },
     { "jit", "off", natJitOff },
+    { "jit", "rt", natJitRt },
     { "ffi", "jitbind", natJitBind },
     { "ffi", "fn", natFfiFn },
     { "ffi", "struct", natFfiStruct },
