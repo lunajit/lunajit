@@ -20,7 +20,7 @@ if [ ! -x "$LJ" ]; then
     exit 1
 fi
 
-vms="lj"
+vms="lj lj-int"
 command -v "$LUAJIT" >/dev/null 2>&1 && vms="$vms luajit luajit-int"
 command -v "$LUA" >/dev/null 2>&1 && vms="$vms lua"
 
@@ -29,6 +29,7 @@ time_vm() {
     vm=$1 file=$2
     case $vm in
         lj)         set -- "$LJ" "$file" ;;
+        lj-int)     set -- env LJ_NOJIT=1 "$LJ" "$file" ;;
         luajit)     set -- "$LUAJIT" "$file" ;;
         luajit-int) set -- "$LUAJIT" "-j" "off" "$file" ;;
         lua)        set -- "$LUA" "$file" ;;

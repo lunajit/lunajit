@@ -218,6 +218,10 @@ NAT(natLoad) {
     Closure *cl = gcAlloc(sizeof(Closure), O_CLO);
     cl->proto = readProto(&rd);   // the closure takes readProto's reference
     cl->upvals = NULL;
+    cl->jit = NIL;
+    cl->calls = 0;
+    cl->region = NIL;
+    cl->regionPc = -1;
     RET(0, obj(cl));
     return 1;
 }
@@ -459,6 +463,12 @@ NAT(natJitBind) {
     return 1;
 }
 
+// jit.on()/jit.off(): turn the JIT's hot counters and machine-code dispatch
+// on and off, for before/after benchmark comparisons. The jit bundle
+// republishes these on the Lua-side jit table.
+NAT(natJitOn) { jitSetEnabled(1); return 0; }
+NAT(natJitOff) { jitSetEnabled(0); return 0; }
+
 // loadbc(src, name?): like load, but returns the ljbc image instead of a
 // callable chunk. The JIT compiles machine code from these bytes.
 NAT(natLoadBc) {
@@ -516,6 +526,8 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "lib", natFfiLib },
     { "ffi", "copy", natFfiCopy },
     { "ffi", "fill", natFfiFill },
+    { "jit", "on", natJitOn },
+    { "jit", "off", natJitOff },
     { "ffi", "jitbind", natJitBind },
     { "ffi", "fn", natFfiFn },
     { "ffi", "struct", natFfiStruct },

@@ -43,32 +43,51 @@ typedef int (*JitFn)(Value *args, int nargs, Value *ret, const void *consts);
 
 #define JIT_HOT 56
 
-static int jitThreshold = -1;   // <0: unresolved; 0: counters off
-static Value jitHotFn = NIL;    // jit._hot, resolved lazily; FALSE = unavailable
+static int jitThreshold = -1;   // <0: unresolved
+static int jitEnabled = 1;      // jit.on()/jit.off() flip this; LJ_NOJIT starts it off
 
 static int jitThresholdGet(void) {
     if (jitThreshold < 0) {
         const char *s = getenv("LJ_JIT_HOT");
-        jitThreshold = getenv("LJ_NOJIT") ? 0 : (s ? atoi(s) : JIT_HOT);
+        if (getenv("LJ_NOJIT")) jitEnabled = 0;
+        jitThreshold = s ? atoi(s) : JIT_HOT;
     }
     return jitThreshold;
 }
 
+// jit.on()/jit.off() (see natJitOn/natJitOff): 0 turns off both the hot
+// counters and dispatch into already-compiled machine code.
+void jitSetEnabled(int on) { jitEnabled = on != 0; }
+
 static void jitHot(Closure *cl) {
-    Proto *p = cl->proto;
-    p->jit = FALSE;   // blacklist first: a failing compile never retries
-    if (isNil(jitHotFn)) {
-        Value m = tabGet(asObj(globals), str("jit"));
-        jitHotFn = FALSE;
-        if (isKind(m, O_TAB)) {
-            Value h = tabGet(asObj(m), str("_hot"));
-            if (isKind(h, O_CLO)) jitHotFn = h;
-        }
+    // jit._hot is resolved fresh: at startup the counters can cross the
+    // threshold before the jit bundle has published the global, and a cached
+    // failure would turn the jit off for the whole process.
+    Value m = tabGet(asObj(globals), str("jit"));
+    Value h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hot")) : NIL;
+    if (!isKind(h, O_CLO)) { cl->calls = 0; return; }   // not loaded yet: retry later
+    cl->jit = FALSE;   // blacklist first: a failing compile never retries
+    Value args[1] = { obj(cl) }, ret[1];
+    if (call(h, args, 1, ret, 1) == 1 && isKind(ret[0], O_CD))
+        cl->jit = ret[0];
+}
+
+// A numeric for-loop's back-edge crossed the hot threshold: hand the closure
+// and the FLOOP's pc (1-based) to jit._hotloop, which compiles the loop
+// region to machine code. From then on the FLOOP case runs the region
+// directly; a guard failure inside returns to the interpreter at the FPREP
+// (the region body has no observable side effects, so re-running it is
+// exact).
+static void jitHotLoop(Closure *cl, int floopPc) {
+    Value m = tabGet(asObj(globals), str("jit"));
+    Value h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hotloop")) : NIL;
+    if (!isKind(h, O_CLO)) { cl->calls = 0; return; }   // not loaded yet: retry later
+    cl->region = FALSE;   // blacklist first: a failing compile never retries
+    Value args[2] = { obj(cl), num(floopPc + 1) }, ret[1];
+    if (call(h, args, 2, ret, 1) == 1 && isKind(ret[0], O_CD)) {
+        cl->region = ret[0];
+        cl->regionPc = floopPc;
     }
-    if (!isKind(jitHotFn, O_CLO)) return;
-    Value args[2] = { obj(p), obj(cl) }, ret[1];
-    if (call(jitHotFn, args, 2, ret, 1) == 1 && isKind(ret[0], O_CD))
-        p->jit = ret[0];
 }
 
 // no_sanitize("function"): the call target is raw machine code on an mmap'd
@@ -81,7 +100,7 @@ static int callJit(CData *j, Value *args, int nargs, Value *ret, int nres) {
     memcpy(&calls, j->data + 24, 8);
     memcpy(&bails, j->data + 32, 8);
     int got = -1;
-    if (bails <= JIT_MAX_BAILS) {
+    if (jitEnabled && bails <= JIT_MAX_BAILS) {
         void *code, *consts;
         memcpy(&code, j->data, 8);
         memcpy(&consts, j->data + 16, 8);
@@ -287,6 +306,10 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
             Proto *sub = asObj(p->consts[bc]);
             Closure *n = gcAlloc(sizeof(Closure), O_CLO);
             n->proto = sub;
+            n->jit = NIL;
+            n->calls = 0;
+            n->region = NIL;
+            n->regionPc = -1;
             // calloc: the GC can run mid-loop and marks the filled prefix.
             n->upvals = calloc(sub->numUpvals + 1, sizeof(Upval *));
             if (!n->upvals) fail("out of memory");
@@ -345,21 +368,57 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
             if (step < 0 ? it < fin : it > fin) pc += (int16_t)bc;
             break;
         }
-        case FLOOP:
+        case FLOOP: {
+            int looping;
             if (isNum(R[a]) && isNum(R[a + 1]) && isNum(R[a + 2])) {
                 double fin = asNum(R[a + 1]), step = asNum(R[a + 2]);
                 double it = asNum(R[a]) + step;
                 R[a] = num(it);
-                if (step < 0 ? it >= fin : it <= fin) pc += (int16_t)bc;
+                looping = step < 0 ? it >= fin : it <= fin;
             } else {
                 double it = toNum(R[a], "'for' counter must be a number");
                 double fin = toNum(R[a + 1], "'for' limit must be a number");
                 double step = toNum(R[a + 2], "'for' step must be a number");
                 it += step;
                 R[a] = num(it);
-                if (step < 0 ? it >= fin : it <= fin) pc += (int16_t)bc;
+                looping = step < 0 ? it >= fin : it <= fin;
             }
+            if (!looping) break;
+            // The back-edge: run a compiled region when there is one, count
+            // towards compilation otherwise.
+            if (jitEnabled) {
+                int thisPc = pc - 1;
+                if (isKind(cl->region, O_CD) && cl->regionPc == thisPc) {
+                    CData *j = asObj(cl->region);
+                    int64_t calls, bails;
+                    memcpy(&calls, j->data + 24, 8);
+                    memcpy(&bails, j->data + 32, 8);
+                    if (bails <= JIT_MAX_BAILS) {
+                        void *code2, *consts;
+                        memcpy(&code2, j->data, 8);
+                        memcpy(&consts, j->data + 16, 8);
+                        calls++;
+                        memcpy(j->data + 24, &calls, 8);
+                        // The region reads and writes the registers in
+                        // place; it returns the continuation pc (1-based),
+                        // or 0 to resume the loop in the interpreter.
+                        int cont = ((JitFn)code2)(R, 0, R, consts);
+                        if (cont > 0) { pc = cont - 1; break; }
+                        bails++;
+                        memcpy(j->data + 32, &bails, 8);
+                        // Resume at the FPREP: the back-edge targets the
+                        // body's first op, and the FPREP precedes it.
+                        pc = thisPc + (int16_t)bc;
+                        break;
+                    }
+                    cl->region = FALSE;   // bails out too often: blacklist
+                } else if (isNil(cl->region) && ++cl->calls >= jitThresholdGet()) {
+                    jitHotLoop(cl, thisPc);
+                }
+            }
+            pc += (int16_t)bc;
             break;
+        }
         case SETLIST: {
             if (!isKind(R[a], O_TAB)) fail("attempt to index a non-table value");
             Table *t = asObj(R[a]);
@@ -388,10 +447,9 @@ done:
 int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
     if (isKind(fn, O_CLO)) {
         Closure *c = asObj(fn);
-        Value j = c->proto->jit;
+        Value j = c->jit;
         if (isKind(j, O_CD)) return callJit(asObj(j), args, nargs, ret, nres);
-        int hot = jitThresholdGet();
-        if (isNil(j) && hot > 0 && ++c->proto->calls >= hot) jitHot(c);
+        if (jitEnabled && isNil(j) && ++c->calls >= jitThresholdGet()) jitHot(c);
         return run(c, args, nargs, ret, nres);
     }
     if (isKind(fn, O_FFN)) return callForeign(asObj(fn), args, nargs, ret, nres);

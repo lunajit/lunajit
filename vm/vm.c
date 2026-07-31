@@ -66,6 +66,10 @@ static int runImage(const uint8_t *data, size_t size, Value *args, int nargs, Va
     Closure *cl = gcAlloc(sizeof(Closure), O_CLO);
     cl->proto = readProto(&r);
     cl->upvals = NULL;
+    cl->jit = NIL;
+    cl->calls = 0;
+    cl->region = NIL;
+    cl->regionPc = -1;
     return run(cl, args, nargs, ret, 1);
 }
 

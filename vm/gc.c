@@ -111,13 +111,14 @@ void gcMarkObj(void *p) {
         Closure *cl = (Closure *)o;
         if (!cl->proto) break;
         gcMarkObj(cl->proto);
+        gcMark(cl->jit);
+        gcMark(cl->region);
         for (int i = 0; i < cl->proto->numUpvals; i++) gcMarkObj(cl->upvals[i]);
         break;
     }
     case O_PRO: {
         Proto *pr = (Proto *)o;
         for (int i = 0; i <= pr->numConsts; i++) gcMark(pr->consts[i]);
-        gcMark(pr->jit);
         break;
     }
     case O_UPV: {

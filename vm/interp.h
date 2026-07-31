@@ -15,6 +15,7 @@ extern size_t stackTop;      // first free register slot
 extern Value globals;        // the globals table
 extern Value compilerFn;     // the embedded compiler's compile(), or NIL
 extern const CType *jitType; // the jit function struct, registered by ffi.jitbind
+void jitSetEnabled(int on);    // jit.on()/jit.off(): hot counters and machine-code dispatch
 
 // Executes `fn` with `nargs` arguments at `args`, writing at most `nres`
 // results into `ret` (nres < 0 means "all of them") and returning how many

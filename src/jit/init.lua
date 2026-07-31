@@ -253,13 +253,11 @@ local function traceCall(ops, strs, i)
 	return { lib = strs[k1[3]], name = strs[k2[3]], first = j - 3, last = j }
 end
 
---- Reads a live Proto (handed over by the VM's hot counter) into the same
---- decoded shape readChunk produces for an ljbc image. The Proto layout is
---- in vm/value.h.
----@param pv any  the proto as a Lua value
+--- Reads a live Proto into the same decoded shape readChunk produces for an
+--- ljbc image. The Proto layout is in vm/value.h.
+---@param base number  the Proto's address
 ---@return lj.jit.Proto
-local function reflectProto(pv)
-	local base = tonumber(ffi.addr(pv))
+local function reflectProto(base)
 	local heads = peek4(base, 16)   -- numParams, hasVararg, numRegs, pad
 	local counts = peek4(base, 20)  -- numUpvals | numConsts << 16
 	local nconsts = math.floor(counts / 65536)
@@ -346,22 +344,34 @@ local function slot(r) return -(SAVED + 8 * (r + 1)) end
 
 --- Compiles a decoded proto to machine code. Returns the code as a string
 --- and the constant Values as one 8-bytes-each blob.
+---
+--- With region = { lo = lo, hi = hi } only the for-loop FPREP at lo through
+--- the FLOOP at hi is compiled, for the VM's hot-loop on-stack replacement
+--- (jit._hotloop): the code expects the interpreter's register array in rdi
+--- instead of the call arguments, loads the registers it touches on entry,
+--- and returns the continuation pc (hi + 1) after writing the registers
+--- back. A guard failure returns 0 without writing anything back, so the
+--- interpreter re-runs the loop from the FPREP — exact, because the
+--- supported ops have no observable side effects.
 ---@param proto lj.jit.Proto
+---@param region? { lo: number, hi: number }
 ---@return string code
 ---@return string consts
-local function compileProto(proto)
-	if proto.numParams > 0 then error("jit: only chunks without parameters are supported", 0) end
+local function compileProto(proto, region)
+	if not region and proto.numParams > 0 then error("jit: only chunks without parameters are supported", 0) end
 	if proto.numUpvals > 0 then error("jit: upvalues are not supported", 0) end
 
 	local ops, strs, consts = proto.ops, proto.strs, proto.consts
 	local nops = #ops
+	local first, last = 1, nops
+	if region then first, last = region.lo, region.hi end
 
 	-- Find inlinable foreign calls (lj VM only). inlineInfo[pc] describes
 	-- the call; chainSkip[pc] marks the chain ops that drop out.
 	local canFFI = type(ffi) == "table" and type(ffi.addr) == "function"
 	local inlineInfo, chainSkip = {}, {}
 	if canFFI then
-		for i = 1, nops do
+		for i = first, last do
 			if ops[i][1] == Op.CALL then
 				local t = traceCall(ops, strs, i)
 				if t then
@@ -388,7 +398,7 @@ local function compileProto(proto)
 	local targets = {}
 	local retN = {}
 	local dynTop = nil
-	for i = 1, nops do
+	for i = first, last do
 		if chainSkip[i] then goto continue end
 		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
@@ -402,9 +412,10 @@ local function compileProto(proto)
 		elseif not SUPPORTED[op] then
 			error("jit: unsupported op " .. (NAMES[op] or tostring(op)), 0)
 		elseif op == Op.VARARG then
-			if b < 2 then error("jit: dynamic varargs are not supported", 0) end
+			if region or b < 2 then error("jit: dynamic varargs are not supported", 0) end
 			for r = a, a + b - 2 do touch(r) end
 		elseif op == Op.RET then
+			if region then error("jit: returns inside a hot loop are not supported", 0) end
 			if b == 0 then
 				if not dynTop then error("jit: dynamic returns are not supported", 0) end
 				retN[i] = dynTop - a
@@ -438,7 +449,19 @@ local function compileProto(proto)
 		::continue::
 	end
 	for t in pairs(targets) do
-		if t < 1 or t > nops then error("jit: jump target out of range", 0) end
+		if region then
+			-- Inside the region, or the loop exit (hi + 1): the region's
+			-- "leave the loop" edge.
+			if t < first or t > last + 1 then error("jit: jump target out of range", 0) end
+		elseif t < 1 or t > nops then
+			error("jit: jump target out of range", 0)
+		end
+	end
+	-- Where a jump to bytecode pc t lands; in a region, the loop exit is the
+	-- write-back-and-return stub.
+	local function targetLabel(t)
+		if region and t == last + 1 then return "rexit" end
+		return "pc" .. t
 	end
 
 	local m = asm.new()
@@ -454,9 +477,17 @@ local function compileProto(proto)
 	m:sub(rsp, frame)
 	m:mov(rbx, rdx)      -- result slot
 	m:mov(r12, rcx)      -- constant Values
-	m:mov(r13, rdi)      -- argument Values
+	m:mov(r13, rdi)      -- argument Values (region: the register array)
 	m:mov(r14, rsi)      -- nargs
 	m:mov(r15, QNAN)     -- the NaN-box tag, for every number guard
+	if region then
+		-- OSR entry: pull every register the region touches out of the
+		-- interpreter's array into the private slots.
+		for r = 0, maxReg do
+			m:load(rax, r13, 8 * r)
+			m:store(rbp, slot(r), rax)
+		end
+	end
 
 	-- rax = the raw bits of the slot at rbp+off; bails when not a number.
 	local function guardNum(off)
@@ -497,8 +528,8 @@ local function compileProto(proto)
 		m:ret()
 	end
 
-	for i = 1, nops do
-		if targets[i] then m:label("pc" .. i) end
+	for i = first, last do
+		if targets[i] and (not region or i <= last) then m:label("pc" .. i) end
 		if chainSkip[i] then goto next end
 		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
@@ -609,10 +640,10 @@ local function compileProto(proto)
 			m:label("ltd" .. i)
 			m:store(rbp, slot(a), rax)
 		elseif op == Op.JMP then
-			m:jmp("pc" .. (i + 1 + b))
+			m:jmp(targetLabel(i + 1 + b))
 		elseif op == Op.JF then
 			falsy(a)
-			m:jbe("pc" .. (i + 1 + b))
+			m:jbe(targetLabel(i + 1 + b))
 		elseif op == Op.FPREP then
 			-- Skip the body when the range is empty; the C ternary treats a
 			-- NaN step as positive (jp before jb matches it).
@@ -628,12 +659,12 @@ local function compileProto(proto)
 			m:jb("fpn" .. i)
 			m:label("fpp" .. i)
 			m:ucomisd(xmm0, xmm2)
-			m:ja("pc" .. (i + 1 + b))   -- it > fin: empty range
+			m:ja(targetLabel(i + 1 + b))   -- it > fin: empty range
 			m:jmp("fpd" .. i)
 			m:label("fpn" .. i)
 			m:ucomisd(xmm0, xmm2)
 			m:jp("fpd" .. i)            -- NaN: the compare is false, run the body
-			m:jb("pc" .. (i + 1 + b))   -- it < fin: empty range
+			m:jb(targetLabel(i + 1 + b))   -- it < fin: empty range
 			m:label("fpd" .. i)
 		elseif op == Op.FLOOP then
 			guardNum(slot(a))
@@ -651,12 +682,13 @@ local function compileProto(proto)
 			m:label("flp" .. i)
 			m:ucomisd(xmm0, xmm2)
 			m:jp("fld" .. i)            -- NaN: stop looping
-			m:jbe("pc" .. (i + 1 + b))  -- it <= fin: loop
+			m:jbe(targetLabel(i + 1 + b))  -- it <= fin: loop
 			m:jmp("fld" .. i)
 			m:label("fln" .. i)
 			m:ucomisd(xmm0, xmm2)
-			m:jae("pc" .. (i + 1 + b))  -- it >= fin: loop
+			m:jae(targetLabel(i + 1 + b))  -- it >= fin: loop
 			m:label("fld" .. i)
+			if region and i == last then m:jmp("rexit") end
 		elseif op == Op.RET then
 			local n = b >= 1 and b - 1 or retN[i]
 			for j = 0, n - 1 do
@@ -669,10 +701,27 @@ local function compileProto(proto)
 		::next::
 	end
 
-	-- The bailout: -1 sends the call to the interpreted closure.
-	m:label("bail")
-	m:mov(rax, -1)
-	epilogue()
+	if region then
+		-- The loop finished: write the registers back and continue in the
+		-- interpreter right after the FLOOP.
+		m:label("rexit")
+		for r = 0, maxReg do
+			m:load(rax, rbp, slot(r))
+			m:store(r13, 8 * r, rax)
+		end
+		m:mov(rax, last + 1)
+		epilogue()
+		-- A guard failed: return 0 without touching the registers; the
+		-- interpreter re-runs the loop from the FPREP.
+		m:label("bail")
+		m:bxor(rax, rax)
+		epilogue()
+	else
+		-- The bailout: -1 sends the call to the interpreted closure.
+		m:label("bail")
+		m:mov(rax, -1)
+		epilogue()
+	end
 
 	local blob = {}
 	for i = 1, #consts do
@@ -690,6 +739,10 @@ end
 local onLj = type(ffi) == "table" and type(ffi.lib) == "function"
 
 local JitFn, C, MAP_FAILED
+
+-- Every value jit.compile produced (directly or through jit._hot), for
+-- jit.iscompiled.
+local compiledFns = {}
 
 local function setup()
 	if C then return end
@@ -749,18 +802,21 @@ function M.compile(src)
 	-- The finalizer closure keeps the page alive as long as the function
 	-- and hands it back to the OS when the function dies.
 	ffi.gc(fn, function() C.munmap(page, size) end)
+	compiledFns[fn] = true
 	return fn
 end
 
---- The VM's hot-call trigger (see jitHot in vm/interp.c): compiles a live
---- proto and returns the callable jit struct, with the triggering closure as
+--- The VM's hot-call trigger (see jitHot in vm/interp.c): compiles the hot
+--- closure's proto and returns the callable jit struct, with the closure as
 --- the interpreted fallback. Returns nil when the proto is outside the
 --- supported subset — the VM then blacklists it and stays interpreted.
+--- The Closure layout is in vm/value.h; the proto pointer sits at offset 16.
 ---@return cdata?
-function M._hot(proto, closure)
+function M._hot(closure)
 	if not onLj then return nil end
 	local ok, fn = pcall(function()
 		setup()
+		local proto = peekPtr(tonumber(ffi.addr(closure)), 16)
 		local code, consts = compileProto(reflectProto(proto))
 		local page, size, coff = exec(code, consts)
 		local f = JitFn()
@@ -768,24 +824,87 @@ function M._hot(proto, closure)
 		f.consts = page + coff
 		ffi.jitbind(f, closure)
 		ffi.gc(f, function() C.munmap(page, size) end)
+		compiledFns[f] = true
 		return f
 	end)
 	if ok then return fn end
+	if M.debug then io.stderr:write("jit: ", tostring(fn), "\n") end
 	return nil
 end
 
---- True when the function's proto has been hot-compiled by the VM.
+--- The VM's hot-loop trigger (see jitHotLoop in vm/interp.c): compiles the
+--- numeric for-loop whose FLOOP is at floopPc (1-based) into a machine-code
+--- region and returns it as a jit struct. The VM enters the region on the
+--- loop's back-edge (on-stack replacement); the region runs the loop to
+--- completion and hands control back to the interpreter right after the
+--- loop, so ops outside the loop (calls, prints, ...) need no support.
+--- Returns nil when the loop is outside the supported subset.
+---@return cdata?
+function M._hotloop(closure, floopPc)
+	if not onLj then return nil end
+	local ok, fn = pcall(function()
+		setup()
+		local proto = reflectProto(peekPtr(tonumber(ffi.addr(closure)), 16))
+		local ops = proto.ops
+		local hi = floopPc
+		if not ops[hi] or ops[hi][1] ~= Op.FLOOP then error("jit: not a for-loop edge", 0) end
+		-- The FLOOP jumps back to the body's first op; the FPREP precedes it
+		-- and skips to hi + 1 when the range is empty.
+		local lo = hi + ops[hi][3]
+		if lo < 1 or ops[lo][1] ~= Op.FPREP or ops[lo][3] ~= hi - lo then
+			error("jit: no matching FPREP for the FLOOP", 0)
+		end
+		local code, consts = compileProto(proto, { lo = lo, hi = hi })
+		local page, size, coff = exec(code, consts)
+		local f = JitFn()
+		f.code = page
+		f.consts = page + coff
+		ffi.jitbind(f, closure)
+		ffi.gc(f, function() C.munmap(page, size) end)
+		compiledFns[f] = true
+		return f
+	end)
+	if ok then return fn end
+	if M.debug then io.stderr:write("jit: ", tostring(fn), "\n") end
+	return nil
+end
+
+--- True when jit.compile produced this value, or — for a closure — when the
+--- VM's hot trigger compiled it (the closure's jit slot at offset 32, see
+--- vm/value.h, then holds the jit struct cdata instead of NIL/FALSE).
 ---@return boolean
 function M.iscompiled(fn)
+	if compiledFns[fn] ~= nil then return true end
 	if not onLj or type(fn) ~= "function" then return false end
 	local base = tonumber(ffi.addr(fn))
 	if peek4(base, 0) % 256 ~= 2 then return false end   -- O_CLO
-	-- The proto's jit Value at offset 56 (see vm/value.h): NIL and FALSE are
-	-- QNAN|1 and QNAN|2; anything else is the compiled struct.
+	-- An object Value is SIGN|QNAN|ptr48: the top byte is 0xFF; NIL and
+	-- FALSE are QNAN|1 / QNAN|2 with a 0x7F top byte. The jit slot is at
+	-- offset 32, the hot-loop region slot at 48 (see vm/value.h).
 	ptrTypes()
-	local v = ffi.cast(u8p, peekPtr(base, 16) + 56)
-	return not (v[6] == 0xFC and v[7] == 0x7F and (v[0] == 1 or v[0] == 2))
+	local v = ffi.cast(u8p, base)
+	return v[32 + 7] == 0xFF or v[48 + 7] == 0xFF
 end
+
+-- jit.on()/jit.off(): the VM publishes the natives on the `jit` global
+-- before this module loads (see openLibs); the bundle then replaces the
+-- global with this module, so capture them here. Off turns off both the hot
+-- counters and dispatch into already-compiled machine code, for
+-- before/after benchmark comparisons.
+local nativeOn, nativeOff
+do
+	local g = type(jit) == "table" and jit or nil
+	if g and g.version == nil then   -- not LuaJIT's own jit table (host toolchain)
+		nativeOn, nativeOff = g.on, g.off
+	end
+end
+
+--- Turns the JIT on (the default; LJ_NOJIT starts it off).
+function M.on() if onLj and nativeOn then nativeOn() end end
+
+--- Turns the JIT off: no hot compilation, and compiled functions run their
+--- interpreted fallback.
+function M.off() if onLj and nativeOff then nativeOff() end end
 
 --- The compilation counter (stage 3): returns a wrapper that interprets the
 --- chunk for the first n calls and then compiles it to machine code, so a

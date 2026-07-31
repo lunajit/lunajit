@@ -89,11 +89,6 @@ typedef struct Proto {
     int16_t *upvals;   // >0: enclosing register, <0: enclosing upvalue index
     Value *consts;     // 1-based; consts[0] is nil
     uint8_t *code;
-    // The JIT's hot-compilation state (see jitHot in interp.c). The Lua-side
-    // reflection in src/jit mirrors this layout; the field order must not
-    // change.
-    Value jit;         // NIL: not compiled; FALSE: blacklisted; else the jit struct cdata
-    int32_t calls;     // the hot counter: calls until compilation triggers
 } Proto;
 
 typedef struct Upval {
@@ -107,6 +102,15 @@ typedef struct {
     OBJ_HEADER;
     Proto *proto;
     Upval **upvals;
+    // The JIT's hot-compilation state (see jitHot in interp.c). The Lua-side
+    // reflection in src/jit mirrors this layout; the field order must not
+    // change.
+    Value jit;         // NIL: not compiled; FALSE: blacklisted; else the jit struct cdata
+    int32_t calls;     // the hot counter: calls and loop back-edges until compilation triggers
+    // The hot-loop region (see jitHotLoop in interp.c): machine code for one
+    // numeric for-loop, entered from the interpreter on the back-edge.
+    Value region;      // NIL: none; FALSE: blacklisted; else the jit struct cdata
+    int32_t regionPc;  // the region's FLOOP op (0-based), -1 when none
 } Closure;
 
 typedef int (*NativeFn)(Value *args, int nargs, Value *ret);

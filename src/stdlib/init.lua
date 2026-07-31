@@ -28,6 +28,10 @@ local byte, char, sub = string.byte, string.char, string.sub
 
 ffi = raw.ffi
 
+-- jit.on()/jit.off() natives; the JIT bundle replaces this table with the
+-- Lua-side jit module, which re-exposes them.
+jit = raw.jit
+
 -- The built-in types (ffi.f64, ffi.u32, ffi.ptr, ffi.str, ffi.void, ...)
 -- come from the C side. Types are values: they work anywhere a type is
 -- expected — ffi.cast, struct fields, ffi.fn signatures — and calling one
