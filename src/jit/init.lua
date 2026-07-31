@@ -1,5 +1,6 @@
 -- jit — the method JIT: compiles a chunk's bytecode straight to x86-64
--- machine code (docs/jit.md: stage 2 leaf arithmetic, stage 3 loops).
+-- machine code (docs/jit.md: stage 2 leaf arithmetic, stage 3 loops and
+-- foreign calls).
 --
 -- jit.compile(src) takes chunk source (or an ljbc image) and returns a
 -- callable struct cdata. The VM's call() recognizes the struct type (the
@@ -10,13 +11,19 @@
 --
 -- Supported subset: MOVE, LOADK of number/boolean/nil constants, VARARG
 -- with a fixed count, ADD/SUB/MUL/DIV, UNM, NOT, EQ, LT, JMP, JF,
--- FPREP/FLOOP (numeric for), RET with a fixed count. Anything else is a
--- compile error ("jit: unsupported op ...") until later stages land.
+-- FPREP/FLOOP (numeric for), RET with a fixed count, and CALL of a bound
+-- foreign function whose arguments and result are all f64 (the stdlib's
+-- math library is exactly that, so `math.floor(x)` becomes a bare call to
+-- libc). Anything else is a compile error ("jit: unsupported op ...").
 --
--- The pure half (ljbc decoding and code generation) has no dependencies
--- beyond the assembler and also runs on the host toolchain, which is how
--- the unit tests execute generated code. jit.compile itself needs the lj
--- ffi and therefore only works on the lj VM.
+-- jit.watch(src, n) is the compilation counter: it interprets a chunk for
+-- n calls and then compiles it (stage 3's "compile a function after N
+-- calls"; loop-edge counters are a later refinement).
+--
+-- The ljbc decoding and the code generation have no dependencies beyond the
+-- assembler and also run on the host toolchain, which is how the unit tests
+-- execute generated code. Call inlining needs the lj ffi (ffi.addr) and
+-- therefore only happens on the lj VM, as does jit.compile itself.
 
 local asm = require("lj.asm")
 
@@ -41,13 +48,28 @@ local WIDE = { [Op.LOADK] = true, [Op.JMP] = true, [Op.JF] = true, [Op.CLOSURE] 
                [Op.FPREP] = true, [Op.FLOOP] = true }
 local SIGNED = { [Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] = true }
 
+-- Ops whose a register is a destination (used when tracing a call chain
+-- backwards to the op that produced the callee).
+local DST = {
+	[Op.MOVE] = true, [Op.LOADK] = true, [Op.GETTAB] = true, [Op.NEWTAB] = true,
+	[Op.LEN] = true, [Op.NOT] = true, [Op.UNM] = true, [Op.BNOT] = true,
+	[Op.ADD] = true, [Op.SUB] = true, [Op.MUL] = true, [Op.DIV] = true,
+	[Op.IDIV] = true, [Op.MOD] = true, [Op.POW] = true,
+	[Op.BAND] = true, [Op.BOR] = true, [Op.BXOR] = true,
+	[Op.SHL] = true, [Op.SHR] = true, [Op.SAR] = true,
+	[Op.CONCAT] = true, [Op.EQ] = true, [Op.LT] = true,
+	[Op.CALL] = true, [Op.CLOSURE] = true, [Op.GETUPV] = true, [Op.VARARG] = true,
+	[Op.FPREP] = true, [Op.FLOOP] = true,
+}
+
 -- ============================================================================
 -- ljbc decoding
 --
 -- A decoded proto keeps every number constant as its raw 8 bytes: a number's
 -- Value bits are the double itself, so the bytes go into the consts buffer
--- verbatim. Nil and booleans keep their boxed Value bytes; string and proto
--- constants are false (LOADK of one is a compile error).
+-- verbatim. Nil and booleans keep their boxed Value bytes; string constants
+-- are false in consts, with their text in strs (the call-chain tracer needs
+-- the names); proto constants are false.
 -- ============================================================================
 
 -- The NaN-boxed nil/false/true as little-endian bytes (see vm/value.h).
@@ -60,6 +82,7 @@ local TRUE_BYTES  = "\3\0\0\0\0\0\xFC\x7F"
 ---@field hasVararg boolean
 ---@field numUpvals number
 ---@field consts (string|false)[]
+---@field strs (string|nil)[]
 ---@field ops lj.Instruction[]
 
 ---@param img string  a complete ljbc image
@@ -83,7 +106,7 @@ local function readChunk(img)
 		u8()               -- numRegs; the jit manages its own frame
 		local nupv, nconsts, nops = u16(), u16(), u16()
 		p = p + nupv * 2   -- upvalue descriptors; the jit rejects upvalues anyway
-		local consts = {}
+		local consts, strs = {}, {}
 		for i = 1, nconsts do
 			local tag = u8()
 			if tag == 3 then          -- f64
@@ -91,6 +114,7 @@ local function readChunk(img)
 				p = p + 8
 			elseif tag == 4 then      -- string
 				local len = u16()
+				strs[i] = img:sub(p, p + len - 1)
 				p = p + len
 				consts[i] = false
 			elseif tag == 5 then      -- nested proto: skip; CLOSURE is unsupported anyway
@@ -114,10 +138,98 @@ local function readChunk(img)
 		end
 		return {
 			numParams = numParams, hasVararg = hasVararg, numUpvals = nupv,
-			consts = consts, ops = ops,
+			consts = consts, strs = strs, ops = ops,
 		}
 	end
 	return readProto()
+end
+
+-- ============================================================================
+-- Inlinable foreign calls (lj VM only)
+--
+-- A call like `math.floor(x)` compiles to a chain the jit can recognize:
+--
+--   LOADK  a+2, K"lib"        GETTAB a+1, R[0] (globals), a+2
+--   LOADK  a+2, K"name"       GETTAB a,   a+1, a+2
+--
+-- followed by the argument setup and CALL a. When the chain resolves to a
+-- bound foreign function (an FFun) whose arguments and result are all f64,
+-- the CALL becomes a bare SysV call to the function's address and the chain
+-- ops drop out. Resolution reads the current globals at compile time; a
+-- shadowed global resolves to something that is not an FFun and the chunk
+-- stays a compile error, never a wrong result.
+-- ============================================================================
+
+-- The FFun layout (vm/value.h), read through ffi.addr. The F_* type codes
+-- come from vm/ffi.h: f64 is 6; O_FFN is 5 (vm/value.h).
+local FFunRef, ArgsRef
+
+local function ffiStructs()
+	if FFunRef then return end
+	FFunRef = ffi.struct({
+		{ "kind", ffi.u8 }, { "gcMark", ffi.u8 }, { "gcNext", ffi.ptr },
+		{ "ret", ffi.u8 }, { "nargs", ffi.u16 }, { "fn", ffi.ptr },
+	})
+	ArgsRef = ffi.struct({
+		{ "a0", ffi.u8 }, { "a1", ffi.u8 }, { "a2", ffi.u8 }, { "a3", ffi.u8 },
+		{ "a4", ffi.u8 }, { "a5", ffi.u8 }, { "a6", ffi.u8 }, { "a7", ffi.u8 },
+	})
+end
+
+--- The current value of a global, read at compile time. Names that are not
+--- plain identifiers cannot have come from a `lib.name` expression.
+---@return any
+local function resolveGlobal(name)
+	if not name:match("^[%a_][%w_]*$") then return nil end
+	local f = load("return " .. name)
+	if not f then return nil end
+	local ok, v = pcall(f)
+	if ok then return v end
+	return nil
+end
+
+--- If fn is a bound foreign function with an all-f64 signature, returns its
+--- code address and arity. Anything else: nil.
+---@return number? addr, number? nargs
+local function ffunTarget(fn)
+	if type(fn) ~= "function" then return nil end
+	ffiStructs()
+	local base = tonumber(ffi.addr(fn))
+	local ref = FFunRef()
+	ffi.copy(ref, ffi.cast(ffi.ptr, base), 32)
+	if ref.kind ~= 5 then return nil end   -- not O_FFN
+	local na = ref.nargs
+	if ref.ret ~= 6 or na > 8 then return nil end
+	local args = ArgsRef()
+	if na > 0 then
+		ffi.copy(args, ffi.cast(ffi.ptr, base + 32), na)
+		for i = 0, na - 1 do
+			if args["a" .. i] ~= 6 then return nil end
+		end
+	end
+	return tonumber(ref.fn), na
+end
+
+--- Traces a CALL op back through its callee chain. Returns the resolution
+--- path and the chain's pc range, or nil when the shape doesn't match.
+local function traceCall(ops, strs, i)
+	local ins = ops[i]
+	local a, b, c = ins[2], ins[3], ins[4]
+	if b < 1 or b > 9 then return nil end   -- dynamic, or more than 8 arguments
+	if c > 2 then return nil end            -- at most one result used
+	-- The op that produced the callee, over the argument setup.
+	local j = i - 1
+	while j >= 1 do
+		if DST[ops[j][1]] and ops[j][2] == a then break end
+		j = j - 1
+	end
+	if j < 4 then return nil end
+	local g2, k2, g1, k1 = ops[j], ops[j - 1], ops[j - 2], ops[j - 3]
+	if not (g2[1] == Op.GETTAB and g2[2] == a and g2[3] == a + 1 and g2[4] == a + 2) then return nil end
+	if not (k2[1] == Op.LOADK and k2[2] == a + 2 and strs[k2[3]]) then return nil end
+	if not (g1[1] == Op.GETTAB and g1[2] == a + 1 and g1[3] == 0 and g1[4] == a + 2) then return nil end
+	if not (k1[1] == Op.LOADK and k1[2] == a + 2 and strs[k1[3]]) then return nil end
+	return { lib = strs[k1[3]], name = strs[k2[3]], first = j - 3, last = j }
 end
 
 -- ============================================================================
@@ -129,23 +241,31 @@ end
 --   rcx = the constant Values (8 bytes each, indexed like LOADK).
 --
 -- It returns the number of results written, or -1 to bail out to the
--- interpreter. Every VM register gets a stack slot at [rbp - 8*(r+1)] that
--- holds its raw Value. Slots that feed arithmetic or the numeric-for ops are
--- tag-checked (a number's Value bits are the double itself, so a checked
--- slot loads straight into an xmm register); anything unexpected bails out.
+-- interpreter. Every VM register gets a stack slot at [rbp - 40 - 8*(r+1)]
+-- that holds its raw Value; the 40 bytes above the slots are the saved
+-- callee-saved registers, which keep the calling-convention pointers alive
+-- across inlined foreign calls (rbx = result slot, r12 = constants,
+-- r13 = arguments, r14 = nargs, r15 = the QNAN tag).
 --
--- r9 holds the QNAN tag for the whole function. Comparisons produce the
--- boxed booleans QNAN|2 / QNAN|3; jumps are resolved through one asm label
--- per bytecode pc that is a jump target.
+-- Slots that feed arithmetic or the numeric-for ops are tag-checked (a
+-- number's Value bits are the double itself, so a checked slot loads
+-- straight into an xmm register); anything unexpected bails out.
+-- Comparisons produce the boxed booleans QNAN|2 / QNAN|3; jumps are
+-- resolved through one asm label per bytecode pc that is a jump target.
 -- ============================================================================
 
-local rax, rcx, rdx, rsi, rdi, rsp, rbp, r9, r10, r11 =
-      asm.rax, asm.rcx, asm.rdx, asm.rsi, asm.rdi, asm.rsp, asm.rbp, asm.r9, asm.r10, asm.r11
+local rax, rcx, rdx, rsi, rdi, rsp, rbp, r10, r11, rbx, r12, r13, r14, r15 =
+      asm.rax, asm.rcx, asm.rdx, asm.rsi, asm.rdi, asm.rsp, asm.rbp, asm.r10, asm.r11,
+      asm.rbx, asm.r12, asm.r13, asm.r14, asm.r15
 -- SSE instructions use the same register numbers: xmm0 is rax, xmm1 is rcx.
 local xmm0, xmm1, xmm2, xmm3 = asm.rax, asm.rcx, asm.rdx, asm.rbx
+-- The foreign-call argument registers, xmm0..xmm7.
+local XMM = { [0] = asm.rax, asm.rcx, asm.rdx, asm.rbx, asm.rsp, asm.rbp, asm.rsi, asm.rdi }
 
 local QNAN = 0x7FFC * 2 ^ 48   -- the NaN-box tag: (v & QNAN) == QNAN means "not a number"
 local SIGN = 2 ^ 63            -- the sign bit, flipped by UNM
+
+local SAVED = 40               -- rbx, r12, r13, r14, r15
 
 local SUPPORTED = {
 	[Op.MOVE] = true, [Op.LOADK] = true,
@@ -157,7 +277,7 @@ local SUPPORTED = {
 
 local BINARY = { [Op.ADD] = "addsd", [Op.SUB] = "subsd", [Op.MUL] = "mulsd", [Op.DIV] = "divsd" }
 
-local function slot(r) return -8 * (r + 1) end
+local function slot(r) return -(SAVED + 8 * (r + 1)) end
 
 --- Compiles a decoded proto to machine code. Returns the code as a string
 --- and the constant Values as one 8-bytes-each blob.
@@ -168,24 +288,67 @@ local function compileProto(proto)
 	if proto.numParams > 0 then error("jit: only chunks without parameters are supported", 0) end
 	if proto.numUpvals > 0 then error("jit: upvalues are not supported", 0) end
 
+	local ops, strs, consts = proto.ops, proto.strs, proto.consts
+	local nops = #ops
+
+	-- Find inlinable foreign calls (lj VM only). inlineInfo[pc] describes
+	-- the call; chainSkip[pc] marks the chain ops that drop out.
+	local canFFI = type(ffi) == "table" and type(ffi.addr) == "function"
+	local inlineInfo, chainSkip = {}, {}
+	if canFFI then
+		for i = 1, nops do
+			if ops[i][1] == Op.CALL then
+				local t = traceCall(ops, strs, i)
+				if t then
+					-- The chain ops are validated and emitted as part of the CALL.
+					for p = t.first, t.last do chainSkip[p] = true end
+					local lib = resolveGlobal(t.lib)
+					local fn = type(lib) == "table" and lib[t.name] or nil
+					local addr, na
+					if fn then addr, na = ffunTarget(fn) end
+					if addr and na == ops[i][3] - 1 then
+						inlineInfo[i] = { addr = addr, nargs = na, store = ops[i][4] ~= 1 }
+					end
+				end
+			end
+		end
+	end
+
 	-- Validate every op, find the frame's register usage, and collect the
-	-- jump targets: a jump at pc i lands on i + 1 + offset.
+	-- jump targets: a jump at pc i lands on i + 1 + offset. An inlined call
+	-- with "all results" wanted sets the stack top to one value; a dynamic
+	-- RET may use that known top.
 	local maxReg = 0
 	local function touch(r) if r > maxReg then maxReg = r end end
 	local targets = {}
-	local nops = #proto.ops
+	local retN = {}
+	local dynTop = nil
 	for i = 1, nops do
-		local ins = proto.ops[i]
+		if chainSkip[i] then goto continue end
+		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
-		if not SUPPORTED[op] then error("jit: unsupported op " .. (NAMES[op] or tostring(op)), 0) end
-		if op == Op.VARARG then
+		if op == Op.CALL then
+			if not inlineInfo[i] then
+				error("jit: unsupported op CALL (not an inlinable foreign function)", 0)
+			end
+			touch(a)
+			for r = a + 1, a + b - 1 do touch(r) end
+			dynTop = c == 0 and a + 1 or nil
+		elseif not SUPPORTED[op] then
+			error("jit: unsupported op " .. (NAMES[op] or tostring(op)), 0)
+		elseif op == Op.VARARG then
 			if b < 2 then error("jit: dynamic varargs are not supported", 0) end
 			for r = a, a + b - 2 do touch(r) end
 		elseif op == Op.RET then
-			if b == 0 then error("jit: dynamic returns are not supported", 0) end
-			for r = a, a + b - 2 do touch(r) end
+			if b == 0 then
+				if not dynTop then error("jit: dynamic returns are not supported", 0) end
+				retN[i] = dynTop - a
+				for r = a, dynTop - 1 do touch(r) end
+			else
+				for r = a, a + b - 2 do touch(r) end
+			end
 		elseif op == Op.LOADK then
-			if b >= 1 and b <= #proto.consts and not proto.consts[b] then
+			if b >= 1 and b <= #consts and not consts[b] then
 				error("jit: only number, boolean and nil constants are supported", 0)
 			end
 			touch(a)
@@ -205,29 +368,40 @@ local function compileProto(proto)
 			touch(a) touch(b)
 			if BINARY[op] then touch(c) end
 		end
+		::continue::
 	end
 	for t in pairs(targets) do
 		if t < 1 or t > nops then error("jit: jump target out of range", 0) end
 	end
 
 	local m = asm.new()
-	local frame = math.floor(((maxReg + 1) * 8 + 15) / 16) * 16
+	local raw = (maxReg + 1) * 8
+	local frame = math.ceil((SAVED + raw + 8) / 16) * 16 - 8   -- ≡ 8 (mod 16)
 	m:push(rbp)
 	m:mov(rbp, rsp)
-	if frame > 0 then m:sub(rsp, frame) end
-	m:mov(r9, QNAN)   -- the NaN-box tag, for every number guard
+	m:push(rbx)
+	m:push(r12)
+	m:push(r13)
+	m:push(r14)
+	m:push(r15)
+	m:sub(rsp, frame)
+	m:mov(rbx, rdx)      -- result slot
+	m:mov(r12, rcx)      -- constant Values
+	m:mov(r13, rdi)      -- argument Values
+	m:mov(r14, rsi)      -- nargs
+	m:mov(r15, QNAN)     -- the NaN-box tag, for every number guard
 
 	-- rax = the raw bits of the slot at rbp+off; bails when not a number.
 	local function guardNum(off)
 		m:load(rax, rbp, off)
 		m:mov(r10, rax)
-		m:band(r10, r9)
-		m:cmp(r10, r9)
+		m:band(r10, r15)
+		m:cmp(r10, r15)
 		m:je("bail")
 	end
 
 	-- reg = the boxed nil / boolean Value (QNAN|1, QNAN|2, QNAN|3).
-	local function loadBoxed(reg, low) m:mov(reg, r9) m:add(reg, low) end
+	local function loadBoxed(reg, low) m:mov(reg, r15) m:add(reg, low) end
 
 	-- Flags for "R[r] is falsy": nil and false are QNAN|1 and QNAN|2, so
 	-- bits - (QNAN|1) <= 1 (unsigned) exactly for the falsy values.
@@ -244,27 +418,47 @@ local function compileProto(proto)
 		m:cvtsi2sd(xmm3, rax)
 	end
 
+	local function epilogue()
+		m:mov(rsp, rbp)
+		m:sub(rsp, SAVED)
+		m:pop(r15)
+		m:pop(r14)
+		m:pop(r13)
+		m:pop(r12)
+		m:pop(rbx)
+		m:pop(rbp)
+		m:ret()
+	end
+
 	for i = 1, nops do
 		if targets[i] then m:label("pc" .. i) end
-		local ins = proto.ops[i]
+		if chainSkip[i] then goto next end
+		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
-		if op == Op.VARARG then
+		if op == Op.CALL and inlineInfo[i] then
+			local info = inlineInfo[i]
+			for j = 0, info.nargs - 1 do guardNum(slot(a + 1 + j)) end
+			for j = 0, info.nargs - 1 do m:loadsd(XMM[j], rbp, slot(a + 1 + j)) end
+			m:mov(rax, info.addr)
+			m:call(rax)
+			if info.store then m:storesd(rbp, slot(a), xmm0) end
+		elseif op == Op.VARARG then
 			local n = b - 1
 			-- Fewer arguments than wanted: bail; the interpreter pads with
 			-- nil and raises the proper error.
-			m:cmp(rsi, n)
+			m:cmp(r14, n)
 			m:jl("bail")
 			for j = 0, n - 1 do
-				m:load(rax, rdi, 8 * j)
+				m:load(rax, r13, 8 * j)
 				m:mov(r10, rax)
-				m:band(r10, r9)
-				m:cmp(r10, r9)
+				m:band(r10, r15)
+				m:cmp(r10, r15)
 				m:je("bail")   -- not a number: bail out
 				m:store(rbp, slot(a + j), rax)
 			end
 		elseif op == Op.LOADK then
-			if b >= 1 and b <= #proto.consts then
-				m:load(rax, rcx, 8 * (b - 1))
+			if b >= 1 and b <= #consts then
+				m:load(rax, r12, 8 * (b - 1))
 			else
 				loadBoxed(rax, 1)   -- the VM reads out-of-range constants as nil
 			end
@@ -302,12 +496,12 @@ local function compileProto(proto)
 			m:cmp(rax, r10)
 			m:je("eq" .. i)
 			m:mov(r11, rax)
-			m:band(r11, r9)
-			m:cmp(r11, r9)
+			m:band(r11, r15)
+			m:cmp(r11, r15)
 			m:je("bail")
 			m:mov(r11, r10)
-			m:band(r11, r9)
-			m:cmp(r11, r9)
+			m:band(r11, r15)
+			m:cmp(r11, r15)
 			m:je("bail")
 			loadBoxed(rax, 2)
 			m:jmp("eqd" .. i)
@@ -380,27 +574,25 @@ local function compileProto(proto)
 			m:jae("pc" .. (i + 1 + b))  -- it >= fin: loop
 			m:label("fld" .. i)
 		elseif op == Op.RET then
-			for j = 0, b - 2 do
+			local n = b >= 1 and b - 1 or retN[i]
+			for j = 0, n - 1 do
 				m:load(rax, rbp, slot(a + j))
-				m:store(rdx, 8 * j, rax)
+				m:store(rbx, 8 * j, rax)
 			end
-			m:mov(rax, b - 1)
-			m:mov(rsp, rbp)
-			m:pop(rbp)
-			m:ret()
+			m:mov(rax, n)
+			epilogue()
 		end
+		::next::
 	end
 
 	-- The bailout: -1 sends the call to the interpreted closure.
 	m:label("bail")
 	m:mov(rax, -1)
-	m:mov(rsp, rbp)
-	m:pop(rbp)
-	m:ret()
+	epilogue()
 
 	local blob = {}
-	for i = 1, #proto.consts do
-		blob[i] = proto.consts[i] or "\0\0\0\0\0\0\0\0"
+	for i = 1, #consts do
+		blob[i] = consts[i] or "\0\0\0\0\0\0\0\0"
 	end
 	return m:bytes(), table.concat(blob)
 end
@@ -449,8 +641,8 @@ local function exec(code, consts)
 end
 
 --- Compiles chunk source (or an ljbc image) to machine code and returns it
---- as a callable value. Calls run the machine code; a non-number argument
---- bails out to an interpreted copy of the chunk.
+--- as a callable value. Calls run the machine code; a guard failure bails
+--- out to an interpreted copy of the chunk.
 ---@param src string
 ---@return cdata
 function M.compile(src)
@@ -474,6 +666,32 @@ function M.compile(src)
 	-- and hands it back to the OS when the function dies.
 	ffi.gc(fn, function() C.munmap(page, size) end)
 	return fn
+end
+
+--- The compilation counter (stage 3): returns a wrapper that interprets the
+--- chunk for the first n calls and then compiles it to machine code, so a
+--- hot function starts paying its compile cost only once it is known hot.
+--- A chunk that fails to compile stays interpreted.
+---@param src string  chunk source or an ljbc image
+---@param n? number   calls before compiling (default 16)
+---@return function
+function M.watch(src, n)
+	if not onLj then error("jit.watch only works on the lj VM", 0) end
+	local budget = n or 16
+	local compiled, failed
+	local fallback = assert(load(src, "=(jit.watch)"))
+	return function(...)
+		if compiled then return compiled(...) end
+		if not failed then
+			budget = budget - 1
+			if budget < 0 then
+				failed = true   -- one compile attempt; failure blacklists
+				local ok, f = pcall(M.compile, src)
+				if ok then compiled = f return compiled(...) end
+			end
+		end
+		return fallback(...)
+	end
 end
 
 -- Exposed for the tests running on the host toolchain.

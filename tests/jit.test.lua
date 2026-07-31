@@ -430,3 +430,83 @@ test.it("loops give the same answers compiled and interpreted", function()
 		print(f.calls, f.bails)
 	]]), "140\t140\n1\t0")
 end)
+
+-- ============================================================================
+-- End-to-end: inlined foreign calls (stage 3)
+--
+-- A call to a bound foreign function with an all-f64 signature (the whole
+-- math library is that) compiles to a bare SysV call to its address.
+-- ============================================================================
+
+test.it("calls to f64 ffi functions become bare machine-code calls", function()
+	test.equal(p("f(2.7), f(-2.3), f.calls, f.bails",
+		"local f = jit.compile('local x = ... return math.floor(x)')"), "2\t-3\t2\t0")
+	-- sqrt inside a numeric loop: bit-identical to the interpreter.
+	test.equal(out([[
+		local src = 'local x = ... local s = 0 for i = 1, 100 do s = s + math.sqrt(i * x) end return s'
+		local f = jit.compile(src)
+		local g = load(src)
+		print(f(2.5), g(2.5))
+		print(f.calls, f.bails)
+	]]), "1061.6761386276\t1061.6761386276\n1\t0")
+end)
+
+test.it("inlined calls pass several double arguments", function()
+	test.equal(out([[
+		local libc = ffi.lib("c", { pow = ffi.fn({ ffi.f64, ffi.f64 }, ffi.f64) })
+		mypow = { pow = libc.pow }
+		local f = jit.compile('local a, b = ... return mypow.pow(a, b)')
+		print(f(2, 10), f(3, 3), f.bails)
+	]]), "1024\t27\t0")
+end)
+
+test.it("an inlined call with no wanted results still runs", function()
+	test.equal(p("f(5.5)",
+		"local f = jit.compile('local x = ... math.floor(x) return x')"), "5.5")
+end)
+
+test.it("nested inlined calls", function()
+	test.equal(p("f(16)",
+		"local f = jit.compile('local x = ... return math.floor(math.sqrt(x) + 0.5)')"), "4")
+end)
+
+test.it("a non-number argument to an inlined call bails out", function()
+	test.equal(
+		p("select(2, pcall(f, 'x'))", "local f = jit.compile('local x = ... return math.floor(x)')"),
+		"ffi: a number argument expected")
+end)
+
+test.it("a shadowed global is a compile error, never a wrong call", function()
+	test.includes(out([[
+		local real = math.floor
+		math.floor = function(x) return 999 end
+		local ok, err = pcall(jit.compile, 'local x = ... return math.floor(x)')
+		math.floor = real
+		print(ok, err)
+	]]), "jit: unsupported op CALL")
+end)
+
+test.it("non-f64 ffi signatures are not inlined", function()
+	test.includes(
+		p("select(2, pcall(jit.compile, 'return os.clock()'))"),
+		"jit: unsupported op CALL")
+end)
+
+-- ============================================================================
+-- End-to-end: jit.watch (the compilation counter)
+-- ============================================================================
+
+test.it("jit.watch compiles after n calls and stays correct", function()
+	test.equal(out([[
+		local f = jit.watch('local a = ... return a * 2', 3)
+		for i = 1, 10 do assert(f(i) == i * 2) end
+		print(f(21))
+	]]), "42")
+end)
+
+test.it("jit.watch keeps an uncompilable chunk interpreted", function()
+	test.equal(out([[
+		local f = jit.watch('local a = ... return a .. "!"', 1)
+		print(f('x'), f('y'), f('z'))
+	]]), "x!\ty!\tz!")
+end)

@@ -446,3 +446,13 @@ test.it("ffi.jitbind validates its arguments", function()
 		[==[local ffi = require('ffi') local J = ffi.struct({ { 'a', ffi.ptr }, { 'b', ffi.ptr }, { 'c', ffi.ptr }, { 'd', ffi.i64 }, { 'e', ffi.i64 } }) local cd = J()]==]),
 		"ffi.jitbind expects a closure as the fallback")
 end)
+
+-- ============================================================================
+-- ffi.addr
+-- ============================================================================
+
+test.it("ffi.addr returns the address of an object as a pointer cdata", function()
+	test.equal(p("type(ffi.addr({})), type(ffi.addr(print)), ffi.addr(t) == ffi.addr(t)",
+		"local t = {}"), "cdata\tcdata\ttrue")
+	test.equal(p("select(2, pcall(ffi.addr, 5))"), "ffi.addr expects an object")
+end)

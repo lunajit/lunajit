@@ -17,8 +17,26 @@ The JIT is written in Lua. Only the parts that Lua cannot do are in C.
   pointer calls machine code" in `tests/ffi.test.lua`.
 - **Done: the compiler from bytecode to machine code, for leaf
   arithmetic.** Stage 2 below is implemented: `jit.compile(src)`
-  compiles a chunk to machine code. The rest of the stages are the
-  draft.
+  compiles a chunk to machine code.
+- **Done: loops.** JMP, JF, NOT, EQ (lj's bit equality), LT, and the
+  FPREP/FLOOP numeric-for pair compile, including boolean and nil
+  constants. Number guards bail out to the interpreter, which re-runs
+  the whole call; the subset has no side effects, so that is always
+  exact — including the NaN cases of the for-loop step test.
+- **Done: foreign calls.** A call to a bound foreign function whose
+  arguments and result are all f64 compiles to a bare SysV call to its
+  address: `math.floor(x)` is a guard, one `movsd`, and one `call` to
+  libc. The callee chain (`math.floor`) is resolved through the current
+  globals at compile time; a shadowed global resolves to a non-FFun and
+  is a compile error, never a wrong call. `ffi.addr(x)` (new) lets the
+  Lua-side compiler read the FFun's signature and entry point.
+- **Done: the compilation counter.** `jit.watch(src, n)` interprets a
+  chunk for n calls, then compiles it. A chunk that fails to compile
+  stays interpreted. Function-level only; loop-edge counters are a later
+  refinement.
+- **Not done: everything else.** Table access, closures and upvalues,
+  string-producing operations, calls to Lua closures (compiled or not),
+  and deoptimization are stage 4.
 
 ## The shape of the JIT
 
@@ -61,7 +79,10 @@ Calling convention between the VM and generated code (SysV):
 
 - In: `rdi` = pointer to the argument Values, `esi` = the argument
   count, `rdx` = pointer to the result Value slot, `rcx` = the constant
-  Values (8 bytes each, indexed like LOADK).
+  Values (8 bytes each, indexed like LOADK). The prologue moves these
+  into callee-saved registers (r13, r14, rbx, r12) so inlined foreign
+  calls may clobber the argument registers freely; r15 holds the QNAN
+  tag.
 - Each argument Value that the code loads is checked for the number tag
   (`(v & QNAN) == QNAN` is not a number). A non-number argument exits
   to the interpreter (see below). Too few arguments bail too; the
@@ -82,16 +103,25 @@ The code and its constants live on one mmap'd page (RW, then mprotect
 RX). A finalizer on the struct cdata munmaps the page when the function
 dies; the finalizer closure is also what keeps the page alive.
 
-### Stage 3: loops and native calls (Lua work)
+### Stage 3: loops and native calls (mostly done)
 
 - Compile `for` loops and `while` loops: labels and conditional jumps on
-  number compares (`ucomisd`).
-- Inline the hot C natives. First candidates: `string.byte` (one
-  bounds check + `loadb`), `string.char`, `math.floor` (one
-  `cvttsd2si`/`cvtsi2sd` pair or a roundsd), `type`. These are the
-  functions that make the pattern matcher and `string.buffer` slow.
-- Counters on functions and loop edges decide what to compile. Start
-  simple: compile a function after N calls. N is a tunable constant.
+  number compares (`ucomisd`). **Done.**
+- Foreign calls compile to bare machine-code calls. **Done** for
+  all-f64 signatures, which covers lj's whole math library (the stdlib's
+  `math.floor` & co. are `ffi.fn`-bound libc functions). Remaining:
+  integer/pointer signatures (needs marshalling beyond xmm registers),
+  and the hot C natives `string.byte`, `string.char`, `type` — these
+  need VM services (string results, allocation), so they land with
+  stage 4's runtime calls. A further refinement: recognize specific
+  functions (`floor` → one `roundsd`, `sqrt` → `sqrtsd`) instead of
+  calling libc.
+- Counters decide what to compile. **Done** at function level as
+  `jit.watch(src, n)`: compile after n calls; n is a tunable constant.
+  Loop-edge counters are a later refinement.
+- The end goal stays: the stdlib itself gets JIT-compiled automatically
+  as it exists — the stdlib is Lua and ffi code, so every stage of the
+  JIT makes it faster without changing it.
 
 ### Stage 4: the rest
 

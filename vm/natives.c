@@ -432,6 +432,14 @@ NAT(natFfiFill) {
     return 1;
 }
 
+// ffi.addr(x): the address of a heap object as a pointer cdata. The JIT
+// reads bound foreign functions through it when compiling calls.
+NAT(natFfiAddr) {
+    if (!isObj(ARG(0))) fail("ffi.addr expects an object");
+    RET(0, newPtrCdata(asObj(ARG(0))));
+    return 1;
+}
+
 // ffi.jitbind(fn, fallback): marks a struct cdata as a JIT-compiled function
 // and stores the interpreted closure it falls back to. The first cdata bound
 // registers its struct type: from then on the VM's call() runs fn.code
@@ -514,6 +522,7 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "gc", natFfiGc },
     { "ffi", "sizeof", natFfiSizeof },
     { "ffi", "string", natFfiString },
+    { "ffi", "addr", natFfiAddr },
 };
 
 Value openLibs(void) {
