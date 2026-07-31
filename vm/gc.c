@@ -200,10 +200,20 @@ void gcDrainFinalizers(void) {
     if (draining) return;
     draining = true;
     while (finQueue) {
+        // Keep this node linked until its callback returns. A finalizer is
+        // allowed to allocate, which can run gcCollect recursively; the
+        // queue is a GC root, so this keeps both the callable and its target
+        // alive across that collection. Popping first leaves them reachable
+        // only through C temporaries, which is not a sound rooting strategy.
         FinNode *n = finQueue;
-        finQueue = n->next;
         Value r = NIL;
         call(n->fin, &n->target, 1, &r, 1);
+        // A collection during the callback can prepend further finalizers.
+        // Unlink this node in place rather than restoring finQueue from
+        // n->next and accidentally dropping those new queue entries.
+        FinNode **link = &finQueue;
+        while (*link != n) link = &(*link)->next;
+        *link = n->next;
         free(n);
     }
     draining = false;

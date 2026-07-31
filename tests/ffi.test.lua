@@ -478,6 +478,23 @@ test.it("a Lua function finalizer runs when the cdata dies", function()
 	]]), "fin ran")
 end)
 
+test.it("a foreign finalizer survives allocation during its callback", function()
+	-- The finalizer itself is only reachable from the queue while it runs.
+	-- malloc forces a collection, which used to free libc.free before ffiCall
+	-- reached it and turn ffi.array construction into a UAF.
+	test.equal(out([[
+		local ffi = require('ffi')
+		local libc = ffi.lib('c', {
+			malloc = ffi.fn({ ffi.u64 }, ffi.ptr),
+			free = ffi.fn({ ffi.ptr }, ffi.void),
+		})
+		local dead = ffi.gc(libc.malloc(1), libc.free)
+		for i = 1, 200000 do ffi.u8(i) end
+		local a = ffi.array(ffi.u8, 16)()
+		print(a[0], a[15], #a)
+	]]), "0\t0\t16")
+end)
+
 -- ============================================================================
 -- ffi.jitbind
 -- ============================================================================

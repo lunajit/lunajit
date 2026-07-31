@@ -132,6 +132,15 @@ end
 
 --- mov rd, rs | mov rd, imm (imm32 sign-extended, or movabs when wider).
 function M.mov(a, rd, x)
+	if type(x) == "cdata" then
+		-- lj's ffi.u64 carries an exact immediate address. Read its payload byte
+		-- by byte rather than converting it through a Lua double.
+		local p = ffi.cast(ffi.ptr(ffi.u8), ffi.addr(x) + 32)
+		rex(a, true, 0, rd)
+		u8(a, 0xB8 + rn(rd) % 8)
+		for i = 0, 7 do u8(a, p[i]) end
+		return
+	end
 	if type(x) == "number" then
 		if fits32(x) then
 			rex(a, true, 0, rd)

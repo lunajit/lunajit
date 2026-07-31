@@ -24,6 +24,9 @@ void tabSet(Table *t, Value key, Value v) {
         // array part.  Anything sparser goes to the hash part.
         if (ai == t->alen + 1 && !isNil(v)) {
             if (ai > t->acap) {
+                // Array capacities are powers of two; the next capacity above
+                // 2^31 cannot be represented in uint32_t.
+                if (ai > UINT32_MAX / 2) fail("table too large");
                 uint32_t cap = t->acap ? t->acap : 1;
                 while (cap < ai) cap *= 2;
                 Value *arr = realloc(t->arr, cap * sizeof(Value));
@@ -38,9 +41,10 @@ void tabSet(Table *t, Value key, Value v) {
         }
     }
     Value k = normKey(key);
-    if (t->n * 2 >= t->cap) {
+    if (t->n >= (t->cap + 1) / 2) {
         // Rehash into a bigger table.  Slots whose value went back to nil are
         // dropped here; that is the only time deleted keys are reclaimed.
+        if (t->cap > UINT32_MAX / 2) fail("table too large");
         uint32_t cap = t->cap ? t->cap * 2 : 8;
         Slot *slots = malloc(cap * sizeof(Slot));
         if (!slots) fail("out of memory");

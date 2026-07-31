@@ -530,12 +530,6 @@ test.it("a shadowed global is a compile error, never a wrong call", function()
 	]]), "jit: unsupported op CALL")
 end)
 
-test.it("non-f64 ffi signatures are not inlined", function()
-	test.includes(
-		p("select(2, pcall(jit.compile, 'return os.clock()'))"),
-		"jit: unsupported op CALL")
-end)
-
 -- ============================================================================
 -- End-to-end: runtime calls (tables, globals, concat, strings)
 --
@@ -681,6 +675,20 @@ test.it("jit.off() keeps hot loops interpreted; jit.on() re-enables", function()
 		local b = f()
 		print(a, b, offCompiled, jit.iscompiled(f))
 	]]), "5050\t5050\tfalse\ttrue")
+end)
+
+test.it("jit.off(fn) permanently blacklists one function", function()
+	test.equal(out([[
+		local function f()
+			local s = 0
+			for i = 1, 100 do s = s + i end
+			return s
+		end
+		jit.off(f)
+		print(f(), jit.iscompiled(f))
+		jit.on()
+		print(f(), jit.iscompiled(f))
+	]]), "5050\tfalse\n5050\tfalse")
 end)
 
 test.it("a guard failure inside a hot loop falls back exactly", function()

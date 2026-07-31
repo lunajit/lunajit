@@ -16,6 +16,8 @@ extern Value globals;        // the globals table
 extern Value compilerFn;     // the embedded compiler's compile(), or NIL
 extern const CType *jitType; // the jit function struct, registered by ffi.jitbind
 void jitSetEnabled(int on);    // jit.on()/jit.off(): hot counters and machine-code dispatch
+void jitCompileEnter(void);    // suppress hot compilation in JIT/compiler infrastructure
+void jitCompileLeave(void);
 
 // The jit runtime helpers: generated code calls these directly (addresses
 // published through the jit.rt native); the interpreter shares them.

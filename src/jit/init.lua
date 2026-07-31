@@ -196,17 +196,51 @@ local function ptrTypes()
 	if not u8p then u8p, u32p = ffi.ptr(ffi.u8), ffi.ptr(ffi.u32) end
 end
 
+-- Addresses passed to the assembler must stay as ffi.u64 cdata. Converting a
+-- pointer through a Lua number truncates its low bits once ASLR places it
+-- above 2^53.
+local function ptrU64(p) return ffi.cast(ffi.u64, p) end
+local function loadU64(base, off)
+	local v = ffi.u64()
+	ffi.copy(ffi.addr(v) + 32, base + off, 8)
+	return v
+end
+local function objectValueU64(x)
+	ptrTypes()
+	local v, p = ffi.u64(), ffi.addr(x)
+	ffi.copy(ffi.addr(v) + 32, ffi.addr(p) + 32, 6)
+	local bytes = ffi.cast(u8p, ffi.addr(v) + 32)
+	bytes[6], bytes[7] = 0xFC, 0xFF
+	return v
+end
+
 --- 4 bytes at base+off as a number.
 local function peek4(base, off)
 	ptrTypes()
 	return ffi.cast(u32p, base + off)[0]
 end
 
---- The pointer (48-bit) at base+off as a number.
-local function peekPtr(base, off)
+--- A little-endian uint16 at base+off. This avoids coupling reflected field
+--- counts to a packed 32-bit read.
+local function peek2(base, off)
 	ptrTypes()
-	local p = ffi.cast(u32p, base + off)
-	return p[0] + p[1] * 2 ^ 32
+	local p = ffi.cast(u8p, base + off)
+	return p[0] + p[1] * 256
+end
+
+--- The pointer at base+off, kept as cdata so ASLR addresses never pass
+--- through a Lua double.
+local function peekPtr(base, off)
+	return ffi.cast(ffi.ptr, loadU64(base, off))
+end
+
+--- An object Value at base+off, unboxed to its raw pointer.
+local function peekObjPtr(base, off)
+	ptrTypes()
+	local v = loadU64(base, off)
+	local bytes = ffi.cast(u8p, ffi.addr(v) + 32)
+	bytes[6], bytes[7] = 0, 0
+	return ffi.cast(ffi.ptr, v)
 end
 
 --- n bytes at addr as a string.
@@ -245,14 +279,14 @@ local function ffunPlan(fn)
 	if cached ~= nil then return cached or nil end
 	ptrTypes()
 	local plan = false
-	local base = tonumber(ffi.addr(fn))
+	local base = ffi.addr(fn)
 	if peek4(base, 0) % 256 == 5 then   -- O_FFN
 		local sig = peek4(base, 16)
 		local ret, na = sig % 256, math.floor(sig / 65536) % 65536
 		local args = {}
 		local w = ffi.cast(u8p, base + 32)   -- sig[1..na], one F_* byte each
 		for i = 0, na - 1 do args[i + 1] = w[i] end
-		plan = { addr = peekPtr(base, 24), ret = ret, args = args, nargs = na }
+		plan = { addr = loadU64(base, 24), ret = ret, args = args, nargs = na }
 	end
 	planCache[fn] = plan
 	return plan or nil
@@ -291,9 +325,9 @@ end
 ---@return lj.jit.Proto
 local function reflectProto(base)
 	local heads = peek4(base, 16)   -- numParams, hasVararg, numRegs, pad
-	local counts = peek4(base, 20)  -- numUpvals | numConsts << 16
-	local nconsts = math.floor(counts / 65536)
-	local nops = peek4(base, 24) % 65536
+	local nupvals = peek2(base, 20)
+	local nconsts = peek2(base, 22)
+	local nops = peek2(base, 24)
 	-- The constant Values as raw bytes; consts[0] (nil) sits at offset 1.
 	ptrTypes()
 	local caddr = peekPtr(base, 40)
@@ -307,8 +341,7 @@ local function reflectProto(base)
 			-- bytes, which the CLOSURE op's generated code needs (the GC
 			-- traces the proto through the chunk's own constant, so the
 			-- blob's copy stays valid).
-			local addr = 0
-			for j = 5, 0, -1 do addr = addr * 256 + raw[o + j] end
+			local addr = peekObjPtr(caddr, o)
 			local kind = peek4(addr, 0) % 256
 			if kind == 0 then   -- O_STR
 				strs[i] = peekStr(peekPtr(addr, 24), peek4(addr, 16))
@@ -331,7 +364,7 @@ local function reflectProto(base)
 	end
 	return {
 		numParams = heads % 256, hasVararg = math.floor(heads / 256) % 256 ~= 0,
-		numUpvals = counts % 65536, consts = consts, strs = strs,
+		numUpvals = nupvals, consts = consts, strs = strs,
 		ops = decodeOps(peekStr(peekPtr(base, 48), nops * 4), 1, nops),
 	}
 end
@@ -407,14 +440,14 @@ local function runtime()
 	if not onLj or type(nativeRt) ~= "function" then rtCache = false return nil end
 	local t = nativeRt()
 	rtCache = {
-		gettab = tonumber(t.gettab), settab = tonumber(t.settab),
-		newtab = tonumber(t.newtab), concat = tonumber(t.concat),
-		len = tonumber(t.len), pow = tonumber(t.pow),
-		globals = tonumber(t.globals), str = tonumber(t.str),
-		call = tonumber(t.call), vararg = tonumber(t.vararg),
-		vpack = tonumber(t.vpack), setlist = tonumber(t.setlist),
-		closure = tonumber(t.closure), close = tonumber(t.close),
-		ptrbox = tonumber(t.ptrbox), strbox = tonumber(t.strbox),
+		gettab = ptrU64(t.gettab), settab = ptrU64(t.settab),
+		newtab = ptrU64(t.newtab), concat = ptrU64(t.concat),
+		len = ptrU64(t.len), pow = ptrU64(t.pow),
+		globals = ptrU64(t.globals), str = ptrU64(t.str),
+		call = ptrU64(t.call), vararg = ptrU64(t.vararg),
+		vpack = ptrU64(t.vpack), setlist = ptrU64(t.setlist),
+		closure = ptrU64(t.closure), close = ptrU64(t.close),
+		ptrbox = ptrU64(t.ptrbox), strbox = ptrU64(t.strbox),
 	}
 	return rtCache
 end
@@ -482,7 +515,8 @@ local function compileProto(proto, region)
 					local lib = resolveGlobal(t.lib)
 					local fn = type(lib) == "table" and lib[t.name] or nil
 					local plan = fn and ffunPlan(fn)
-					if plan and plan.nargs == ops[i][3] - 1 and ops[i][4] <= 2 and plan.nargs <= 14 then
+					if not plan then error("jit: unsupported op CALL", 0) end
+					if plan.nargs == ops[i][3] - 1 and ops[i][4] <= 2 and plan.nargs <= 14 then
 						-- The SysV register classes must both fit.
 						local ni, ns = 0, 0
 						for _, ty in ipairs(plan.args) do
@@ -494,8 +528,8 @@ local function compileProto(proto, region)
 							for p = t.first, t.last do chainSkip[p] = true end
 							bakedFns[fn] = true
 							inlineInfo[i] = {
-								plan = plan, store = ops[i][4] == 2,
-								callee = SIGN + QNAN + tonumber(ffi.addr(fn)),
+								plan = plan, store = ops[i][4] == 2 or ops[i][4] == 0,
+								callee = objectValueU64(fn),
 							}
 						end
 					end
@@ -960,6 +994,10 @@ local function compileProto(proto, region)
 			m:mov(rax, r == F_PTR and rt.ptrbox or rt.strbox)
 			m:call(rax)
 			if info.store then m:store(rbp, dst, rax) end
+		end
+		if c == 0 then
+			m:mov(rax, a + 1)
+			m:store(rbp, topOff, rax)
 		end
 		m:jmp(done)
 		-- The slow path: the callee is known (the plan resolved it), so its
@@ -1474,7 +1512,7 @@ function M._hot(closure, fromLoop)
 	if not onLj then return nil end
 	local ok, fn = pcall(function()
 		setup()
-		local proto = reflectProto(peekPtr(tonumber(ffi.addr(closure)), 16))
+		local proto = reflectProto(peekPtr(ffi.addr(closure), 16))
 		-- Keep ordinary call-hot compilation to the original parameterless
 		-- subset. This prevents the compiler/JIT implementation's own
 		-- parameterized helpers from becoming hot while compiling a program.
@@ -1517,7 +1555,7 @@ function M._hotloop(closure, floopPc)
 	if not onLj then return nil end
 	local ok, fn = pcall(function()
 		setup()
-		local proto = reflectProto(peekPtr(tonumber(ffi.addr(closure)), 16))
+		local proto = reflectProto(peekPtr(ffi.addr(closure), 16))
 		local ops = proto.ops
 		local hi = floopPc
 		if not ops[hi] or ops[hi][1] ~= Op.FLOOP then error("jit: not a for-loop edge", 0) end
@@ -1556,7 +1594,7 @@ end
 function M.iscompiled(fn)
 	if compiledFns[fn] ~= nil then return true end
 	if not onLj or type(fn) ~= "function" then return false end
-	local base = tonumber(ffi.addr(fn))
+	local base = ffi.addr(fn)
 	if peek4(base, 0) % 256 ~= 2 then return false end   -- O_CLO
 	-- An object Value is SIGN|QNAN|ptr48: the top byte is 0xFF; NIL and
 	-- FALSE are QNAN|1 / QNAN|2 with a 0x7F top byte. The jit slot is at
@@ -1584,7 +1622,7 @@ function M.on() if onLj and nativeOn then nativeOn() end end
 
 --- Turns the JIT off: no hot compilation, and compiled functions run their
 --- interpreted fallback.
-function M.off() if onLj and nativeOff then nativeOff() end end
+function M.off(fn) if onLj and nativeOff then nativeOff(fn) end end
 
 --- The compilation counter (stage 3): returns a wrapper that interprets the
 --- chunk for the first n calls and then compiles it to machine code, so a

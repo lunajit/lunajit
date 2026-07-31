@@ -49,6 +49,9 @@ typedef int (*JitFn)(Value *args, int nargs, Value *ret, const void *consts,
 
 static int jitThreshold = -1;   // <0: unresolved
 static int jitEnabled = 1;      // jit.on()/jit.off() flip this; LJ_NOJIT starts it off
+// Compiling runs Lua helpers (the bundled compiler, JIT reflection, and FFI).
+// Those helpers must not recursively become hot while they inspect VM memory.
+static int jitCompiling;
 
 static int jitThresholdGet(void) {
     if (jitThreshold < 0) {
@@ -64,6 +67,17 @@ static int jitThresholdGet(void) {
 void jitSetEnabled(int on) { jitEnabled = on != 0; }
 
 static void jitHot(Closure *cl, int fromLoop) {
+    if (jitCompiling) { cl->jit = FALSE; cl->region = FALSE; return; }
+    // The JIT implementation is compilation infrastructure. Its helper
+    // closures can recursively trigger hot compilation, so keep only this
+    // bundle interpreted. The compiler and standard library remain eligible.
+    const char *name = cl->proto->srcName;
+    if (name && (!strcmp(name, "<jit>") || !strcmp(name, "<compiler>") ||
+                 !strcmp(name, "src/stdlib/init.lua"))) {
+        cl->jit = FALSE;
+        cl->region = FALSE;
+        return;
+    }
     // jit._hot is resolved fresh: at startup the counters can cross the
     // threshold before the jit bundle has published the global, and a cached
     // failure would turn the jit off for the whole process.
@@ -76,8 +90,10 @@ static void jitHot(Closure *cl, int fromLoop) {
     // parameter slots are required to preserve the loop's values.
     Value args[2] = { obj(cl), boo(fromLoop) }, ret[1];
     int n = fromLoop ? 2 : 1;
-    if (call(h, args, n, ret, 1) == 1 && isKind(ret[0], O_CD))
-        cl->jit = ret[0];
+    jitCompiling++;
+    int got = call(h, args, n, ret, 1);
+    jitCompiling--;
+    if (got == 1 && isKind(ret[0], O_CD)) cl->jit = ret[0];
 }
 
 // A numeric for-loop's back-edge crossed the hot threshold: hand the closure
@@ -87,12 +103,16 @@ static void jitHot(Closure *cl, int fromLoop) {
 // (the region body has no observable side effects, so re-running it is
 // exact).
 static void jitHotLoop(Closure *cl, int floopPc) {
+    if (jitCompiling) { cl->jit = FALSE; cl->region = FALSE; return; }
     Value m = tabGet(asObj(globals), str("jit"));
     Value h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hotloop")) : NIL;
     if (!isKind(h, O_CLO)) { cl->calls = 0; return; }   // not loaded yet: retry later
     cl->region = FALSE;   // blacklist first: a failing compile never retries
     Value args[2] = { obj(cl), num(floopPc + 1) }, ret[1];
-    if (call(h, args, 2, ret, 1) == 1 && isKind(ret[0], O_CD)) {
+    jitCompiling++;
+    int got = call(h, args, 2, ret, 1);
+    jitCompiling--;
+    if (got == 1 && isKind(ret[0], O_CD)) {
         cl->region = ret[0];
         cl->regionPc = floopPc;
     } else {

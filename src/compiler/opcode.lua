@@ -272,6 +272,12 @@ local function write(v, out)
 		out[#out + 1] = '},opCount=' .. v.opCount .. ',numParams=' .. (v.numParams or 0)
 		out[#out + 1] = ',hasVararg=' .. tostring(v.hasVararg or false)
 		out[#out + 1] = ',numRegs=' .. (v.numRegs or 0)
+		if v.lines then
+			out[#out + 1] = ',lines={' .. table.concat(v.lines, ',') .. '}'
+		end
+		if v.cols then
+			out[#out + 1] = ',cols={' .. table.concat(v.cols, ',') .. '}'
+		end
 		if v.upvalues and #v.upvalues > 0 then
 			out[#out + 1] = ',upvalues={' .. table.concat(v.upvalues, ',') .. '}'
 		end

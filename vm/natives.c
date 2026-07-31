@@ -493,11 +493,23 @@ NAT(natJitRt) {
     return 1;
 }
 
-// jit.on()/jit.off(): turn the JIT's hot counters and machine-code dispatch
-// on and off, for before/after benchmark comparisons. The jit bundle
-// republishes these on the Lua-side jit table.
+// jit.on()/jit.off(): without an argument, turn the JIT's hot counters and
+// machine-code dispatch on and off for before/after benchmark comparisons.
+// jit.off(fn) permanently blacklists one Lua closure from automatic JIT
+// compilation; this is used by implementation code that must stay interpreted.
+// The jit bundle republishes these on the Lua-side jit table.
 NAT(natJitOn) { jitSetEnabled(1); return 0; }
-NAT(natJitOff) { jitSetEnabled(0); return 0; }
+NAT(natJitOff) {
+    (void)r;
+    if (n > 0 && isKind(ARG(0), O_CLO)) {
+        Closure *cl = asObj(ARG(0));
+        cl->jit = FALSE;
+        cl->region = FALSE;
+        return 0;
+    }
+    jitSetEnabled(0);
+    return 0;
+}
 
 // loadbc(src, name?): like load, but returns the ljbc image instead of a
 // callable chunk. The JIT compiles machine code from these bytes.

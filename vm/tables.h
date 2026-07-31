@@ -26,8 +26,12 @@ static inline Value normKey(Value k) { return isNum(k) && asNum(k) == 0 ? num(0)
 static inline bool arrayKey(Value k, uint32_t *out) {
     if (!isNum(k)) return false;
     double d = asNum(k);
+    // A floating-to-unsigned conversion outside the destination range is
+    // undefined behavior. Check before converting so arbitrary numeric keys
+    // remain hash keys rather than tripping UBSan.
+    if (d < 1 || d > UINT32_MAX) return false;
     uint32_t i = (uint32_t)d;
-    if (i < 1 || (double)i != d) return false;
+    if ((double)i != d) return false;
     *out = i;
     return true;
 }

@@ -97,8 +97,8 @@ void scalarStore(uint8_t *p, int ct, double d) {
     case CT_I32: { int32_t x = (int32_t)(int64_t)d; memcpy(p, &x, 4); break; }
     case CT_U32: { uint32_t x = (uint32_t)(uint64_t)(int64_t)d; memcpy(p, &x, 4); break; }
     case CT_I64: { int64_t x = (int64_t)d; memcpy(p, &x, 8); break; }
-    case CT_U64: { uint64_t x = (uint64_t)(int64_t)d; memcpy(p, &x, 8); break; }
-    case CT_PTR: { void *x = (void *)(uintptr_t)(uint64_t)(int64_t)d; memcpy(p, &x, 8); break; }
+    case CT_U64: { uint64_t x = (uint64_t)d; memcpy(p, &x, 8); break; }
+    case CT_PTR: { void *x = (void *)(uintptr_t)(uint64_t)d; memcpy(p, &x, 8); break; }
     default: break;
     }
 }
@@ -212,6 +212,24 @@ static const CType *cdataResultType(Value x, Value y) {
 }
 
 Value arithResult(Value xv, Value yv, double res) {
+    // Pointer arithmetic must not pass through `res`: a double cannot retain
+    // the low bits of an ASLR address. Keep the pointer payload exact and
+    // apply the numeric offset directly.
+    CData *p = isKind(xv, O_CD) ? asObj(xv) : NULL;
+    Value offset = yv;
+    if (!p || p->ct->ct != CT_PTR) {
+        p = isKind(yv, O_CD) ? asObj(yv) : NULL;
+        offset = xv;
+    }
+    if (p && p->ct->ct == CT_PTR && isNum(offset)) {
+        uintptr_t raw;
+        memcpy(&raw, p->data, 8);
+        int64_t scale = p->ct->base ? (int64_t)p->ct->base->size : 1;
+        raw += (uintptr_t)((int64_t)asNum(offset) * scale);
+        Value v = newCdata(p->ct);
+        memcpy(((CData *)asObj(v))->data, &raw, 8);
+        return v;
+    }
     if (!isKind(xv, O_CD) && !isKind(yv, O_CD)) return num(res);
     const CType *ct = cdataResultType(xv, yv);
     Value v = newCdata(ct);
@@ -230,6 +248,12 @@ Value bitResult(Value xv, Value yv, int64_t res) {
 
 void cdataInit(CData *c, Value v) {
     if (c->ct->ct == CT_PTR) {
+        // ffi.u64 is also used to carry raw pointers for the JIT. Preserve
+        // its bits rather than converting the address through a double.
+        if (isKind(v, O_CD) && ((CData *)asObj(v))->ct->ct == CT_U64) {
+            memcpy(c->data, ((CData *)asObj(v))->data, 8);
+            return;
+        }
         void *p = valueToPtr(v);
         memcpy(c->data, &p, 8);
         return;
@@ -238,6 +262,12 @@ void cdataInit(CData *c, Value v) {
         CData *s = asObj(v);
         if (s->ct->ct == CT_STRUCT)
             fail("ffi: cannot convert this cdata to a number");
+        // Preserve all address bits when a pointer becomes ffi.u64. Lua
+        // numbers cannot represent arbitrary 64-bit virtual addresses.
+        if (c->ct->ct == CT_U64 && s->ct->ct == CT_PTR) {
+            memcpy(c->data, s->data, 8);
+            return;
+        }
         scalarStore(c->data, c->ct->ct, scalarLoad(s->data, s->ct->ct));
         return;
     }
