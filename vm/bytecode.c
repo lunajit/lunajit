@@ -6,6 +6,12 @@
 #include "gc.h"
 #include "strings.h"
 
+void tagProto(Proto *p, const char *name) {
+    p->srcName = name;
+    for (int i = 1; i <= p->numConsts; i++)
+        if (isKind(p->consts[i], O_PRO)) tagProto(asObj(p->consts[i]), name);
+}
+
 static uint8_t r8(Reader *r) {
     if (r->p >= r->end) fail("truncated bytecode");
     return *r->p++;
@@ -62,5 +68,19 @@ Proto *readProto(Reader *r) {
     if (!p->code) fail("out of memory");
     memcpy(p->code, r->p, len);
     r->p += len;
+
+    // Debug info: the source position of each op, for error tracebacks.
+    size_t dlen = (size_t)p->numOps * 8;
+    if (r->p + dlen > r->end) fail("truncated bytecode");
+    p->lines = malloc(p->numOps * sizeof(uint32_t) + 1);
+    p->cols = malloc(p->numOps * sizeof(uint32_t) + 1);
+    if (!p->lines || !p->cols) fail("out of memory");
+    for (int i = 0; i < p->numOps; i++) {
+        uint32_t ln = 0, cl = 0;
+        for (int j = 0; j < 4; j++) ln |= (uint32_t)r8(r) << (j * 8);
+        for (int j = 0; j < 4; j++) cl |= (uint32_t)r8(r) << (j * 8);
+        p->lines[i] = ln;
+        p->cols[i] = cl;
+    }
     return p;
 }

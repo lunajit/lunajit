@@ -20,15 +20,19 @@ Value compilerFn = NIL;
 const CType *jitType;
 
 // A JIT-compiled function is a struct cdata (see src/jit):
-//   +0  code      machine code: int fn(Value *args, int nargs, Value *ret, const void *consts)
+//   +0  code      machine code with the jit calling convention (below)
 //   +8  fallback  the interpreted closure as a raw Value (traced by the GC)
 //   +16 consts    the constant Values the generated code loads
 //   +24 calls     how often the machine code ran
 //   +32 bails     how often it bailed out to the interpreter
-// The code returns the number of results, or -1 when a guard fails; the
-// call then falls back to the interpreted closure. A function that keeps
-// bailing is blacklisted and stays in the interpreter.
-typedef int (*JitFn)(Value *args, int nargs, Value *ret, const void *consts);
+// The jit calling convention: rdi = argument Values, esi = nargs, rdx =
+// result Value slot, rcx = the constant Values, r8 = the closure the code
+// was compiled from (for GETUPV/SETUPV/CLOSURE), r9 = nres (for truncating
+// dynamic returns). It returns the number of results written, or -1 to bail
+// out to the interpreter. A function that keeps bailing is blacklisted and
+// stays in the interpreter.
+typedef int (*JitFn)(Value *args, int nargs, Value *ret, const void *consts,
+                     void *cl, long nres);
 
 #define JIT_MAX_BAILS 16
 
@@ -109,13 +113,16 @@ static int callJit(CData *j, Value *args, int nargs, Value *ret, int nres) {
     memcpy(&calls, j->data + 24, 8);
     memcpy(&bails, j->data + 32, 8);
     int got = -1;
+    Value fb;
+    memcpy(&fb, j->data + 8, 8);
     if (jitEnabled && bails <= JIT_MAX_BAILS) {
         void *code, *consts;
         memcpy(&code, j->data, 8);
         memcpy(&consts, j->data + 16, 8);
         calls++;
         memcpy(j->data + 24, &calls, 8);
-        got = ((JitFn)code)(args, nargs, ret, consts);
+        // The closure the code was compiled from is the fallback.
+        got = ((JitFn)code)(args, nargs, ret, consts, asObj(fb), nres);
         if (got < 0) {
             bails++;
             memcpy(j->data + 32, &bails, 8);
@@ -125,8 +132,6 @@ static int callJit(CData *j, Value *args, int nargs, Value *ret, int nres) {
         if (nres >= 0 && got > nres) got = nres;
         return got;
     }
-    Value fb;
-    memcpy(&fb, j->data + 8, 8);
     // A hot-compiled closure stores this same JIT cdata in its `jit` field.
     // Dispatching through call(fb) would therefore re-enter callJit forever
     // after a guard failure; the fallback is guaranteed to be a closure.
@@ -219,6 +224,110 @@ Value jitRtLen(Value x) {
     return NIL;   // unreachable: fail longjmps
 }
 
+// A general CALL. The generated code's register slots descend from the
+// given addresses (slot r+1 is 8 bytes below slot r), so the arguments are
+// marshalled into ascending buffers for the VM's call() and the results
+// copied back. want < 0 keeps every result and reports the count (the
+// generated code tracks it as the frame top); want >= 0 truncates and pads
+// with nil, exactly like the interpreter's CALL case. maxout bounds the
+// results to the slots the generated frame actually has.
+int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, int maxout) {
+    if (nargs < 0) nargs = 0;
+    if (nargs > REGS) fail("too many arguments");
+    Value args[REGS], out[REGS];
+    for (int j = 0; j < nargs; j++) args[j] = argA[-j];
+    int got = call(fn, args, nargs, out, want);
+    int n = want >= 0 ? want : got;
+    if (n > maxout) fail("too many results");
+    for (int j = 0; j < n; j++) slotA[-j] = j < got ? out[j] : NIL;
+    return n;
+}
+
+// VARARG with a dynamic count: copies the nva varargs into the descending
+// slots at slotA and returns the count (the generated code turns it into
+// its frame top).
+int jitRtVararg(Value *slotA, const Value *va, int nva) {
+    if (nva < 0) nva = 0;
+    for (int j = 0; j < nva; j++) slotA[-j] = va[j];
+    return nva;
+}
+
+// VARARG packing (`function f(...xs)`): the varargs as a table with an `n`
+// field, like the interpreter's VARARG case.
+Value jitRtVarargPack(const Value *va, int nva) {
+    if (nva < 0) nva = 0;
+    Table *t = newTable();
+    for (int j = 0; j < nva; j++) tabSet(t, num(j + 1), va[j]);
+    tabSet(t, newStr("n", 1), num(nva));
+    return obj(t);
+}
+
+// SETLIST: t[idx + j] = slotB[-j] for j in 0..count-1, like the
+// interpreter's case but reading the generated code's descending slots.
+void jitRtSetlist(Value t, Value idx, const Value *slotB, int count) {
+    if (!isKind(t, O_TAB)) fail("attempt to index a non-table value");
+    Table *tt = asObj(t);
+    double base = asNum(idx);
+    for (int j = 0; j < count; j++) tabSet(tt, num(base + j), slotB[-j]);
+}
+
+// CLOSURE: creates a closure over the generated code's frame. slot0 is the
+// address of register 0's slot, so register d lives at slot0[-d]; upvalue
+// descriptors < 0 refer to the parent closure's upvalues. Open upvalues are
+// tracked in a list whose head lives in a frame slot (*open), and are
+// closed by jitRtClose before the frame goes away.
+Value jitRtClosure(Value proto, Closure *parent, Value *slot0, Upval **open) {
+    Proto *sub = asObj(proto);
+    Closure *n = gcAlloc(sizeof(Closure), O_CLO);
+    n->proto = sub;
+    n->jit = NIL;
+    n->calls = 0;
+    n->region = NIL;
+    n->regionPc = -1;
+    // calloc: the GC can run mid-loop and marks the filled prefix.
+    n->upvals = calloc(sub->numUpvals + 1, sizeof(Upval *));
+    if (!n->upvals) fail("out of memory");
+    for (int j = 0; j < sub->numUpvals; j++) {
+        int16_t d = sub->upvals[j];
+        if (d < 0) { n->upvals[j] = parent->upvals[-d - 1]; continue; }
+        // Reuse the open upvalue for this slot if there is one, so two
+        // closures over the same local share it.
+        Value *slot = &slot0[-d];
+        Upval *u = *open;
+        while (u && u->slot != slot) u = u->next;
+        if (!u) {
+            u = gcAlloc(sizeof(Upval), O_UPV);
+            u->slot = slot;
+            u->closed = NIL;
+            u->next = *open;
+            *open = u;
+        }
+        n->upvals[j] = u;
+    }
+    return obj(n);
+}
+
+// Closes every open upvalue pointing at slotA or above (slotA == NULL:
+// all of them, at frame exit), like the interpreter's CLOSE case and its
+// frame teardown.
+void jitRtClose(Upval **open, Value *slotA) {
+    Upval **link = open;
+    while (*link) {
+        Upval *u = *link;
+        if (slotA && u->slot < slotA) { link = &u->next; continue; }
+        u->closed = *u->slot;
+        u->slot = &u->closed;
+        *link = u->next;
+    }
+}
+
+// Boxing helpers for inlined foreign calls with pointer or string results,
+// exactly callForeign's F_PTR and F_STR cases.
+Value jitRtPtrbox(void *p) { return p ? newPtrCdata(p) : NIL; }
+Value jitRtStrbox(const char *p) {
+    return p ? newStr(p, (uint32_t)strlen(p)) : NIL;
+}
+
 int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     Proto *p = cl->proto;
     if (stackTop + REGS > STACK) fail("stack overflow");
@@ -244,8 +353,13 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     const uint8_t *code = p->code;
     int pc = 0, top = 0, nout = 0;
 
+    // The traceback frame: an uncaught error reports this pc's position.
+    ErrFrame ef = { errTop, cl, 0 };
+    errTop = &ef;
+
     for (;;) {
         if (pc < 0 || pc >= p->numOps) fail("pc out of range");
+        ef.pc = pc;
         const uint8_t *i = &code[pc++ * 4];
         uint8_t a = i[1], b = i[2], c = i[3];
         uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
@@ -439,7 +553,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                         // The region reads and writes the registers in
                         // place; it returns the continuation pc (1-based),
                         // or 0 to resume the loop in the interpreter.
-                        int cont = ((JitFn)code2)(R, 0, R, consts);
+                        int cont = ((JitFn)code2)(R, 0, R, consts, cl, 0);
                         if (cont > 0) { pc = cont - 1; break; }
                         bails++;
                         memcpy(j->data + 32, &bails, 8);
@@ -468,6 +582,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     }
 
 done:
+    errTop = ef.prev;
     // Anything still open points into this frame, which is about to go away.
     while (open) {
         open->closed = *open->slot;

@@ -648,7 +648,7 @@ function Parser:consumeIfBody()
 	end
 end
 
-function Parser:consumeStmt()
+function Parser:consumeStmtImpl()
 	while self:consume(";") do end
 	if self:consume("if") then
 		local cond = self:assert(self:consumeExpr(), "expected expression")
@@ -816,6 +816,18 @@ function Parser:consumeStmt()
 	end
 end
 
+--- Every statement node gets the span of the tokens it was parsed from,
+--- for the compiler's debug info (pc -> line/col tracebacks).
+function Parser:consumeStmt()
+	local s = self.tokens[self.i] and self.tokens[self.i].s
+	local stmt = self:consumeStmtImpl()
+	if stmt and s then
+		local prev = self.tokens[self.i - 1]
+		stmt.span = { s, prev and prev.e or s }
+	end
+	return stmt
+end
+
 function Parser:parse()
 	local stmts = {}
 	while self.i <= self.len do
@@ -830,6 +842,7 @@ end
 ---@param src string
 local function parse(tokens, src)
 	local block = Parser:new(tokens, src):parse()
+	block.src = src   -- codegen resolves span offsets against it
 	validate(block)
 	return block
 end

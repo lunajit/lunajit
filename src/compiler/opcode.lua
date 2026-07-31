@@ -134,7 +134,7 @@ Proto.WIDE = WIDE
 
 ---@param constants? any[]
 function Proto.new(constants)
-	return setmetatable({ ops = {}, constants = constants or {}, opCount = 0 }, Proto)
+	return setmetatable({ ops = {}, constants = constants or {}, opCount = 0, lines = {}, cols = {} }, Proto)
 end
 
 ---@private
@@ -142,6 +142,18 @@ function Proto:emit(op, a, b, c)
 	local i = self.opCount + 1
 	self.opCount = i
 	self.ops[i] = { op, a or 0, b or 0, c or 0 }
+	-- Debug info: the position most recently set with :mark applies to every
+	-- op emitted until the next mark (0,0 = no information).
+	self.lines[i] = self._markLine or 0
+	self.cols[i] = self._markCol or 0
+	return self
+end
+
+--- Records the source position subsequently emitted ops belong to.
+---@param line integer
+---@param col integer
+function Proto:mark(line, col)
+	self._markLine, self._markCol = line, col
 	return self
 end
 
@@ -272,14 +284,22 @@ end
 --- Serialize this proto to the ljbc binary format (without the leading magic).
 ---
 ---   proto := u8 numParams, u8 hasVararg, u8 numRegs, u16 nupvals, u16 nconsts, u16 nops,
----            nupvals * i16, nconsts * const, nops * 4 bytes
+---            nupvals * i16, nconsts * const, nops * 4 bytes, nops * (u32 line, u32 col)
 ---   const := u8 tag  -- 0 nil, 1 false, 2 true, 3 f64, 4 string (u16 len), 5 proto
+---
+--- The line/col pairs are debug info: the source position of each op, for
+--- error tracebacks. 0,0 means no information.
 ---
 ---@return string
 function Proto:serialize()
 	local buf = {}
 	local function w8(v)  buf[#buf+1] = string.char(bit.band(v, 0xFF)) end
 	local function w16(v) buf[#buf+1] = string.char(bit.band(v, 0xFF), bit.band(bit.rshift(v, 8), 0xFF)) end
+	local function w32(v)
+		buf[#buf+1] = string.char(
+			bit.band(v, 0xFF), bit.band(bit.rshift(v, 8), 0xFF),
+			bit.band(bit.rshift(v, 16), 0xFF), bit.band(bit.rshift(v, 24), 0xFF))
+	end
 	local wf64
 	if hasFfi then
 		wf64 = function(v)
@@ -312,6 +332,11 @@ function Proto:serialize()
 			local ins = p.ops[i]
 			w8(ins[1]) w8(ins[2])
 			if WIDE[ins[1]] then w16(ins[3]) else w8(ins[3]) w8(ins[4]) end
+		end
+
+		for i = 1, p.opCount do
+			w32(p.lines and p.lines[i] or 0)
+			w32(p.cols and p.cols[i] or 0)
 		end
 	end
 

@@ -52,7 +52,7 @@ static uint8_t *readAll(FILE *f, size_t *outLen) {
 
 // Loads an ljbc image — or source, compiled through the embedded compiler —
 // and runs its chunk; returns how many values it returned.
-static int runImage(const uint8_t *data, size_t size, Value *args, int nargs, Value *ret) {
+static int runImage(const uint8_t *data, size_t size, const char *name, Value *args, int nargs, Value *ret) {
     Value bc = NIL;
     if (size < 4 || memcmp(data, "ljbc", 4)) {
         Value err = NIL;
@@ -65,6 +65,7 @@ static int runImage(const uint8_t *data, size_t size, Value *args, int nargs, Va
     Reader r = { data + 4, data + size };
     Closure *cl = gcAlloc(sizeof(Closure), O_CLO);
     cl->proto = readProto(&r);
+    tagProto(cl->proto, name);
     cl->upvals = NULL;
     cl->jit = NIL;
     cl->calls = 0;
@@ -94,12 +95,12 @@ int main(int argc, char **argv) {
 
     Value ret = NIL;
     gcRoot(&compilerFn);
-    runImage(STDLIB, sizeof STDLIB, &prims, 1, &ret);
-    if (runImage(COMPILER, sizeof COMPILER, NULL, 0, &ret) > 0)
+    runImage(STDLIB, sizeof STDLIB, "src/stdlib/init.lua", &prims, 1, &ret);
+    if (runImage(COMPILER, sizeof COMPILER, "<compiler>", NULL, 0, &ret) > 0)
         compilerFn = ret;
-    runImage(JIT, sizeof JIT, NULL, 0, &ret);   // publishes the `jit` global
+    runImage(JIT, sizeof JIT, "<jit>", NULL, 0, &ret);   // publishes the `jit` global
 
-    if (runImage(data, size, NULL, 0, &ret) > 0) {
+    if (runImage(data, size, path, NULL, 0, &ret) > 0) {
         writeValue(stdout, ret);
         putchar('\n');
     }

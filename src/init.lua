@@ -19,6 +19,8 @@ commands:
   embed <out.h>    Compile the Lua stdlib into a C header
   embed-compiler <out.h>  Compile the compiler itself into a C header
   embed-jit <out.h>     Compile the JIT compiler into a C header
+  bundle-compiler <out.lua>  Write the compiler bundle source (traceback lines refer to it)
+  bundle-jit <out.lua>       Write the JIT bundle source (traceback lines refer to it)
 
 ]])
 	os.exit(1)
@@ -35,6 +37,18 @@ local function readFile(path)
 	local src = f:read("*a")
 	f:close()
 	return src
+end
+
+---@param path string
+---@param content string
+local function writeFile(path, content)
+	local f, err = io.open(path, "w")
+	if not f then
+		io.stderr:write("lj: " .. tostring(err) .. "\n")
+		os.exit(1)
+	end
+	f:write(content)
+	f:close()
 end
 
 ---@param src string
@@ -193,6 +207,12 @@ elseif args[1] == "embed-compiler" then
 elseif args[1] == "embed-jit" then
 	if #args < 2 then usage() end
 	embedJit(args[2])
+elseif args[1] == "bundle-compiler" then
+	if #args < 2 then usage() end
+	writeFile(args[2], compilerBundle())
+elseif args[1] == "bundle-jit" then
+	if #args < 2 then usage() end
+	writeFile(args[2], jitBundle())
 elseif args[1] == "dis" then
 	if #args < 2 then usage() end
 	print(protoOf(args[2]):disasm(args[2]))

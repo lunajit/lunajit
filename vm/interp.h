@@ -26,6 +26,14 @@ Value jitRtConcat(Value x, Value y);
 Value jitRtGlobals(void);
 Value jitRtLen(Value x);
 double jitRtPow(double x, double y);
+int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, int maxout);
+int jitRtVararg(Value *slotA, const Value *va, int nva);
+Value jitRtVarargPack(const Value *va, int nva);
+void jitRtSetlist(Value t, Value idx, const Value *slotB, int count);
+Value jitRtClosure(Value proto, Closure *parent, Value *slot0, Upval **open);
+void jitRtClose(Upval **open, Value *slotA);
+Value jitRtPtrbox(void *p);
+Value jitRtStrbox(const char *p);
 
 // Executes `fn` with `nargs` arguments at `args`, writing at most `nres`
 // results into `ret` (nres < 0 means "all of them") and returning how many

@@ -176,7 +176,8 @@ static void gcFinalize(GcLink *o) {
     case O_STR:   free(((Str *)o)->data); break;
     case O_TAB:   free(((Table *)o)->arr); free(((Table *)o)->slots); break;
     case O_CLO:   free(((Closure *)o)->upvals); break;
-    case O_PRO:   free(((Proto *)o)->upvals); free(((Proto *)o)->consts); free(((Proto *)o)->code); break;
+    case O_PRO:   free(((Proto *)o)->upvals); free(((Proto *)o)->consts); free(((Proto *)o)->code);
+                  free(((Proto *)o)->lines); free(((Proto *)o)->cols); break;
     case O_CT:    free(((CType *)o)->fields); free(((CType *)o)->sig); break;
     case O_NAT: case O_FFN: case O_CD: case O_UPV: break;
     }

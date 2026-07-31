@@ -133,9 +133,12 @@ NAT(natPcall) {
 
     jmp_buf jb, *prev = errJmp;
     size_t savedStack = stackTop;
+    ErrFrame *savedFrames = errTop;
     errJmp = &jb;
     if (setjmp(jb)) {
         errJmp = prev;
+        // The traceback frames the unwound frames pushed are dead too.
+        errTop = savedFrames;
         // Frames above savedStack are dead.  Their register references are
         // abandoned rather than released: open upvalues may still point into
         // those slots, and a leak beats a dangling pointer until the
@@ -217,6 +220,7 @@ NAT(natLoad) {
     Reader rd = { (const uint8_t *)b->data + 4, (const uint8_t *)b->data + b->len };
     Closure *cl = gcAlloc(sizeof(Closure), O_CLO);
     cl->proto = readProto(&rd);   // the closure takes readProto's reference
+    tagProto(cl->proto, "=(load)");
     cl->upvals = NULL;
     cl->jit = NIL;
     cl->calls = 0;
@@ -477,6 +481,14 @@ NAT(natJitRt) {
     tabSet(t, str("pow"), newPtrCdata((void *)jitRtPow));
     tabSet(t, str("globals"), newPtrCdata((void *)jitRtGlobals));
     tabSet(t, str("str"), newPtrCdata((void *)newStr));
+    tabSet(t, str("call"), newPtrCdata((void *)jitRtCall));
+    tabSet(t, str("vararg"), newPtrCdata((void *)jitRtVararg));
+    tabSet(t, str("vpack"), newPtrCdata((void *)jitRtVarargPack));
+    tabSet(t, str("setlist"), newPtrCdata((void *)jitRtSetlist));
+    tabSet(t, str("closure"), newPtrCdata((void *)jitRtClosure));
+    tabSet(t, str("close"), newPtrCdata((void *)jitRtClose));
+    tabSet(t, str("ptrbox"), newPtrCdata((void *)jitRtPtrbox));
+    tabSet(t, str("strbox"), newPtrCdata((void *)jitRtStrbox));
     RET(0, obj(t));
     return 1;
 }

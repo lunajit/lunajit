@@ -20,3 +20,6 @@ typedef struct { const uint8_t *p, *end; } Reader;
 
 // Reads one proto (and its nested protos) from the stream.
 Proto *readProto(Reader *r);
+
+// Sets the chunk name (tracebacks) on a proto and every nested proto.
+void tagProto(Proto *p, const char *name);

@@ -695,11 +695,37 @@ end
 local compileStmt
 
 --- Compile a block's statements into the current scope.
+--- Resolves a span's start offset to a line and column. The line-start
+--- table is built once per chunk; offsets are binary-searched.
+---@param ctx lj.Codegen.Context
+---@param offset integer
+---@return integer line, integer col
+local function resolvePos(ctx, offset)
+	local starts = ctx.lineStarts
+	if not starts then
+		starts = { 1 }
+		local src = ctx.src
+		for i = 1, #src do
+			if string.byte(src, i) == 10 then starts[#starts + 1] = i + 1 end
+		end
+		ctx.lineStarts = starts
+	end
+	local lo, hi = 1, #starts
+	while lo < hi do
+		local mid = math.floor((lo + hi) / 2)
+		if starts[mid + 1] <= offset then lo = mid + 1 else hi = mid end
+	end
+	return lo, offset - starts[lo] + 1
+end
+
 ---@param ctx lj.Codegen.Context
 ---@param block Node
 local function compileStmts(ctx, block)
 	for _, stmt in ipairs(block.body) do
 		local save = math.max(ctx.regCount, ctx.liveTop)
+		if stmt.span then
+			ctx.chunk:mark(resolvePos(ctx, stmt.span[1]))
+		end
 		compileStmt(ctx, stmt)
 		-- Statement temporaries die with the statement; declared locals do not.
 		ctx.regCount = math.max(ctx.liveTop, math.min(save, ctx.regCount))
@@ -1100,6 +1126,8 @@ compileChunk = function(node, params, vararg, outerCtx, varargName)
 	chunk.upvalues = {} -- list: positive=outer reg, negative=outer uv index
 	local ctx = makeContext(chunk)
 	ctx.outerCtx = outerCtx
+	-- Spans are offsets into the chunk's source; nested functions share it.
+	ctx.src = outerCtx and outerCtx.src or node.src or ""
 	ctx.capturedRegs = {} -- reg -> true for locals captured by inner functions
 	ctx.uvMap = {}        -- name -> uvIdx for locals captured as upvalues
 

@@ -173,7 +173,8 @@ end
 
 -- add sub band bor bxor cmp: dst, reg|imm32. test: both regs, or imm via F7.
 local ALU = { add = { 0x01, 0 }, sub = { 0x29, 5 }, band = { 0x21, 4 },
-              bor = { 0x09, 1 }, bxor = { 0x31, 6 }, cmp = { 0x39, 7 } }
+              bor = { 0x09, 1 }, bxor = { 0x31, 6 }, cmp = { 0x39, 7 },
+              sbb = { 0x19, 3 } }
 
 for name, op in pairs(ALU) do
 	M[name] = function(a, rd, x)
@@ -210,6 +211,13 @@ end
 --- cqo: sign-extend rax into rdx.
 function M.cqo(a)
 	u8(a, 0x48) u8(a, 0x99)
+end
+
+--- movsxd rd, rs: sign-extend the low 32 bits of rs into rd.
+function M.movsxd(a, rd, rs)
+	rex(a, true, rd, rs)
+	u8(a, 0x63)
+	u8(a, modrm(3, rd, rs))
 end
 
 function M.neg(a, r)
@@ -356,6 +364,12 @@ function M.cvttsd2si(a, dst, src)
 	u8(a, 0x0F) u8(a, 0x2C)
 	u8(a, modrm(3, dst, src))
 end
+
+--- cvtsd2ss xmm, xmm (double to float, low 32 bits).
+function M.cvtsd2ss(a, dst, src) sserr(a, 0xF2, 0x5A, dst, src) end
+
+--- cvtss2sd xmm, xmm (float in the low 32 bits to double).
+function M.cvtss2sd(a, dst, src) sserr(a, 0xF3, 0x5A, dst, src) end
 
 -- ---------------------------------------------------------------- output
 

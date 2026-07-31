@@ -10,14 +10,18 @@
 -- supported subset has no observable side effects.
 --
 -- Supported subset: MOVE, LOADK of number/boolean/nil/string constants,
--- VARARG with a fixed count, all of the arithmetic (ADD/SUB/MUL/DIV/IDIV/
--- MOD/POW) and bitwise (BAND/BOR/BXOR/BNOT/SHL/SHR/SAR) ops, UNM, NOT, EQ,
--- LT, JMP, JF, FPREP/FLOOP (numeric for), RET with a fixed count, CALL of
--- a bound foreign function whose arguments and result are all f64 (the
--- stdlib's math library is exactly that, so `math.floor(x)` becomes a bare
--- call to libc; POW likewise becomes a bare call to libm's pow, whose
--- address the jit.rt native publishes), and — on the lj VM only —
--- GETTAB/SETTAB/NEWTAB/CONCAT/LEN, which
+-- VARARG (fixed, dynamic, and packing), all of the arithmetic (ADD/SUB/MUL/
+-- DIV/IDIV/MOD/POW) and bitwise (BAND/BOR/BXOR/BNOT/SHL/SHR/SAR) ops, UNM,
+-- NOT, EQ, LT, JMP, JF, FPREP/FLOOP (numeric for), RET (fixed and dynamic),
+-- CLOSURE/GETUPV/SETUPV/CLOSE (upvalues), SETLIST, and every form of CALL:
+-- a call to a bound foreign function with a marshalable signature becomes a
+-- bare SysV call to its address with type checks (the stdlib's math library
+-- is exactly that, so `math.floor(x)` is a guard, one movsd, and one call
+-- to libc; POW likewise becomes a bare call to libm's pow), and anything
+-- else becomes a call back into the VM's call() through the jitRtCall
+-- helper, so no call shape is a compile error. Typed foreign calls are
+-- planned once per function and cached. On the lj VM only,
+-- GETTAB/SETTAB/NEWTAB/CONCAT/LEN also
 -- compile to bare calls into the VM's own runtime helpers (the jitRt*
 -- functions in vm/interp.c, whose addresses the jit.rt native publishes).
 -- Those helpers allocate, intern strings, run metamethods, and raise
@@ -156,6 +160,7 @@ local function readChunk(img)
 		end
 		local ops = decodeOps(img, p, nops)
 		p = p + nops * 4
+		p = p + nops * 8   -- per-op line/col debug info; the jit doesn't use it
 		return {
 			numParams = numParams, hasVararg = hasVararg, numUpvals = nupv,
 			consts = consts, strs = strs, ops = ops,
@@ -221,26 +226,42 @@ local function resolveGlobal(name)
 	return nil
 end
 
---- If fn is a bound foreign function with an all-f64 signature, returns its
---- code address and arity. Anything else: nil. The FFun layout is in
---- vm/value.h; the F_* type codes are in vm/ffi.h (f64 is 6).
----@return number? addr, number? nargs
-local function ffunTarget(fn)
+-- The F_* signature type codes (vm/ffi.h).
+local F_VOID, F_BOOL, F_INT, F_I64, F_U64, F_F32, F_DOUBLE, F_STR, F_PTR =
+	0, 1, 2, 3, 4, 5, 6, 7, 8
+
+-- Inlining plans for bound foreign functions, cached by the function value:
+-- the signature reflection reads VM memory, so it happens once per FFun no
+-- matter how many chunks calling it are compiled.
+local planCache = setmetatable({}, { __mode = "k" })
+
+--- If fn is a bound foreign function, returns its inlining plan:
+--- { addr, ret, args, nargs }, with one F_* code per argument. Anything
+--- else: nil. The FFun layout is in vm/value.h.
+---@return table?
+local function ffunPlan(fn)
 	if type(fn) ~= "function" then return nil end
+	local cached = planCache[fn]
+	if cached ~= nil then return cached or nil end
+	ptrTypes()
+	local plan = false
 	local base = tonumber(ffi.addr(fn))
-	if peek4(base, 0) % 256 ~= 5 then return nil end   -- not O_FFN
-	local sig = peek4(base, 16)
-	local ret, na = sig % 256, math.floor(sig / 65536) % 65536
-	if ret ~= 6 or na > 8 then return nil end
-	local args = ffi.cast(u32p, base + 32)   -- sig[1..na], 4 arg types per word
-	for i = 0, na - 1, 4 do
-		local v = args[i / 4]
-		for j = 0, math.min(4, na - i) - 1 do
-			if math.floor(v / 256 ^ j) % 256 ~= 6 then return nil end
-		end
+	if peek4(base, 0) % 256 == 5 then   -- O_FFN
+		local sig = peek4(base, 16)
+		local ret, na = sig % 256, math.floor(sig / 65536) % 65536
+		local args = {}
+		local w = ffi.cast(u8p, base + 32)   -- sig[1..na], one F_* byte each
+		for i = 0, na - 1 do args[i + 1] = w[i] end
+		plan = { addr = peekPtr(base, 24), ret = ret, args = args, nargs = na }
 	end
-	return peekPtr(base, 24), na
+	planCache[fn] = plan
+	return plan or nil
 end
+
+-- Callee Values baked into generated code as immediates (the slow path of
+-- an inlined foreign call). Anchored strongly: an immediate is invisible
+-- to the GC, so the function must never be collected.
+local bakedFns = {}
 
 --- Traces a CALL op back through its callee chain. Returns the resolution
 --- path and the chain's pc range, or nil when the shape doesn't match.
@@ -280,20 +301,30 @@ local function reflectProto(base)
 	local consts, strs = {}, {}
 	for i = 1, nconsts do
 		local o = i * 8   -- byte offset of consts[i] in the buffer
-		if raw[o + 6] ~= 0xFC or raw[o + 7] ~= 0x7F then
+		if raw[o + 6] == 0xFC and raw[o + 7] == 0xFF then
+			-- An object (SIGN|QNAN|ptr48): strings are usable, as text for
+			-- the call-chain tracer; nested protos keep their raw Value
+			-- bytes, which the CLOSURE op's generated code needs (the GC
+			-- traces the proto through the chunk's own constant, so the
+			-- blob's copy stays valid).
+			local addr = 0
+			for j = 5, 0, -1 do addr = addr * 256 + raw[o + j] end
+			local kind = peek4(addr, 0) % 256
+			if kind == 0 then   -- O_STR
+				strs[i] = peekStr(peekPtr(addr, 24), peek4(addr, 16))
+				consts[i] = false
+			elseif kind == 4 then   -- O_PRO
+				consts[i] = peekStr(caddr + o, 8)
+			else
+				consts[i] = false
+			end
+		elseif raw[o + 6] ~= 0xFC or raw[o + 7] ~= 0x7F then
 			consts[i] = peekStr(caddr + o, 8)   -- a number: the bytes are the Value
 		else
 			local lo = raw[o]
 			if lo == 1 or lo == 2 or lo == 3 then
 				consts[i] = lo == 1 and NIL_BYTES or lo == 2 and FALSE_BYTES or TRUE_BYTES
 			else
-				-- An object (SIGN|QNAN|ptr48): strings are usable, as text for
-				-- the call-chain tracer.
-				local addr = 0
-				for j = 5, 0, -1 do addr = addr * 256 + raw[o + j] end
-				if peek4(addr, 0) % 256 == 0 then   -- O_STR
-					strs[i] = peekStr(peekPtr(addr, 24), peek4(addr, 16))
-				end
 				consts[i] = false
 			end
 		end
@@ -311,7 +342,9 @@ end
 -- The generated function uses the VM's jit calling convention:
 --
 --   rdi = argument Values, esi = nargs, rdx = result Value slot,
---   rcx = the constant Values (8 bytes each, indexed like LOADK).
+--   rcx = the constant Values (8 bytes each, indexed like LOADK),
+--   r8 = the closure the code was compiled from (for GETUPV/SETUPV/CLOSURE),
+--   r9 = nres (dynamic returns truncate to it, like the interpreter).
 --
 -- It returns the number of results written, or -1 to bail out to the
 -- interpreter. Every VM register gets a stack slot at [rbp - 40 - 8*(r+1)]
@@ -378,6 +411,10 @@ local function runtime()
 		newtab = tonumber(t.newtab), concat = tonumber(t.concat),
 		len = tonumber(t.len), pow = tonumber(t.pow),
 		globals = tonumber(t.globals), str = tonumber(t.str),
+		call = tonumber(t.call), vararg = tonumber(t.vararg),
+		vpack = tonumber(t.vpack), setlist = tonumber(t.setlist),
+		closure = tonumber(t.closure), close = tonumber(t.close),
+		ptrbox = tonumber(t.ptrbox), strbox = tonumber(t.strbox),
 	}
 	return rtCache
 end
@@ -409,8 +446,6 @@ local function slot(r) return -(SAVED + 8 * (r + 1)) end
 ---@return string code
 ---@return string consts
 local function compileProto(proto, region)
-	if proto.numUpvals > 0 then error("jit: upvalues are not supported", 0) end
-
 	local ops, strs, consts = proto.ops, proto.strs, proto.consts
 	local nops = #ops
 	local first, last = 1, nops
@@ -434,22 +469,35 @@ local function compileProto(proto, region)
 	end
 
 	-- Find inlinable foreign calls (lj VM only). inlineInfo[pc] describes
-	-- the call; chainSkip[pc] marks the chain ops that drop out.
-	local canFFI = type(ffi) == "table" and type(ffi.addr) == "function"
+	-- the call; chainSkip[pc] marks the chain ops that drop out. A call
+	-- that doesn't resolve to a marshalable foreign function is not an
+	-- error: it compiles to a generic runtime call (jitRtCall).
+	local canFFI = rt and type(ffi) == "table" and type(ffi.addr) == "function"
 	local inlineInfo, chainSkip = {}, {}
 	if canFFI then
 		for i = first, last do
 			if ops[i][1] == Op.CALL then
 				local t = traceCall(ops, strs, i)
 				if t then
-					-- The chain ops are validated and emitted as part of the CALL.
-					for p = t.first, t.last do chainSkip[p] = true end
 					local lib = resolveGlobal(t.lib)
 					local fn = type(lib) == "table" and lib[t.name] or nil
-					local addr, na
-					if fn then addr, na = ffunTarget(fn) end
-					if addr and na == ops[i][3] - 1 then
-						inlineInfo[i] = { addr = addr, nargs = na, store = ops[i][4] ~= 1 }
+					local plan = fn and ffunPlan(fn)
+					if plan and plan.nargs == ops[i][3] - 1 and ops[i][4] <= 2 and plan.nargs <= 14 then
+						-- The SysV register classes must both fit.
+						local ni, ns = 0, 0
+						for _, ty in ipairs(plan.args) do
+							if ty == F_DOUBLE or ty == F_F32 then ns = ns + 1 else ni = ni + 1 end
+						end
+						if ni <= 6 and ns <= 8 then
+							-- The chain ops drop out; the CALL emits both the
+							-- inlined fast path and a generic-call slow path.
+							for p = t.first, t.last do chainSkip[p] = true end
+							bakedFns[fn] = true
+							inlineInfo[i] = {
+								plan = plan, store = ops[i][4] == 2,
+								callee = SIGN + QNAN + tonumber(ffi.addr(fn)),
+							}
+						end
 					end
 				end
 			end
@@ -457,27 +505,48 @@ local function compileProto(proto, region)
 	end
 
 	-- Validate every op, find the frame's register usage, and collect the
-	-- jump targets: a jump at pc i lands on i + 1 + offset. An inlined call
-	-- with "all results" wanted sets the stack top to one value; a dynamic
-	-- RET may use that known top.
+	-- jump targets: a jump at pc i lands on i + 1 + offset. Dynamic ops
+	-- (multiret CALL, dynamic VARARG/RET, SETLIST) track the frame's stack
+	-- top in a dedicated slot at runtime.
 	local maxReg = 0
 	local function touch(r) if r > maxReg then maxReg = r end end
 	-- The prologue writes the parameters into slots 1..numParams.
 	if not region then for p = 1, proto.numParams do touch(p) end end
 	local targets = {}
-	local retN = {}
-	local dynTop = nil
+	local needsTop = false          -- a runtime slot holds the frame top
+	local needsCls = proto.numUpvals > 0   -- upvalue ops need the closure (r8)
+	local hasClosure = false        -- CLOSURE ops: an open-upvalue list lives in the frame
+	local needsScratch = false      -- an inlined call marshals integer-class arguments
 	for i = first, last do
 		if chainSkip[i] then goto continue end
 		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
 		if op == Op.CALL then
-			if not inlineInfo[i] then
-				error("jit: unsupported op CALL (not an inlinable foreign function)", 0)
+			if inlineInfo[i] then
+				touch(a)
+				for r = a + 1, a + inlineInfo[i].plan.nargs do touch(r) end
+				for _, ty in ipairs(inlineInfo[i].plan.args) do
+					if ty ~= F_DOUBLE and ty ~= F_F32 then needsScratch = true end
+				end
+			else
+				if not rt then error("jit: unsupported op CALL", 0) end
+				-- A runtime call may run arbitrary code, so a bail that re-runs
+				-- the region would duplicate its side effects. Only whole-chunk
+				-- compilation allows calls (its bail restarts the call).
+				if region then error("jit: CALL inside a hot loop is not supported", 0) end
+				usesRt = true
+				touch(a)
+				if b > 0 then
+					for r = a + 1, a + b - 1 do touch(r) end
+				else
+					needsTop = true   -- arguments run up to the frame top
+				end
+				if c > 0 then
+					for r = a, a + c - 2 do touch(r) end
+				else
+					needsTop = true   -- the results become the frame top
+				end
 			end
-			touch(a)
-			for r = a + 1, a + b - 1 do touch(r) end
-			dynTop = c == 0 and a + 1 or nil
 		elseif RT_OPS[op] then
 			if not rt then error("jit: unsupported op " .. NAMES[op], 0) end
 			-- A runtime call may write a table or run a metamethod, so a bail
@@ -488,17 +557,56 @@ local function compileProto(proto, region)
 			touch(a)
 			if op ~= Op.NEWTAB then touch(b) end          -- LEN reads only b
 			if op ~= Op.NEWTAB and op ~= Op.LEN then touch(c) end
+		elseif op == Op.CLOSURE then
+			if not rt then error("jit: unsupported op CLOSURE", 0) end
+			-- The captured slots live in the generated frame; a region frame is
+			-- re-created on every back-edge, so closures cannot capture it.
+			if region then error("jit: CLOSURE inside a hot loop is not supported", 0) end
+			-- The sub-proto's raw Value is only known when reflecting a live
+			-- proto; an ljbc image has no live objects.
+			if not (b >= 1 and b <= #consts and consts[b] and not strs[b]) then
+				error("jit: CLOSURE needs a live chunk (jit.compile of source with nested functions is not supported)", 0)
+			end
+			usesRt = true
+			hasClosure = true
+			needsCls = true
+			touch(a)
+		elseif op == Op.GETUPV then
+			needsCls = true
+			touch(a)
+		elseif op == Op.SETUPV then
+			-- A write through an upvalue escapes the frame; a region bail does
+			-- not roll it back.
+			if region then error("jit: SETUPV inside a hot loop is not supported", 0) end
+			needsCls = true
+			touch(b)
+		elseif op == Op.CLOSE then
+			if not rt then error("jit: unsupported op CLOSE", 0) end
+			if region then error("jit: CLOSE inside a hot loop is not supported", 0) end
+			-- Without a CLOSURE op in the same chunk the frame's open-upvalue
+			-- list is always empty, so the CLOSE emits nothing.
+		elseif op == Op.SETLIST then
+			if not rt then error("jit: unsupported op SETLIST", 0) end
+			if region then error("jit: SETLIST inside a hot loop is not supported", 0) end
+			usesRt = true
+			needsTop = true
+			touch(a) touch(b) touch(c)
 		elseif not SUPPORTED[op] then
 			error("jit: unsupported op " .. (NAMES[op] or tostring(op)), 0)
 		elseif op == Op.VARARG then
-			if region or b < 2 then error("jit: dynamic varargs are not supported", 0) end
-			for r = a, a + b - 2 do touch(r) end
+			if region then error("jit: varargs inside a hot loop are not supported", 0) end
+			if b < 2 then
+				if not rt then error("jit: dynamic varargs are not supported", 0) end
+				usesRt = true
+				if b == 0 then needsTop = true end
+				touch(a)
+			else
+				for r = a, a + b - 2 do touch(r) end
+			end
 		elseif op == Op.RET then
 			if region then error("jit: returns inside a hot loop are not supported", 0) end
 			if b == 0 then
-				if not dynTop then error("jit: dynamic returns are not supported", 0) end
-				retN[i] = dynTop - a
-				for r = a, dynTop - 1 do touch(r) end
+				needsTop = true
 			else
 				for r = a, a + b - 2 do touch(r) end
 			end
@@ -549,8 +657,27 @@ local function compileProto(proto, region)
 		return "pc" .. t
 	end
 
+	-- Extra frame slots, below the register slots: the runtime frame top and
+	-- nres (dynamic ops), the closure pointer (upvalue ops), the open-
+	-- upvalue list head (CLOSURE ops), and the integer-argument marshalling
+	-- scratch of inlined foreign calls. With dynamic ops the frame covers
+	-- the full register file, because the runtime top can run past the
+	-- statically touched registers.
+	local frameReg = needsTop and 255 or maxReg
+	local extra = 0
+	local function extraSlot()
+		extra = extra + 1
+		return -(SAVED + 8 * (frameReg + 1 + extra))
+	end
+	local topOff = needsTop and extraSlot() or nil
+	local nresOff = needsTop and extraSlot() or nil
+	local clsOff = needsCls and extraSlot() or nil
+	local openOff = hasClosure and extraSlot() or nil
+	local scrOff = needsScratch and extraSlot() or nil
+	if needsScratch then extra = extra + 5 end   -- 6 u64 at scrOff - 8*j
+
 	local m = asm.new()
-	local raw = (maxReg + 1) * 8
+	local raw = (frameReg + 1) * 8 + extra * 8
 	local frame = math.ceil((SAVED + raw + 8) / 16) * 16 - 8   -- ≡ 8 (mod 16)
 	m:push(rbp)
 	m:mov(rbp, rsp)
@@ -565,6 +692,16 @@ local function compileProto(proto, region)
 	m:mov(r13, rdi)      -- argument Values (region: the register array)
 	m:mov(r14, rsi)      -- nargs
 	m:mov(r15, QNAN)     -- the NaN-box tag, for every number guard
+	if topOff then
+		m:bxor(rax, rax)
+		m:store(rbp, topOff, rax)     -- the frame top starts at 0
+		m:store(rbp, nresOff, asm.r9) -- for truncating dynamic returns
+	end
+	if clsOff then m:store(rbp, clsOff, asm.r8) end   -- the compiled-from closure
+	if openOff then
+		m:bxor(rax, rax)
+		m:store(rbp, openOff, rax)    -- the open-upvalue list starts empty
+	end
 	if rt and usesRt and not region then
 		-- R[0] is the globals table: fetch it from the VM, so GETTAB/SETTAB
 		-- on globals work exactly like in the interpreter.
@@ -609,6 +746,230 @@ local function compileProto(proto, region)
 	-- reg = the boxed nil / boolean Value (QNAN|1, QNAN|2, QNAN|3).
 	local function loadBoxed(reg, low) m:mov(reg, r15) m:add(reg, low) end
 
+	-- Like guardNum, but jumps to a given label instead of bailing (the
+	-- slow path of an inlined foreign call).
+	local function guardNumTo(off, label)
+		m:load(rax, rbp, off)
+		m:mov(r10, rax)
+		m:band(r10, r15)
+		m:cmp(r10, r15)
+		m:je(label)
+	end
+
+	-- Closes every upvalue the frame's CLOSURE ops opened (none when the
+	-- chunk has none). Runs before every exit from the generated code, like
+	-- the interpreter's frame teardown.
+	local function closeAll()
+		if not hasClosure then return end
+		m:mov(rdi, rbp)
+		m:add(rdi, openOff)
+		m:bxor(rsi, rsi)
+		m:mov(rax, rt.close)
+		m:call(rax)
+	end
+
+	-- Emits a generic CALL through the runtime helper:
+	-- jitRtCall(fn, &slot(a+1), nargs, &slot(a), want, maxout). A dynamic
+	-- argument count reads the frame top; a multiret call stores the new top.
+	local function emitCall(i, a, b, c, imm)
+		if imm then
+			m:mov(rdi, imm)   -- the known callee, baked as an immediate
+		else
+			m:load(rdi, rbp, slot(a))
+		end
+		m:mov(rsi, rbp)
+		m:add(rsi, slot(a + 1))
+		if b > 0 then
+			m:mov(rdx, b - 1)
+		else
+			m:load(rdx, rbp, topOff)
+			m:sub(rdx, a + 1)
+		end
+		m:mov(rcx, rbp)
+		m:add(rcx, slot(a))
+		if c > 0 then m:mov(asm.r8, c - 1) else m:mov(asm.r8, -1) end
+		m:mov(asm.r9, frameReg - a + 1)
+		m:mov(rax, rt.call)
+		m:call(rax)
+		if c == 0 then
+			m:add(rax, a)
+			m:store(rbp, topOff, rax)
+		end
+	end
+
+	-- The SysV integer-argument registers, in order.
+	local INTREG = { rdi, rsi, rdx, rcx, asm.r8, asm.r9 }
+	-- The marshalling temp: never an argument register (those are xmm0-7).
+	local xmmT = { n = 8 }
+	local PAYL = 2 ^ 48 - 1   -- the object-pointer mask
+
+	-- Emits an inlined foreign call: the arguments marshal straight into the
+	-- SysV registers with type checks, the call is a bare call to the
+	-- function's address, and the result is boxed per the signature. Any
+	-- value outside the inline-supported kinds jumps to a slow path that
+	-- re-does the call through the generic runtime helper — exact, because
+	-- the helper applies the full conversions (and produces the proper
+	-- errors) itself.
+	local function emitInlineCall(i, a, b, c)
+		local info = inlineInfo[i]
+		local plan = info.plan
+		local slow, done = "fsl" .. i, "fdn" .. i
+		local si, ii = 0, 0   -- SSE and integer register counts
+		for j = 1, plan.nargs do
+			local ty = plan.args[j]
+			local roff = slot(a + j)
+			local pfx = "fp" .. i .. "_" .. j
+			if ty == F_DOUBLE then
+				guardNumTo(roff, slow)
+				m:loadsd(XMM[si], rbp, roff)
+				si = si + 1
+			elseif ty == F_F32 then
+				guardNumTo(roff, slow)
+				m:loadsd(XMM[si], rbp, roff)
+				m:cvtsd2ss(XMM[si], XMM[si])
+				si = si + 1
+			elseif ty == F_INT or ty == F_I64 or ty == F_U64 then
+				-- (int64_t)x is cvttsd2si, exactly toInt of a plain number.
+				guardNumTo(roff, slow)
+				m:loadsd(xmmT, rbp, roff)
+				m:cvttsd2si(rax, xmmT)
+				m:store(rbp, scrOff - 8 * ii, rax)
+				ii = ii + 1
+			elseif ty == F_BOOL then
+				-- 0 for nil/false, 1 for anything else: the same unsigned
+				-- trick as the falsy() check.
+				m:load(rax, rbp, roff)
+				loadBoxed(r10, 1)
+				m:sub(rax, r10)
+				m:bxor(r10, r10)
+				m:cmp(rax, 2)      -- CF iff the value is falsy
+				m:sbb(r10, r10)    -- -CF
+				m:add(r10, 1)      -- 0 falsy, 1 truthy
+				m:store(rbp, scrOff - 8 * ii, r10)
+				ii = ii + 1
+			elseif ty == F_PTR or ty == F_STR then
+				-- valueToPtr: nil -> NULL (pointers only), a number converts
+				-- like (void*)(int64_t)x (pointers only), a string passes its
+				-- data, a ptr cdata unboxes, any other cdata passes the
+				-- address of its payload. Anything else takes the slow path.
+				m:load(rax, rbp, roff)
+				if ty == F_PTR then
+					loadBoxed(r10, 1)
+					m:cmp(rax, r10)
+					m:je(pfx .. "nil")
+					m:mov(r10, rax)
+					m:band(r10, r15)
+					m:cmp(r10, r15)
+					m:jne(pfx .. "num")
+				end
+				-- An object Value is SIGN|QNAN|ptr48: sign-extending the top
+				-- 16 bits gives -4 exactly for objects.
+				m:mov(r10, rax)
+				m:sar(r10, 48)
+				m:cmp(r10, -4)
+				m:jne(slow)
+				m:mov(r10, PAYL)
+				m:band(r10, rax)         -- the raw object pointer
+				m:loadb(r11, r10, 0)     -- the object kind
+				m:cmp(r11, 0)            -- O_STR
+				m:je(pfx .. "str")
+				m:cmp(r11, 7)            -- O_CD
+				m:jne(slow)
+				m:load(r11, r10, 16)     -- cdata->ct
+				m:loadb(r11, r11, 16)    -- ct->ct
+				m:cmp(r11, 10)           -- CT_PTR
+				m:jne(pfx .. "ref")
+				m:load(r10, r10, 32)     -- unbox the pointer payload
+				m:jmp(pfx .. "st")
+				m:label(pfx .. "ref")
+				m:add(r10, 32)           -- the payload's address
+				m:jmp(pfx .. "st")
+				m:label(pfx .. "str")
+				m:load(r10, r10, 24)     -- str->data
+				m:jmp(pfx .. "st")
+				if ty == F_PTR then
+					m:label(pfx .. "nil")
+					m:bxor(r10, r10)
+					m:jmp(pfx .. "st")
+					m:label(pfx .. "num")
+					m:loadsd(xmmT, rbp, roff)
+					m:cvttsd2si(r10, xmmT)
+				end
+				m:label(pfx .. "st")
+				m:store(rbp, scrOff - 8 * ii, r10)
+				ii = ii + 1
+			else
+				m:jmp(slow)   -- an F_* type the jit doesn't marshal
+			end
+		end
+		for k = 0, ii - 1 do m:load(INTREG[k + 1], rbp, scrOff - 8 * k) end
+		m:mov(rax, si)      -- al: live vector registers, for variadic callees
+		m:mov(r11, plan.addr)
+		m:call(r11)
+		local r = plan.ret
+		local dst = slot(a)
+		if r == F_VOID then
+			-- The interpreter pads the wanted result with nil.
+			if info.store then loadBoxed(rax, 1) m:store(rbp, dst, rax) end
+		elseif r == F_DOUBLE then
+			if info.store then m:storesd(rbp, dst, xmm0) end
+		elseif r == F_F32 then
+			if info.store then m:cvtss2sd(xmm0, xmm0) m:storesd(rbp, dst, xmm0) end
+		elseif r == F_INT then
+			if info.store then
+				m:movsxd(rax, rax)
+				m:cvtsi2sd(xmm0, rax)
+				m:storesd(rbp, dst, xmm0)
+			end
+		elseif r == F_I64 then
+			if info.store then
+				m:cvtsi2sd(xmm0, rax)
+				m:storesd(rbp, dst, xmm0)
+			end
+		elseif r == F_U64 then
+			if info.store then
+				-- (double)(uint64_t)x: halve-and-double for the sign-bit case.
+				m:test(rax, rax)
+				m:js("fu" .. i)
+				m:cvtsi2sd(xmm0, rax)
+				m:jmp("fud" .. i)
+				m:label("fu" .. i)
+				m:mov(r10, rax)
+				m:shr(r10, 1)
+				m:band(rax, 1)
+				m:bor(r10, rax)
+				m:cvtsi2sd(xmm0, r10)
+				m:addsd(xmm0, xmm0)
+				m:label("fud" .. i)
+				m:storesd(rbp, dst, xmm0)
+			end
+		elseif r == F_BOOL then
+			if info.store then
+				m:test(rax, rax)
+				m:jne("fb" .. i)
+				loadBoxed(rax, 2)
+				m:jmp("fbd" .. i)
+				m:label("fb" .. i)
+				loadBoxed(rax, 3)
+				m:label("fbd" .. i)
+				m:store(rbp, dst, rax)
+			end
+		elseif r == F_PTR or r == F_STR then
+			-- NULL boxes as nil, anything else as a ptr cdata / a string.
+			m:mov(rdi, rax)
+			m:mov(rax, r == F_PTR and rt.ptrbox or rt.strbox)
+			m:call(rax)
+			if info.store then m:store(rbp, dst, rax) end
+		end
+		m:jmp(done)
+		-- The slow path: the callee is known (the plan resolved it), so its
+		-- Value is baked as an immediate; jitRtCall applies the full
+		-- argument conversions.
+		m:label(slow)
+		emitCall(i, a, b, c, info.callee)
+		m:label(done)
+	end
+
 	-- Flags for "R[r] is falsy": nil and false are QNAN|1 and QNAN|2, so
 	-- bits - (QNAN|1) <= 1 (unsigned) exactly for the falsy values.
 	local function falsy(r)
@@ -642,29 +1003,49 @@ local function compileProto(proto, region)
 		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
 		if op == Op.CALL and inlineInfo[i] then
-			local info = inlineInfo[i]
-			for j = 0, info.nargs - 1 do guardNum(slot(a + 1 + j)) end
-			for j = 0, info.nargs - 1 do m:loadsd(XMM[j], rbp, slot(a + 1 + j)) end
-			m:mov(rax, info.addr)
-			m:call(rax)
-			if info.store then m:storesd(rbp, slot(a), xmm0) end
+			emitInlineCall(i, a, b, c)
+		elseif op == Op.CALL then
+			emitCall(i, a, b, c)
 		elseif op == Op.VARARG then
-			local n = b - 1
-			-- The varargs are the arguments past the declared parameters.
-			-- Fewer than wanted: bail; the interpreter pads with nil and
-			-- raises the proper error. Values load unguarded: every use site
-			-- that needs a number checks the tag itself.
-			if proto.numParams > 0 then
-				m:mov(r10, r14)
-				m:sub(r10, proto.numParams)
-				m:cmp(r10, n)
+			if b == 1 then
+				-- Pack the varargs into a table (`function f(...xs)`).
+				m:mov(rdi, r13)
+				if proto.numParams > 0 then m:add(rdi, 8 * proto.numParams) end
+				m:mov(rsi, r14)
+				if proto.numParams > 0 then m:sub(rsi, proto.numParams) end
+				m:mov(rax, rt.vpack)
+				m:call(rax)
+				m:store(rbp, slot(a), rax)
+			elseif b == 0 then
+				-- All of the varargs; the count becomes the frame top.
+				m:mov(rdi, rbp)
+				m:add(rdi, slot(a))
+				m:mov(rsi, r13)
+				if proto.numParams > 0 then m:add(rsi, 8 * proto.numParams) end
+				m:mov(rdx, r14)
+				if proto.numParams > 0 then m:sub(rdx, proto.numParams) end
+				m:mov(rax, rt.vararg)
+				m:call(rax)
+				m:add(rax, a)
+				m:store(rbp, topOff, rax)
 			else
-				m:cmp(r14, n)
-			end
-			m:jl("bail")
-			for j = 0, n - 1 do
-				m:load(rax, r13, 8 * (proto.numParams + j))
-				m:store(rbp, slot(a + j), rax)
+				local n = b - 1
+				-- The varargs are the arguments past the declared parameters.
+				-- Fewer than wanted: bail; the interpreter pads with nil and
+				-- raises the proper error. Values load unguarded: every use site
+				-- that needs a number checks the tag itself.
+				if proto.numParams > 0 then
+					m:mov(r10, r14)
+					m:sub(r10, proto.numParams)
+					m:cmp(r10, n)
+				else
+					m:cmp(r14, n)
+				end
+				m:jl("bail")
+				for j = 0, n - 1 do
+					m:load(rax, r13, 8 * (proto.numParams + j))
+					m:store(rbp, slot(a + j), rax)
+				end
 			end
 		elseif op == Op.LOADK then
 			if b >= 1 and b <= #consts and consts[b] then
@@ -708,6 +1089,56 @@ local function compileProto(proto, region)
 			m:mov(rax, rt.len)
 			m:call(rax)
 			m:store(rbp, slot(a), rax)
+		elseif op == Op.CLOSURE then
+			-- jitRtClosure(proto, parent, &slot(0), &open): the sub-proto's
+			-- Value sits in the consts blob; the captured registers are
+			-- addressed off slot 0.
+			m:load(rdi, r12, 8 * (b - 1))
+			m:load(rsi, rbp, clsOff)
+			m:mov(rdx, rbp)
+			m:add(rdx, slot(0))
+			m:mov(rcx, rbp)
+			m:add(rcx, openOff)
+			m:mov(rax, rt.closure)
+			m:call(rax)
+			m:store(rbp, slot(a), rax)
+		elseif op == Op.GETUPV then
+			-- R[a] = *cl->upvals[b - 1]->slot (offsets: vm/value.h).
+			m:load(rax, rbp, clsOff)
+			m:load(rax, rax, 24)            -- cl->upvals
+			m:load(rax, rax, 8 * (b - 1))   -- the Upval
+			m:load(rax, rax, 16)            -- u->slot
+			m:load(rax, rax, 0)
+			m:store(rbp, slot(a), rax)
+		elseif op == Op.SETUPV then
+			-- *cl->upvals[a - 1]->slot = R[b].
+			m:load(r10, rbp, clsOff)
+			m:load(r10, r10, 24)
+			m:load(r10, r10, 8 * (a - 1))
+			m:load(r10, r10, 16)
+			m:load(rax, rbp, slot(b))
+			m:store(r10, 0, rax)
+		elseif op == Op.CLOSE then
+			-- Close the open upvalues at or above slot a (only reachable when
+			-- a CLOSURE op exists; otherwise the list is always empty).
+			if hasClosure then
+				m:mov(rdi, rbp)
+				m:add(rdi, openOff)
+				m:mov(rsi, rbp)
+				m:add(rsi, slot(a))
+				m:mov(rax, rt.close)
+				m:call(rax)
+			end
+		elseif op == Op.SETLIST then
+			-- jitRtSetlist(t, idx, &slot(b), top - b).
+			m:load(rdi, rbp, slot(a))
+			m:load(rsi, rbp, slot(c))
+			m:mov(rdx, rbp)
+			m:add(rdx, slot(b))
+			m:load(rcx, rbp, topOff)
+			m:sub(rcx, b)
+			m:mov(rax, rt.setlist)
+			m:call(rax)
 		elseif op == Op.MOVE then
 			m:load(rax, rbp, slot(b))
 			m:store(rbp, slot(a), rax)
@@ -877,13 +1308,46 @@ local function compileProto(proto, region)
 			m:label("fld" .. i)
 			if region and i == last then m:jmp("rexit") end
 		elseif op == Op.RET then
-			local n = b >= 1 and b - 1 or retN[i]
-			for j = 0, n - 1 do
-				m:load(rax, rbp, slot(a + j))
-				m:store(rbx, 8 * j, rax)
+			if b >= 1 then
+				local n = b - 1
+				for j = 0, n - 1 do
+					m:load(rax, rbp, slot(a + j))
+					m:store(rbx, 8 * j, rax)
+				end
+				closeAll()
+				m:mov(rax, n)
+				epilogue()
+			else
+				-- A dynamic return: n = top - a, truncated to nres like the
+				-- interpreter (nres < 0 keeps everything).
+				m:load(r10, rbp, topOff)
+				m:sub(r10, a)
+				m:load(r11, rbp, nresOff)
+				m:test(r11, r11)
+				m:js("rtn" .. i)
+				m:cmp(r10, r11)
+				m:jle("rtn" .. i)
+				m:mov(r10, r11)
+				m:label("rtn" .. i)
+				m:bxor(r11, r11)
+				m:label("rtl" .. i)
+				m:cmp(r11, r10)
+				m:jae("rtd" .. i)
+				m:mov(rcx, r11)
+				m:shl(rcx, 3)
+				m:mov(rax, rbx)
+				m:add(rax, rcx)                -- &ret[j]
+				m:mov(rdx, rbp)
+				m:sub(rdx, rcx)
+				m:load(rdx, rdx, slot(a))      -- slot(a + j)
+				m:store(rax, 0, rdx)
+				m:inc(r11)
+				m:jmp("rtl" .. i)
+				m:label("rtd" .. i)
+				closeAll()
+				m:mov(rax, r10)
+				epilogue()
 			end
-			m:mov(rax, n)
-			epilogue()
 		end
 		::next::
 	end
@@ -904,8 +1368,11 @@ local function compileProto(proto, region)
 		m:bxor(rax, rax)
 		epilogue()
 	else
-		-- The bailout: -1 sends the call to the interpreted closure.
+		-- The bailout: -1 sends the call to the interpreted closure. Open
+		-- upvalues close first: the frame is about to go away, and the
+		-- interpreted re-run creates its own closures.
 		m:label("bail")
+		closeAll()
 		m:mov(rax, -1)
 		epilogue()
 	end
@@ -1011,6 +1478,13 @@ function M._hot(closure, fromLoop)
 		-- Keep ordinary call-hot compilation to the original parameterless
 		-- subset. This prevents the compiler/JIT implementation's own
 		-- parameterized helpers from becoming hot while compiling a program.
+		if M.debug then
+			io.stderr:write("jit: hot fromLoop=", tostring(fromLoop), " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")
+			for i = 1, #proto.ops do
+				local o = proto.ops[i]
+				io.stderr:write("  ", i, " ", NAMES[o[1]] or o[1], " ", o[2], " ", o[3], " ", o[4], "\n")
+			end
+		end
 		-- A rejected loop region explicitly opts into whole-function parameter
 		-- lowering, which is required for user functions such as sum(t).
 		if not fromLoop and proto.numParams > 0 then
@@ -1052,6 +1526,13 @@ function M._hotloop(closure, floopPc)
 		local lo = hi + ops[hi][3]
 		if lo < 1 or ops[lo][1] ~= Op.FPREP or ops[lo][3] ~= hi - lo then
 			error("jit: no matching FPREP for the FLOOP", 0)
+		end
+		if M.debug then
+			io.stderr:write("jit: hotloop lo=", lo, " hi=", hi, " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")
+			for i = lo, hi do
+				local o = proto.ops[i]
+				io.stderr:write("  ", i, " ", NAMES[o[1]] or o[1], " ", o[2], " ", o[3], " ", o[4], "\n")
+			end
 		end
 		local code, consts = compileProto(proto, { lo = lo, hi = hi })
 		local page, size, coff = exec(code, consts)
