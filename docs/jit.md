@@ -32,8 +32,24 @@ The JIT is written in Lua. Only the parts that Lua cannot do are in C.
   Lua-side compiler read the FFun's signature and entry point.
 - **Done: the compilation counter.** `jit.watch(src, n)` interprets a
   chunk for n calls, then compiles it. A chunk that fails to compile
-  stays interpreted. Function-level only; loop-edge counters are a later
-  refinement.
+  stays interpreted.
+- **Done: automatic hot compilation.** Every closure carries a counter
+  (`calls`) and the compiled values (`jit`, `region`) in its C struct.
+  `call()` counts calls; a numeric for-loop's back-edge counts loop
+  iterations. When the counter crosses the threshold (`LJ_JIT_HOT`,
+  default 56), the VM hands the closure to the Lua-side jit (`jit._hot`
+  for the whole chunk, `jit._hotloop` for a hot loop), which compiles it
+  or blacklists it. `jit.on()`/`jit.off()` turn the counters and
+  machine-code dispatch on and off (`LJ_NOJIT` starts it off); with the
+  jit off, compiled functions run their interpreted fallback.
+- **Done: hot loops (on-stack replacement).** A hot for-loop compiles
+  into a *region*: machine code for just the FPREP..FLOOP range, entered
+  from the interpreter on the back-edge. The region loads the registers
+  it touches from the interpreter's frame, runs the loop to completion,
+  writes them back, and returns the continuation pc — so ops outside the
+  loop need no jit support. A guard failure returns without touching the
+  frame, and the interpreter re-runs the loop from the FPREP; the
+  region body has no observable side effects, so that is always exact.
 - **Not done: everything else.** Table access, closures and upvalues,
   string-producing operations, calls to Lua closures (compiled or not),
   and deoptimization are stage 4.
@@ -116,9 +132,10 @@ dies; the finalizer closure is also what keeps the page alive.
   stage 4's runtime calls. A further refinement: recognize specific
   functions (`floor` → one `roundsd`, `sqrt` → `sqrtsd`) instead of
   calling libc.
-- Counters decide what to compile. **Done** at function level as
-  `jit.watch(src, n)`: compile after n calls; n is a tunable constant.
-  Loop-edge counters are a later refinement.
+- Counters decide what to compile. **Done**: the VM counts calls and
+  loop back-edges per closure and compiles what crosses the threshold
+  (`jit._hot`, `jit._hotloop`); `jit.watch(src, n)` remains as the
+  explicit form. n is a tunable constant (`LJ_JIT_HOT`).
 - The end goal stays: the stdlib itself gets JIT-compiled automatically
   as it exists — the stdlib is Lua and ffi code, so every stage of the
   JIT makes it faster without changing it.

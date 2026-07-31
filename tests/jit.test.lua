@@ -510,3 +510,46 @@ test.it("jit.watch keeps an uncompilable chunk interpreted", function()
 		print(f('x'), f('y'), f('z'))
 	]]), "x!\ty!\tz!")
 end)
+
+-- ============================================================================
+-- End-to-end: automatic hot compilation and jit.on/jit.off
+-- ============================================================================
+
+test.it("a hot for-loop compiles itself (on-stack replacement)", function()
+	test.equal(out([[
+		local function f()
+			local s = 0
+			for i = 1, 100 do s = s + i end
+			return s
+		end
+		print(f(), jit.iscompiled(f))
+	]]), "5050\ttrue")
+end)
+
+test.it("jit.off() keeps hot loops interpreted; jit.on() re-enables", function()
+	test.equal(out([[
+		local function f()
+			local s = 0
+			for i = 1, 100 do s = s + i end
+			return s
+		end
+		jit.off()
+		local a = f()
+		local offCompiled = jit.iscompiled(f)
+		jit.on()
+		local b = f()
+		print(a, b, offCompiled, jit.iscompiled(f))
+	]]), "5050\t5050\tfalse\ttrue")
+end)
+
+test.it("a guard failure inside a hot loop falls back exactly", function()
+	test.equal(out([[
+		local function f(x)
+			local s = 0
+			for i = 1, 100 do s = s + x end
+			return s
+		end
+		print(f(2))
+		print(pcall(f, "nope"))
+	]]), "200\nfalse\tattempt to perform arithmetic on a non-number")
+end)
