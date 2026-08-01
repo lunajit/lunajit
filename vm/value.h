@@ -78,6 +78,9 @@ struct Table {
     uint32_t alen, acap; // array part: keys 1..alen used, capacity acap
     Value *arr;
     Slot *slots;
+    // Most object literals have only a handful of named fields. Keep their
+    // initial hash storage with the table to avoid a separate malloc/free.
+    Slot small[4];
     Table *meta;
 };
 
@@ -91,6 +94,16 @@ typedef struct Proto {
     uint8_t *code;
     uint32_t *lines, *cols;   // debug info: the source position of each op
     const char *srcName;      // debug info: the chunk's name, for tracebacks
+    // The JIT's hot-compilation state (see jitHot in interp.c).  Machine
+    // code is shared by every closure of the proto — the generated code
+    // receives the calling closure and reads upvalues through it — so the
+    // compiled code and the hot counter live here, not on the Closure.
+    // Field order after srcName is free to change; the Lua-side reflection
+    // (src/jit) reads these offsets.
+    Value jit;         // NIL: not compiled; FALSE: blacklisted; else the jit struct cdata
+    Value region;      // the hot-loop region (see jitHotLoop), same encoding
+    int32_t calls;     // the hot counter: calls and loop back-edges until compilation
+    int32_t regionPc;  // the region's FLOOP op (0-based), -1 when none
 } Proto;
 
 typedef struct Upval {

@@ -6,7 +6,17 @@
 
 Table *newTable(void) {
     Table *t = gcAlloc(sizeof(Table), O_TAB);
-    return t;   // gcAlloc zeroes n/cap/acap/arr/slots/meta
+    // Small object literals commonly receive a few named fields. Inline hash
+    // storage avoids allocating a separate eight-slot hash array for them.
+    t->cap = (uint32_t)(sizeof(t->small) / sizeof(t->small[0]));
+    t->slots = t->small;
+    for (uint32_t i = 0; i < t->cap; i++) t->small[i].key = t->small[i].val = NIL;
+    // gcAlloc no longer zeroes: the array and hash counts, the array
+    // pointer, and the metatable must start empty.
+    t->n = t->alen = t->acap = 0;
+    t->arr = NULL;
+    t->meta = NULL;
+    return t;
 }
 
 void tabSet(Table *t, Value key, Value v) {
@@ -16,7 +26,7 @@ void tabSet(Table *t, Value key, Value v) {
     if (arrayKey(key, &ai)) {
         if (ai <= t->alen) { gcSet(&t->arr[ai - 1], v); return; }
         // A key already in the hash part stays there.
-        if (t->cap) {
+        if (t->n) {
             Slot *s = findSlot(t->slots, t->cap, key);
             if (!isNil(s->key)) { gcSet(&s->val, v); return; }
         }
@@ -55,7 +65,7 @@ void tabSet(Table *t, Value key, Value v) {
             *findSlot(slots, cap, t->slots[i].key) = t->slots[i];
             n++;
         }
-        free(t->slots);
+        if (t->slots != t->small) free(t->slots);
         t->slots = slots;
         t->cap = cap;
         t->n = n;

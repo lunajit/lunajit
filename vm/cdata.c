@@ -108,6 +108,9 @@ Value newCdata(const CType *ct) {
     CData *c = gcAlloc(sizeof(CData) + sz, O_CD);
     c->ct = ct;
     c->fin = NIL;
+    // gcAlloc no longer zeroes; ffi.new/ffi.array must return initialized
+    // memory even when the constructor leaves fields untouched.
+    memset(c->data, 0, sz);
     return obj(c);
 }
 

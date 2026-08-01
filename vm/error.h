@@ -24,5 +24,5 @@ typedef struct ErrFrame {
 
 extern ErrFrame *errTop;
 
-void throwValue(Value v);
-void fail(const char *msg);
+__attribute__((noreturn)) void throwValue(Value v);
+__attribute__((noreturn)) void fail(const char *msg);

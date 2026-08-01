@@ -33,37 +33,45 @@ The JIT is written in Lua. Only the parts that Lua cannot do are in C.
 - **Done: the compilation counter.** `jit.watch(src, n)` interprets a
   chunk for n calls, then compiles it. A chunk that fails to compile
   stays interpreted.
-- **Done: automatic hot compilation.** Every closure carries a counter
-  (`calls`) and the compiled values (`jit`, `region`) in its C struct.
-  `call()` counts calls; a numeric for-loop's back-edge counts loop
-  iterations. When the counter crosses the threshold (`LJ_JIT_HOT`,
-  default 56), the VM hands the closure to the Lua-side jit (`jit._hot`
-  for the whole chunk, `jit._hotloop` for a hot loop), which compiles it
-  or blacklists it. `jit.on()`/`jit.off()` turn the counters and
-  machine-code dispatch on and off (`LJ_NOJIT` starts it off); with the
-  jit off, compiled functions run their interpreted fallback.
+- **Done: automatic hot compilation.** Every proto carries a hot counter
+  (`calls`) and the compiled values (`jit`, `region`) shared by all its
+  closures (the generated code reads upvalues through the calling closure,
+  so the machine code is closure-independent). `call()` counts calls; a
+  numeric for-loop's back-edge counts loop iterations. When the counter
+  crosses the threshold (`LJ_JIT_HOT`, default 56), the VM hands the
+  closure to the Lua-side jit (`jit._hot` for the whole chunk,
+  `jit._hotloop` for a hot loop), which compiles it or blacklists it.
+  `jit.on()`/`jit.off()` turn the counters and machine-code dispatch on
+  and off (`LJ_NOJIT` starts it off); with the jit off, compiled functions
+  run their interpreted fallback.
 - **Done: hot loops (on-stack replacement).** A hot for-loop compiles
   into a *region*: machine code for just the FPREP..FLOOP range, entered
   from the interpreter on the back-edge. The region loads the registers
   it touches from the interpreter's frame, runs the loop to completion,
   writes them back, and returns the continuation pc — so ops outside the
-  loop need no jit support. A guard failure returns without touching the
-  frame, and the interpreter re-runs the loop from the FPREP; the
-  region body has no observable side effects, so that is always exact.
+  loop need no jit support. A guard failure writes the registers back and
+  returns the op to resume at, and the interpreter continues exactly
+  there; the failing op itself is pure (guards sit on arithmetic), so
+  nothing is re-run and side effects are never duplicated. When the loop
+  body provably never writes the for-loop state, the FLOOP's per-iteration
+  number guards are dropped (the FPREP validated them at entry).
 - **Done: runtime calls.** The ops that need VM services — GETTAB,
-  SETTAB, NEWTAB, CONCAT, LEN, and string constants — compile to bare SysV
-  calls into the interpreter's own C helpers (the `jitRt*` functions in
-  `vm/interp.c`, which the interpreter's op cases also call, so the two
-  never drift apart). The VM publishes the helper addresses through the
-  `jit.rt()` native as pointer cdata; the Lua-side codegen bakes them in
-  as immediates. The helpers allocate, intern strings, set globals (slot
-  0 is initialized from the VM's globals table at entry), and run
-  metamethods; a collection triggered under a helper stays safe because
-  the GC scans the C stack conservatively and the generated code's
-  register slots live in an ordinary stack frame on it. Hot-loop regions
-  reject these ops: a region bail re-runs the whole loop, which would
-  duplicate their side effects (whole-chunk compilation restarts the
-  call instead).
+  SETTAB, NEWTAB, CONCAT, LEN, string constants, and static-arity CALL —
+  compile to bare SysV calls into the interpreter's own C helpers (the
+  `jitRt*` functions in `vm/interp.c`, which the interpreter's op cases
+  also call, so the two never drift apart). The VM publishes the helper
+  addresses through the `jit.rt()` native as pointer cdata; the Lua-side
+  codegen bakes them in as immediates. The helpers allocate, intern
+  strings, set globals (slot 0 is initialized from the VM's globals table
+  at entry), and run metamethods; a collection triggered under a helper
+  stays safe because the GC scans the C stack conservatively and the
+  generated code's register slots live in an ordinary stack frame on it.
+  Regions allow all of these (the exact-bail resume keeps their side
+  effects), except dynamic-arity CALL/VARARG (the frame top a region
+  cannot observe), CLOSURE, and SETUPV. GETTAB/SETTAB on dense array keys
+  additionally compile to inline fast paths: the isObj/kind/array-key
+  checks and the store or load run directly, falling back to the helper
+  on any miss (a metatable, a sparse key, a missing slot, array growth).
 - **Not done: everything else.** Closures and upvalues, calls to Lua
   closures (compiled or not), LEN/SETLIST and the bit ops, and
   deoptimization are stage 4.

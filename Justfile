@@ -17,7 +17,9 @@ dl := if os() == "linux" { "-ldl" } else { "" }
 # -Wno-array-bounds: gcc false-positives on NaN-boxing's bit-masked pointers.
 build: stdlib
     mkdir -p vm/target
-    gcc -Wall -Wextra -Wno-array-bounds -std=c11 -O2 -o {{vm}} vm/*.c -lm {{dl}}
+    # Whole-program optimization lets the compiler inline the interpreter's
+    # hot table and call paths across translation units.
+    gcc -Wall -Wextra -Wno-array-bounds -std=c11 -O3 -flto -o {{vm}} vm/*.c -lm {{dl}}
 
 # Compile with sanitizers, for debugging the interpreter.
 debug: stdlib

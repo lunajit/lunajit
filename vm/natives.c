@@ -283,6 +283,8 @@ NAT(natFfiFn) {
     ct->nfields = (uint16_t)nargs;
     ct->size = 8;
     ct->align = 8;
+    ct->fields = NULL;
+    ct->base = NULL;
     ct->sig = malloc((size_t)nargs + 1);
     if (!ct->sig) fail("out of memory");
     ct->sig[0] = (uint8_t)ffiTypeSpec(ARG(1));
@@ -329,6 +331,8 @@ NAT(natFfiStruct) {
     st->nfields = (uint16_t)nf;
     st->align = align;
     st->size = (off + align - 1) & ~(align - 1);
+    st->base = NULL;
+    st->sig = NULL;
     st->fields = malloc((size_t)(nf ? nf : 1) * sizeof(CField));
     if (!st->fields) fail("out of memory");
     memcpy(st->fields, fields, (size_t)nf * sizeof(CField));
@@ -366,6 +370,8 @@ NAT(natCdataNew) {
             p->ct = CT_PTR;
             p->size = 8;
             p->align = 8;
+            p->fields = NULL;
+            p->sig = NULL;
             p->base = ctypeOf(init);
             r[0] = obj(p);
             return 1;
@@ -497,9 +503,11 @@ NAT(natJitOn) { jitSetEnabled(1); return 0; }
 NAT(natJitOff) {
     (void)r;
     if (n > 0 && isKind(ARG(0), O_CLO)) {
-        Closure *cl = asObj(ARG(0));
-        cl->jit = FALSE;
-        cl->region = FALSE;
+        // Blacklist this one function's proto: the compiled code and the
+        // hot counter are shared by every closure of it.
+        Proto *p = ((Closure *)asObj(ARG(0)))->proto;
+        p->jit = FALSE;
+        p->region = FALSE;
         return 0;
     }
     jitSetEnabled(0);

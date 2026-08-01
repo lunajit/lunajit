@@ -29,6 +29,11 @@
 local M = {}
 M.__index = M
 
+-- Emission must not depend on the ambient math library: a chunk can be
+-- compiled while user code has shadowed math.floor, so capture it at load
+-- time (before any user code runs).
+local floor = math.floor
+
 -- Registers are opaque objects ({ n = 0-15 }) in encoding order, so an
 -- emitter can always tell a register from an immediate. xmm0-15 are the
 -- same numbers 0-15 in SSE instructions.
@@ -60,7 +65,7 @@ end
 local function un(a, v, n) -- little-endian, n bytes, wraps mod 2^(8n)
 	v = v % (256 ^ n)
 	for i = 0, n - 1 do
-		u8(a, math.floor(v / 256 ^ i))
+		u8(a, floor(v / 256 ^ i))
 	end
 end
 
@@ -167,6 +172,14 @@ end
 --- store [base + disp], rs.
 function M.store(a, base, disp, rs)
 	rex(a, true, rs, base)
+	u8(a, 0x89)
+	mem(a, rs, base, disp)
+end
+
+--- storel [base + disp], rs: 32-bit store (no REX.W), for the table's
+--- uint32 fields (alen/acap).
+function M.storel(a, base, disp, rs)
+	rex(a, false, rs, base)
 	u8(a, 0x89)
 	mem(a, rs, base, disp)
 end
@@ -391,7 +404,7 @@ local function resolve(a)
 		if not target then error("asm: undefined label '" .. f.name .. "'") end
 		local rel = (target - (f.at + 4)) % (256 ^ 4)
 		for i = 0, 3 do
-			a.b[f.at + 1 + i] = math.floor(rel / 256 ^ i) % 256
+			a.b[f.at + 1 + i] = floor(rel / 256 ^ i) % 256
 		end
 	end
 	a.fixups = {}

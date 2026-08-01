@@ -30,6 +30,11 @@ if hasFfi then
 	ffi.cdef("typedef union { double d; uint8_t b[8]; } dbl_u;")
 end
 
+-- Constants are encoded when a chunk is compiled, which can happen while
+-- user code has shadowed math.floor (jit.compile of source); capture the
+-- unshadowed function at load time so the encoded bytes are always exact.
+local floor = math.floor
+
 --- Little-endian IEEE-754 encoding of `v` as 8 bytes, without ffi.
 ---@return string
 local function f64bytes(v)
@@ -53,15 +58,15 @@ local function f64bytes(v)
 	if biased <= 0 then return string.char(0, 0, 0, 0, 0, 0, 0, sign) end -- flush denormals to zero
 
 	local frac = m * 2 - 1
-	local hi = math.floor(frac * 2 ^ 20)
-	local lo = math.floor((frac * 2 ^ 20 - hi) * 2 ^ 32 + 0.5)
+	local hi = floor(frac * 2 ^ 20)
+	local lo = floor((frac * 2 ^ 20 - hi) * 2 ^ 32 + 0.5)
 	if lo == 2 ^ 32 then lo = 0 hi = hi + 1 end
 
 	return string.char(
-		lo % 256, math.floor(lo / 256) % 256, math.floor(lo / 65536) % 256, math.floor(lo / 16777216) % 256,
-		hi % 256, math.floor(hi / 256) % 256,
-		math.floor(hi / 65536) % 16 + (biased % 16) * 16,
-		math.floor(biased / 16) + sign
+		lo % 256, floor(lo / 256) % 256, floor(lo / 65536) % 256, floor(lo / 16777216) % 256,
+		hi % 256, floor(hi / 256) % 256,
+		floor(hi / 65536) % 16 + (biased % 16) * 16,
+		floor(biased / 16) + sign
 	)
 end
 
@@ -70,39 +75,41 @@ local Op = {
 	LOADK   = 1,  -- R[a] = K[b]                        (WIDE)
 	GETTAB  = 2,  -- R[a] = R[b][R[c]]
 	SETTAB  = 3,  -- R[a][R[b]] = R[c]
-	NEWTAB  = 4,  -- R[a] = {}
-	LEN     = 5,  -- R[a] = #R[b]
-	NOT     = 6,  -- R[a] = not R[b]
-	UNM     = 7,  -- R[a] = -R[b]
-	BNOT    = 8,  -- R[a] = ~R[b]
-	ADD     = 9,  -- R[a] = R[b] + R[c]
-	SUB     = 10,
-	MUL     = 11,
-	DIV     = 12,
-	IDIV    = 13,
-	MOD     = 14,
-	POW     = 15,
-	BAND    = 16,
-	BOR     = 17,
-	BXOR    = 18,
-	SHL     = 19,
-	SHR     = 20, -- logical right shift
-	SAR     = 21, -- arithmetic right shift
-	CONCAT  = 22, -- R[a] = R[b] .. R[c]
-	EQ      = 23, -- R[a] = R[b] == R[c]
-	LT      = 24, -- R[a] = R[b] < R[c]
-	JMP     = 25, -- pc += b                             (WIDE, signed)
-	JF      = 26, -- if not R[a] then pc += b            (WIDE, signed)
-	CALL    = 27, -- R[a],... = R[a](R[a+1]..R[a+b-1]); b/c biased, see :call
-	RET     = 28, -- return R[a]..R[a+b-2]; b biased, see :ret
-	CLOSURE = 29, -- R[a] = closure(K[b])                (WIDE)
-	GETUPV  = 30, -- R[a] = upvalue[b]
-	SETUPV  = 31, -- upvalue[a] = R[b]
-	CLOSE   = 32, -- close every open upvalue pointing at R[a] or above
-	VARARG  = 33, -- R[a],... = ...; b biased, see :vararg
-	SETLIST = 34, -- R[a][R[c] + i] = R[b + i] for every value up to the stack top
-	FPREP   = 35, -- numeric-for entry: if R[a] crosses limit R[a+1] (step R[a+2]), pc += b  (WIDE, signed)
-	FLOOP   = 36, -- R[a] += R[a+2]; while R[a] has not crossed R[a+1], pc += b  (WIDE, signed)
+	GETFIELD = 4, -- R[a] = R[b][K[c]]
+	SETFIELD = 5, -- R[a][K[c]] = R[b]
+	NEWTAB  = 6,  -- R[a] = {}
+	LEN     = 7,  -- R[a] = #R[b]
+	NOT     = 8,  -- R[a] = not R[b]
+	UNM     = 9,  -- R[a] = -R[b]
+	BNOT    = 10,  -- R[a] = ~R[b]
+	ADD     = 11,  -- R[a] = R[b] + R[c]
+	SUB     = 12,
+	MUL     = 13,
+	DIV     = 14,
+	IDIV    = 15,
+	MOD     = 16,
+	POW     = 17,
+	BAND    = 18,
+	BOR     = 19,
+	BXOR    = 20,
+	SHL     = 21,
+	SHR     = 22, -- logical right shift
+	SAR     = 23, -- arithmetic right shift
+	CONCAT  = 24, -- R[a] = R[b] .. R[c]
+	EQ      = 25, -- R[a] = R[b] == R[c]
+	LT      = 26, -- R[a] = R[b] < R[c]
+	JMP     = 27, -- pc += b                             (WIDE, signed)
+	JF      = 28, -- if not R[a] then pc += b            (WIDE, signed)
+	CALL    = 29, -- R[a],... = R[a](R[a+1]..R[a+b-1]); b/c biased, see :call
+	RET     = 30, -- return R[a]..R[a+b-2]; b biased, see :ret
+	CLOSURE = 31, -- R[a] = closure(K[b])                (WIDE)
+	GETUPV  = 32, -- R[a] = upvalue[b]
+	SETUPV  = 33, -- upvalue[a] = R[b]
+	CLOSE   = 34, -- close every open upvalue pointing at R[a] or above
+	VARARG  = 35, -- R[a],... = ...; b biased, see :vararg
+	SETLIST = 36, -- R[a][R[c] + i] = R[b + i] for every value up to the stack top
+	FPREP   = 37, -- numeric-for entry: if R[a] crosses limit R[a+1] (step R[a+2]), pc += b  (WIDE, signed)
+	FLOOP   = 38, -- R[a] += R[a+2]; while R[a] has not crossed R[a+1], pc += b  (WIDE, signed)
 }
 
 --- Ops whose b operand is a 16-bit field spanning encoded bytes 3-4.
@@ -171,6 +178,12 @@ function Proto:getTable(dst, tbl, key) return self:emit(Op.GETTAB, dst, tbl, key
 
 --- R[tbl][R[key]] = R[val]
 function Proto:setTable(tbl, key, val) return self:emit(Op.SETTAB, tbl, key, val) end
+
+--- R[dst] = R[tbl][K[k]]  (k must be 1..255)
+function Proto:getFieldConst(dst, tbl, k) return self:emit(Op.GETFIELD, dst, tbl, k) end
+
+--- R[tbl][K[k]] = R[val]  (k must be 1..255)
+function Proto:setFieldConst(tbl, val, k) return self:emit(Op.SETFIELD, tbl, val, k) end
 
 --- R[dst] = {}
 function Proto:newTable(dst) return self:emit(Op.NEWTAB, dst) end
@@ -373,6 +386,9 @@ function Proto:disasm(name)
 		local line = string.format("  %4d  %-8s %3d %5d %3d", i, NAMES[ins[1]] or "?", ins[2], ins[3], ins[4])
 		if ins[1] == Op.LOADK or ins[1] == Op.CLOSURE then
 			local k = self.constants[ins[3]]
+			line = line .. "  ; " .. (type(k) == "string" and string.format("%q", k) or tostring(k))
+		elseif ins[1] == Op.GETFIELD or ins[1] == Op.SETFIELD then
+			local k = self.constants[ins[4]]
 			line = line .. "  ; " .. (type(k) == "string" and string.format("%q", k) or tostring(k))
 		elseif ins[1] == Op.JMP or ins[1] == Op.JF then
 			line = line .. "  ; -> " .. (i + 1 + ins[3])

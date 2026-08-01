@@ -45,15 +45,22 @@ local ffi = require("ffi")
 
 local M = {}
 
+-- Code generation runs when user code may have shadowed the math library;
+-- capture the unshadowed functions at load time, before any user code runs.
+-- (The ljbc image decoder and the proto reflection share this: a shadowed
+-- math.floor must never corrupt the emitted immediates.)
+local floor, ceil = math.floor, math.ceil
+
 -- Mirrors src/compiler/opcode.lua. Keep in the same order.
 local Op = {
-	MOVE = 0, LOADK = 1, GETTAB = 2, SETTAB = 3, NEWTAB = 4, LEN = 5,
-	NOT = 6, UNM = 7, BNOT = 8,
-	ADD = 9, SUB = 10, MUL = 11, DIV = 12, IDIV = 13, MOD = 14, POW = 15,
-	BAND = 16, BOR = 17, BXOR = 18, SHL = 19, SHR = 20, SAR = 21,
-	CONCAT = 22, EQ = 23, LT = 24, JMP = 25, JF = 26, CALL = 27, RET = 28,
-	CLOSURE = 29, GETUPV = 30, SETUPV = 31, CLOSE = 32, VARARG = 33, SETLIST = 34,
-	FPREP = 35, FLOOP = 36,
+	MOVE = 0, LOADK = 1, GETTAB = 2, SETTAB = 3, GETFIELD = 4, SETFIELD = 5,
+	NEWTAB = 6, LEN = 7,
+	NOT = 8, UNM = 9, BNOT = 10,
+	ADD = 11, SUB = 12, MUL = 13, DIV = 14, IDIV = 15, MOD = 16, POW = 17,
+	BAND = 18, BOR = 19, BXOR = 20, SHL = 21, SHR = 22, SAR = 23,
+	CONCAT = 24, EQ = 25, LT = 26, JMP = 27, JF = 28, CALL = 29, RET = 30,
+	CLOSURE = 31, GETUPV = 32, SETUPV = 33, CLOSE = 34, VARARG = 35, SETLIST = 36,
+	FPREP = 37, FLOOP = 38,
 }
 
 local NAMES = {}
@@ -67,7 +74,8 @@ local SIGNED = { [Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] 
 -- Ops whose a register is a destination (used when tracing a call chain
 -- backwards to the op that produced the callee).
 local DST = {
-	[Op.MOVE] = true, [Op.LOADK] = true, [Op.GETTAB] = true, [Op.NEWTAB] = true,
+	[Op.MOVE] = true, [Op.LOADK] = true, [Op.GETTAB] = true, [Op.GETFIELD] = true,
+	[Op.NEWTAB] = true,
 	[Op.LEN] = true, [Op.NOT] = true, [Op.UNM] = true, [Op.BNOT] = true,
 	[Op.ADD] = true, [Op.SUB] = true, [Op.MUL] = true, [Op.DIV] = true,
 	[Op.IDIV] = true, [Op.MOD] = true, [Op.POW] = true,
@@ -282,7 +290,7 @@ local function ffunPlan(fn)
 	local base = ffi.addr(fn)
 	if peek4(base, 0) % 256 == 5 then   -- O_FFN
 		local sig = peek4(base, 16)
-		local ret, na = sig % 256, math.floor(sig / 65536) % 65536
+		local ret, na = sig % 256, floor(sig / 65536) % 65536
 		local args = {}
 		local w = ffi.cast(u8p, base + 32)   -- sig[1..na], one F_* byte each
 		for i = 0, na - 1 do args[i + 1] = w[i] end
@@ -310,13 +318,26 @@ local function traceCall(ops, strs, i)
 		if DST[ops[j][1]] and ops[j][2] == a then break end
 		j = j - 1
 	end
-	if j < 4 then return nil end
-	local g2, k2, g1, k1 = ops[j], ops[j - 1], ops[j - 2], ops[j - 3]
-	if not (g2[1] == Op.GETTAB and g2[2] == a and g2[3] == a + 1 and g2[4] == a + 2) then return nil end
-	if not (k2[1] == Op.LOADK and k2[2] == a + 2 and strs[k2[3]]) then return nil end
-	if not (g1[1] == Op.GETTAB and g1[2] == a + 1 and g1[3] == 0 and g1[4] == a + 2) then return nil end
-	if not (k1[1] == Op.LOADK and k1[2] == a + 2 and strs[k1[3]]) then return nil end
-	return { lib = strs[k1[3]], name = strs[k2[3]], first = j - 3, last = j }
+	if j < 2 then return nil end
+	local g2, g1 = ops[j], ops[j - 1]
+	-- The common shape: R[a] = R[a+1][K] and R[a+1] = _G[K], both GETFIELD
+	-- (the compiler's constant-key form; the key index must be a string).
+	if g2[1] == Op.GETFIELD and g2[2] == a and g2[3] == a + 1 and strs[g2[4]] and
+	   g1[1] == Op.GETFIELD and g1[2] == a + 1 and g1[3] == 0 and strs[g1[4]] then
+		return { lib = strs[g1[4]], name = strs[g2[4]], first = j - 1, last = j }
+	end
+	-- The fallback shape: LOADK of the key into a register, then GETTAB
+	-- (a constant index wider than a byte).
+	if j >= 4 then
+		local k2, k1 = ops[j - 2], ops[j - 3]
+		if g2[1] == Op.GETTAB and g2[2] == a and g2[3] == a + 1 and g2[4] == a + 2 and
+		   k2[1] == Op.LOADK and k2[2] == a + 2 and strs[k2[3]] and
+		   g1[1] == Op.GETTAB and g1[2] == a + 1 and g1[3] == 0 and g1[4] == a + 2 and
+		   k1[1] == Op.LOADK and k1[2] == a + 2 and strs[k1[3]] then
+			return { lib = strs[k1[3]], name = strs[k2[3]], first = j - 3, last = j }
+		end
+	end
+	return nil
 end
 
 --- Reads a live Proto into the same decoded shape readChunk produces for an
@@ -345,7 +366,10 @@ local function reflectProto(base)
 			local kind = peek4(addr, 0) % 256
 			if kind == 0 then   -- O_STR
 				strs[i] = peekStr(peekPtr(addr, 24), peek4(addr, 16))
-				consts[i] = false
+				-- Interned strings are immortal and the GC never moves them,
+				-- so the blob can carry the boxed Value itself and LOADK
+				-- becomes a plain load instead of an intern call per use.
+				consts[i] = peekStr(caddr + o, 8)
 			elseif kind == 4 then   -- O_PRO
 				consts[i] = peekStr(caddr + o, 8)
 			else
@@ -363,7 +387,7 @@ local function reflectProto(base)
 		end
 	end
 	return {
-		numParams = heads % 256, hasVararg = math.floor(heads / 256) % 256 ~= 0,
+		numParams = heads % 256, hasVararg = floor(heads / 256) % 256 ~= 0,
 		numUpvals = nupvals, consts = consts, strs = strs,
 		ops = decodeOps(peekStr(peekPtr(base, 48), nops * 4), 1, nops),
 	}
@@ -426,6 +450,7 @@ local SUPPORTED = {
 -- on the lj VM.
 local RT_OPS = {
 	[Op.GETTAB] = true, [Op.SETTAB] = true,
+	[Op.GETFIELD] = true, [Op.SETFIELD] = true,
 	[Op.NEWTAB] = true, [Op.CONCAT] = true, [Op.LEN] = true,
 }
 
@@ -564,10 +589,13 @@ local function compileProto(proto, region)
 				end
 			else
 				if not rt then error("jit: unsupported op CALL", 0) end
-				-- A runtime call may run arbitrary code, so a bail that re-runs
-				-- the region would duplicate its side effects. Only whole-chunk
-				-- compilation allows calls (its bail restarts the call).
-				if region then error("jit: CALL inside a hot loop is not supported", 0) end
+				-- A static call runs to completion through the runtime helper;
+				-- exact bails make its side effects safe in a region.  A
+				-- dynamic call tracks the frame top, which a region has no way
+				-- to observe, so it stays whole-chunk only.
+				if region and (b == 0 or c == 0) then
+					error("jit: dynamic CALL inside a hot loop is not supported", 0)
+				end
 				usesRt = true
 				touch(a)
 				if b > 0 then
@@ -583,10 +611,8 @@ local function compileProto(proto, region)
 			end
 		elseif RT_OPS[op] then
 			if not rt then error("jit: unsupported op " .. NAMES[op], 0) end
-			-- A runtime call may write a table or run a metamethod, so a bail
-			-- that re-runs the region would duplicate the side effect. Only
-			-- whole-chunk compilation allows them (its bail restarts the call).
-			if region then error("jit: " .. NAMES[op] .. " inside a hot loop is not supported", 0) end
+			-- A runtime call may write a table or run a metamethod.  Exact
+			-- bails resume at the failing op, so regions may contain them.
 			usesRt = true
 			touch(a)
 			if op ~= Op.NEWTAB then touch(b) end          -- LEN reads only b
@@ -712,7 +738,7 @@ local function compileProto(proto, region)
 
 	local m = asm.new()
 	local raw = (frameReg + 1) * 8 + extra * 8
-	local frame = math.ceil((SAVED + raw + 8) / 16) * 16 - 8   -- ≡ 8 (mod 16)
+	local frame = ceil((SAVED + raw + 8) / 16) * 16 - 8   -- ≡ 8 (mod 16)
 	m:push(rbp)
 	m:mov(rbp, rsp)
 	m:push(rbx)
@@ -769,16 +795,49 @@ local function compileProto(proto, region)
 	end
 
 	-- rax = the raw bits of the slot at rbp+off; bails when not a number.
+	-- In a region, a bail reports the current op so the interpreter resumes
+	-- exactly there: the region may have committed side effects, so it must
+	-- never be re-run from the loop head.
+	local bailSeq = 0
+	local function bailAt()
+		m:mov(rax, curOp)   -- the 1-based op to resume at
+		m:jmp("bail")
+	end
 	local function guardNum(off)
 		m:load(rax, rbp, off)
 		m:mov(r10, rax)
 		m:band(r10, r15)
 		m:cmp(r10, r15)
-		m:je("bail")
+		if region then
+			bailSeq = bailSeq + 1
+			local ok = "gok" .. bailSeq
+			m:jne(ok)
+			bailAt()
+			m:label(ok)
+		else
+			m:je("bail")
+		end
 	end
 
 	-- reg = the boxed nil / boolean Value (QNAN|1, QNAN|2, QNAN|3).
 	local function loadBoxed(reg, low) m:mov(reg, r15) m:add(reg, low) end
+
+	-- If `reg` holds a non-number, bail at the current op (EQ's slow path:
+	-- raw-unequal values may have metamethods, so the interpreter decides).
+	local function guardNonNum(reg)
+		m:mov(r11, reg)
+		m:band(r11, r15)
+		m:cmp(r11, r15)
+		if region then
+			bailSeq = bailSeq + 1
+			local ok = "gok" .. bailSeq
+			m:jne(ok)
+			bailAt()
+			m:label(ok)
+		else
+			m:je("bail")
+		end
+	end
 
 	-- Like guardNum, but jumps to a given label instead of bailing (the
 	-- slow path of an inlined foreign call).
@@ -1034,8 +1093,171 @@ local function compileProto(proto, region)
 		m:pop(rbp)
 		m:ret()
 	end
+	-- Loads a GETFIELD/SETFIELD key constant (index k, 1-based) into dst,
+	-- exactly like LOADK: direct for number/boolean/nil and live-chunk
+	-- strings, runtime interning for image-compiled string constants, nil
+	-- for an out-of-range index (the interpreter's convention). rdi is
+	-- preserved: the caller holds the table operand there.
+	local function loadKeyConst(dst, k)
+		if k >= 1 and k <= #consts and consts[k] then
+			m:load(dst, r12, 8 * (k - 1))
+		elseif k >= 1 and k <= #consts and strs[k] then
+			m:mov(r10, r12)
+			m:add(r10, strOff[k])
+			m:mov(rsi, #strs[k])
+			m:mov(rax, rt.str)
+			m:mov(rdi, r10)
+			m:call(rax)
+			m:mov(dst, rax)
+		else
+			loadBoxed(dst, 1)   -- nil
+		end
+	end
+
+	-- The registers an op writes (nil when a dynamic op may write any).
+	-- Used to prove the numeric-for state survives the region body, so the
+	-- FLOOP's per-iteration number guards can be dropped.
+	local function opWrites(ins)
+		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
+		if op == Op.CALL then
+			if c == 0 then return nil end   -- dynamic result count
+			local t = {}
+			for r = a, a + c - 2 do t[r] = true end
+			return t
+		elseif op == Op.VARARG then
+			if b < 2 then return nil end   -- dynamic or packing
+			local t = {}
+			for r = a, a + b - 2 do t[r] = true end
+			return t
+		elseif DST[op] then
+			return { [a] = true }
+		end
+		return {}
+	end
+
+	-- Inline array fast path for GETTAB: rax = t->arr[ai-1] when t is a
+	-- plain table (no metatable involved for a hit) and k is a dense
+	-- integer key within alen holding a non-nil value.  Otherwise falls
+	-- through to `slow` (the runtime helper); success leaves the value in
+	-- rax and jumps to `done`.  Mirrors tabGet's array fast path exactly.
+	-- rdi/rsi keep the boxed operands for the slow path; r10 is the
+	-- extracted table pointer.
+	local function emitFastGetTab(slow, done, keySlot)
+		-- Table layout (vm/value.h): kind@0, n@16, alen@24, acap@28, arr@32,
+		-- meta@112; O_TAB = 1.  SIGN|QNAN as a signed i64 is -(2^50) and the
+		-- pointer mask is 2^48-1 (parentheses: unary minus binds tighter
+		-- than ^ in this parser).
+		m:mov(r11, -(2 ^ 50))
+		m:mov(r10, rdi)
+		m:band(r10, r11)
+		m:cmp(r10, r11)
+		m:jne(slow)
+		m:mov(r11, 2 ^ 48 - 1)   -- the object-pointer mask
+		m:mov(r10, rdi)
+		m:band(r10, r11)
+		m:loadb(r11, r10, 0)
+		m:cmp(r11, 1)
+		m:jne(slow)
+		m:mov(r11, rsi)
+		m:band(r11, r15)
+		m:cmp(r11, r15)
+		m:je(slow)
+		m:loadsd(xmm0, rbp, keySlot)
+		m:cvttsd2si(rax, xmm0)
+		m:cmp(rax, 1)
+		m:jl(slow)
+		m:mov(r11, 4294967296)
+		m:cmp(rax, r11)
+		m:jae(slow)
+		m:cvtsi2sd(xmm1, rax)
+		m:ucomisd(xmm1, xmm0)
+		m:jne(slow)
+		m:load(r11, r10, 24)   -- alen (zero-extend the low 32 bits)
+		m:shl(r11, 32)
+		m:shr(r11, 32)
+		m:cmp(rax, r11)
+		m:ja(slow)
+		m:load(r11, r10, 32)   -- t->arr
+		m:dec(rax)
+		m:shl(rax, 3)
+		m:add(r11, rax)
+		m:load(rax, r11, 0)
+		loadBoxed(r11, 1)
+		m:cmp(rax, r11)
+		m:je(slow)
+		m:jmp(done)
+	end
+
+	-- Inline array fast path for SETTAB: arr[ai-1] = v for an occupied
+	-- slot, or a plain append at alen+1 when the table has no hash entries
+	-- and room to grow.  Falls through to `slow` (the runtime helper)
+	-- otherwise; success jumps to `done`.  Mirrors settabFast's array
+	-- writes exactly (a metatable routes stores through __newindex, so it
+	-- always takes the slow path).
+	local function emitFastSetTab(slow, done, keySlot)
+		m:mov(r11, -(2 ^ 50))
+		m:mov(r10, rdi)
+		m:band(r10, r11)
+		m:cmp(r10, r11)
+		m:jne(slow)
+		m:mov(r11, 2 ^ 48 - 1)   -- the object-pointer mask
+		m:mov(r10, rdi)
+		m:band(r10, r11)
+		m:loadb(r11, r10, 0)
+		m:cmp(r11, 1)
+		m:jne(slow)
+		m:mov(r11, rsi)
+		m:band(r11, r15)
+		m:cmp(r11, r15)
+		m:je(slow)
+		m:loadsd(xmm0, rbp, keySlot)
+		m:cvttsd2si(rax, xmm0)
+		m:cmp(rax, 1)
+		m:jl(slow)
+		m:mov(r11, 4294967296)
+		m:cmp(rax, r11)
+		m:jae(slow)
+		m:cvtsi2sd(xmm1, rax)
+		m:ucomisd(xmm1, xmm0)
+		m:jne(slow)
+		m:load(r11, r10, 112)  -- t->meta
+		m:test(r11, r11)
+		m:jne(slow)
+		m:load(r11, r10, 24)   -- alen
+		m:shl(r11, 32)
+		m:shr(r11, 32)
+		m:cmp(rax, r11)
+		m:jbe(done .. "w")    -- occupied slot: raw write
+		m:inc(r11)             -- alen + 1
+		m:cmp(rax, r11)
+		m:jne(slow)            -- sparse key
+		-- Append: no hash entries (a sparse write could have parked this
+		-- key there), a non-nil value, and room in the array.
+		m:load(r11, r10, 16)   -- t->n
+		m:shl(r11, 32)
+		m:shr(r11, 32)
+		m:test(r11, r11)
+		m:jne(slow)
+		loadBoxed(r11, 1)
+		m:cmp(rdx, r11)
+		m:je(slow)
+		m:load(r11, r10, 28)   -- t->acap
+		m:shl(r11, 32)
+		m:shr(r11, 32)
+		m:cmp(rax, r11)
+		m:ja(slow)             -- needs growth: the helper reallocs
+		m:storel(r10, 24, rax) -- alen = ai
+		m:label(done .. "w")
+		m:load(r11, r10, 32)   -- t->arr
+		m:dec(rax)
+		m:shl(rax, 3)
+		m:add(r11, rax)
+		m:store(r11, 0, rdx)   -- arr[ai-1] = v
+		m:jmp(done)
+	end
 
 	for i = first, last do
+		curOp = i
 		if targets[i] and (not region or i <= last) then m:label("pc" .. i) end
 		if chainSkip[i] then goto next end
 		local ins = ops[i]
@@ -1103,6 +1325,18 @@ local function compileProto(proto, region)
 		elseif op == Op.GETTAB then
 			m:load(rdi, rbp, slot(b))
 			m:load(rsi, rbp, slot(c))
+			emitFastGetTab("gts" .. i, "gtd" .. i, slot(c))
+			m:label("gts" .. i)
+			m:mov(rax, rt.gettab)
+			m:call(rax)
+			m:label("gtd" .. i)
+			m:store(rbp, slot(a), rax)
+		elseif op == Op.GETFIELD then
+			-- The key is a constant: load it like LOADK does (directly for
+			-- live chunks, interning the text for image-compiled ones). The
+			-- intern call clobbers rdi, so it runs before the table loads.
+			loadKeyConst(rsi, c)
+			m:load(rdi, rbp, slot(b))
 			m:mov(rax, rt.gettab)
 			m:call(rax)
 			m:store(rbp, slot(a), rax)
@@ -1110,6 +1344,15 @@ local function compileProto(proto, region)
 			m:load(rdi, rbp, slot(a))
 			m:load(rsi, rbp, slot(b))
 			m:load(rdx, rbp, slot(c))
+			emitFastSetTab("sts" .. i, "std" .. i, slot(b))
+			m:label("sts" .. i)
+			m:mov(rax, rt.settab)
+			m:call(rax)
+			m:label("std" .. i)
+		elseif op == Op.SETFIELD then
+			loadKeyConst(rsi, c)
+			m:load(rdi, rbp, slot(a))
+			m:load(rdx, rbp, slot(b))
 			m:mov(rax, rt.settab)
 			m:call(rax)
 		elseif op == Op.NEWTAB then
@@ -1266,14 +1509,8 @@ local function compileProto(proto, region)
 			m:load(r10, rbp, slot(c))
 			m:cmp(rax, r10)
 			m:je("eq" .. i)
-			m:mov(r11, rax)
-			m:band(r11, r15)
-			m:cmp(r11, r15)
-			m:je("bail")
-			m:mov(r11, r10)
-			m:band(r11, r15)
-			m:cmp(r11, r15)
-			m:je("bail")
+			guardNonNum(rax)
+			guardNonNum(r10)
 			loadBoxed(rax, 2)
 			m:jmp("eqd" .. i)
 			m:label("eq" .. i)
@@ -1323,9 +1560,26 @@ local function compileProto(proto, region)
 			m:jb(targetLabel(i + 1 + b))   -- it < fin: empty range
 			m:label("fpd" .. i)
 		elseif op == Op.FLOOP then
-			guardNum(slot(a))
-			guardNum(slot(a + 1))
-			guardNum(slot(a + 2))
+			-- The FPREP (the region's first op) validated and coerced the
+			-- loop state, and when the body never writes it, the counter,
+			-- limit and step stay numbers for the whole loop — the guards
+			-- are pure per-iteration overhead.
+			local stateSafe = false
+			if region then
+				stateSafe = true
+				for j = first + 1, i - 1 do
+					local w = opWrites(ops[j])
+					if not w or w[a] or w[a + 1] or w[a + 2] then
+						stateSafe = false
+						break
+					end
+				end
+			end
+			if not stateSafe then
+				guardNum(slot(a))
+				guardNum(slot(a + 1))
+				guardNum(slot(a + 2))
+			end
 			m:loadsd(xmm0, rbp, slot(a))
 			m:loadsd(xmm2, rbp, slot(a + 1))
 			m:loadsd(xmm1, rbp, slot(a + 2))
@@ -1400,10 +1654,15 @@ local function compileProto(proto, region)
 		end
 		m:mov(rax, last + 1)
 		epilogue()
-		-- A guard failed: return 0 without touching the registers; the
-		-- interpreter re-runs the loop from the FPREP.
+		-- A guard failed: write the registers back and return the op to
+		-- resume at (1-based, in rax).  The interpreter continues exactly
+		-- there, so side effects the region already committed are never
+		-- re-run; the failing op itself has none (guards sit on pure ops).
 		m:label("bail")
-		m:bxor(rax, rax)
+		for r = 0, maxReg do
+			m:load(r10, rbp, slot(r))
+			m:store(r13, 8 * r, r10)
+		end
 		epilogue()
 	else
 		-- The bailout: -1 sends the call to the interpreted closure. Open
@@ -1464,7 +1723,7 @@ end
 local function exec(code, consts)
 	local pad = #code % 8 == 0 and 0 or 8 - #code % 8
 	local coff = #code + pad
-	local size = math.ceil((coff + #consts) / 4096) * 4096
+	local size = ceil((coff + #consts) / 4096) * 4096
 	local flags = ffi.os == "macos" and 0x1002 or 0x22   -- MAP_PRIVATE | MAP_ANONYMOUS
 	local page = C.mmap(nil, size, 3, flags, -1, 0)      -- PROT_READ | PROT_WRITE
 	if page == MAP_FAILED then error("jit: mmap failed", 0) end
@@ -1579,21 +1838,23 @@ function M._hotloop(closure, floopPc)
 	return nil
 end
 
---- True when jit.compile produced this value, or — for a closure — when the
---- VM's hot trigger compiled it (the closure's jit slot at offset 32, see
---- vm/value.h, then holds the jit struct cdata instead of NIL/FALSE).
+--- True when jit.compile produced this value, or — for a closure — when its
+--- proto's hot trigger compiled it (the proto's jit/region slots at offsets
+--- 80/88, see vm/value.h, then hold the jit struct cdata instead of
+--- NIL/FALSE).
 ---@return boolean
 function M.iscompiled(fn)
 	if compiledFns[fn] ~= nil then return true end
 	if not onLj or type(fn) ~= "function" then return false end
 	local base = ffi.addr(fn)
 	if peek4(base, 0) % 256 ~= 2 then return false end   -- O_CLO
-	-- An object Value is SIGN|QNAN|ptr48: the top byte is 0xFF; NIL and
-	-- FALSE are QNAN|1 / QNAN|2 with a 0x7F top byte. The jit slot is at
-	-- offset 32, the hot-loop region slot at 48 (see vm/value.h).
+	-- The closure's proto pointer sits at offset 16 (vm/value.h); an object
+	-- Value is SIGN|QNAN|ptr48, so its top byte is 0xFF (NIL and FALSE are
+	-- QNAN|1 / QNAN|2 with a 0x7F top byte).
 	ptrTypes()
-	local v = ffi.cast(u8p, base)
-	return v[32 + 7] == 0xFF or v[48 + 7] == 0xFF
+	local proto = peekPtr(base, 16)
+	local v = ffi.cast(u8p, proto)
+	return v[80 + 7] == 0xFF or v[88 + 7] == 0xFF
 end
 
 -- jit.on()/jit.off(): the VM publishes the natives on the `jit` global

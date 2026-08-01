@@ -222,6 +222,15 @@ function Buffer:reserve(n)
 	return self
 end
 
+--- Appends a string without coercion: table.concat's elements render
+--- through rawtostring, never a __tostring metamethod.
+local function bufferPutRaw(b, s)
+	local n = #s
+	bufferReserve(b, n)
+	libc.memcpy(b.addr + b.len, s, n)
+	b.len += n
+end
+
 function Buffer:put(...xs)
 	for i = 1, xs.n do
 		local s = tostring(xs[i])
@@ -247,6 +256,39 @@ string.buffer = { new = bufferNew }
 
 table = { unpack = unpack }
 
+--- (uint32_t)x for the concat index arguments: coerce, truncate, wrap,
+--- exactly like the C (uint32_t)toNum the native used.  The truncation uses
+--- the VM's own % operator (never math.floor: a chunk being compiled may
+--- have shadowed it, and this runs at compile time — the asm and the JIT
+--- use table.concat).
+local function u32(x, what)
+	x = tonumber(x)
+	if not x then error(what, 3) end
+	return (x - x % 1) % 4294967296
+end
+
+--- Concatenates t[i] .. sep .. t[i+1] .. in raw order.  Elements and the
+--- separator render like tostring without __tostring (numbers, nil,
+--- booleans, cdata, and the "table: ptr" form for everything else), and
+--- the reads are raw: no __index / __len metamethods.  Pure Lua, building
+--- into one buffer so the result is a single allocation.
+function table.concat(t, sep, i, j)
+	if type(t) ~= "table" then error("table.concat expects a table", 2) end
+	sep = sep ?? ""
+	i = i ?? 1
+	j = j ?? rawlen(t)
+	if type(sep) ~= "string" then sep = rawtostring(sep) end
+	i = u32(i, "table.concat index expects a number")
+	j = u32(j, "table.concat index expects a number")
+	local out = bufferNew(64)
+	for k = i, j do
+		if k ~= i then bufferPutRaw(out, sep) end
+		local v = rawget(t, k)
+		bufferPutRaw(out, type(v) == "string" ? v : rawtostring(v))
+	end
+	return out:tostring()
+end
+
 function table.pack(...xs) return xs end
 
 function table.insert(t, a, b)
@@ -266,17 +308,6 @@ function table.remove(t, pos)
 	for i = pos, n - 1 do t[i] = t[i + 1] end
 	t[n] = nil
 	return v
-end
-
-function table.concat(t, sep, i, j)
-	sep = sep ?? ""
-	i = i ?? 1
-	local b = bufferNew(256)
-	for k = i, j ?? #t do
-		if k > i then b:put(sep) end
-		b:put(tostring(t[k]))
-	end
-	return b:tostring()
 end
 
 local function defaultLess(a, b) return a < b end
@@ -399,162 +430,344 @@ function string.lower(s) return shiftCase(s, 65, 90, 32) end
 -- captures, and %1..%9 back-references.
 -- ============================================================================
 
-local function classMatch(c, cl)
-	if c == nil then return false end
-	local lower = cl >= 97 and cl <= 122
-	local base = lower ? cl : cl + 32
-	local res
-	if base == 97 then res = (c >= 65 and c <= 90) or (c >= 97 and c <= 122)      -- %a
-	elseif base == 100 then res = c >= 48 and c <= 57                             -- %d
-	elseif base == 108 then res = c >= 97 and c <= 122                            -- %l
-	elseif base == 115 then res = c == 32 or (c >= 9 and c <= 13)                 -- %s
-	elseif base == 117 then res = c >= 65 and c <= 90                             -- %u
-	elseif base == 119 then res = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
-	elseif base == 99 then res = c < 32 or c == 127                               -- %c
-	elseif base == 112 then res = (c >= 33 and c <= 47) or (c >= 58 and c <= 64) or (c >= 91 and c <= 96) or (c >= 123 and c <= 126)
-	elseif base == 120 then res = (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
-	else return c == cl
+--- Decodes a string into a 1-based array of byte values.  string.byte
+--- returns at most NRET values per call, so long strings decode in 64-byte
+--- chunks; the matcher then scans the array, never crossing into a C call
+--- per byte.  Returns the array and its length.
+local function strBytes(s)
+	local len = #s
+	local t = {}
+	local i = 1
+	while i <= len do
+		local j = i + 63 < len and i + 63 or len
+		local vals = { byte(s, i, j) }
+		for k = 1, #vals do t[i + k - 1] = vals[k] end
+		i = j + 1
 	end
-	return lower ? res : not res
+	return t, len
 end
 
---- End index (exclusive) of the pattern item that starts at `pi`.
-local function itemEnd(p, pi)
-	local c = byte(p, pi)
-	if c == 37 then return pi + 2 end                       -- %x
-	if c ~= 91 then return pi + 1 end                       -- single char
-	pi += 1
-	if byte(p, pi) == 94 then pi += 1 end                   -- [^
-	if byte(p, pi) == 93 then pi += 1 end                   -- a ']' first is literal
-	while byte(p, pi) ~= 93 do
-		if byte(p, pi) == nil then error("malformed pattern (missing ']')") end
-		if byte(p, pi) == 37 then pi += 1 end
-		pi += 1
-	end
-	return pi + 1
-end
+-- ============================================================================
+-- Pattern matching
+--
+-- A pattern is compiled once into an item list, then matched by a single
+-- loop (doFind). The scan never calls a helper per byte, so it is fast both
+-- interpreted and jitted: the JIT compiles doFind into one machine-code
+-- loop with no calls on the hot path.
+--
+-- A matchable item is { lo, hi, neg, nr, q, ranges }: the first byte range
+-- inline, the extra ranges (when nr > 1) in `ranges`, neg negates the whole
+-- class, and q is the quantifier: 0 none, 1 '?', 2 '*', 3 '+', 4 '-'.  The
+-- remaining items are { 5 } for '(', { 6 } for ')', { 7, n } for the %n
+-- back-reference, and { 8 } for a trailing '$'.
+--
+-- Backtracking is explicit: a stack of retry states { si, pi, kind, nc,
+-- opens }.  kind 0 resumes at (si, pi), kind 1 re-enters a lazy '-' item at
+-- si, kind 2 is a capture-open marker whose pop ends the attempt.  The
+-- capture snapshot (the count and the indices of the still-open captures at
+-- push time) restores the capture list when a retry runs.
+-- ============================================================================
 
-local function single(s, si, p, pi, ep)
-	local c = byte(s, si)
-	if c == nil then return false end
-	local pc = byte(p, pi)
-	if pc == 46 then return true end                        -- .
-	if pc == 37 then return classMatch(c, byte(p, pi + 1)) end
-	if pc ~= 91 then return pc == c end
+-- Byte ranges of the classes %a %c %d %l %p %s %u %w %x, keyed by the
+-- lowercase class byte. An uppercase class is the complement (the caller
+-- negates it); an unknown class is a literal of that byte, exactly like
+-- classMatch's fallthrough.
+local CLASSES = {
+	[97]  = { 65, 90, 97, 122 },                   -- %a
+	[99]  = { 0, 31, 127, 127 },                   -- %c
+	[100] = { 48, 57 },                            -- %d
+	[108] = { 97, 122 },                           -- %l
+	[112] = { 33, 47, 58, 64, 91, 96, 123, 126 },  -- %p
+	[115] = { 9, 13, 32, 32 },                     -- %s
+	[117] = { 65, 90 },                            -- %u
+	[119] = { 48, 57, 65, 90, 97, 122 },           -- %w
+	[120] = { 48, 57, 65, 70, 97, 102 },           -- %x
+}
 
-	-- set
-	local i = pi + 1
-	local negate = false
-	if byte(p, i) == 94 then negate = true i += 1 end
-	local found = false
-	while i < ep - 1 do
-		local a = byte(p, i)
-		if a == 37 then
-			if classMatch(c, byte(p, i + 1)) then found = true end
-			i += 2
-		elseif byte(p, i + 1) == 45 and i + 2 < ep - 1 then
-			if c >= a and c <= byte(p, i + 2) then found = true end
-			i += 3
-		else
-			if a == c then found = true end
-			i += 1
+--- The flat ranges { lo, hi, lo, hi, ... } the class byte cl matches.  An
+--- uppercase class returns the complement (everything the lowercase class
+--- does not); an unknown class is a literal.  A trailing '%' (cl == nil)
+--- raises the same comparison error classMatch would.
+---@param cl number?
+---@return number[]
+local function classRanges(cl)
+	local lo = cl >= 97 and cl <= 122 and 0 or 32
+	local base = cl + lo
+	local rs = CLASSES[base]
+	if not rs then return { cl, cl } end
+	if lo == 0 then return rs end
+	local out = {}
+	local prev = -1
+	for k = 1, #rs, 2 do
+		local a, b = rs[k], rs[k + 1]
+		if a > prev + 1 then
+			out[#out + 1] = prev + 1
+			out[#out + 1] = a - 1
 		end
+		prev = b
 	end
-	return negate ? not found : found
+	if prev < 255 then
+		out[#out + 1] = prev + 1
+		out[#out + 1] = 255
+	end
+	return out
 end
 
-local match  -- forward declaration; recursive
-
---- Matches pattern `p` at position `si`; returns the end position or nil.
---- `caps` accumulates {start, len} pairs.
-match = function(s, si, p, pi, caps)
-	if pi > #p then return si end
-
-	local pc = byte(p, pi)
-	if pc == 40 then                                        -- (
-		caps[#caps + 1] = { si, -1 }
-		local e = match(s, si, p, pi + 1, caps)
-		if not e then caps[#caps] = nil end
-		return e
+--- A matchable item from flat ranges { lo, hi, lo, hi, ... }.
+---@param rs number[]
+---@param neg number  1 to negate the whole class (a '^' set or %X class)
+---@return table
+local function rangesItem(rs, neg)
+	local it = { rs[1], rs[2], neg, #rs / 2, 0, {} }
+	if #rs > 2 then
+		for j = 3, #rs do it[6][j - 2] = rs[j] end
 	end
-	if pc == 41 then                                        -- )
-		for i = #caps, 1, -1 do
+	return it
+end
+
+--- Compiles a pattern's bytes into the item list doFind walks.
+---@param pb number[]  the pattern's bytes (from strBytes)
+---@return table items
+---@return boolean anchored
+local function compilePattern(pb)
+	local n = #pb
+	local anchored = n >= 1 and pb[1] == 94
+	local items = {}
+	local i = anchored ? 2 : 1
+	while i <= n do
+		local c = pb[i]
+		local it
+		if c == 40 then                          -- (
+			it = { 5 }
+			i = i + 1
+		elseif c == 41 then                      -- )
+			it = { 6 }
+			i = i + 1
+		elseif c == 36 and i == n then           -- a '$' at the very end
+			it = { 8 }
+			i = i + 1
+		elseif c == 37 then                      -- %
+			local d = pb[i + 1]
+			if d and d >= 49 and d <= 57 then    -- %1 .. %9
+				it = { 7, d - 48 }
+			else
+				it = rangesItem(classRanges(d), 0)
+			end
+			i = i + 2
+		elseif c == 91 then                      -- a set
+			local j = i + 1
+			local neg = 0
+			if pb[j] == 94 then neg = 1 j = j + 1 end
+			local rs = {}
+			if pb[j] == 93 then                  -- a leading ']' is literal
+				rs[#rs + 1] = 93
+				rs[#rs + 1] = 93
+				j = j + 1
+			end
+			while pb[j] ~= 93 do
+				if pb[j] == nil then error("malformed pattern (missing ']')") end
+				local a = pb[j]
+				if a == 37 then
+					local cr = classRanges(pb[j + 1])
+					for k = 1, #cr, 2 do
+						rs[#rs + 1] = cr[k]
+						rs[#rs + 1] = cr[k + 1]
+					end
+					j = j + 2
+				elseif pb[j + 1] == 45 and pb[j + 2] ~= 93 then   -- a-b
+					rs[#rs + 1] = a
+					rs[#rs + 1] = pb[j + 2]
+					j = j + 3
+				else
+					rs[#rs + 1] = a
+					rs[#rs + 1] = a
+					j = j + 1
+				end
+			end
+			it = rangesItem(rs, neg)
+			i = j + 1
+		elseif c == 46 then                      -- . matches any byte
+			it = { 0, 255, 0, 1, 0, {} }
+			i = i + 1
+		else                                     -- a literal byte
+			it = { c, c, 0, 1, 0, {} }
+			i = i + 1
+		end
+		local q = pb[i]
+		if q == 63 and #it == 6 then it[5] = 1 i = i + 1
+		elseif q == 42 and #it == 6 then it[5] = 2 i = i + 1
+		elseif q == 43 and #it == 6 then it[5] = 3 i = i + 1
+		elseif q == 45 and #it == 6 then it[5] = 4 i = i + 1
+		end
+		items[#items + 1] = it
+	end
+	return items, anchored
+end
+
+--- The capture-list snapshot for a retry state: the entry count and the
+--- indices of the entries still open ({start, -1}).  On a retry, capsRestore
+--- drops the entries appended after the snapshot and re-opens the rest.
+---@return number nc
+---@return number[]? opens
+local function capsSnap(caps)
+	local nc = #caps
+	local opens
+	if nc > 0 then
+		for i = 1, nc do
 			if caps[i][2] == -1 then
-				caps[i][2] = si - caps[i][1]
-				local e = match(s, si, p, pi + 1, caps)
-				if not e then caps[i][2] = -1 end
-				return e
+				if not opens then opens = {} end
+				opens[#opens + 1] = i
 			end
 		end
-		error("invalid pattern capture")
 	end
-	if pc == 36 and pi == #p then                           -- $ at the end
-		return si > #s ? si : nil
-	end
-	if pc == 37 then
-		local nc = byte(p, pi + 1)
-		if nc and nc >= 49 and nc <= 57 then                -- %1 .. %9
-			local cap = caps[nc - 48]
-			if not cap then error("invalid capture index") end
-			local text = sub(s, cap[1], cap[1] + cap[2] - 1)
-			if sub(s, si, si + #text - 1) == text then
-				return match(s, si + #text, p, pi + 2, caps)
-			end
-			return nil
-		end
-	end
-
-	local ep = itemEnd(p, pi)
-	local suffix = byte(p, ep)
-	local ok = single(s, si, p, pi, ep)
-
-	if suffix == 63 then                                    -- ?
-		if ok then
-			local e = match(s, si + 1, p, ep + 1, caps)
-			if e then return e end
-		end
-		return match(s, si, p, ep + 1, caps)
-	end
-	if suffix == 42 or suffix == 43 then                    -- * and +
-		local count = 0
-		if suffix == 43 then
-			if not ok then return nil end
-			si += 1
-			count = 1
-		end
-		local n = 0
-		while single(s, si + n, p, pi, ep) do n += 1 end
-		while n >= 0 do
-			local e = match(s, si + n, p, ep + 1, caps)
-			if e then return e end
-			n -= 1
-		end
-		return nil
-	end
-	if suffix == 45 then                                    -- - (lazy)
-		while true do
-			local e = match(s, si, p, ep + 1, caps)
-			if e then return e end
-			if not single(s, si, p, pi, ep) then return nil end
-			si += 1
-		end
-	end
-
-	if not ok then return nil end
-	return match(s, si + 1, p, ep, caps)
+	return nc, opens
 end
 
---- Runs the match loop from `init`, returning start, stop, captures table.
-local function doFind(s, p, init)
-	local anchored = byte(p, 1) == 94
-	local pi = anchored ? 2 : 1
+local function capsRestore(caps, nc, opens)
+	if #caps > nc then
+		for i = #caps, nc + 1, -1 do caps[i] = nil end
+	end
+	if opens then
+		for j = 1, #opens do caps[opens[j]][2] = -1 end
+	end
+end
+
+---@param sb number[]  the subject's bytes
+---@param slen number
+---@param items table  from compilePattern
+---@param anchored boolean
+---@param init number
+local function doFind(sb, slen, items, anchored, init)
+	local caps = {}
 	local si = init
 	while true do
-		local caps = {}
-		local e = match(s, si, p, pi, caps)
-		if e then return si, e - 1, caps end
-		if anchored or si > #s then return nil end
-		si += 1
+		local pi = 1
+		local stack = {}
+		local start = si   -- the attempt's start, for the return
+		-- One attempt at position si: walk the items.  A failed check jumps
+		-- to fail, which pops the next retry state; when the stack empties
+		-- the attempt gives up and the scan moves to si + 1.
+		::attempt::
+		while true do
+			local it = items[pi]
+			if not it then return start, si - 1, caps end
+			local kind = it[1]
+			if kind == 5 then                          -- (
+				stack[#stack + 1] = { 0, 0, 2, capsSnap(caps) }
+				caps[#caps + 1] = { si, -1 }
+				pi = pi + 1
+			elseif kind == 6 then                      -- )
+				local i = #caps
+				while i >= 1 and caps[i][2] ~= -1 do i = i - 1 end
+				if i < 1 then error("invalid pattern capture")
+				else caps[i][2] = si - caps[i][1] end
+				pi = pi + 1
+			elseif kind == 7 then                      -- %n
+				local cap = caps[it[2]]
+				if not cap then error("invalid capture index") end
+				local k = 0
+				while k < cap[2] do
+					if sb[cap[1] + k] ~= sb[si + k] then goto fail end
+					k = k + 1
+				end
+				si = si + k   -- k, not cap[2]: an open capture (len -1) matches empty
+				pi = pi + 1
+			elseif kind == 8 then                      -- $
+				if si > slen then return start, si - 1, caps end
+				goto fail
+			else
+				local q = it[5]
+				if q == 2 or q == 3 then
+					-- Count the run of matching bytes (the hot loop: no calls
+					-- per byte), then consume it.  The retries are armed
+					-- lazily: one frame per shorter run, re-armed when it is
+					-- popped, so a greedy run over the whole subject costs a
+					-- single allocation no matter how long it is.
+					local lo1, hi1, neg, nr, ranges = it[1], it[2], it[3], it[4], it[6]
+					local n2 = 0
+					while true do
+						local c = sb[si + n2]
+						if c == nil then break end
+						local ok = c >= lo1 and c <= hi1
+						if nr > 1 then
+							local j = 1
+							while j < nr * 2 - 2 do
+								if c >= ranges[j] and c <= ranges[j + 1] then ok = true break end
+								j = j + 2
+							end
+						end
+						if neg == 1 then ok = not ok end
+						if not ok then break end
+						n2 = n2 + 1
+					end
+					if q == 3 and n2 == 0 then goto fail end
+					-- lo: the last retry position, exclusive ('+' keeps one
+					-- byte, so its retries stop one position later).
+					local lo = q == 3 ? si : si - 1
+					if si + n2 - 1 > lo then
+						local nc, opens = capsSnap(caps)
+						stack[#stack + 1] = { si + n2 - 1, pi + 1, 3, nc, opens, lo }
+					end
+					si = si + n2
+					pi = pi + 1
+				else
+					-- A single-byte check: no quantifier, '?', or the lazy '-'
+					-- (which leaves the byte and re-enters here from its retry
+					-- state when the shorter run fails).
+					local c = sb[si]
+					local ok = false
+					if c ~= nil then
+						ok = c >= it[1] and c <= it[2]
+						local nr = it[4]
+						if nr > 1 then
+							local ranges = it[6]
+							local j = 1
+							while j < nr * 2 - 2 do
+								if c >= ranges[j] and c <= ranges[j + 1] then ok = true break end
+								j = j + 2
+							end
+						end
+						if it[3] == 1 then ok = not ok end
+					end
+					if q == 0 then
+						if not ok then goto fail end
+						si = si + 1
+					elseif q == 1 then
+						if ok then
+							stack[#stack + 1] = { si, pi + 1, 0, capsSnap(caps) }
+							si = si + 1
+						end
+					else                                   -- q == 4: the lazy '-'
+						if ok then
+							stack[#stack + 1] = { si + 1, pi, 1, capsSnap(caps) }
+						end
+					end
+					pi = pi + 1
+				end
+			end
+		end
+		::fail::
+		local f = stack[#stack]
+		if not f then
+			if anchored or start > slen then return nil end
+			si = start + 1
+		else
+			capsRestore(caps, f[4], f[5])
+			stack[#stack] = nil
+			if f[3] == 2 then
+				-- A capture-open marker: its subtree failed.  Keep popping;
+				-- the attempt only ends when the stack empties (the retry
+				-- states a quantifier armed sit below this marker).
+				goto fail
+			else
+				si, pi = f[1], f[2]
+				if f[3] == 3 and si - 1 > f[6] then
+					-- A greedy run's retry: try one byte fewer next time.
+					stack[#stack + 1] = { si - 1, pi, 3, f[4], f[5], f[6] }
+				end
+				goto attempt
+			end
+		end
 	end
 end
 
@@ -594,7 +807,9 @@ function string.find(s, p, init, plain)
 		local from = init + (hit - start)
 		return from, from + plen - 1
 	end
-	local from, to, caps = doFind(s, p, init)
+	local sb, slen = strBytes(s)
+	local items, anchored = compilePattern(strBytes(p))
+	local from, to, caps = doFind(sb, slen, items, anchored, init)
 	if not from then return nil end
 	if #caps == 0 then return from, to end
 	local vals = capValues(s, caps, from, to)
@@ -602,17 +817,23 @@ function string.find(s, p, init, plain)
 end
 
 function string.match(s, p, init)
-	local from, to, caps = doFind(s, p, normInit(init, #s))
+	local sb, slen = strBytes(s)
+	local items, anchored = compilePattern(strBytes(p))
+	local from, to, caps = doFind(sb, slen, items, anchored, normInit(init, #s))
 	if not from then return nil end
 	local vals = capValues(s, caps, from, to)
 	return unpack(vals, 1, vals.n)
 end
 
 function string.gmatch(s, p)
+	-- Decode once per gmatch call: the iterator's scans then index the
+	-- byte arrays, which stays fast both interpreted and jitted.
+	local sb, slen = strBytes(s)
+	local items, anchored = compilePattern(strBytes(p))
 	local pos = 1
 	return function()
-		while pos <= #s + 1 do
-			local from, to, caps = doFind(s, p, pos)
+		while pos <= slen + 1 do
+			local from, to, caps = doFind(sb, slen, items, anchored, pos)
 			if not from then return nil end
 			pos = to < from ? from + 1 : to + 1
 			local vals = capValues(s, caps, from, to)
@@ -623,9 +844,11 @@ end
 
 function string.gsub(s, p, repl, limit)
 	limit = limit ?? -1
+	local sb, slen = strBytes(s)
+	local items, anchored = compilePattern(strBytes(p))
 	local out, pos, count = bufferNew(#s), 1, 0
 	while count ~= limit do
-		local from, to, caps = doFind(s, p, pos)
+		local from, to, caps = doFind(sb, slen, items, anchored, pos)
 		if not from then break end
 		local vals = capValues(s, caps, from, to)
 		local whole = sub(s, from, to)

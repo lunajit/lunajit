@@ -8,7 +8,8 @@
 
 // Must stay in the same order as Op in src/compiler/opcode.lua.
 enum {
-    MOVE, LOADK, GETTAB, SETTAB, NEWTAB, LEN, NOT, UNM, BNOT,
+    MOVE, LOADK, GETTAB, SETTAB, GETFIELD, SETFIELD,
+    NEWTAB, LEN, NOT, UNM, BNOT,
     ADD, SUB, MUL, DIV, IDIV, MOD, POW,
     BAND, BOR, BXOR, SHL, SHR, SAR,
     CONCAT, EQ, LT, JMP, JF, CALL, RET,

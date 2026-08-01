@@ -33,7 +33,9 @@ typedef struct GcLink {
 
 // Collect once the heap grows past this many objects (or twice the live
 // set after the last collection, whichever is larger).
+#ifndef GC_MIN_THRESHOLD
 #define GC_MIN_THRESHOLD (1 << 17)
+#endif
 
 static GcLink *heapHead;
 static size_t heapCount, gcThreshold = GC_MIN_THRESHOLD;
@@ -119,6 +121,10 @@ void gcMarkObj(void *p) {
     case O_PRO: {
         Proto *pr = (Proto *)o;
         for (int i = 0; i <= pr->numConsts; i++) gcMark(pr->consts[i]);
+        // The shared hot-compilation state: the machine code keeps its
+        // consts blob and fallback closure alive through these.
+        gcMark(pr->jit);
+        gcMark(pr->region);
         break;
     }
     case O_UPV: {
@@ -174,7 +180,12 @@ static void markCStack(void) {
 static void gcFinalize(GcLink *o) {
     switch (o->kind) {
     case O_STR:   free(((Str *)o)->data); break;
-    case O_TAB:   free(((Table *)o)->arr); free(((Table *)o)->slots); break;
+    case O_TAB: {
+        Table *t = (Table *)o;
+        free(t->arr);
+        if (t->slots != t->small) free(t->slots);
+        break;
+    }
     case O_CLO:   break;  // upvalue-pointer array is inline after Closure
     case O_PRO:   free(((Proto *)o)->upvals); free(((Proto *)o)->consts); free(((Proto *)o)->code);
                   free(((Proto *)o)->lines); free(((Proto *)o)->cols); break;
@@ -249,7 +260,12 @@ void gcCollect(void) {
     for (GcLink *o = heapHead; o; o = o->next) {
         if (!o->gcMark && o->kind == O_CD && !isNil(((CData *)o)->fin)) {
             Value fin = ((CData *)o)->fin;
-            o->gcMark = 1;
+            // The finalizer will run with this cdata as its argument, so
+            // keep everything the callback can observe alive through the
+            // sweep: the ctype (valueToPtr reads c->ct), the callable,
+            // and any jit fallback.  Marking the header alone frees the
+            // ctype out from under the pending callback.
+            gcMarkObj(o);
             queueFinalizer(o);
             gcMark(fin);
         }
@@ -280,19 +296,24 @@ extern void *__libc_stack_end;   // base of the main thread's stack
 #endif
 
 void gcInit(void *bottom) {
-#if defined(__GLIBC__)
-    // Sanitizers and runtimes may copy main's arguments off the real stack;
-    // the stack base is the only anchor that always covers every frame.
-    if (__libc_stack_end) { stackBottom = __libc_stack_end; return; }
-#endif
+    // `bottom` is a live word in main's frame, so it bounds the portion of
+    // the downward-growing stack that can contain VM temporaries.  Scanning
+    // all the way to __libc_stack_end also walks unused stack pages on glibc,
+    // which makes allocation-heavy programs spend substantial time in GC.
+    // The ordinary C root scan remains conservative within the live range.
     stackBottom = bottom;
 }
 
 void *gcAlloc(size_t size, uint8_t kind) {
     if (heapCount >= gcThreshold) gcCollect();
-    GcLink *o = calloc(1, size);
+    // malloc, not calloc: every constructor fills the fields it uses, and
+    // only the mark bit needs clearing for the collector.  (ffi payloads
+    // are the exception: newCdata zeroes them, so ffi.new/ffi.array return
+    // initialized memory.)
+    GcLink *o = malloc(size);
     if (!o) fail("out of memory");
     o->kind = kind;
+    o->gcMark = 0;
     o->next = heapHead;
     heapHead = o;
     heapCount++;

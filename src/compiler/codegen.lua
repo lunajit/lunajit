@@ -293,19 +293,54 @@ end
 --- R[dst] = R[tbl][key], where key is a compile-time constant.
 ---@param ctx lj.Codegen.Context
 local function getField(ctx, dst, tbl, key)
-	local kReg = allocReg(ctx)
-	ctx.chunk:loadConstant(kReg, constIdx(ctx, key))
-	ctx.chunk:getTable(dst, tbl, kReg)
-	ctx.regCount = kReg
+	local k = constIdx(ctx, key)
+	if k <= 255 then
+		ctx.chunk:getFieldConst(dst, tbl, k)
+	else
+		-- The opcode's key field is a byte; a later constant falls back to a
+		-- LOADK into a register.
+		local kReg = allocReg(ctx)
+		ctx.chunk:loadConstant(kReg, k)
+		ctx.chunk:getTable(dst, tbl, kReg)
+		ctx.regCount = kReg
+	end
 end
 
 --- R[tbl][key] = R[val], where key is a compile-time constant.
 ---@param ctx lj.Codegen.Context
 local function setField(ctx, tbl, key, val)
-	local kReg = allocReg(ctx)
-	ctx.chunk:loadConstant(kReg, constIdx(ctx, key))
-	ctx.chunk:setTable(tbl, kReg, val)
-	ctx.regCount = kReg
+	local k = constIdx(ctx, key)
+	if k <= 255 then
+		ctx.chunk:setFieldConst(tbl, val, k)
+	else
+		local kReg = allocReg(ctx)
+		ctx.chunk:loadConstant(kReg, k)
+		ctx.chunk:setTable(tbl, kReg, val)
+		ctx.regCount = kReg
+	end
+end
+
+--- A compile-time constant usable as a table key (string or number literal).
+---@param node Node
+local function isConstKey(node)
+	return (node.type == "string" or node.type == "number") and not node.paren
+end
+
+--- Evaluate `node` and return the register holding it. A plain local is
+--- already in a register, so it is used in place: table operations read
+--- their operands without a MOVE, keeping the common `t[i]` / `t.k` paths
+--- down to one instruction per access.
+---@param ctx lj.Codegen.Context
+---@param node Node
+---@return number
+local function operandReg(ctx, node)
+	if node.type == "ident" then
+		local reg = resolveLocal(ctx, node.value)
+		if reg then return reg end
+	end
+	local reg = allocReg(ctx)
+	compileExpr(ctx, node, reg)
+	return reg
 end
 
 --- Expressions that can yield any number of values. A safe call is not one of
@@ -638,17 +673,18 @@ compileExpr = function(ctx, node, dst, nresults)
 		ctx.regCount = save
 	elseif t == "dot" then
 		local save = ctx.regCount
-		local tblReg = allocReg(ctx)
-		compileExpr(ctx, node.prefix, tblReg)
+		local tblReg = operandReg(ctx, node.prefix)
 		getField(ctx, dst, tblReg, node.field)
 		ctx.regCount = save
 	elseif t == "index" then
 		local save = ctx.regCount
-		local tblReg = allocReg(ctx)
-		compileExpr(ctx, node.prefix, tblReg)
-		local keyReg = allocReg(ctx)
-		compileExpr(ctx, node.key, keyReg)
-		ctx.chunk:getTable(dst, tblReg, keyReg)
+		local tblReg = operandReg(ctx, node.prefix)
+		if isConstKey(node.key) then
+			getField(ctx, dst, tblReg, node.key.value)
+		else
+			local keyReg = operandReg(ctx, node.key)
+			ctx.chunk:getTable(dst, tblReg, keyReg)
+		end
 		ctx.regCount = save
 	elseif t == "call" then
 		compileCall(ctx, node, dst, nresults)
@@ -794,17 +830,18 @@ local function compileStore(ctx, v, valReg)
 		end
 	elseif v.type == "dot" then
 		local save = ctx.regCount
-		local tblReg = allocReg(ctx)
-		compileExpr(ctx, v.prefix, tblReg)
+		local tblReg = operandReg(ctx, v.prefix)
 		setField(ctx, tblReg, v.field, valReg)
 		ctx.regCount = save
 	elseif v.type == "index" then
 		local save = ctx.regCount
-		local tblReg = allocReg(ctx)
-		compileExpr(ctx, v.prefix, tblReg)
-		local keyReg = allocReg(ctx)
-		compileExpr(ctx, v.key, keyReg)
-		ctx.chunk:setTable(tblReg, keyReg, valReg)
+		local tblReg = operandReg(ctx, v.prefix)
+		if isConstKey(v.key) then
+			setField(ctx, tblReg, v.key.value, valReg)
+		else
+			local keyReg = operandReg(ctx, v.key)
+			ctx.chunk:setTable(tblReg, keyReg, valReg)
+		end
 		ctx.regCount = save
 	else
 		error("codegen: cannot assign to " .. tostring(v.type))

@@ -33,6 +33,13 @@ Proto *readProto(Reader *r) {
     if (!p->upvals) fail("out of memory");
     for (int i = 0; i < p->numUpvals; i++) p->upvals[i] = (int16_t)r16(r);
 
+    // Hot-compilation state (see interp.c): every closure of the proto
+    // shares it, so it starts empty here, at the only place a proto is born.
+    p->calls = 0;
+    p->jit = NIL;
+    p->region = NIL;
+    p->regionPc = -1;
+
     // Constant 0 is always nil, so LOADK dst,0 is the nil load.  calloc:
     // the GC can run mid-loop and treats the unfilled tail as nil.
     p->consts = calloc(p->numConsts + 1, sizeof(Value));
