@@ -169,6 +169,10 @@ end
 --- The modules that make up the JIT, in dependency order.
 local JIT_MODULES = {
 	{ "lj.asm", "src/asm/init.lua" },
+	{ "lj.jit.opcode",   "src/jit/opcode.lua" },
+	{ "lj.jit.bytecode", "src/jit/bytecode.lua" },
+	{ "lj.jit.reflect",  "src/jit/reflect.lua" },
+	{ "lj.jit.codegen",  "src/jit/codegen.lua" },
 	{ "lj.jit", "src/jit/init.lua" },
 }
 

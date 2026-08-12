@@ -91,7 +91,7 @@ one place, including a finalizer that `munmap`s when the function dies.
 
 ### Stage 2: leaf functions on doubles (done, preliminary)
 
-`src/jit/init.lua` compiles the smallest useful subset: chunks that only
+`src/jit/` compiles the smallest useful subset: chunks that only
 do arithmetic on numbers and return. No calls, no loops, no tables, no
 strings. The supported ops are MOVE, LOADK of number constants, VARARG
 with a fixed count, ADD/SUB/MUL/DIV, UNM, and RET with a fixed count;
