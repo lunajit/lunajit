@@ -1,6 +1,11 @@
 #!/bin/sh
-# Runs every benchmarks/*.lua on lj, LuaJIT (JIT on + off), and PUC Lua.
-# Prints one row per benchmark with the wall time of each VM (best of RUNS runs).
+# Runs every benchmarks/*.lua on lj, LuaJIT, and PUC Lua, printing one row
+# per benchmark: each VM's best wall time (of RUNS runs, white) with, in
+# parens beside it, how much slower than the row's fastest it is as a
+# decimal ratio — the fastest shows green 1x, the others green (close)
+# through yellow to red (3x+ slower).  The jitted and unjitted (-int)
+# variants of each platform are both shown; the header names are colored
+# by platform — lj cyan, luajit blue, lua dark blue.
 #
 # Usage: benchmarks/run.sh [runs]
 #
@@ -20,9 +25,45 @@ if [ ! -x "$LJ" ]; then
     exit 1
 fi
 
+RESET=$(printf "\033[0m")
+BOLD=$(printf "\033[1m")
+WHITE=$(printf "\033[37m")
+GREEN=$(printf "\033[32m")
+RED=$(printf "\033[31m")
+CYAN=$(printf "\033[36m")          # lj
+BLUE=$(printf "\033[34m")          # luajit
+DBLUE=$(printf "\033[38;5;24m")    # lua — dark blue
+
+# The installed platforms (jitted and unjitted variants), in display order.
 vms="lj lj-int"
 command -v "$LUAJIT" >/dev/null 2>&1 && vms="$vms luajit luajit-int"
 command -v "$LUA" >/dev/null 2>&1 && vms="$vms lua"
+
+# The table geometry: the benchmark column, then one 13-char column per
+# platform, with " │ " separators (see the row and separator printers).
+NAMEW=12
+COLW=13
+
+# color_of <vm>: the platform's column color (header names only).
+color_of() {
+    case $1 in
+        lj|lj-int) printf "%s" "$CYAN" ;;
+        luajit|luajit-int) printf "%s" "$BLUE" ;;
+        lua) printf "%s" "$DBLUE" ;;
+    esac
+}
+
+# grad <percent>: the 256-color gradient for "N% slower than the fastest":
+# green at 0% through yellow at 100% to red at 200%+ (i.e. 1x, 2x, 3x).
+grad() {
+    awk -v p="$1" 'BEGIN {
+        t = p / 200; if (t > 1) t = 1
+        if (t < 0.5) { f = t * 2; r = 255 * f; g = 255 }
+        else { f = (t - 0.5) * 2; r = 255; g = 255 - 255 * f }
+        R = int(r / 51 + 0.5); G = int(g / 51 + 0.5)
+        printf "\033[38;5;%dm", 16 + 36 * R + 6 * G
+    }'
+}
 
 # time_vm <vm> <file>: echoes the best wall time in milliseconds, or "-".
 time_vm() {
@@ -47,20 +88,80 @@ time_vm() {
     echo "$best"
 }
 
-printf '%-12s' "benchmark"
-for vm in $vms; do printf '%12s' "$vm"; done
-printf '\n'
+# center <width> <text>: prints text centered in `width` visible chars.
+center() {
+    w=$1 s=$2
+    n=${#s}
+    l=$(( (w - n) / 2 ))
+    r=$(( w - n - l ))
+    i=0; while [ "$i" -lt "$l" ]; do printf " "; i=$((i + 1)); done
+    printf "%s" "$s"
+    i=0; while [ "$i" -lt "$r" ]; do printf " "; i=$((i + 1)); done
+}
+
+# time_cell <time> <best> <width>: the time left-aligned in white, its
+# parenthesized diff right-aligned in the same cell — green "1x" for the
+# fastest, colored green to red for the rest.
+time_cell() {
+    t=$1 best=$2 w=$3
+    if [ "$t" = "-" ]; then
+        printf "%s" "$RED"
+        center "$w" "-"
+        printf "%s" "$RESET"
+        return
+    fi
+    if [ "$t" = "$best" ]; then
+        suffix="(1x)"
+        scolor="$BOLD$GREEN"
+    else
+        r10=$(( t * 10 / best ))
+        suffix="($((r10 / 10)).$((r10 % 10))x)"
+        pct=$(( (t - best) * 100 / best ))
+        scolor="$(grad "$pct")"
+    fi
+    printf "%s" "$WHITE${t}ms$RESET"
+    n=$(( ${#t} + 2 + ${#suffix} ))
+    i=$n; while [ "$i" -lt "$w" ]; do printf " "; i=$((i + 1)); done
+    printf "%s" "$scolor$suffix$RESET"
+}
+
+# The header: the benchmark column, then one centered name per platform in
+# its color, then a ─ line with ┼ at the column separators.
+printf "%-12s" "benchmark"
+for vm in $vms; do
+    printf " │ "
+    printf "%s" "$(color_of "$vm")"
+    center $COLW "$vm"
+    printf "%s" "$RESET"
+done
+printf "\n"
+i=0; while [ "$i" -lt "$((NAMEW + 1))" ]; do printf "─"; i=$((i + 1)); done
+for vm in $vms; do
+    printf "┼"
+    i=0; while [ "$i" -lt "$((COLW + 2))" ]; do printf "─"; i=$((i + 1)); done
+done
+printf "\n"
 
 for f in benchmarks/*.lua; do
     name=$(basename "$f" .lua)
-    printf '%-12s' "$name"
+    # Times in platform order; "-" when a VM failed or is missing.
+    times=""
     for vm in $vms; do
-        ms=$(time_vm "$vm" "$f")
-        if [ "$ms" = "-" ]; then
-            printf '%12s' "fail"
-        else
-            printf '%10sms' "$ms"
+        times="$times $(time_vm "$vm" "$f")"
+    done
+    # The row's fastest time.
+    best=""
+    for t in $times; do
+        if [ "$t" != "-" ]; then
+            if [ -z "$best" ] || [ "$t" -lt "$best" ]; then best=$t; fi
         fi
     done
-    printf '\n'
+    printf "%-12s" "$name"
+    set -- $times
+    for vm in $vms; do
+        t=$1; shift
+        printf " │ "
+        time_cell "$t" "$best" $COLW
+    done
+    printf "\n"
 done
