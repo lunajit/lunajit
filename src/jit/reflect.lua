@@ -144,7 +144,11 @@ local bakedFns = {}
 
 --- Traces a CALL op back through its callee chain. Returns the resolution
 --- path and the chain's pc range, or nil when the shape doesn't match.
-local function traceCall(ops, strs, i)
+--- The chain is one of:
+---   lib = "_G"      R[a] = _G[K]                (type, rawget, ...)
+---   lib = <name>     R[a] = _G[lib][K]           (math.floor, ...)
+---   upv = k          R[a] = upvalue(k)[K]        (libc.memcpy, ...)
+local function traceCall(ops, strs, consts, i)
 	local ins = ops[i]
 	local a, b, c = ins[2], ins[3], ins[4]
 	if b < 1 or b > 9 then return nil end   -- dynamic, or more than 8 arguments
@@ -155,13 +159,27 @@ local function traceCall(ops, strs, i)
 		if DST[ops[j][1]] and ops[j][2] == a then break end
 		j = j - 1
 	end
+	if j < 1 then return nil end
+	local g2 = ops[j]
+	-- The single-op shape: R[a] = _G[K] — a bare global call (type, rawget,
+	-- ...), where the callee is the global itself.
+	if g2[1] == Op.GETFIELD and g2[2] == a and g2[3] == 0 and strs[g2[4]] then
+		return { lib = "_G", name = strs[g2[4]], first = j, last = j }
+	end
 	if j < 2 then return nil end
-	local g2, g1 = ops[j], ops[j - 1]
+	local g1 = ops[j - 1]
 	-- The common shape: R[a] = R[a+1][K] and R[a+1] = _G[K], both GETFIELD
 	-- (the compiler's constant-key form; the key index must be a string).
 	if g2[1] == Op.GETFIELD and g2[2] == a and g2[3] == a + 1 and strs[g2[4]] and
 	   g1[1] == Op.GETFIELD and g1[2] == a + 1 and g1[3] == 0 and strs[g1[4]] then
 		return { lib = strs[g1[4]], name = strs[g2[4]], first = j - 1, last = j }
+	end
+	-- The upvalue shape: R[a] = R[a+1][K] with R[a+1] = upvalue k (a
+	-- module-local like libc.memcpy).  keyIdx is the string constant; the
+	-- caller resolves the upvalue's value through the live closure.
+	if g2[1] == Op.GETFIELD and g2[2] == a and g2[3] == a + 1 and strs[g2[4]] and
+	   g1[1] == Op.GETUPV and g1[2] == a + 1 and consts and consts[g2[4]] then
+		return { upv = g1[3], keyIdx = g2[4], name = strs[g2[4]], first = j - 1, last = j }
 	end
 	-- The fallback shape: LOADK of the key into a register, then GETTAB
 	-- (a constant index wider than a byte).
@@ -175,6 +193,81 @@ local function traceCall(ops, strs, i)
 		end
 	end
 	return nil
+end
+
+-- The object pointer behind a boxed Value (SIGN|QNAN|ptr48), kept as cdata.
+local function objPtr(v)
+	ptrTypes()
+	local b = ffi.cast(u8p, ffi.addr(v) + 32)
+	b[6], b[7] = 0, 0
+	return ffi.cast(ffi.ptr, v)
+end
+
+-- The boxed Value of an object address (the inverse of objPtr).
+local function objectValueAt(addr)
+	ptrTypes()
+	local v = ffi.u64()
+	local p = ffi.cast(u8p, ffi.addr(v) + 32)
+	local ap = ffi.cast(u8p, addr)
+	for i = 0, 5 do p[i] = ap[i] end
+	p[6], p[7] = 0xFC, 0xFF
+	return v
+end
+
+-- The FFun's call plan from its raw address (the reflection half of
+-- ffunPlan, for values resolved through upvalues).  The FFun layout is in
+-- vm/value.h: ret@16, nargs@18, fn@24, args@32.
+local function ffunPlanAt(base)
+	ptrTypes()
+	if peek4(base, 0) % 256 ~= 5 then return nil end   -- O_FFN
+	local sig = peek4(base, 16)
+	local ret, na = sig % 256, floor(sig / 65536) % 65536
+	local args = {}
+	local w = ffi.cast(u8p, base + 32)
+	for i = 0, na - 1 do args[i + 1] = w[i] end
+	return { addr = loadU64(base, 24), ret = ret, args = args, nargs = na }
+end
+
+-- A raw table lookup (tabGet without metamethods), from a table's boxed
+-- Value and a string key's boxed Value; returns the field's boxed Value as
+-- u64 cdata, or nil on a miss.  Mirrors findSlot's open-addressing probe.
+local function tabGetValue(tabValue, keyValue)
+	ptrTypes()
+	local tp = ffi.cast(u8p, objPtr(tabValue))
+	if peek4(objPtr(tabValue), 0) % 256 ~= 1 then return nil end   -- O_TAB
+	local cap = ffi.cast(ffi.ptr(ffi.u32), tp + 20)[0]
+	if cap == 0 then return nil end
+	local slots = ffi.cast(ffi.ptr, ffi.cast(ffi.ptr(ffi.u64), tp + 40)[0])
+	local kp = ffi.cast(ffi.ptr(ffi.u8), objPtr(keyValue))
+	local hash = ffi.cast(ffi.ptr(ffi.u32), kp + 20)[0]   -- Str.hash
+	local i = hash & (cap - 1)
+	for _ = 0, cap do
+		local s = ffi.cast(ffi.ptr(ffi.u8), slots) + 16 * i
+		local b = ffi.cast(u8p, s)
+		-- The nil key (QNAN|1) ends the probe; other non-matching keys probe on.
+		if b[0] == 1 and b[6] == 0xFC and b[7] == 0x7F then return nil end
+		if loadU64(s, 0) == keyValue then return loadU64(s, 8) end
+		i = (i + 1) & (cap - 1)
+	end
+	return nil
+end
+
+--- Resolves an upvalue-based callee chain: upvalue idx of closure holds a
+--- table, and the field named by the string constant keyBytes (its boxed
+--- Value bytes) holds the callee.  Returns the callee's address (as cdata)
+--- when it is an FFun, else nil.
+local function resolveUpvalueCallee(closure, idx, keyBytes)
+	ptrTypes()
+	local upvals = peekPtr(ffi.addr(closure), 24)
+	local upv = peekPtr(upvals, 8 * (idx - 1))
+	local tabValue = loadU64(peekPtr(upv, 16), 0)
+	if ffi.cast(u8p, objPtr(tabValue))[7] ~= 0xFF then return nil end
+	local keyValue = loadU64(ffi.cast(ffi.ptr, keyBytes), 0)
+	local v = tabGetValue(tabValue, keyValue)
+	if not v then return nil end
+	local bp = ffi.cast(u8p, objPtr(v))
+	if bp[0] % 256 ~= 5 then return nil end   -- only FFUNs inline
+	return objPtr(v)
 end
 
 --- Reads a live Proto into the same decoded shape readChunk produces for an
@@ -243,6 +336,9 @@ return {
 	F_VOID = F_VOID, F_BOOL = F_BOOL, F_INT = F_INT, F_I64 = F_I64, F_U64 = F_U64,
 	F_F32 = F_F32, F_DOUBLE = F_DOUBLE, F_STR = F_STR, F_PTR = F_PTR,
 	ffunPlan = ffunPlan,
+	ffunPlanAt = ffunPlanAt,
+	resolveUpvalueCallee = resolveUpvalueCallee,
+	objectValueAt = objectValueAt,
 	bakedFns = bakedFns,
 	traceCall = traceCall,
 	reflectProto = reflectProto,

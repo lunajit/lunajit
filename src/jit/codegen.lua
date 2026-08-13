@@ -31,8 +31,11 @@ local Op, NAMES, DST = opcode.Op, opcode.NAMES, opcode.DST
 local reflect = require("lj.jit.reflect")
 local ptrU64 = reflect.ptrU64
 local objectValueU64 = reflect.objectValueU64
+local objectValueAt = reflect.objectValueAt
 local resolveGlobal = reflect.resolveGlobal
 local ffunPlan = reflect.ffunPlan
+local ffunPlanAt = reflect.ffunPlanAt
+local resolveUpvalueCallee = reflect.resolveUpvalueCallee
 local traceCall = reflect.traceCall
 local bakedFns = reflect.bakedFns
 local F_VOID, F_BOOL, F_INT, F_I64, F_U64, F_F32, F_DOUBLE, F_STR, F_PTR =
@@ -84,6 +87,38 @@ local RT_OPS = {
 -- module still loads, but runtime helpers never resolve there.
 local onLj = type(ffi) == "table" and type(ffi.lib) == "function"
 
+-- The compiled type(x) special case: a bit test over the operand's tag picks
+-- one of seven interned strings.  Captured at load time so a shadowed `type`
+-- global can never corrupt the emitted results (the codegen runs before user
+-- code, like math.floor below).  The strings themselves are evaluated at
+-- compile time through the real native and ride in the consts blob.  (This
+-- sits after onLj: the compiler resolves forward references to a local as a
+-- global, so the onLj guard above must be declared first.)
+local rawType = type
+local typeStringsCache
+local function typeStrings()
+	if typeStringsCache then return typeStringsCache end
+	if not onLj then return nil end
+	local tf = resolveGlobal("type")
+	if type(tf) ~= "function" then return nil end
+	-- The boxed Value of an interned string as its raw 8 bytes (the blob
+	-- carries Values; table.concat concatenates the bytes).
+	local function s(v)
+		local u = objectValueU64(v)
+		return ffi.string(ffi.cast(ffi.ptr(ffi.u8), ffi.addr(u) + 32), 8)
+	end
+	local t = {}
+	t[0] = s(tf(nil))
+	t[1] = s(tf(0))
+	t[2] = s(tf(true))
+	t[3] = s(tf(""))
+	t[4] = s(tf({}))
+	t[5] = s(tf(function() end))
+	t[6] = s(tf(ffi.cast(ffi.u8, 0)))
+	typeStringsCache = t
+	return t
+end
+
 -- The runtime helper addresses as numbers, resolved lazily (nil on the
 -- host toolchain, where the jit.rt native does not exist). nativeRt is the
 -- VM's `jit.rt` function; init.lua pushes it in via setNativeRt.
@@ -130,9 +165,11 @@ local function slot(r) return -(SAVED + 8 * (r + 1)) end
 --- supported ops have no observable side effects.
 ---@param proto lj.jit.Proto
 ---@param region? { lo: number, hi: number }
+---@param closure? userdata  the live closure being compiled (upvalue-based
+---   callee chains like libc.memcpy resolve through it; nil for image chunks)
 ---@return string code
 ---@return string consts
-local function compileProto(proto, region)
+local function compileProto(proto, region, closure)
 	local ops, strs, consts = proto.ops, proto.strs, proto.consts
 	local nops = #ops
 	local first, last = 1, nops
@@ -142,34 +179,47 @@ local function compileProto(proto, region)
 	-- constants compile to calls into the interpreter's own C functions.
 	local rt = runtime()
 	local usesRt = false
-	-- String constants live in the consts blob after the Values; strOff[i]
-	-- is the byte offset of consts i's text.
-	local strOff = {}
-	do
-		local off = #consts * 8
-		for i = 1, #consts do
-			if not consts[i] and strs[i] then
-				strOff[i] = off
-				off = off + #strs[i]
-			end
-		end
-	end
 
 	-- Find inlinable foreign calls (lj VM only). inlineInfo[pc] describes
-	-- the call; chainSkip[pc] marks the chain ops that drop out. A call
-	-- that doesn't resolve to a marshalable foreign function is not an
-	-- error: it compiles to a generic runtime call (jitRtCall).
+	-- the call; typeInfo[pc] marks a type() call (the bit-test special case);
+	-- chainSkip[pc] marks the chain ops that drop out.  A call that doesn't
+	-- resolve to a marshalable foreign function is not an error: it compiles
+	-- to a generic runtime call (jitRtCall).
 	local canFFI = rt and type(ffi) == "table" and type(ffi.addr) == "function"
-	local inlineInfo, chainSkip = {}, {}
+	local inlineInfo, typeInfo, chainSkip = {}, {}, {}
 	if canFFI then
 		for i = first, last do
 			if ops[i][1] == Op.CALL then
-				local t = traceCall(ops, strs, i)
+				local t = traceCall(ops, strs, consts, i)
 				if t then
-					local lib = resolveGlobal(t.lib)
-					local fn = type(lib) == "table" and lib[t.name] or nil
-					local plan = fn and ffunPlan(fn)
-					if plan and plan.nargs == ops[i][3] - 1 and ops[i][4] <= 2 and plan.nargs <= 14 then
+					local fn, plan, callee
+					if t.lib == "_G" then
+						fn = resolveGlobal(t.name)
+						plan = fn and ffunPlan(fn)
+						callee = fn and objectValueU64(fn)
+					elseif t.upv then
+						-- A module-local ffi function: resolve the callee through
+						-- the live closure's upvalue at compile time.  The FFun
+						-- stays reachable through the module table, so no anchor.
+						local addr = closure and resolveUpvalueCallee(closure, t.upv, consts[t.keyIdx])
+						if addr then
+							plan = ffunPlanAt(addr)
+							callee = objectValueAt(addr)
+						end
+					else
+						local lib = resolveGlobal(t.lib)
+						fn = type(lib) == "table" and lib[t.name] or nil
+						plan = fn and ffunPlan(fn)
+						callee = fn and objectValueU64(fn)
+					end
+					if fn == rawType then
+						-- type(x): a bit test over the operand's tag, no call.  The
+						-- result strings are baked into the consts blob.
+						if ops[i][3] == 2 and ops[i][4] <= 2 then
+							for p = t.first, t.last do chainSkip[p] = true end
+							typeInfo[i] = true
+						end
+					elseif plan and plan.nargs == ops[i][3] - 1 and ops[i][4] <= 2 and plan.nargs <= 14 then
 						-- The SysV register classes must both fit.
 						local ni, ns = 0, 0
 						for _, ty in ipairs(plan.args) do
@@ -179,14 +229,30 @@ local function compileProto(proto, region)
 							-- The chain ops drop out; the CALL emits both the
 							-- inlined fast path and a generic-call slow path.
 							for p = t.first, t.last do chainSkip[p] = true end
-							bakedFns[fn] = true
+							if fn then bakedFns[fn] = true end
 							inlineInfo[i] = {
 								plan = plan, store = ops[i][4] == 2 or ops[i][4] == 0,
-								callee = objectValueU64(fn),
+								callee = callee,
 							}
 						end
 					end
 				end
+			end
+		end
+	end
+
+	-- The type() result strings, when compiled type() calls exist: seven
+	-- interned strings at 8*(#consts + k), loaded by the emitted bit test.
+	local tyVal = next(typeInfo) and typeStrings() or nil
+	-- String constants live in the consts blob after the Values and the type
+	-- strings; strOff[i] is the byte offset of consts i's text.
+	local strOff = {}
+	do
+		local off = #consts * 8 + (tyVal and 7 * 8 or 0)
+		for i = 1, #consts do
+			if not consts[i] and strs[i] then
+				strOff[i] = off
+				off = off + #strs[i]
 			end
 		end
 	end
@@ -510,6 +576,65 @@ local function compileProto(proto, region)
 		m:call(rax)
 		if c == 0 then
 			m:add(rax, a)
+			m:store(rbp, topOff, rax)
+		end
+	end
+
+	-- type(x) → the boxed interned string, exactly natType's mapping
+	-- (vm/natives.c): number / boolean / string / table / cdata / function /
+	-- nil.  A pure bit test over the operand's tag; the result strings ride
+	-- in the consts blob at 8*(#consts + k) (k as in typeStrings).
+	local function emitType(i, a, c)
+		m:load(rax, rbp, slot(a + 1))
+		-- a number?  (v & QNAN) != QNAN
+		m:mov(r11, rax)
+		m:band(r11, r15)
+		m:cmp(r11, r15)
+		m:jne("tynum" .. i)
+		-- nil?  v == QNAN|1
+		loadBoxed(r11, 1)
+		m:cmp(rax, r11)
+		m:je("tynil" .. i)
+		-- an object?  the top 16 bits sign-extended are -4
+		m:mov(r11, rax)
+		m:sar(r11, 48)
+		m:cmp(r11, -4)
+		m:jne("tybool" .. i)   -- the remaining non-objects are FALSE/TRUE
+		-- the object kind: 0 string, 1 table, 2..5 function, 6..7 cdata
+		m:mov(r11, 2 ^ 48 - 1)
+		m:band(r11, rax)
+		m:loadb(r11, r11, 0)
+		m:cmp(r11, 0)
+		m:je("tystr" .. i)
+		m:cmp(r11, 1)
+		m:je("tytab" .. i)
+		m:cmp(r11, 6)
+		m:jae("tycd" .. i)
+		m:load(rax, r12, 8 * (#consts + 5))   -- "function"
+		m:jmp("tyd" .. i)
+		m:label("tynil" .. i)
+		m:load(rax, r12, 8 * (#consts + 0))
+		m:jmp("tyd" .. i)
+		m:label("tynum" .. i)
+		m:load(rax, r12, 8 * (#consts + 1))
+		m:jmp("tyd" .. i)
+		m:label("tybool" .. i)
+		m:load(rax, r12, 8 * (#consts + 2))
+		m:jmp("tyd" .. i)
+		m:label("tystr" .. i)
+		m:load(rax, r12, 8 * (#consts + 3))
+		m:jmp("tyd" .. i)
+		m:label("tytab" .. i)
+		m:load(rax, r12, 8 * (#consts + 4))
+		m:jmp("tyd" .. i)
+		m:label("tycd" .. i)
+		m:load(rax, r12, 8 * (#consts + 6))
+		m:label("tyd" .. i)
+		m:store(rbp, slot(a), rax)
+		-- A dynamic call (c == 0) reports the frame top; a type() call
+		-- always produces exactly one result.
+		if c == 0 then
+			m:mov(rax, a + 1)
 			m:store(rbp, topOff, rax)
 		end
 	end
@@ -1139,6 +1264,8 @@ local function compileProto(proto, region)
 				loadBoxed(rax, 3)
 				m:label("eqd" .. i)
 				m:store(rbp, slot(a), rax)
+			elseif op == Op.CALL and typeInfo[i] then
+				emitType(i, a, c)
 			elseif op == Op.CALL and inlineInfo[i] then
 				emitInlineCall(i, a, b, c)
 			elseif op == Op.CALL then
@@ -1384,6 +1511,9 @@ local function compileProto(proto, region)
 	local blob = {}
 	for i = 1, #consts do
 		blob[i] = consts[i] or "\0\0\0\0\0\0\0\0"
+	end
+	if tyVal then
+		for k = 0, 6 do blob[#blob + 1] = tyVal[k] end
 	end
 	-- The string constants' text after the Values, in strOff order.
 	for i = 1, #consts do

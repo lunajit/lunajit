@@ -272,6 +272,13 @@ end
 --- booleans, cdata, and the "table: ptr" form for everything else), and
 --- the reads are raw: no __index / __len metamethods.  Pure Lua, building
 --- into one buffer so the result is a single allocation.
+---
+--- A plain table (no metatable) is indexed raw, so t[k] is exact and the
+--- JIT's compiled GETTAB fast path inlines the array load; metatabled
+--- tables take the rawget path.  The buffer state lives in locals so the
+--- hot loop makes no table accesses of its own — the memcpy is the only
+--- call per piece, and it resolves to a bare machine-code call (libc is an
+--- upvalue the JIT reflects at compile time).
 function table.concat(t, sep, i, j)
 	if type(t) ~= "table" then error("table.concat expects a table", 2) end
 	sep = sep ?? ""
@@ -281,11 +288,32 @@ function table.concat(t, sep, i, j)
 	i = u32(i, "table.concat index expects a number")
 	j = u32(j, "table.concat index expects a number")
 	local out = bufferNew(64)
+	local mt = getmetatable(t)
+	local addr, len, cap = out.addr, out.len, out.cap
+	local nsep = #sep
 	for k = i, j do
-		if k ~= i then bufferPutRaw(out, sep) end
-		local v = rawget(t, k)
-		bufferPutRaw(out, type(v) == "string" ? v : rawtostring(v))
+		if k ~= i and nsep > 0 then
+			if len + nsep > cap then
+				out.len = len   -- bufferReserve measures from the field
+				bufferReserve(out, nsep)
+				addr, cap = out.addr, out.cap   -- len is unchanged by a grow
+			end
+			libc.memcpy(addr + len, sep, nsep)
+			len = len + nsep
+		end
+		local v
+		if mt then v = rawget(t, k) else v = t[k] end
+		if type(v) ~= "string" then v = rawtostring(v) end
+		local n = #v
+		if len + n > cap then
+			out.len = len
+			bufferReserve(out, n)
+			addr, cap = out.addr, out.cap
+		end
+		libc.memcpy(addr + len, v, n)
+		len = len + n
 	end
+	out.len = len
 	return out:tostring()
 end
 

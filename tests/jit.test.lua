@@ -430,6 +430,54 @@ test.it("bitwise ops and pow compile inside hot loops", function()
 		"local f = jit.compile('local s = 0 for i = 1, 1000 do s = s + (i & 0xFF) ^ 2 end return s')"), "20868380")
 end)
 
+test.it("compiled type() is a bit test, not a call", function()
+	-- Every kind maps to its interned string exactly like the native type().
+	test.equal(p("f(1), f('x'), f(nil), f(true), f({}), f(function() end), f(1.5), f(0/0)",
+		"local f = jit.compile('local v = ... return type(v)')"),
+		"number\tstring\tnil\tboolean\ttable\tfunction\tnumber\tnumber")
+	-- The result feeds arithmetic without ever calling into the VM.
+	test.equal(p("f()",
+		"local f = jit.compile('local s = 0 for i = 1, 1000 do "
+		.. "if type(i % 2) == \"number\" then s = s + 1 end end return s')"), "1000")
+end)
+
+test.it("type() in a hot loop compiles and matches the interpreter", function()
+	test.equal(out([[
+		local vals = { 1, "s", nil, true }
+		local n = 0
+		for i = 1, 100000 do
+			local v = vals[i % 4 + 1]
+			if type(v) == "number" then n = n + 1
+			elseif type(v) == "string" then n = n + 2
+			elseif type(v) == "boolean" then n = n + 4
+			else n = n + 5 end
+		end
+		print(n)
+	]]), "300000")
+end)
+
+test.it("an upvalue ffi call in a hot loop compiles to a bare call", function()
+	-- libc.memcpy is module-local (an upvalue of the closure); the JIT
+	-- reflects it through the live closure at compile time and inlines the
+	-- call. The loop back-edges cross the hot threshold in one call.
+	test.equal(out([[
+		local ffi = require("ffi")
+		local libc = ffi.lib("c", {
+			memcpy = ffi.fn({ ffi.ptr, ffi.ptr, ffi.u64 }, ffi.ptr),
+			malloc = ffi.fn({ ffi.u64 }, ffi.ptr),
+			free = ffi.fn({ ffi.ptr }, ffi.void),
+		})
+		local function f(n)
+			local buf = ffi.gc(libc.malloc(64), libc.free)
+			local s = "hello"
+			for i = 1, n do libc.memcpy(buf, s, 5) end
+			return ffi.string(buf, 5)
+		end
+		print(f(100))
+		print(jit.iscompiled(f))
+	]]), "hello\ntrue")
+end)
+
 test.it("compiled comparisons produce lj booleans", function()
 	test.equal(p("f(1, 2)", "local f = jit.compile('local a, b = ... return a < b, a == b, not a')"), "true\tfalse\tfalse")
 	-- Bit equality: -0.0 and 0.0 are unequal, and nil equals itself.

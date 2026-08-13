@@ -170,7 +170,7 @@ function M._hot(closure, fromLoop)
 			end
 			io.stderr:write("\n")
 		end
-		local code, consts = compileProto(proto)
+		local code, consts = compileProto(proto, nil, closure)
 		local page, size, coff = exec(code, consts)
 		local f = JitFn()
 		f.code = page
@@ -214,7 +214,7 @@ function M._hotloop(closure, floopPc)
 				io.stderr:write("  ", i, " ", NAMES[o[1]] or o[1], " ", o[2], " ", o[3], " ", o[4], "\n")
 			end
 		end
-		local code, consts = compileProto(proto, { lo = lo, hi = hi })
+		local code, consts = compileProto(proto, { lo = lo, hi = hi }, closure)
 		local page, size, coff = exec(code, consts)
 		local f = JitFn()
 		f.code = page
