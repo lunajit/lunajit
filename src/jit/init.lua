@@ -104,10 +104,19 @@ local function exec(code, consts)
 	local flags = ffi.os == "macos" and 0x1002 or 0x22   -- MAP_PRIVATE | MAP_ANONYMOUS
 	local page = C.mmap(nil, size, 3, flags, -1, 0)      -- PROT_READ | PROT_WRITE
 	if page == MAP_FAILED then error("jit: mmap failed", 0) end
-	ffi.copy(page, code .. string.rep("\0", pad) .. consts, coff + #consts)
+	-- Fresh anonymous pages are zero-filled, so the alignment pad needs no
+	-- explicit write; two copies instead of building one padded string.
+	ffi.copy(page, code, #code)
+	ffi.copy(page + coff, consts, #consts)
 	if C.mprotect(page, size, 5) ~= 0 then error("jit: mprotect failed", 0) end   -- PROT_READ | PROT_EXEC
 	return page, size, coff
 end
+
+-- Self-compilation (asm._selfjit wired into the emitters' own protos) was
+-- tried and reverted: the emitters' compiled code bailed on their type(x)
+-- chains until the machine EQ landed, then produced garbage values once they
+-- actually ran, and the measured compile-side win was nil (a 2400-op compile
+-- went 483ms -> 457ms against a one-time ~10-25ms interpreted cost).
 
 --- Compiles chunk source (or an ljbc image) to machine code and returns it
 --- as a callable value. Calls run the machine code; a guard failure bails

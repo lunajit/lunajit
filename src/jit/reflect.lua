@@ -25,7 +25,7 @@ local floor = math.floor
 local opcode = require("lj.jit.opcode")
 local Op, DST = opcode.Op, opcode.DST
 local bytecode = require("lj.jit.bytecode")
-local decodeOps = bytecode.decodeOps
+local decodeOpsRaw = bytecode.decodeOpsRaw
 local NIL_BYTES, FALSE_BYTES, TRUE_BYTES = bytecode.NIL_BYTES, bytecode.FALSE_BYTES, bytecode.TRUE_BYTES
 local ffi = require("ffi")
 
@@ -226,7 +226,7 @@ local function reflectProto(base)
 	return {
 		numParams = heads % 256, hasVararg = floor(heads / 256) % 256 ~= 0,
 		numUpvals = nupvals, consts = consts, strs = strs,
-		ops = decodeOps(peekStr(peekPtr(base, 48), nops * 4), 1, nops),
+		ops = decodeOpsRaw(ffi.cast(u8p, peekPtr(base, 48)), 0, nops),
 	}
 end
 

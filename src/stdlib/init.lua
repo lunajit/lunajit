@@ -987,7 +987,10 @@ function string.gmatch(s, p)
 				if nr == 1 and neg == 1 then
 					-- A negated range (e.g. "[^,]+"): match bytes outside [lo1, hi1].
 					-- sbp is zero-based (sbp[0] is the first byte), so position i
-					-- lives at sbp[i - 1].
+					-- lives at sbp[i - 1].  A libc memchr per match was tried and
+					-- measured slower: this VM's ffi call plus two cdata-arithmetic
+					-- ops cost more per match than the per-byte scan they replace,
+					-- and the cdata ops bail the JIT out of the whole closure.
 					return function()
 						while pos <= slen + 1 do
 							local n2 = 0

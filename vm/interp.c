@@ -528,15 +528,15 @@ L_NEWTAB: ef.pc = CURPC; R[a] = obj(newTable()); NEXT();
 L_LEN: ef.pc = CURPC; R[a] = isKind(R[b], O_STR) ? num(((Str *)asObj(R[b]))->len) : jitRtLen(R[b]); NEXT();
 L_NOT: R[a] = boo(isFalsy(R[b])); NEXT();
 L_UNM: {
-            double x;
-            if (isNum(R[b])) R[a] = num(-asNum(R[b]));
-            else {
-                ef.pc = CURPC;
-                if (coerce(R[b], &x)) R[a] = arithResult(R[b], R[b], -x);
-                else R[a] = metaBin(MM_UNM, R[b], R[b], "attempt to negate a non-number");
-            }
-            NEXT();
-        }
+    	        double x;
+    	        if (isNum(R[b])) R[a] = num(-asNum(R[b]));
+    	        else {
+    	            ef.pc = CURPC;
+    	            if (coerce(R[b], &x)) R[a] = arithResult(R[b], R[b], ARITH_UNM, -x);
+    	            else R[a] = metaBin(MM_UNM, R[b], R[b], "attempt to negate a non-number");
+    	        }
+    	        NEXT();
+    	    }
 L_BNOT:
             ef.pc = CURPC;
             R[a] = bitResult(R[b], R[b], ~toInt(R[b], "attempt to complement a non-number"));
@@ -547,16 +547,16 @@ L_BNOT:
 // out-of-line coerce/arithResult helpers (strings, cdata, metamethods)
 // and the traceback pc.
 #define ARITH(expr) { double x, y; \
-                      if (isNum(R[b]) && isNum(R[c])) { \
-                          x = asNum(R[b]); y = asNum(R[c]); R[a] = num((expr)); \
-                      } \
-                      else { \
-                          ef.pc = CURPC; \
-                          if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = arithResult(R[b], R[c], (expr)); \
-                          else R[a] = metaBin(MM_ADD + (i[0] - ADD), R[b], R[c], \
-                                              "attempt to perform arithmetic on a non-number"); \
-                      } \
-                      NEXT(); }
+    	                  if (isNum(R[b]) && isNum(R[c])) { \
+    	                      x = asNum(R[b]); y = asNum(R[c]); R[a] = num((expr)); \
+    	                  } \
+    	                  else { \
+    	                      ef.pc = CURPC; \
+    	                      if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = arithResult(R[b], R[c], (int)(i[0] - ADD), (expr)); \
+    	                      else R[a] = metaBin(MM_ADD + (i[0] - ADD), R[b], R[c], \
+    	                                          "attempt to perform arithmetic on a non-number"); \
+    	                  } \
+    	                  NEXT(); }
 #define BITOP(expr) { ef.pc = CURPC; \
                       int64_t x = toInt(R[b], "attempt to perform bitwise op on a non-number"), \
                               y = toInt(R[c], "attempt to perform bitwise op on a non-number"); \

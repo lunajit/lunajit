@@ -298,6 +298,12 @@ test.it("ptr cdata supports pointer arithmetic", function()
 	test.equal(p("ffi.string(p + 1, 3)", "local p = ffi.cast(ffi.ptr, 'hello')"), "ell")
 end)
 
+test.it("ptr cdata subtraction shifts back exactly", function()
+	-- p + 2 - 1 must be p + 1 (the subtraction used to be an addition).
+	test.equal(p("ffi.string(p + 2 - 1, 2)", "local p = ffi.cast(ffi.ptr, 'hello')"), "el")
+	test.equal(p("ffi.string((p + 5) - 3, 2)", "local p = ffi.cast(ffi.ptr, 'hello')"), "ll")
+end)
+
 test.it("ffi.cast accepts an already-resolved ctype", function()
 	test.equal(p("ffi.cast(ffi.i32, 7) + 0"), "7")
 end)

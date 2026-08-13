@@ -450,21 +450,17 @@ local function compileProto(proto, region)
 	-- reg = the boxed nil / boolean Value (QNAN|1, QNAN|2, QNAN|3).
 	local function loadBoxed(reg, low) m:mov(reg, r15) m:add(reg, low) end
 
-	-- If `reg` holds a non-number, bail at the current op (EQ's slow path:
-	-- raw-unequal values may have metamethods, so the interpreter decides).
-	local function guardNonNum(reg)
-		m:mov(r11, reg)
-		m:band(r11, r15)
-		m:cmp(r11, r15)
-		if region then
-			bailSeq = bailSeq + 1
-			local ok = "gok" .. bailSeq
-			m:jne(ok)
-			bailAt()
-			m:label(ok)
-		else
-			m:je("bail")
-		end
+	-- An object Value is SIGN|QNAN|ptr48, so its top 16 bits are 0xFFFC
+	-- (the C isObj test).  Sign-extending them with sar gives exactly -4
+	-- for objects; numbers and the boxed nil/false/true (QNAN|1/2/3) never
+	-- do.  Same test as the C isObj with no 64-bit immediate: the naive
+	-- -(2^50) mask is wrong because as a Lua *double* it is 0xC340..., not
+	-- the i64 -2^50 (0xFFFC...), and the tag itself is a NaN that the
+	-- movabs number path cannot emit exactly.
+	local function objTest(v, scratch)
+		m:mov(scratch, v)
+		m:sar(scratch, 48)
+		m:cmp(scratch, -4)
 	end
 
 	-- Like guardNum, but jumps to a given label instead of bailing (the
@@ -768,13 +764,10 @@ local function compileProto(proto, region)
 	-- and k is a non-negative integer: the byte at p[k], boxed as a number
 	-- and stored to dstSlot.  Mirrors the interpreter's getByteCdata.  Falls
 	-- through to `slow` otherwise; success jumps to `done`.
-	-- O_CD = 7, CT_PTR = 10, CT_U8 = 2 (vm/value.h); SIGN|QNAN as a signed
-	-- i64 is -(2^50) and the pointer mask is 2^48-1.
+	-- O_CD = 7, CT_PTR = 10, CT_U8 = 2 (vm/value.h); the object test is the
+	-- sar-48 / -4 trick and the pointer mask is 2^48-1.
 	local function emitFastGetByte(slow, done, keySlot, dstSlot)
-		m:mov(r11, -(2 ^ 50))
-		m:mov(r10, rdi)
-		m:band(r10, r11)
-		m:cmp(r10, r11)
+		objTest(rdi, r11)
 		m:jne(slow)
 		m:mov(r11, 2 ^ 48 - 1)
 		m:mov(r10, rdi)
@@ -822,13 +815,8 @@ local function compileProto(proto, region)
 	-- extracted table pointer.
 	local function emitFastGetTab(slow, done, keySlot)
 		-- Table layout (vm/value.h): kind@0, n@16, alen@24, acap@28, arr@32,
-		-- meta@112; O_TAB = 1.  SIGN|QNAN as a signed i64 is -(2^50) and the
-		-- pointer mask is 2^48-1 (parentheses: unary minus binds tighter
-		-- than ^ in this parser).
-		m:mov(r11, -(2 ^ 50))
-		m:mov(r10, rdi)
-		m:band(r10, r11)
-		m:cmp(r10, r11)
+		-- meta@112; O_TAB = 1.  The pointer mask is 2^48-1.
+		objTest(rdi, r11)
 		m:jne(slow)
 		m:mov(r11, 2 ^ 48 - 1)   -- the object-pointer mask
 		m:mov(r10, rdi)
@@ -873,10 +861,7 @@ local function compileProto(proto, region)
 	-- writes exactly (a metatable routes stores through __newindex, so it
 	-- always takes the slow path).
 	local function emitFastSetTab(slow, done, keySlot)
-		m:mov(r11, -(2 ^ 50))
-		m:mov(r10, rdi)
-		m:band(r10, r11)
-		m:cmp(r10, r11)
+		objTest(rdi, r11)
 		m:jne(slow)
 		m:mov(r11, 2 ^ 48 - 1)   -- the object-pointer mask
 		m:mov(r10, rdi)
@@ -1108,14 +1093,46 @@ local function compileProto(proto, region)
 				m:label("ltd" .. i)
 				m:store(rbp, slot(a), rax)
 			elseif op == Op.EQ then
-				-- Bit equality, exactly the interpreter's first check; raw-unequal
-				-- numbers are unequal, anything else may have metamethods: bail.
+				-- Bit equality, exactly the interpreter's first check (interned
+				-- strings are bit-equal iff equal).  Raw-unequal values are FALSE
+				-- unless the interpreter must decide: a cdata operand compares by
+				-- value, and two tables may have an __eq metamethod.  Everything
+				-- else — numbers, strings, and mixed kinds — is FALSE without a
+				-- bail, so type(x) == "cdata" chains compile and run in machine
+				-- code.  O_CD = 7, O_TAB = 1 (vm/value.h).
 				m:load(rax, rbp, slot(b))
 				m:load(r10, rbp, slot(c))
 				m:cmp(rax, r10)
 				m:je("eq" .. i)
-				guardNonNum(rax)
-				guardNonNum(r10)
+				-- Is the operand a real object?  The boxed nil/false/true
+				-- (QNAN|1/2/3) and numbers never pass the sar-48 / -4 test.
+				objTest(rax, r11)
+				m:je("eqb" .. i)          -- b is an object
+				-- b is a number or boxed value: check c.
+				objTest(r10, r11)
+				m:je("eqc" .. i)          -- c is an object
+				m:jmp("eqf" .. i)         -- both non-objects: unequal
+				m:label("eqb" .. i)
+				m:mov(r11, 2 ^ 48 - 1)
+				m:band(r11, rax)
+				m:loadb(r11, r11, 0)
+				m:cmp(r11, 7)
+				m:je("bail")              -- cdata: compare by value in the interpreter
+				m:cmp(r11, 1)
+				m:jne("eqf" .. i)         -- strings and other objects: unequal
+				-- b is a table: the interpreter decides when c is a table too.
+				objTest(r10, r11)
+				m:jne("eqf" .. i)         -- c is not an object: unequal
+				m:label("eqc" .. i)
+				m:mov(r11, 2 ^ 48 - 1)
+				m:band(r11, r10)
+				m:loadb(r11, r11, 0)
+				m:cmp(r11, 7)
+				m:je("bail")              -- cdata: compare by value in the interpreter
+				m:cmp(r11, 1)
+				m:jne("eqf" .. i)         -- strings and other objects: unequal
+				m:jmp("bail")             -- both tables: the interpreter checks __eq
+				m:label("eqf" .. i)
 				loadBoxed(rax, 2)
 				m:jmp("eqd" .. i)
 				m:label("eq" .. i)

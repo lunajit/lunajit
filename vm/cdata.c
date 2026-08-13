@@ -214,14 +214,18 @@ static const CType *cdataResultType(Value x, Value y) {
     return rx >= ry ? cx->ct : cy->ct;
 }
 
-Value arithResult(Value xv, Value yv, double res) {
+// The arithmetic opcodes (ARITH group) the pointer paths care about.  The
+// interpreter passes i[0] - ADD (see the ARITH macro); unary minus passes
+// ARITH_UNM.  Any other op on a pointer falls through to the scalar path.
+
+Value arithResult(Value xv, Value yv, int op, double res) {
     // The difference of two pointers is a small integer offset, unlike each
     // address itself, so return it as a Lua number without losing ASLR bits.
     // This also lets Lua-side FFI wrappers turn a libc result pointer into an
     // index without inspecting VM object layouts.
     CData *px = isKind(xv, O_CD) ? asObj(xv) : NULL;
     CData *py = isKind(yv, O_CD) ? asObj(yv) : NULL;
-    if (px && py && px->ct->ct == CT_PTR && py->ct->ct == CT_PTR) {
+    if (op == ARITH_SUB && px && py && px->ct->ct == CT_PTR && py->ct->ct == CT_PTR) {
         uintptr_t x, y;
         memcpy(&x, px->data, 8);
         memcpy(&y, py->data, 8);
@@ -229,18 +233,21 @@ Value arithResult(Value xv, Value yv, double res) {
     }
     // Pointer arithmetic must not pass through `res`: a double cannot retain
     // the low bits of an ASLR address. Keep the pointer payload exact and
-    // apply the numeric offset directly.
+    // apply the numeric offset directly.  Only + and - shift a pointer; the
+    // other arithmetic ops on a pointer fall through to the scalar path.
     CData *p = px;
     Value offset = yv;
     if (!p || p->ct->ct != CT_PTR) {
         p = isKind(yv, O_CD) ? asObj(yv) : NULL;
         offset = xv;
     }
-    if (p && p->ct->ct == CT_PTR && isNum(offset)) {
+    if (p && p->ct->ct == CT_PTR && (op == ARITH_ADD || op == ARITH_SUB) && isNum(offset)) {
         uintptr_t raw;
         memcpy(&raw, p->data, 8);
         int64_t scale = p->ct->base ? (int64_t)p->ct->base->size : 1;
-        raw += (uintptr_t)((int64_t)asNum(offset) * scale);
+        int64_t off = (int64_t)asNum(offset) * scale;
+        if (op == ARITH_SUB) off = -off;
+        raw += (uintptr_t)off;
         Value v = newCdata(p->ct);
         memcpy(((CData *)asObj(v))->data, &raw, 8);
         return v;

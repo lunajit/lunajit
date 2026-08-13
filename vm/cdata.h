@@ -40,8 +40,13 @@ bool cdataGet(CData *c, Value k, Value *out);
 bool cdataSet(CData *c, Value k, Value v);
 
 // Arithmetic/bitwise results: plain numbers, or cdata of the result type
-// when an operand was cdata (so u32 math wraps like C).
-Value arithResult(Value xv, Value yv, double res);
+// when an operand was cdata (so u32 math wraps like C).  op is the ARITH
+// group index (the opcode minus ADD) or ARITH_UNM for unary minus; the
+// pointer paths shift exactly for + and - only.
+#define ARITH_ADD 0
+#define ARITH_SUB 1
+#define ARITH_UNM -1
+Value arithResult(Value xv, Value yv, int op, double res);
 Value bitResult(Value xv, Value yv, int64_t res);
 
 // Initializes a scalar or pointer cdata from a Value at construction time.

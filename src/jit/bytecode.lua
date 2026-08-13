@@ -42,6 +42,28 @@ local function decodeOps(s, off, nops)
 	return ops
 end
 
+--- Decodes nops instructions from a raw byte pointer (the lj VM's live proto
+--- image), with a 0-based byte offset.  Same shape as decodeOps, but skips
+--- the intermediate string and the s:byte() call per instruction.
+local function decodeOpsRaw(raw, off, nops)
+	local ops = {}
+	for i = 1, nops do
+		local o = off + 4 * (i - 1)
+		local op = raw[o]
+		local a = raw[o + 1]
+		local b = raw[o + 2]
+		local c = raw[o + 3]
+		if WIDE[op] then
+			local w = b + c * 256
+			if SIGNED[op] and w >= 32768 then w = w - 65536 end
+			ops[i] = { op, a, w, 0 }
+		else
+			ops[i] = { op, a, b, c }
+		end
+	end
+	return ops
+end
+
 ---@param img string  a complete ljbc image
 ---@return lj.jit.Proto
 local function readChunk(img)
@@ -94,6 +116,7 @@ end
 
 return {
 	decodeOps = decodeOps,
+	decodeOpsRaw = decodeOpsRaw,
 	readChunk = readChunk,
 	NIL_BYTES = NIL_BYTES,
 	FALSE_BYTES = FALSE_BYTES,
