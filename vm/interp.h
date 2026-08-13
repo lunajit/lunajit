@@ -15,6 +15,9 @@ extern size_t stackTop;      // first free register slot
 extern Value globals;        // the globals table
 extern Value compilerFn;     // the embedded compiler's compile(), or NIL
 extern const CType *jitType; // the jit function struct, registered by ffi.jitbind
+// Guards the JIT's own compilation (jitHot/jitHotLoop reset hot counters while
+// it is set): compiling must not recursively make its own helpers hot.
+extern int jitCompiling;
 void jitSetEnabled(int on);    // jit.on()/jit.off(): hot counters and machine-code dispatch
 void jitCompileEnter(void);    // suppress hot compilation in JIT/compiler infrastructure
 void jitCompileLeave(void);

@@ -45,7 +45,7 @@ static int jitThreshold = -1;   // <0: unresolved
 static int jitEnabled = 1;      // jit.on()/jit.off() flip this; LJ_NOJIT starts it off
 // Compiling runs Lua helpers (the bundled compiler, JIT reflection, and FFI).
 // Those helpers must not recursively become hot while they inspect VM memory.
-static int jitCompiling;
+int jitCompiling;
 
 static int jitThresholdGet(void) {
     if (jitThreshold < 0) {

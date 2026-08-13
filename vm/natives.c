@@ -212,7 +212,13 @@ Value toBytecode(Value src, Value name, Value *err) {
     if (s->len >= 4 && !memcmp(s->data, "ljbc", 4)) return src;
     if (isNil(compilerFn)) { *err = str("not an lj bytecode chunk"); return NIL; }
     Value args[2] = { src, name }, out[2] = { NIL, NIL };
+    // The compiler runs Lua helpers (lexer/parser/codegen) that call the
+    // stdlib; those helpers must not recursively become hot and compile
+    // themselves while they compile this chunk — the same guard the JIT
+    // uses for its own compiles.
+    jitCompiling++;
     call(compilerFn, args, 2, out, 2);
+    jitCompiling--;
     if (!isKind(out[0], O_STR)) {
         *err = isNil(out[1]) ? str("compilation failed") : out[1];
         return NIL;
