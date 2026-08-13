@@ -32,9 +32,12 @@
 #include "tables.h"
 #include "value.h"
 
-#include "stdlib.h"    // generated from src/stdlib/init.lua by `just build`
-#include "compiler.h"  // generated from the src/compiler bundle by `just build`
-#include "jit.h"       // generated from the src/jit bundle by `just build`
+// The embedded images: bytecode for the stdlib, compiler, and JIT bundles,
+// linked in by `just build` from vm/target/*.s (see src/init.lua writeImage).
+// Each is a byte range; the length is END - START.
+extern const unsigned char STDLIB[], STDLIB_END[];
+extern const unsigned char COMPILER[], COMPILER_END[];
+extern const unsigned char JIT[], JIT_END[];
 
 static uint8_t *readAll(FILE *f, size_t *outLen) {
     size_t cap = 1 << 16, len = 0;
@@ -90,10 +93,10 @@ int main(int argc, char **argv) {
 
     Value ret = NIL;
     gcRoot(&compilerFn);
-    runImage(STDLIB, sizeof STDLIB, "src/stdlib/init.lua", &prims, 1, &ret);
-    if (runImage(COMPILER, sizeof COMPILER, "<compiler>", NULL, 0, &ret) > 0)
+    runImage(STDLIB, (size_t)(STDLIB_END - STDLIB), "src/stdlib/init.lua", &prims, 1, &ret);
+    if (runImage(COMPILER, (size_t)(COMPILER_END - COMPILER), "<compiler>", NULL, 0, &ret) > 0)
         compilerFn = ret;
-    runImage(JIT, sizeof JIT, "<jit>", NULL, 0, &ret);   // publishes the `jit` global
+    runImage(JIT, (size_t)(JIT_END - JIT), "<jit>", NULL, 0, &ret);   // publishes the `jit` global
 
     if (runImage(data, size, path, NULL, 0, &ret) > 0) {
         writeValue(stdout, ret);

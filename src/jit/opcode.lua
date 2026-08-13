@@ -8,9 +8,9 @@ local Op = {
 	NOT = 8, UNM = 9, BNOT = 10,
 	ADD = 11, SUB = 12, MUL = 13, DIV = 14, IDIV = 15, MOD = 16, POW = 17,
 	BAND = 18, BOR = 19, BXOR = 20, SHL = 21, SHR = 22, SAR = 23,
-	CONCAT = 24, EQ = 25, LT = 26, JMP = 27, JF = 28, CALL = 29, RET = 30,
-	CLOSURE = 31, GETUPV = 32, SETUPV = 33, CLOSE = 34, VARARG = 35, SETLIST = 36,
-	FPREP = 37, FLOOP = 38,
+	CONCAT = 24, EQ = 25, LT = 26, LE = 27, JMP = 28, JF = 29, CALL = 30, RET = 31,
+	CLOSURE = 32, GETUPV = 33, SETUPV = 34, CLOSE = 35, VARARG = 36, SETLIST = 37,
+	FPREP = 38, FLOOP = 39,
 }
 
 local NAMES = {}
@@ -31,7 +31,7 @@ local DST = {
 	[Op.IDIV] = true, [Op.MOD] = true, [Op.POW] = true,
 	[Op.BAND] = true, [Op.BOR] = true, [Op.BXOR] = true,
 	[Op.SHL] = true, [Op.SHR] = true, [Op.SAR] = true,
-	[Op.CONCAT] = true, [Op.EQ] = true, [Op.LT] = true,
+	[Op.CONCAT] = true, [Op.EQ] = true, [Op.LT] = true, [Op.LE] = true,
 	[Op.CALL] = true, [Op.CLOSURE] = true, [Op.GETUPV] = true, [Op.VARARG] = true,
 	[Op.FPREP] = true, [Op.FLOOP] = true,
 }

@@ -19,18 +19,12 @@ Value globals = NIL;
 Value compilerFn = NIL;
 const CType *jitType;
 
-// A JIT-compiled function is a struct cdata (see src/jit):
-//   +0  code      machine code with the jit calling convention (below)
-//   +8  fallback  the interpreted closure as a raw Value (traced by the GC)
-//   +16 consts    the constant Values the generated code loads
-//   +24 calls     how often the machine code ran
-//   +32 bails     how often it bailed out to the interpreter
-// The jit calling convention: rdi = argument Values, esi = nargs, rdx =
-// result Value slot, rcx = the constant Values, r8 = the closure the code
-// was compiled from (for GETUPV/SETUPV/CLOSURE), r9 = nres (for truncating
-// dynamic returns). It returns the number of results written, or -1 to bail
-// out to the interpreter. A function that keeps bailing is blacklisted and
-// stays in the interpreter.
+// A JIT-compiled function's machine code uses this calling convention: rdi =
+// argument Values, esi = nargs, rdx = result Value slot, rcx = the constant
+// Values, r8 = the closure the code was compiled from (for GETUPV/SETUPV/
+// CLOSURE), r9 = nres (for truncating dynamic returns). It returns the number
+// of results written, or -1 to bail out to the interpreter. A function that
+// keeps bailing is blacklisted and stays in the interpreter.
 typedef int (*JitFn)(Value *args, int nargs, Value *ret, const void *consts,
                      void *cl, long nres);
 
@@ -66,9 +60,27 @@ static int jitThresholdGet(void) {
 // counters and dispatch into already-compiled machine code.
 void jitSetEnabled(int on) { jitEnabled = on != 0; }
 
+// Runs one invocation of `j`'s machine code for the calling closure `cl`
+// (NULL: the fallback). The code is shared by every closure of the proto, so
+// it reads upvalues through r8 — that is why the actual calling closure is
+// passed, not the fallback. Returns the code's raw result (a result count, a
+// region continuation pc, or <0 for a bail); the caller decides what counts
+// as a bail and bumps `bails` itself. When the JIT is off or the bail limit
+// is already spent the code is not run and -1 is returned.
+static int jitRunCode(Jit *j, Closure *cl, Value *args, int nargs, Value *ret, int nres) {
+    if (!jitEnabled || j->bails > JIT_MAX_BAILS) return -1;
+    j->calls++;
+    Closure *use = cl ? cl : asObj(j->fallback);
+    return ((JitFn)j->code)(args, nargs, ret, j->consts, use, nres);
+}
+
 static void jitHot(Closure *cl, int fromLoop) {
     Proto *p = cl->proto;
-    if (jitCompiling) { p->jit = FALSE; p->region = FALSE; return; }
+    // A trigger during another compile must not recursively start a compile
+    // (the compiler itself is running, so this proto is a helper it called).
+    // Reset instead of blacklisting: the blacklist is permanent, and a
+    // helper like table.concat would then never compile in user code.
+    if (jitCompiling) { p->calls = 0; return; }
     // The JIT implementation is compilation infrastructure. Its helper
     // closures can recursively trigger hot compilation, so keep only this
     // bundle interpreted. The compiler and standard library remain eligible.
@@ -104,7 +116,18 @@ static void jitHot(Closure *cl, int fromLoop) {
 // exact).
 static void jitHotLoop(Closure *cl, int floopPc) {
     Proto *p = cl->proto;
-    if (jitCompiling) { p->jit = FALSE; p->region = FALSE; return; }
+    // A trigger during another compile must not recursively start a compile
+    // (the compiler itself is running, so this proto is a helper it called).
+    // Reset instead of blacklisting: the blacklist is permanent, and a
+    // helper like table.concat would then never compile in user code.
+    if (jitCompiling) { p->calls = 0; return; }
+    // The JIT implementation's own loops must never compile themselves
+    // (the compiler inspects VM memory while it runs).
+    const char *name = p->srcName;
+    if (name && (!strcmp(name, "<jit>") || !strcmp(name, "<compiler>"))) {
+        p->region = FALSE;
+        return;
+    }
     Value m = tabGet(asObj(globals), str("jit"));
     Value h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hotloop")) : NIL;
     if (!isKind(h, O_CLO)) { p->calls = 0; return; }   // not loaded yet: retry later
@@ -116,6 +139,11 @@ static void jitHotLoop(Closure *cl, int floopPc) {
     if (got == 1 && isKind(ret[0], O_CD)) {
         p->region = ret[0];
         p->regionPc = floopPc;
+        // The region owns the loop now; zero the counter so the back-edge
+        // bursts that triggered it don't immediately also trigger a
+        // whole-function compile (wasteful for one-shot calls like a
+        // single strBytes over a long string).
+        p->calls = 0;
     } else {
         // The region could not be compiled (dynamic calls, closures, ...):
         // fall back to the whole-function compiler, whose restartable
@@ -130,37 +158,21 @@ static void jitHotLoop(Closure *cl, int floopPc) {
 __attribute__((no_sanitize("function")))
 #endif
 // Runs the compiled proto's machine code for the calling closure `cl` (NULL
-// when the jit cdata itself was called directly).  The generated code reads
-// upvalues through r8, so it must be the calling closure, not the fallback:
-// the machine code is shared by every closure of the proto.
+// when the jit cdata itself was called directly). A guard failure re-runs
+// the invocation with the closure that was actually called, so its upvalues
+// are the right ones; run() interprets directly, so the shared proto->jit
+// cannot re-enter this function.
 static int callJit(CData *j, Closure *cl, Value *args, int nargs, Value *ret, int nres) {
-    int64_t calls, bails;
-    memcpy(&calls, j->data + 24, 8);
-    memcpy(&bails, j->data + 32, 8);
-    int got = -1;
-    Value fb;
-    memcpy(&fb, j->data + 8, 8);
-    Closure *use = cl ? cl : asObj(fb);
-    if (jitEnabled && bails <= JIT_MAX_BAILS) {
-        void *code, *consts;
-        memcpy(&code, j->data, 8);
-        memcpy(&consts, j->data + 16, 8);
-        calls++;
-        memcpy(j->data + 24, &calls, 8);
-        got = ((JitFn)code)(args, nargs, ret, consts, use, nres);
-        if (got < 0) {
-            bails++;
-            memcpy(j->data + 32, &bails, 8);
-        }
-    }
+    Jit *jit = (Jit *)j->data;
+    int got = jitRunCode(jit, cl, args, nargs, ret, nres);
     if (got >= 0) {
         if (nres >= 0 && got > nres) got = nres;
         return got;
     }
-    // The proto shares one cdata across closures; a guard failure re-runs
-    // the invocation with the closure that was actually called, so its
-    // upvalues are the right ones.  run() interprets directly, so the
-    // shared proto->jit cannot re-enter this function.
+    // The code ran and bailed (when it was skipped, jitRunCode left bails
+    // alone): count the bail and fall back to the interpreter.
+    if (jitEnabled && jit->bails <= JIT_MAX_BAILS) jit->bails++;
+    Closure *use = cl ? cl : asObj(jit->fallback);
     return run(use, args, nargs, ret, nres);
 }
 
@@ -193,6 +205,24 @@ static inline bool gettabFast(Value t, Value k, Value *out) {
         if (!isNil(v) || !t2->meta) { *out = v; return true; }
     }
     return false;
+}
+
+// GETTAB on a byte-pointer cdata (the pattern engine's zero-copy string
+// scan): p[key] for a non-negative integer key, boxed as a number — the
+// same read the generic cdataGet performs.  Mirrors the JIT's
+// emitFastGetByte fast path, so both engines read pattern bytes as raw
+// memory instead of table slots.
+static inline bool getByteCdata(Value t, Value k, Value *out) {
+    if (!isKind(t, O_CD) || !isNum(k)) return false;
+    CData *c = asObj(t);
+    if (c->ct->ct != CT_PTR || !c->ct->base || c->ct->base->ct != CT_U8) return false;
+    double d = asNum(k);
+    int64_t i = (int64_t)d;
+    if (i < 0 || (double)i != d) return false;
+    void *p;
+    memcpy(&p, c->data, 8);
+    *out = num((double)((uint8_t *)p)[i]);
+    return true;
 }
 
 // The SETTAB/SETFIELD fast path: a raw write when the slot already holds a
@@ -255,12 +285,15 @@ Value jitRtConcat(Value x, Value y) {
         (!isNum(y) && !isKind(y, O_STR) && !isKind(y, O_CD)))
         return metaBin(MM_CONCAT, x, y, "attempt to concatenate a non-string value");
     const char *xs = toStr(x, xb, &xl), *ys = toStr(y, yb, &yl);
-    char *buf = malloc(xl + yl + 1);
+    // Short concatenations (the common case) build in a stack buffer, so a
+    // string concat never touches malloc/free.
+    char small[64];
+    char *buf = xl + yl + 1 <= sizeof small ? small : malloc(xl + yl + 1);
     if (!buf) fail("out of memory");
     memcpy(buf, xs, xl);
     memcpy(buf + xl, ys, yl);
     Value v = newStr(buf, xl + yl);
-    free(buf);
+    if (buf != small) free(buf);
     return v;
 }
 
@@ -429,48 +462,72 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     // The index of the instruction i is currently executing (for ef.pc).
 #define CURPC ((int)((i - code) / 4))
 
-    for (;;) {
-        const uint8_t *i = ip;
-        ip += 4;
-        uint8_t a = i[1], b = i[2], c = i[3];
-        // fail never returns, so the switch below needs no bounds check.
-        if (i[0] > FLOOP) fail("bad opcode");
+    // Threaded dispatch: each op ends with NEXT(), which fetches the next
+    // instruction and jumps straight to its handler.  Computed goto is a
+    // gcc/clang extension; the switch it replaces had one entry per op.
+    static const void *dispatch[FLOOP + 1] = {
+        [MOVE] = &&L_MOVE, [LOADK] = &&L_LOADK, [GETTAB] = &&L_GETTAB,
+        [SETTAB] = &&L_SETTAB, [GETFIELD] = &&L_GETFIELD, [SETFIELD] = &&L_SETFIELD,
+        [NEWTAB] = &&L_NEWTAB, [LEN] = &&L_LEN, [NOT] = &&L_NOT,
+        [UNM] = &&L_UNM, [BNOT] = &&L_BNOT,
+        [ADD] = &&L_ADD, [SUB] = &&L_SUB, [MUL] = &&L_MUL, [DIV] = &&L_DIV,
+        [IDIV] = &&L_IDIV, [MOD] = &&L_MOD, [POW] = &&L_POW,
+        [BAND] = &&L_BAND, [BOR] = &&L_BOR, [BXOR] = &&L_BXOR,
+        [SHL] = &&L_SHL, [SHR] = &&L_SHR, [SAR] = &&L_SAR,
+        [CONCAT] = &&L_CONCAT, [EQ] = &&L_EQ, [LT] = &&L_LT,
+        [LE] = &&L_LE,
+        [JMP] = &&L_JMP, [JF] = &&L_JF, [CALL] = &&L_CALL, [RET] = &&L_RET,
+        [CLOSURE] = &&L_CLOSURE, [GETUPV] = &&L_GETUPV, [SETUPV] = &&L_SETUPV,
+        [CLOSE] = &&L_CLOSE, [VARARG] = &&L_VARARG, [SETLIST] = &&L_SETLIST,
+        [FPREP] = &&L_FPREP, [FLOOP] = &&L_FLOOP
+    };
+    const uint8_t *i;
+    uint8_t a, b, c;
+    // Fetches the next instruction and jumps to its handler.  fail never
+    // returns, so a bad opcode cannot get past the check below.
+#define NEXT()                                                  \
+    do {                                                        \
+        i = ip; ip += 4;                                        \
+        a = i[1]; b = i[2]; c = i[3];                           \
+        if (i[0] > FLOOP) fail("bad opcode");                  \
+        goto *dispatch[i[0]];                                   \
+    } while (0)
 
-        switch (i[0]) {
-        case MOVE: R[a] = R[b]; break;
-        case LOADK: {
+    NEXT();
+L_MOVE: R[a] = R[b]; NEXT();
+L_LOADK: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             R[a] = bc <= p->numConsts ? p->consts[bc] : NIL;
-            break;
+            NEXT();
         }
-        case GETTAB: {
+L_GETTAB: {
             ef.pc = CURPC;
             Value t = R[b], k = R[c];
-            if (!gettabFast(t, k, &R[a])) R[a] = index(t, k);
-            break;
+            if (!gettabFast(t, k, &R[a]) && !getByteCdata(t, k, &R[a])) R[a] = index(t, k);
+            NEXT();
         }
-        case GETFIELD: {
+L_GETFIELD: {
             ef.pc = CURPC;
             Value t = R[b], k = constKey(p, c);
             if (!gettabFast(t, k, &R[a])) R[a] = index(t, k);
-            break;
+            NEXT();
         }
-        case SETTAB: {
+L_SETTAB: {
             ef.pc = CURPC;
             Value t = R[a], k = R[b], v = R[c];
             if (!settabFast(t, k, v)) newindex(t, k, v);
-            break;
+            NEXT();
         }
-        case SETFIELD: {
+L_SETFIELD: {
             ef.pc = CURPC;
             Value t = R[a], v = R[b], k = constKey(p, c);
             if (!settabFast(t, k, v)) newindex(t, k, v);
-            break;
+            NEXT();
         }
-        case NEWTAB: ef.pc = CURPC; R[a] = obj(newTable()); break;
-        case LEN: ef.pc = CURPC; R[a] = jitRtLen(R[b]); break;
-        case NOT: R[a] = boo(isFalsy(R[b])); break;
-        case UNM: {
+L_NEWTAB: ef.pc = CURPC; R[a] = obj(newTable()); NEXT();
+L_LEN: ef.pc = CURPC; R[a] = isKind(R[b], O_STR) ? num(((Str *)asObj(R[b]))->len) : jitRtLen(R[b]); NEXT();
+L_NOT: R[a] = boo(isFalsy(R[b])); NEXT();
+L_UNM: {
             double x;
             if (isNum(R[b])) R[a] = num(-asNum(R[b]));
             else {
@@ -478,12 +535,12 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                 if (coerce(R[b], &x)) R[a] = arithResult(R[b], R[b], -x);
                 else R[a] = metaBin(MM_UNM, R[b], R[b], "attempt to negate a non-number");
             }
-            break;
+            NEXT();
         }
-        case BNOT:
+L_BNOT:
             ef.pc = CURPC;
             R[a] = bitResult(R[b], R[b], ~toInt(R[b], "attempt to complement a non-number"));
-            break;
+            NEXT();
 
 // Fast path: both operands are plain numbers, so the result is a plain
 // number and no metamethod can apply.  Only the slow path needs the
@@ -499,27 +556,27 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                           else R[a] = metaBin(MM_ADD + (i[0] - ADD), R[b], R[c], \
                                               "attempt to perform arithmetic on a non-number"); \
                       } \
-                      break; }
+                      NEXT(); }
 #define BITOP(expr) { ef.pc = CURPC; \
                       int64_t x = toInt(R[b], "attempt to perform bitwise op on a non-number"), \
                               y = toInt(R[c], "attempt to perform bitwise op on a non-number"); \
-                      R[a] = bitResult(R[b], R[c], (expr)); break; }
+                      R[a] = bitResult(R[b], R[c], (expr)); NEXT(); }
 
-        case ADD: ARITH(x + y)
-        case SUB: ARITH(x - y)
-        case MUL: ARITH(x * y)
-        case DIV: ARITH(x / y)
-        case IDIV: ARITH(floor(x / y))
-        case MOD: ARITH(x - floor(x / y) * y)
-        case POW: ARITH(pow(x, y))
-        case BAND: BITOP(x & y)
-        case BOR: BITOP(x | y)
-        case BXOR: BITOP(x ^ y)
-        case SHL: BITOP((int64_t)((uint64_t)x << (y & 63)))
-        case SHR: BITOP((int64_t)((uint64_t)x >> (y & 63)))
-        case SAR: BITOP(x >> (y & 63))
-        case CONCAT: ef.pc = CURPC; R[a] = jitRtConcat(R[b], R[c]); break;
-        case EQ:
+L_ADD: ARITH(x + y)
+L_SUB: ARITH(x - y)
+L_MUL: ARITH(x * y)
+L_DIV: ARITH(x / y)
+L_IDIV: ARITH(floor(x / y))
+L_MOD: ARITH(x - floor(x / y) * y)
+L_POW: ARITH(pow(x, y))
+L_BAND: BITOP(x & y)
+L_BOR: BITOP(x | y)
+L_BXOR: BITOP(x ^ y)
+L_SHL: BITOP((int64_t)((uint64_t)x << (y & 63)))
+L_SHR: BITOP((int64_t)((uint64_t)x >> (y & 63)))
+L_SAR: BITOP(x >> (y & 63))
+L_CONCAT: ef.pc = CURPC; R[a] = jitRtConcat(R[b], R[c]); NEXT();
+L_EQ:
             if (R[b] == R[c]) R[a] = TRUE;
             else if ((isKind(R[b], O_CD) || isKind(R[c], O_CD))) {
                 // Numeric cdata compares with numbers by value.
@@ -531,8 +588,8 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                 R[a] = boo(!isFalsy(call1(getmeta(R[b], MM_EQ), R[b], R[c])));
             }
             else R[a] = FALSE;
-            break;
-        case LT:
+            NEXT();
+L_LT:
             if (isKind(R[b], O_STR) && isKind(R[c], O_STR)) {
                 // Strings may contain NUL bytes, so compare by length, not strcmp.
                 Str *x = asObj(R[b]), *y = asObj(R[c]);
@@ -547,22 +604,48 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                 else R[a] = boo(!isFalsy(metaBin(MM_LT, R[b], R[c],
                                                  "attempt to compare incompatible values")));
             }
-            break;
-        case JMP: {
+            NEXT();
+L_LE:
+            // A native <=, not !(b < a): the latter would report NaN <= x as
+            // true.  Lua's metamethod fallback: __le, or `not (b < a)`.
+            if (isKind(R[b], O_STR) && isKind(R[c], O_STR)) {
+                Str *x = asObj(R[b]), *y = asObj(R[c]);
+                int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
+                R[a] = boo(d ? d < 0 : x->len <= y->len);
+            } else if (isNum(R[b]) && isNum(R[c])) {
+                R[a] = boo(asNum(R[b]) <= asNum(R[c]));
+            } else {
+                ef.pc = CURPC;
+                double x, y;
+                if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = boo(x <= y);
+                else {
+                    Value h = getmeta(R[b], MM_LE);
+                    if (isNil(h)) h = getmeta(R[c], MM_LE);
+                    if (isNil(h)) {
+                        // Lua's fallback: a <= b is `not (b < a)`.
+                        R[a] = boo(!isFalsy(metaBin(MM_LT, R[c], R[b],
+                                                     "attempt to compare incompatible values")));
+                    } else {
+                        R[a] = boo(!isFalsy(call1(h, R[b], R[c])));
+                    }
+                }
+            }
+            NEXT();
+L_JMP: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             ip += (int16_t)bc * 4;
             if (ip < code || ip >= codeEnd) fail("pc out of range");
-            break;
+            NEXT();
         }
-        case JF: {
+L_JF: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             if (isFalsy(R[a])) {
                 ip += (int16_t)bc * 4;
                 if (ip < code || ip >= codeEnd) fail("pc out of range");
             }
-            break;
+            NEXT();
         }
-        case CALL: {
+L_CALL: {
             ef.pc = CURPC;
             int nargs2 = b ? b - 1 : top - a - 1;
             int want = c ? c - 1 : -1;
@@ -571,15 +654,15 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
             if (a + got > REGS) fail("too many results");
             if (want < 0) top = a + got;
             else for (int j = got; j < want; j++) R[a + j] = NIL;
-            break;
+            NEXT();
         }
-        case RET: {
+L_RET: {
             nout = b ? b - 1 : top - a;
             if (nres >= 0 && nout > nres) nout = nres;
             for (int j = 0; j < nout; j++) ret[j] = R[a + j];
             goto done;
         }
-        case CLOSURE: {
+L_CLOSURE: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             ef.pc = CURPC;
             Proto *sub = asObj(p->consts[bc]);
@@ -601,11 +684,11 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                 n->upvals[j] = u;
             }
             R[a] = obj(n);
-            break;
+            NEXT();
         }
-        case GETUPV: R[a] = *cl->upvals[b - 1]->slot; break;
-        case SETUPV: *cl->upvals[a - 1]->slot = R[b]; break;
-        case CLOSE: {
+L_GETUPV: R[a] = *cl->upvals[b - 1]->slot; NEXT();
+L_SETUPV: *cl->upvals[a - 1]->slot = R[b]; NEXT();
+L_CLOSE: {
             Upval **link = &open;
             while (*link) {
                 Upval *u = *link;
@@ -614,24 +697,24 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                 u->slot = &u->closed;
                 *link = u->next;
             }
-            break;
+            NEXT();
         }
-        case VARARG: {
+L_VARARG: {
             ef.pc = CURPC;
             if (b == 1) {   // pack into a table: `function f(...xs)`
                 Table *t = newTable();
                 for (int j = 0; j < nva; j++) tabSet(t, num(j + 1), va[j]);
                 tabSet(t, newStr("n", 1), num(nva));
                 R[a] = obj(t);
-                break;
+                NEXT();
             }
             int want = b ? b - 1 : nva;
             if (a + want > REGS) fail("too many varargs");
             for (int j = 0; j < want; j++) R[a + j] = j < nva ? va[j] : NIL;
             if (!b) top = a + nva;
-            break;
+            NEXT();
         }
-        case FPREP: {
+L_FPREP: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             // Coerce once and write back, so FLOOP stays on the number path.
             ef.pc = CURPC;
@@ -643,9 +726,9 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                 ip += (int16_t)bc * 4;
                 if (ip < code || ip >= codeEnd) fail("pc out of range");
             }
-            break;
+            NEXT();
         }
-        case FLOOP: {
+L_FLOOP: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             int looping;
             if (isNum(R[a]) && isNum(R[a + 1]) && isNum(R[a + 2])) {
@@ -662,7 +745,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                 R[a] = num(it);
                 looping = step < 0 ? it >= fin : it <= fin;
             }
-            if (!looping) break;
+            if (!looping) NEXT();
             // The back-edge: run a compiled region when there is one, count
             // towards compilation otherwise.  The region and its counter are
             // shared by every closure of the proto.
@@ -671,50 +754,41 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
                 int thisPc = CURPC;
                 Proto *pp = cl->proto;
                 if (isKind(pp->region, O_CD) && pp->regionPc == thisPc) {
-                    CData *j = asObj(pp->region);
-                    int64_t calls, bails;
-                    memcpy(&calls, j->data + 24, 8);
-                    memcpy(&bails, j->data + 32, 8);
-                    if (bails <= JIT_MAX_BAILS) {
-                        void *code2, *consts;
-                        memcpy(&code2, j->data, 8);
-                        memcpy(&consts, j->data + 16, 8);
-                        calls++;
-                        memcpy(j->data + 24, &calls, 8);
+                    Jit *j = (Jit *)((CData *)asObj(pp->region))->data;
+                    if (j->bails > JIT_MAX_BAILS) {
+                        pp->region = FALSE;   // bails out too often: blacklist
+                        // fall through to the ordinary back-edge below
+                    } else {
                         // The region reads and writes the registers in
                         // place; it returns the continuation pc (1-based)
-                        // after the loop, or the op to resume at after a
-                        // guard failure.
-                        int cont = ((JitFn)code2)(R, 0, R, consts, cl, 0);
-                        if (cont > 0) { ip = code + (size_t)(cont - 1) * 4; break; }
-                        bails++;
-                        memcpy(j->data + 32, &bails, 8);
+                        // after the loop, or <= 0 after a guard failure.
+                        int cont = jitRunCode(j, cl, R, 0, R, 0);
+                        if (cont > 0) { ip = code + (size_t)(cont - 1) * 4; NEXT(); }
+                        j->bails++;
                         // Fallback: resume at the FPREP (the back-edge
                         // targets the body's first op; the FPREP precedes it).
                         ip = i + (int64_t)(int16_t)bc * 4;
-                        break;
+                        NEXT();
                     }
-                    pp->region = FALSE;   // bails out too often: blacklist
-                } else if (isNil(pp->region) && ++pp->calls >= jitThresholdGet()) {
-                    jitHotLoop(cl, thisPc);
-                }
+	                } else if (isNil(pp->region) && ++pp->calls >= jitThresholdGet()) {
+	                    jitHotLoop(cl, thisPc);
+	                }
             }
             ip += (int16_t)bc * 4;
             if (ip < code || ip >= codeEnd) fail("pc out of range");
-            break;
+            NEXT();
         }
-        case SETLIST: {
+L_SETLIST: {
             ef.pc = CURPC;
             if (!isKind(R[a], O_TAB)) fail("attempt to index a non-table value");
             Table *t = asObj(R[a]);
             double idx = asNum(R[c]);
             for (int j = b; j < top; j++) tabSet(t, num(idx + (j - b)), R[j]);
-            break;
+            NEXT();
         }
-        default: fail("bad opcode");
-        }
-    }
 
+#undef NEXT
+#undef CURPC
 done:
     errTop = ef.prev;
     // Anything still open points into this frame, which is about to go away.

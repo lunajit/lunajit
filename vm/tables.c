@@ -19,6 +19,38 @@ Table *newTable(void) {
     return t;
 }
 
+Table *newTableSized(uint32_t n, uint32_t h) {
+    Table *t = newTable();
+    if (n) {
+        uint32_t cap = 1;
+        while (cap < n) {
+            if (cap > UINT32_MAX / 2) fail("table too large");
+            cap *= 2;
+        }
+        Value *arr = malloc(cap * sizeof(Value));
+        if (!arr) fail("out of memory");
+        for (uint32_t i = 0; i < cap; i++) arr[i] = NIL;
+        t->arr = arr;
+        t->acap = cap;
+    }
+    if (h) {
+        // The hash part rehashes at a 1/2 load factor, so it needs 2*h slots.
+        uint32_t cap = t->cap;   // the inline array, when it suffices
+        while (cap < h * 2) {
+            if (cap > UINT32_MAX / 2) fail("table too large");
+            cap *= 2;
+        }
+        if (cap != t->cap) {
+            Slot *slots = malloc(cap * sizeof(Slot));
+            if (!slots) fail("out of memory");
+            for (uint32_t i = 0; i < cap; i++) slots[i].key = slots[i].val = NIL;
+            t->slots = slots;
+            t->cap = cap;
+        }
+    }
+    return t;
+}
+
 void tabSet(Table *t, Value key, Value v) {
     if (isNil(key)) fail("table index is nil");
     if (isNum(key) && asNum(key) != asNum(key)) fail("table index is NaN");

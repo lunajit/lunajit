@@ -254,7 +254,7 @@ string.buffer = { new = bufferNew }
 -- table
 -- ============================================================================
 
-table = { unpack = unpack }
+table = { unpack = unpack, new = raw.table.new }
 
 --- (uint32_t)x for the concat index arguments: coerce, truncate, wrap,
 --- exactly like the C (uint32_t)toNum the native used.  The truncation uses
@@ -436,7 +436,9 @@ function string.lower(s) return shiftCase(s, 65, 90, 32) end
 --- per byte.  Returns the array and its length.
 local function strBytes(s)
 	local len = #s
-	local t = {}
+	-- Preallocate: the matcher's scan fills the array by index, and the
+	-- doubling realloc chain would copy the whole table several times.
+	local t = table.new(len)
 	local i = 1
 	while i <= len do
 		local j = i + 63 < len and i + 63 or len
@@ -534,11 +536,15 @@ local function compilePattern(pb)
 	local anchored = n >= 1 and pb[1] == 94
 	local items = {}
 	local i = anchored ? 2 : 1
+	-- Whether the pattern can open captures (a `(` or a %n back-reference):
+	-- a pattern without them never needs the capture machinery.
+	local hasCaps = false
 	while i <= n do
 		local c = pb[i]
 		local it
 		if c == 40 then                          -- (
 			it = { 5 }
+			hasCaps = true
 			i = i + 1
 		elseif c == 41 then                      -- )
 			it = { 6 }
@@ -550,6 +556,7 @@ local function compilePattern(pb)
 			local d = pb[i + 1]
 			if d and d >= 49 and d <= 57 then    -- %1 .. %9
 				it = { 7, d - 48 }
+				hasCaps = true
 			else
 				it = rangesItem(classRanges(d), 0)
 			end
@@ -601,7 +608,7 @@ local function compilePattern(pb)
 		end
 		items[#items + 1] = it
 	end
-	return items, anchored
+	return items, anchored, hasCaps
 end
 
 --- The capture-list snapshot for a retry state: the entry count and the
@@ -639,6 +646,7 @@ end
 ---@param init number
 local function doFind(sb, slen, items, anchored, init)
 	local caps = {}
+	local nitems = #items
 	local si = init
 	while true do
 		local pi = 1
@@ -704,7 +712,9 @@ local function doFind(sb, slen, items, anchored, init)
 					-- lo: the last retry position, exclusive ('+' keeps one
 					-- byte, so its retries stop one position later).
 					local lo = q == 3 ? si : si - 1
-					if si + n2 - 1 > lo then
+					-- A trailing quantifier arms no retry: nothing can fail after
+					-- the last item, so the retry state is dead weight.
+					if pi < nitems and si + n2 - 1 > lo then
 						local nc, opens = capsSnap(caps)
 						stack[#stack + 1] = { si + n2 - 1, pi + 1, 3, nc, opens, lo }
 					end
@@ -734,12 +744,12 @@ local function doFind(sb, slen, items, anchored, init)
 						si = si + 1
 					elseif q == 1 then
 						if ok then
-							stack[#stack + 1] = { si, pi + 1, 0, capsSnap(caps) }
+							if pi < nitems then stack[#stack + 1] = { si, pi + 1, 0, capsSnap(caps) } end
 							si = si + 1
 						end
 					else                                   -- q == 4: the lazy '-'
 						if ok then
-							stack[#stack + 1] = { si + 1, pi, 1, capsSnap(caps) }
+							if pi < nitems then stack[#stack + 1] = { si + 1, pi, 1, capsSnap(caps) } end
 						end
 					end
 					pi = pi + 1
@@ -767,6 +777,119 @@ local function doFind(sb, slen, items, anchored, init)
 				end
 				goto attempt
 			end
+		end
+	end
+end
+
+--- doFind for patterns with no captures (see compilePattern): no capture
+--- table, no capsSnap/capsRestore, and a lazy retry stack, so a simple
+--- pattern's matches run with no per-match allocation at all.
+---@param sb number[]
+---@param slen number
+---@param items table
+---@param anchored boolean
+---@param init number
+---@return number? start
+---@return number? to
+local function doFindPlain(sb, slen, items, anchored, init)
+	local nitems = #items
+	local si = init
+	while true do
+		local pi = 1
+		local stack
+		local start = si
+		::attempt::
+		while true do
+			local it = items[pi]
+			if not it then return start, si - 1 end
+			local kind = it[1]
+			if kind == 8 then                          -- $
+				if si > slen then return start, si - 1 end
+				goto fail
+			else
+				local q = it[5]
+				if q == 2 or q == 3 then
+					-- Count the run of matching bytes, then consume it.
+					local lo1, hi1, neg, nr, ranges = it[1], it[2], it[3], it[4], it[6]
+					local n2 = 0
+					while true do
+						local c = sb[si + n2]
+						if c == nil then break end
+						local ok = c >= lo1 and c <= hi1
+						if nr > 1 then
+							local j = 1
+							while j < nr * 2 - 2 do
+								if c >= ranges[j] and c <= ranges[j + 1] then ok = true break end
+								j = j + 2
+							end
+						end
+						if neg == 1 then ok = not ok end
+						if not ok then break end
+						n2 = n2 + 1
+					end
+					if q == 3 and n2 == 0 then goto fail end
+					local lo = q == 3 ? si : si - 1
+					-- A trailing quantifier arms no retry: nothing can fail after
+					-- the last item, so the retry state is dead weight.
+					if pi < nitems and si + n2 - 1 > lo then
+						local f = { si + n2 - 1, pi + 1, 3, lo }
+						if stack then stack[#stack + 1] = f else stack = { f } end
+					end
+					si = si + n2
+					pi = pi + 1
+				else
+					-- A single-byte check: no quantifier, '?', or the lazy '-'
+					local c = sb[si]
+					local ok = false
+					if c ~= nil then
+						ok = c >= it[1] and c <= it[2]
+						local nr = it[4]
+						if nr > 1 then
+							local ranges = it[6]
+							local j = 1
+							while j < nr * 2 - 2 do
+								if c >= ranges[j] and c <= ranges[j + 1] then ok = true break end
+								j = j + 2
+							end
+						end
+						if it[3] == 1 then ok = not ok end
+					end
+					if q == 0 then
+						if not ok then goto fail end
+						si = si + 1
+					elseif q == 1 then
+						if ok then
+							if pi < nitems then
+								local f = { si, pi + 1, 0 }
+								if stack then stack[#stack + 1] = f else stack = { f } end
+							end
+							si = si + 1
+						end
+					else                                   -- q == 4: the lazy '-'
+						if ok then
+							if pi < nitems then
+								local f = { si + 1, pi, 1 }
+								if stack then stack[#stack + 1] = f else stack = { f } end
+							end
+						end
+					end
+					pi = pi + 1
+				end
+			end
+		end
+		::fail::
+		local f = stack and stack[#stack]
+		if not f then
+			if anchored or start > slen then return nil end
+			si = start + 1
+		else
+			stack[#stack] = nil
+			si, pi = f[1], f[2]
+			if f[3] == 3 and si - 1 > f[4] then
+				-- A greedy run's retry: try one byte fewer next time.
+				stack[#stack + 1] = { si - 1, pi, 3, f[4] }
+			end
+			goto attempt
 		end
 	end
 end
@@ -808,29 +931,146 @@ function string.find(s, p, init, plain)
 		return from, from + plen - 1
 	end
 	local sb, slen = strBytes(s)
-	local items, anchored = compilePattern(strBytes(p))
-	local from, to, caps = doFind(sb, slen, items, anchored, init)
+	local items, anchored, hasCaps = compilePattern(strBytes(p))
+	local from, to
+	if hasCaps then
+		local caps
+		from, to, caps = doFind(sb, slen, items, anchored, init)
+		if not from then return nil end
+		if #caps == 0 then return from, to end
+		local vals = capValues(s, caps, from, to)
+		return from, to, unpack(vals, 1, vals.n)
+	end
+	from, to = doFindPlain(sb, slen, items, anchored, init)
 	if not from then return nil end
-	if #caps == 0 then return from, to end
-	local vals = capValues(s, caps, from, to)
-	return from, to, unpack(vals, 1, vals.n)
+	return from, to
 end
 
 function string.match(s, p, init)
 	local sb, slen = strBytes(s)
-	local items, anchored = compilePattern(strBytes(p))
-	local from, to, caps = doFind(sb, slen, items, anchored, normInit(init, #s))
+	local items, anchored, hasCaps = compilePattern(strBytes(p))
+	local start = normInit(init, #s)
+	if not hasCaps then
+		local from, to = doFindPlain(sb, slen, items, anchored, start)
+		if not from then return nil end
+		return sub(s, from, to)
+	end
+	local from, to, caps = doFind(sb, slen, items, anchored, start)
 	if not from then return nil end
 	local vals = capValues(s, caps, from, to)
 	return unpack(vals, 1, vals.n)
 end
 
 function string.gmatch(s, p)
-	-- Decode once per gmatch call: the iterator's scans then index the
-	-- byte arrays, which stays fast both interpreted and jitted.
-	local sb, slen = strBytes(s)
-	local items, anchored = compilePattern(strBytes(p))
+	-- The pattern compiles once; the iterator then scans the subject.  A
+	-- pattern without captures gets a lean iterator: no capture table, no
+	-- capValues/unpack per match, just the matched substring.
+	local items, anchored, hasCaps = compilePattern(strBytes(p))
 	local pos = 1
+	if not hasCaps then
+		-- A single greedy class item (e.g. "[^,]+", "%d*"): scan with the
+		-- item's fields as plain locals, no items-table walk, no retry stack,
+		-- and no per-match doFindPlain call. The class shape is known here, so
+		-- the neg/ranges checks hoist out of the per-byte loop into the choice
+		-- of loop body; the common single-range shapes scan with two compares
+		-- per byte.
+		if not anchored and #items == 1 then
+			local it = items[1]
+			local q = it[5]
+			if q == 2 or q == 3 then
+				-- The scan reads the subject's own bytes through a pointer
+				-- (zero-copy): the interpreter and the JIT both fast-path a
+				-- byte-pointer cdata index to a raw load.
+				local slen = #s
+				local sbp = ffi.cast(ffi.ptr(ffi.u8), s)
+				local lo1, hi1, neg, nr, ranges = it[1], it[2], it[3], it[4], it[6]
+				if nr == 1 and neg == 1 then
+					-- A negated range (e.g. "[^,]+"): match bytes outside [lo1, hi1].
+					-- sbp is zero-based (sbp[0] is the first byte), so position i
+					-- lives at sbp[i - 1].
+					return function()
+						while pos <= slen + 1 do
+							local n2 = 0
+							while true do
+								if pos + n2 > slen then break end
+								local c = sbp[pos + n2 - 1]
+								if c >= lo1 and c <= hi1 then break end
+								n2 = n2 + 1
+							end
+							local from = pos
+							if q == 3 and n2 == 0 then
+								-- '+' needs at least one byte: skip and rescan.
+								pos = pos + 1
+							else
+								pos = pos + (n2 > 0 and n2 or 1)
+								return sub(s, from, from + n2 - 1)
+							end
+						end
+					end
+				elseif nr == 1 then
+					-- A plain range (e.g. "%d+"): match bytes inside [lo1, hi1].
+					return function()
+						while pos <= slen + 1 do
+							local n2 = 0
+							while true do
+								if pos + n2 > slen then break end
+								local c = sbp[pos + n2 - 1]
+								if c < lo1 or c > hi1 then break end
+								n2 = n2 + 1
+							end
+							local from = pos
+							if q == 3 and n2 == 0 then
+								pos = pos + 1
+							else
+								pos = pos + (n2 > 0 and n2 or 1)
+								return sub(s, from, from + n2 - 1)
+							end
+						end
+					end
+				else
+					-- A set with ranges: the first range is in lo1/hi1, the walk
+					-- adds the rest (ranges holds the pairs after the first).
+					return function()
+						while pos <= slen + 1 do
+							local n2 = 0
+							while true do
+								if pos + n2 > slen then break end
+								local c = sbp[pos + n2 - 1]
+								local ok = c >= lo1 and c <= hi1
+								local j = 1
+								while j < nr * 2 - 2 do
+									if c >= ranges[j] and c <= ranges[j + 1] then ok = true break end
+									j = j + 2
+								end
+								if neg == 1 then ok = not ok end
+								if not ok then break end
+								n2 = n2 + 1
+							end
+							local from = pos
+							if q == 3 and n2 == 0 then
+								pos = pos + 1
+							else
+								pos = pos + (n2 > 0 and n2 or 1)
+								return sub(s, from, from + n2 - 1)
+							end
+						end
+					end
+				end
+			end
+		end
+		-- The generic scan needs a decodable byte array: build it lazily, so
+		-- the fast path above never copies the subject.
+		local sb, slen = strBytes(s)
+		return function()
+			while pos <= slen + 1 do
+				local from, to = doFindPlain(sb, slen, items, anchored, pos)
+				if not from then return nil end
+				pos = to < from ? from + 1 : to + 1
+				return sub(s, from, to)
+			end
+		end
+	end
+	local sb, slen = strBytes(s)
 	return function()
 		while pos <= slen + 1 do
 			local from, to, caps = doFind(sb, slen, items, anchored, pos)
@@ -845,19 +1085,27 @@ end
 function string.gsub(s, p, repl, limit)
 	limit = limit ?? -1
 	local sb, slen = strBytes(s)
-	local items, anchored = compilePattern(strBytes(p))
+	local items, anchored, hasCaps = compilePattern(strBytes(p))
 	local out, pos, count = bufferNew(#s), 1, 0
 	while count ~= limit do
-		local from, to, caps = doFind(sb, slen, items, anchored, pos)
+		local from, to
+		local caps
+		if hasCaps then
+			from, to, caps = doFind(sb, slen, items, anchored, pos)
+		else
+			from, to = doFindPlain(sb, slen, items, anchored, pos)
+		end
 		if not from then break end
-		local vals = capValues(s, caps, from, to)
+		-- The captures table (nil for a capture-free pattern, where vals[1]
+		-- would just be the whole match).
+		local vals = hasCaps and capValues(s, caps, from, to) or nil
 		local whole = sub(s, from, to)
 
 		local piece
 		if type(repl) == "function" then
-			piece = repl(unpack(vals, 1, vals.n))
+			if vals then piece = repl(unpack(vals, 1, vals.n)) else piece = repl(whole) end
 		elseif type(repl) == "table" then
-			piece = repl[vals[1]]
+			if vals then piece = repl[vals[1]] else piece = repl[whole] end
 		else
 			local pb = bufferNew(#repl)
 			local i = 1
@@ -865,7 +1113,7 @@ function string.gsub(s, p, repl, limit)
 				local c = byte(repl, i)
 				if c == 37 then
 					local d = byte(repl, i + 1)
-					pb:put(d == 48 ? whole : (d == 37 ? "%" : tostring(vals[d - 48])))
+					pb:put(d == 48 ? whole : (d == 37 ? "%" : tostring(vals and vals[d - 48])))
 					i += 2
 				else
 					pb:put(sub(repl, i, i))

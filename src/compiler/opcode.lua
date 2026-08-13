@@ -39,8 +39,14 @@ local floor = math.floor
 ---@return string
 local function f64bytes(v)
 	local sign = 0
-	if v ~= v then v = 0 / 0 end
-	if v == 0 then
+	-- lj's ==/~= compare raw Value bits, so the usual NaN (`v ~= v`) and
+	-- zero (`v == 0`) tests do not work when this runs on the VM; use
+	-- numeric comparisons instead.
+	if not (v > 0 or v <= 0) then
+		-- NaN: emit the canonical quiet NaN (what x86 0/0 produces).
+		return string.char(0, 0, 0, 0, 0, 0, 0xF8, 0x7F)
+	end
+	if v <= 0 and v >= 0 then
 		if 1 / v < 0 then sign = 0x80 end
 		return string.char(0, 0, 0, 0, 0, 0, 0, sign)
 	end
@@ -98,18 +104,19 @@ local Op = {
 	CONCAT  = 24, -- R[a] = R[b] .. R[c]
 	EQ      = 25, -- R[a] = R[b] == R[c]
 	LT      = 26, -- R[a] = R[b] < R[c]
-	JMP     = 27, -- pc += b                             (WIDE, signed)
-	JF      = 28, -- if not R[a] then pc += b            (WIDE, signed)
-	CALL    = 29, -- R[a],... = R[a](R[a+1]..R[a+b-1]); b/c biased, see :call
-	RET     = 30, -- return R[a]..R[a+b-2]; b biased, see :ret
-	CLOSURE = 31, -- R[a] = closure(K[b])                (WIDE)
-	GETUPV  = 32, -- R[a] = upvalue[b]
-	SETUPV  = 33, -- upvalue[a] = R[b]
-	CLOSE   = 34, -- close every open upvalue pointing at R[a] or above
-	VARARG  = 35, -- R[a],... = ...; b biased, see :vararg
-	SETLIST = 36, -- R[a][R[c] + i] = R[b + i] for every value up to the stack top
-	FPREP   = 37, -- numeric-for entry: if R[a] crosses limit R[a+1] (step R[a+2]), pc += b  (WIDE, signed)
-	FLOOP   = 38, -- R[a] += R[a+2]; while R[a] has not crossed R[a+1], pc += b  (WIDE, signed)
+	LE      = 27, -- R[a] = R[b] <= R[c]
+	JMP     = 28, -- pc += b                             (WIDE, signed)
+	JF      = 29, -- if not R[a] then pc += b            (WIDE, signed)
+	CALL    = 30, -- R[a],... = R[a](R[a+1]..R[a+b-1]); b/c biased, see :call
+	RET     = 31, -- return R[a]..R[a+b-2]; b biased, see :ret
+	CLOSURE = 32, -- R[a] = closure(K[b])                (WIDE)
+	GETUPV  = 33, -- R[a] = upvalue[b]
+	SETUPV  = 34, -- upvalue[a] = R[b]
+	CLOSE   = 35, -- close every open upvalue pointing at R[a] or above
+	VARARG  = 36, -- R[a],... = ...; b biased, see :vararg
+	SETLIST = 37, -- R[a][R[c] + i] = R[b + i] for every value up to the stack top
+	FPREP   = 38, -- numeric-for entry: if R[a] crosses limit R[a+1] (step R[a+2]), pc += b  (WIDE, signed)
+	FLOOP   = 39, -- R[a] += R[a+2]; while R[a] has not crossed R[a+1], pc += b  (WIDE, signed)
 }
 
 --- Ops whose b operand is a 16-bit field spanning encoded bytes 3-4.
@@ -204,7 +211,7 @@ for name, op in pairs({
 	add = Op.ADD, sub = Op.SUB, mul = Op.MUL, div = Op.DIV, idiv = Op.IDIV,
 	mod = Op.MOD, pow = Op.POW, band = Op.BAND, bor = Op.BOR, bxor = Op.BXOR,
 	shl = Op.SHL, shr = Op.SHR, sar = Op.SAR, concat = Op.CONCAT,
-	equals = Op.EQ, lessThan = Op.LT,
+	equals = Op.EQ, lessThan = Op.LT, lessEqual = Op.LE,
 }) do
 	--- R[dst] = R[a] <op> R[b]
 	Proto[name] = function(self, dst, a, b) return self:emit(op, dst, a, b) end

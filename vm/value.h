@@ -68,6 +68,11 @@ typedef struct {
     OBJ_HEADER;
     uint32_t len, hash;
     char *data;
+    // Short strings store their bytes inline (data points here), so a string
+    // allocation is a single gcAlloc with no separate byte malloc.  Long
+    // strings keep a separately-malloc'd buffer.  The data pointer stays at
+    // offset 24 either way, so the JIT's reflection layout is unchanged.
+    char small[16];
 } Str;
 
 typedef struct Table Table;

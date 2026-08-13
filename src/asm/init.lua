@@ -29,10 +29,11 @@
 local M = {}
 M.__index = M
 
--- Emission must not depend on the ambient math library: a chunk can be
--- compiled while user code has shadowed math.floor, so capture it at load
--- time (before any user code runs).
-local floor = math.floor
+-- Emission uses only bytecode ops (% and //), never the math library, so
+-- it works even while user code has shadowed math functions.
+-- Whether an ffi byte buffer is available for the code being assembled (lj
+-- and LuaJIT); without it the assembler falls back to a number table.
+local hasFfi = type(ffi) == "table" and type(ffi.new) == "function" and type(ffi.string) == "function"
 
 -- Registers are opaque objects ({ n = 0-15 }) in encoding order, so an
 -- emitter can always tell a register from an immediate. xmm0-15 are the
@@ -53,23 +54,53 @@ local CC = {
 }
 
 function M.new()
-	return setmetatable({ b = {}, labels = {}, fixups = {} }, M)
+	local a = { labels = {}, fixups = {} }
+	if hasFfi then
+		-- Bytes accumulate in a growable ffi byte array: appends are plain
+		-- stores, and bytes() copies it into a Lua string in one call — no
+		-- Lua-table growth (rehash), no GC pressure mid-emission, and no
+		-- second pass converting numbers to chars.
+		a.buf = ffi.new("uint8_t[4096]")
+		a.cap = 4096
+		a.len = 0
+	else
+		a.b = {}
+	end
+	return setmetatable(a, M)
 end
 
 -- ---------------------------------------------------------------- bytes
 
 local function u8(a, v)
-	a.b[#a.b + 1] = v % 256
-end
-
-local function un(a, v, n) -- little-endian, n bytes, wraps mod 2^(8n)
-	v = v % (256 ^ n)
-	for i = 0, n - 1 do
-		u8(a, floor(v / 256 ^ i))
+	if v < 0 or v > 255 then v = v % 256 end   -- wrap only when needed
+	if a.buf then
+		if a.len == a.cap then
+			local ncap = a.cap * 2
+			local nbuf = ffi.new("uint8_t[?]", ncap)
+			ffi.copy(nbuf, a.buf, a.len)
+			a.buf, a.cap = nbuf, ncap
+		end
+		a.buf[a.len] = v
+		a.len = a.len + 1
+	else
+		a.b[#a.b + 1] = v
 	end
 end
 
-local function pos(a) return #a.b end
+local function un(a, v, n) -- little-endian, n bytes, wraps mod 2^(8n)
+	-- Extract the low byte, then shift it off: no pow() per byte, and the
+	-- shift is (v - lo) / 256 with lo reused from the % — no floor() call.
+	-- Lua's % is non-negative, so negative v wraps to the right
+	-- two's-complement bytes and the first n bytes truncate any overflow,
+	-- matching the old v % (256 ^ n) exactly.
+	for i = 0, n - 1 do
+		local lo = v % 256
+		u8(a, lo)
+		v = (v - lo) / 256
+	end
+end
+
+local function pos(a) return a.len or #a.b end
 
 -- Register object to its number; plain numbers (opcode extensions) pass
 -- through unchanged.
@@ -402,9 +433,19 @@ local function resolve(a)
 	for _, f in ipairs(a.fixups) do
 		local target = a.labels[f.name]
 		if not target then error("asm: undefined label '" .. f.name .. "'") end
-		local rel = (target - (f.at + 4)) % (256 ^ 4)
-		for i = 0, 3 do
-			a.b[f.at + 1 + i] = floor(rel / 256 ^ i) % 256
+		local rel = target - (f.at + 4)
+		if a.buf then
+			for i = 0, 3 do
+				local lo = rel % 256
+				a.buf[f.at + i] = lo
+				rel = (rel - lo) / 256
+			end
+		else
+			for i = 0, 3 do
+				local lo = rel % 256
+				a.b[f.at + 1 + i] = lo
+				rel = (rel - lo) / 256
+			end
 		end
 	end
 	a.fixups = {}
@@ -419,10 +460,11 @@ for i = 0, 255 do CHAR[i] = string.char(i) end
 --- Applies label fixups and returns the code as a string.
 function M.bytes(a)
 	resolve(a)
-	local t = {}
-	for i = 1, #a.b do
-		t[i] = CHAR[a.b[i]]
+	if a.buf then
+		return ffi.string(a.buf, a.len)
 	end
+	local t = {}
+	for i = 1, #a.b do t[i] = CHAR[a.b[i]] end
 	return table.concat(t)
 end
 
@@ -430,8 +472,10 @@ end
 function M.hex(a)
 	resolve(a)
 	local t = {}
-	for i = 1, #a.b do
-		t[i] = string.format("%02x", a.b[i])
+	if a.buf then
+		for i = 0, a.len - 1 do t[i + 1] = string.format("%02x", a.buf[i]) end
+	else
+		for i = 1, #a.b do t[i] = string.format("%02x", a.b[i]) end
 	end
 	return table.concat(t, " ")
 end

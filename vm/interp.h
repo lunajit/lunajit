@@ -19,6 +19,22 @@ void jitSetEnabled(int on);    // jit.on()/jit.off(): hot counters and machine-c
 void jitCompileEnter(void);    // suppress hot compilation in JIT/compiler infrastructure
 void jitCompileLeave(void);
 
+// A JIT-compiled function is a struct cdata with this exact layout; the
+// Lua-side jit writes it (see JitFn in src/jit/init.lua — the field order
+// must not change):
+//   +0  code      machine code with the jit calling convention (below)
+//   +8  fallback  the interpreted closure, traced by the GC
+//   +16 consts    the constant Values the generated code loads
+//   +24 calls     how often the machine code ran
+//   +32 bails     how often it bailed out to the interpreter
+typedef struct {
+    void *code;
+    Value fallback;
+    const void *consts;
+    int64_t calls;
+    int64_t bails;
+} Jit;
+
 // The jit runtime helpers: generated code calls these directly (addresses
 // published through the jit.rt native); the interpreter shares them.
 Value jitRtGettab(Value t, Value k);

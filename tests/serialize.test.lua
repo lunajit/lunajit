@@ -189,8 +189,19 @@ end)
 test.it("disassembles a chunk", function()
 	local text = compile("return 1 + 2"):disasm()
 	test.includes(text, "LOADK")
-	test.includes(text, "ADD")
+	-- Constant folding turns `1 + 2` into LOADK 3, so no ADD remains.
+	test.falsy(text:find("ADD"))
 	test.includes(text, "RET")
+end)
+
+test.it("constant folding: arithmetic, comparisons, concat, const locals", function()
+	-- Folded expressions produce a single LOADK each; `x` is a const local
+	-- propagated through `x * 3 + 1`.
+	local ops = compile("const x = 2 return x * 3 + 1, 1 < 2, 'a' .. 'b', 0 / 0"):disasm()
+	test.falsy(ops:find("MUL"))
+	test.falsy(ops:find("ADD"))
+	test.falsy(ops:find("LT"))
+	test.falsy(ops:find("CONCAT"))
 end)
 
 test.it("disassembles nested protos", function()

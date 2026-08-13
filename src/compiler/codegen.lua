@@ -31,6 +31,8 @@ local function makeContext(chunk)
 		constCount = 0,
 		locals = {},
 		constLocals = {},
+		constVals = {},
+		loopConsts = {},   -- for-loop variables: read-only, but shadowable
 		regCount = ENV_REG + 1,
 		maxReg = ENV_REG + 1,
 		liveTop = ENV_REG + 1,
@@ -71,20 +73,25 @@ local function exitScope(ctx)
 
 	closeFrom(ctx, frame.regCount)
 
-	-- Restore shadowed outer locals before clearing this scope's declarations.
+	-- Restore shadowed outer locals, then clear this scope's declarations
+	-- (unconditionally: the compiler marks for-loop variables const, so a
+	-- shadowing scope can leave a stale entry behind).
 	for name, prevReg in pairs(frame.prev) do
 		ctx.locals[name] = prevReg
-	end
-	for name, _ in pairs(frame.prevConst) do
-		ctx.constLocals[name] = true
 	end
 	for _, names in ipairs(frame.decls) do
 		for _, name in ipairs(names) do
 			if not frame.prev[name] then
 				ctx.locals[name] = nil
-				ctx.constLocals[name] = nil
 			end
+			ctx.constLocals[name] = nil
+			ctx.constVals[name] = nil
+			ctx.loopConsts[name] = nil
 		end
+	end
+	-- Re-mark shadowed outer consts.
+	for name, _ in pairs(frame.prevConst) do
+		ctx.constLocals[name] = true
 	end
 	ctx.regCount = frame.regCount
 	ctx.liveTop = frame.liveTop
@@ -279,13 +286,36 @@ end
 ---@param ctx lj.Codegen.Context
 ---@param value any
 ---@return number
+--- True when `x` is a number that lj's bit-equality == treats differently from
+--- Lua's numeric ==: a NaN, or a negative zero.  Only numeric < and > appear
+--- below: lj's <= and >= compile to !(b < a), which is not IEEE-correct for
+--- NaN (both NaN <= 0 and NaN >= 0 come out true on the VM), and ==/~= are
+--- bitwise.
+local function oddNumber(x)
+	if x > 0 or x < 0 then return false end
+	-- x is NaN or ±0.0; 1/x is NaN, +inf or -inf.
+	local r = 1 / x
+	return not (r > 0 or r < 0) or r < 0
+end
+
 local function constIdx(ctx, value)
-	local idx = ctx.ci[value]
+	-- NaN keys are illegal and -0.0 collides with 0.0 as a table key;
+	-- constant folding can produce both (e.g. `0 / 0` and `-0`).  The tests
+	-- are numeric comparisons (see oddNumber for why).
+	local key = value
+	if type(value) == "number" then
+		if not (value > 0 or value < 0) then
+			local r = 1 / value
+			if not (r > 0 or r < 0) then key = "nan"
+			elseif r < 0 then key = "-0.0" end
+		end
+	end
+	local idx = ctx.ci[key]
 	if not idx then
 		ctx.constCount = ctx.constCount + 1
 		idx = ctx.constCount
 		ctx.chunk.constants[idx] = value
-		ctx.ci[value] = idx
+		ctx.ci[key] = idx
 	end
 	return idx
 end
@@ -391,8 +421,8 @@ local BINOPS = {
 	["!="] = { fn = "equals", invert = true },
 	["<"]  = { fn = "lessThan" },
 	[">"]  = { fn = "lessThan", flip = true },
-	["<="] = { fn = "lessThan", flip = true, invert = true },
-	[">="] = { fn = "lessThan", invert = true },
+	["<="] = { fn = "lessEqual" },
+	[">="] = { fn = "lessEqual", flip = true },
 }
 
 --- Expression types that write dst exactly once, after every operand has
@@ -549,9 +579,97 @@ local function emitIsNil(ctx, dst, src)
 	ctx.chunk:equals(dst, src, dst)
 end
 
+--- Sentinel for "not a compile-time constant" (a folded value may itself be
+--- nil, so absence cannot be the signal).
+local NO_CONST = {}
+
+--- The compile-time constant `node` evaluates to, or NO_CONST.  Folding runs
+--- in the compiler's own Lua: the same IEEE double arithmetic, string
+--- comparison and tostring the VM would execute, so a folded expression and
+--- the interpreted one produce identical Values.  Only number/string/bool/nil
+--- constants are folded — never tables or calls — so no metamethod can apply,
+--- and operations that would error at runtime (arithmetic on nil, comparing
+--- mixed types) are left to the VM to raise.
+---@param ctx lj.Codegen.Context
+---@param node Node
+local function constOf(ctx, node)
+	local t = node.type
+	if t == "number" or t == "string" or t == "bool" then return node.value end
+	if t == "nil" then return nil end
+	if t == "ident" then
+		-- A const-declared local with a constant initializer (see compileLocal).
+		local v = ctx.constVals[node.value]
+		if v then return v end
+		return NO_CONST
+	end
+	if t == "unm" then
+		local v = constOf(ctx, node.rhs)
+		if v == NO_CONST or type(v) ~= "number" then return NO_CONST end
+		return -v
+	end
+	if t == "not" then
+		local v = constOf(ctx, node.rhs)
+		if v == NO_CONST then return NO_CONST end
+		return not v
+	end
+	local bo = BINOPS[t]
+	if not bo then return NO_CONST end
+	local a, b = constOf(ctx, node.lhs), constOf(ctx, node.rhs)
+	if a == NO_CONST or b == NO_CONST then return NO_CONST end
+	local ta, tb = type(a), type(b)
+	if t == ".." then
+		-- A number operand converts through the same toStr the VM uses.
+		if (ta == "string" or ta == "number") and (tb == "string" or tb == "number") then
+			return a .. b
+		end
+		return NO_CONST
+	end
+	if t == "==" or t == "~=" then
+		-- lj's EQ is raw Value (bit) equality: -0.0 != 0.0 and NaN == NaN,
+		-- unlike Lua's numeric ==.  Fold only when the comparison cannot
+		-- differ; strings, booleans and nil compare identically either way.
+		if ta == "number" and tb == "number" and (oddNumber(a) or oddNumber(b)) then
+			return NO_CONST
+		end
+		if t == "==" then return a == b end
+		return a ~= b
+	end
+	if t == "<" or t == "<=" or t == ">" or t == ">=" then
+		-- Same-type number/string only: anything else would error at runtime.
+		if ta == tb and (ta == "number" or ta == "string") then
+			if t == "<" then return a < b end
+			if t == "<=" then return a <= b end
+			if t == ">" then return a > b end
+			return a >= b
+		end
+		return NO_CONST
+	end
+	-- Arithmetic: numbers only (any other operand errors at runtime).
+	if ta ~= "number" or tb ~= "number" then return NO_CONST end
+	if t == "+" then return a + b end
+	if t == "-" then return a - b end
+	if t == "*" then return a * b end
+	if t == "/" then return a / b end
+	if t == "//" then return math.floor(a / b) end
+	if t == "%" then return a % b end
+	if t == "^" then return a ^ b end
+	return NO_CONST   -- bitwise ops: folding would need lj's integer semantics
+end
+
 compileExpr = function(ctx, node, dst, nresults)
 	nresults = nresults or 1
 	local t = node.type
+
+	-- Constant folding: a compile-time constant compiles straight to a LOADK
+	-- (or loadNil), skipping the operations that would produce it.
+	if nresults == 1 then
+		local cv = constOf(ctx, node)
+		if cv ~= NO_CONST then
+			if cv == nil then ctx.chunk:loadNil(dst)
+			else ctx.chunk:loadConstant(dst, constIdx(ctx, cv)) end
+			return
+		end
+	end
 
 	if t == "number" or t == "string" then
 		ctx.chunk:loadConstant(dst, constIdx(ctx, node.value))
@@ -802,8 +920,14 @@ local function compileLocal(ctx, stmt)
 
 	if not stmt.recursive then bindLocals(ctx, names, base) end
 	if stmt.isConst then
-		for _, name in ipairs(names) do
+		for i, name in ipairs(names) do
 			ctx.constLocals[name] = true
+			-- Propagate a constant initializer: reads of the const then fold to
+			-- the value (see constOf), needing no register load.
+			if stmt.exprs and stmt.exprs[i] then
+				local cv = constOf(ctx, stmt.exprs[i])
+				if cv ~= NO_CONST and cv ~= nil then ctx.constVals[name] = cv end
+			end
 		end
 	end
 end
@@ -814,7 +938,7 @@ end
 ---@param valReg number
 local function compileStore(ctx, v, valReg)
 	if v.type == "ident" then
-		if ctx.constLocals[v.value] then
+		if ctx.constLocals[v.value] or ctx.loopConsts[v.value] then
 			error("cannot assign to const variable '" .. v.value .. "'")
 		end
 		local reg = resolveLocal(ctx, v.value)
@@ -858,7 +982,7 @@ local function compileAssign(ctx, stmt)
 		local rhsReg = allocReg(ctx)
 		compileExpr(ctx, stmt.exprs[1], rhsReg)
 		for _, v in ipairs(stmt.vars) do
-			if v.type == "ident" and ctx.constLocals[v.value] then
+			if v.type == "ident" and (ctx.constLocals[v.value] or ctx.loopConsts[v.value]) then
 				error("cannot assign to const variable '" .. v.value .. "'")
 			end
 			local reg = v.type == "ident" and resolveLocal(ctx, v.value)
@@ -931,6 +1055,9 @@ local function compileNumericFor(ctx, stmt)
 		ctx.chunk:loadConstant(stepReg, constIdx(ctx, 1))
 	end
 	bindLocals(ctx, { stmt.idents[1] }, iterReg)
+	-- The loop variable is read-only in the body: only the FPREP/FLOOP pair
+	-- writes it, so an assignment to it is a compile error.
+	ctx.loopConsts[stmt.idents[1]] = true
 	-- These live for the whole loop, so keep the body from reusing them.
 	ctx.liveTop = ctx.regCount
 
@@ -989,6 +1116,11 @@ local function compileGenericFor(ctx, stmt)
 	local nvars = #stmt.idents
 	local varBase = allocRegs(ctx, nvars)
 	bindLocals(ctx, stmt.idents, varBase)
+	-- The loop variables are read-only in the body: the iterator machinery
+	-- owns their writes, so assignments to them are compile errors.
+	for _, name in ipairs(stmt.idents) do
+		ctx.loopConsts[name] = true
+	end
 
 	-- Scratch area for the iterator call; results are copied down to the
 	-- loop variables so that closures capturing them see per-iteration values.

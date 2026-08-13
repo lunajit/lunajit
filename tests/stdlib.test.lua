@@ -529,6 +529,14 @@ test.it("gmatch yields captures pairwise", function()
 	test.equal(out(src), "a1b2")
 end)
 
+test.it("gmatch matches a single set with multiple ranges", function()
+	-- The single-item fast path scans ranges after the first through the
+	-- ranges table, and the first range through the item's lo/hi fields.
+	test.equal(out("local s = '' for w in string.gmatch('az!bx?cy', '[a-cx-z]+') do s = s .. w .. '|' end print(s)"),
+		"az|bx|cy|")
+	test.equal(p("string.gsub('az!bx', '[a-cx-z]+', 'Q')"), "Q!Q\t2")
+end)
+
 test.it("gsub replaces every occurrence and counts them", function()
 	test.equal(p("string.gsub('hello world', 'o', '0')"), "hell0 w0rld\t2")
 end)

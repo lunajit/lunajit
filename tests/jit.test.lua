@@ -520,14 +520,14 @@ test.it("a non-number argument to an inlined call bails out", function()
 		"ffi: a number argument expected")
 end)
 
-test.it("a shadowed global is a compile error, never a wrong call", function()
-	test.includes(out([[
+test.it("a shadowed global is honored at runtime, never a wrong call", function()
+	test.equal(out([[
 		local real = math.floor
 		math.floor = function(x) return 999 end
-		local ok, err = pcall(jit.compile, 'local x = ... return math.floor(x)')
+		local f = jit.compile('local x = ... return math.floor(x)')
+		print(f(2))
 		math.floor = real
-		print(ok, err)
-	]]), "jit: unsupported op CALL")
+	]]), "999")
 end)
 
 -- ============================================================================

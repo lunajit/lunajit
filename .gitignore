@@ -1,6 +1,7 @@
 target
 Cargo.lock
 /lde.lock
+*.o
+vm/compiler.h
 vm/jit.h
 vm/stdlib.h
-vm/compiler.h

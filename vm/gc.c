@@ -144,11 +144,7 @@ void gcMarkObj(void *p) {
         gcMarkObj((void *)c->ct);
         gcMark(c->fin);
         // A JIT-compiled function holds its fallback closure as a raw Value.
-        if (jitType && c->ct == jitType) {
-            Value fb;
-            memcpy(&fb, c->data + 8, 8);
-            gcMark(fb);
-        }
+        if (jitType && c->ct == jitType) gcMark(((Jit *)c->data)->fallback);
         break;
     }
     }
@@ -179,7 +175,11 @@ static void markCStack(void) {
 
 static void gcFinalize(GcLink *o) {
     switch (o->kind) {
-    case O_STR:   free(((Str *)o)->data); break;
+    	case O_STR: {
+    	    Str *s = (Str *)o;
+    	    if (s->data != s->small) free(s->data);
+    	    break;
+    	}
     case O_TAB: {
         Table *t = (Table *)o;
         free(t->arr);

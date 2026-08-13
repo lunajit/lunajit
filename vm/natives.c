@@ -22,7 +22,6 @@
 #define NAT(name) static int name(Value *a, int n, Value *r)
 #define ARG(i) ((i) < n ? a[i] : NIL)
 #define RET(i, v) r[i] = (v)
-#define RET(i, v) r[i] = (v)   // same, reads better at fresh-value sites
 
 NAT(natType) {
     const char *t = "nil";
@@ -194,6 +193,17 @@ NAT(natChar) {
     int len = n > NRET ? NRET : n;
     for (int i = 0; i < len; i++) buf[i] = (char)(int)toNum(a[i], "string.char expects numbers");
     RET(0, newStr(buf, (uint32_t)len));
+    return 1;
+}
+
+// table.new(n, h?): preallocates a table's array and hash parts, so a loop
+// that fills n entries never reallocates (LuaJIT-compatible hint).
+NAT(natTableNew) {
+    double dn = isNil(ARG(0)) ? 0 : toNum(ARG(0), "table.new expects a number");
+    double dh = isNil(ARG(1)) ? 0 : toNum(ARG(1), "table.new expects a number");
+    uint32_t an = dn > 0 ? (uint32_t)dn : 0;
+    uint32_t ah = dh > 0 ? (uint32_t)dh : 0;
+    RET(0, obj(newTableSized(an, ah)));
     return 1;
 }
 
@@ -456,14 +466,13 @@ NAT(natFfiAddr) {
 NAT(natJitBind) {
     if (!isKind(ARG(0), O_CD)) fail("ffi.jitbind expects a struct cdata");
     CData *c = asObj(ARG(0));
-    if (c->ct->ct != CT_STRUCT || c->ct->size < 40)
+    if (c->ct->ct != CT_STRUCT || c->ct->size < sizeof(Jit))
         fail("ffi.jitbind expects the jit function struct (code, fallback, consts, calls, bails)");
     if (!isKind(ARG(1), O_CLO)) fail("ffi.jitbind expects a closure as the fallback");
     if (!jitType) jitType = c->ct;
     else if (c->ct != jitType)
         fail("ffi.jitbind: a different struct type is already registered as the jit type");
-    Value fb = ARG(1);
-    memcpy(c->data + 8, &fb, 8);
+    ((Jit *)c->data)->fallback = ARG(1);
     RET(0, ARG(0));
     return 1;
 }
@@ -472,7 +481,7 @@ NAT(natJitBind) {
 // jitRt* functions in interp.c), as pointer cdata in a table. The Lua-side
 // jit reads them once and bakes them into the machine code it emits.
 NAT(natJitRt) {
-    (void)n;
+    (void)a; (void)n;
     Table *t = newTable();
     tabSet(t, str("gettab"), newPtrCdata((void *)jitRtGettab));
     tabSet(t, str("settab"), newPtrCdata((void *)jitRtSettab));
@@ -499,7 +508,7 @@ NAT(natJitRt) {
 // jit.off(fn) permanently blacklists one Lua closure from automatic JIT
 // compilation; this is used by implementation code that must stay interpreted.
 // The jit bundle republishes these on the Lua-side jit table.
-NAT(natJitOn) { jitSetEnabled(1); return 0; }
+NAT(natJitOn) { (void)a; (void)n; (void)r; jitSetEnabled(1); return 0; }
 NAT(natJitOff) {
     (void)r;
     if (n > 0 && isKind(ARG(0), O_CLO)) {
@@ -566,6 +575,7 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "string", "sub", natSub },
     { "string", "byte", natByte },
     { "string", "char", natChar },
+    { "table", "new", natTableNew },
     { NULL, "load", natLoad },
     { NULL, "loadbc", natLoadBc },
     { "ffi", "lib", natFfiLib },
@@ -617,7 +627,6 @@ Value openLibs(void) {
     for (int i = 0; i < ctBuiltinCount(); i++) {
         k = str(ctBuiltinName(i));
         tabSet(asObj(ffiLib), k, obj((void *)ctBuiltin(i)));
-        k = str("ffi");
     }
 
     // ffi.os names the host operating system.

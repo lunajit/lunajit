@@ -14,6 +14,10 @@
 
 Table *newTable(void);
 
+// table.new(n, h): a table with room for n array entries and h hash entries,
+// so a loop that fills them never reallocates.
+Table *newTableSized(uint32_t n, uint32_t h);
+
 void tabSet(Table *t, Value key, Value v);
 
 // Lua's `#` on a table: the length of the sequence starting at 1.

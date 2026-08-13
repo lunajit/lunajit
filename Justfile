@@ -4,28 +4,35 @@ vm := "vm/target/lj"
 
 default: test
 
-# Compile the Lua standard library and the compiler into C headers.
+# Compile the Lua standard library, the compiler, and the JIT into binary
+# images (vm/target/*.ljbc) plus .s files that embed them with .incbin, so
+# gcc never parses the bytecode (see writeImage in src/init.lua).
 stdlib:
-    lde run -- embed vm/stdlib.h
-    lde run -- embed-compiler vm/compiler.h
-    lde run -- embed-jit vm/jit.h
+    mkdir -p vm/target
+    lde run -- embed vm/target/stdlib
+    lde run -- embed-compiler vm/target/compiler
+    lde run -- embed-jit vm/target/jit
 
 # Compile the C interpreter.
 # libdl for ffi's dlopen (glibc only; folded into libc elsewhere).
 dl := if os() == "linux" { "-ldl" } else { "" }
 
+images := "vm/target/stdlib.s vm/target/compiler.s vm/target/jit.s"
+
 # -Wno-array-bounds: gcc false-positives on NaN-boxing's bit-masked pointers.
+# -O2, not -O3: for a single-hot-function interpreter, -O3's extra inlining
+# and unrolling bloat the dispatch loop's I-cache and usually lose (the same
+# reason LuaJIT builds at -O2). -fomit-frame-pointer is already the x86-64
+# default at -O1+; it is written out to document the intent.
 build: stdlib
     mkdir -p vm/target
-    # Whole-program optimization lets the compiler inline the interpreter's
-    # hot table and call paths across translation units.
-    gcc -Wall -Wextra -Wno-array-bounds -std=c11 -O3 -flto -o {{vm}} vm/*.c -lm {{dl}}
+    gcc -Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -o {{vm}} vm/*.c {{images}} -lm {{dl}}
 
 # Compile with sanitizers, for debugging the interpreter.
 debug: stdlib
     mkdir -p vm/target
     # -fno-sanitize=function: callJit calls raw machine code, which has no CFI cookie.
-    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -fno-sanitize=function -o {{vm}} vm/*.c -lm {{dl}}
+    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -fno-sanitize=function -o {{vm}} vm/*.c {{images}} -lm {{dl}}
 
 # Run the whole test suite (compiler tests + the C VM through lde-test).
 test: build

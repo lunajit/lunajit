@@ -65,7 +65,7 @@ local SUPPORTED = {
 	[Op.IDIV] = true, [Op.MOD] = true, [Op.POW] = true,
 	[Op.BAND] = true, [Op.BOR] = true, [Op.BXOR] = true, [Op.BNOT] = true,
 	[Op.SHL] = true, [Op.SHR] = true, [Op.SAR] = true,
-	[Op.UNM] = true, [Op.NOT] = true, [Op.EQ] = true, [Op.LT] = true,
+	[Op.UNM] = true, [Op.NOT] = true, [Op.EQ] = true, [Op.LT] = true, [Op.LE] = true,
 	[Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] = true,
 	[Op.VARARG] = true, [Op.RET] = true,
 }
@@ -169,8 +169,7 @@ local function compileProto(proto, region)
 					local lib = resolveGlobal(t.lib)
 					local fn = type(lib) == "table" and lib[t.name] or nil
 					local plan = fn and ffunPlan(fn)
-					if not plan then error("jit: unsupported op CALL", 0) end
-					if plan.nargs == ops[i][3] - 1 and ops[i][4] <= 2 and plan.nargs <= 14 then
+					if plan and plan.nargs == ops[i][3] - 1 and ops[i][4] <= 2 and plan.nargs <= 14 then
 						-- The SysV register classes must both fit.
 						local ni, ns = 0, 0
 						for _, ty in ipairs(plan.args) do
@@ -322,7 +321,7 @@ local function compileProto(proto, region)
 			touch(a) touch(b) touch(c)
 		elseif op == Op.IDIV or op == Op.MOD or BITALU[op] or BITSH[op] then
 			touch(a) touch(b) touch(c)
-		elseif op == Op.EQ or op == Op.LT then
+		elseif op == Op.EQ or op == Op.LT or op == Op.LE then
 			touch(a) touch(b) touch(c)
 		else
 			touch(a) touch(b)
@@ -764,6 +763,56 @@ local function compileProto(proto, region)
 		return {}
 	end
 
+	-- Inline byte-pointer fast path for GETTAB (the pattern engine's
+	-- zero-copy scan): t is a byte-pointer cdata (ffi.cast(ffi.ptr(ffi.u8), s))
+	-- and k is a non-negative integer: the byte at p[k], boxed as a number
+	-- and stored to dstSlot.  Mirrors the interpreter's getByteCdata.  Falls
+	-- through to `slow` otherwise; success jumps to `done`.
+	-- O_CD = 7, CT_PTR = 10, CT_U8 = 2 (vm/value.h); SIGN|QNAN as a signed
+	-- i64 is -(2^50) and the pointer mask is 2^48-1.
+	local function emitFastGetByte(slow, done, keySlot, dstSlot)
+		m:mov(r11, -(2 ^ 50))
+		m:mov(r10, rdi)
+		m:band(r10, r11)
+		m:cmp(r10, r11)
+		m:jne(slow)
+		m:mov(r11, 2 ^ 48 - 1)
+		m:mov(r10, rdi)
+		m:band(r10, r11)
+		m:loadb(r11, r10, 0)
+		m:cmp(r11, 7)
+		m:jne(slow)
+		-- cdata->ct (offset 16): a refined pointer to a byte type.
+		m:load(r11, r10, 16)
+		m:loadb(r11, r11, 16)
+		m:cmp(r11, 10)
+		m:jne(slow)
+		m:load(r11, r10, 16)
+		m:load(r11, r11, 40)
+		m:loadb(r11, r11, 16)
+		m:cmp(r11, 2)
+		m:jne(slow)
+		-- The key: a number, an exact integer >= 0.
+		m:mov(r11, rsi)
+		m:band(r11, r15)
+		m:cmp(r11, r15)
+		m:je(slow)
+		m:loadsd(xmm0, rbp, keySlot)
+		m:cvttsd2si(rax, xmm0)
+		m:test(rax, rax)
+		m:js(slow)
+		m:cvtsi2sd(xmm1, rax)
+		m:ucomisd(xmm1, xmm0)
+		m:jne(slow)
+		-- p[k], where the pointer payload lives at cdata+32.
+		m:load(r11, r10, 32)
+		m:add(r11, rax)
+		m:loadb(rax, r11, 0)
+		m:cvtsi2sd(xmm0, rax)
+		m:storesd(rbp, dstSlot, xmm0)
+		m:jmp(done)
+	end
+
 	-- Inline array fast path for GETTAB: rax = t->arr[ai-1] when t is a
 	-- plain table (no metatable involved for a hit) and k is a dense
 	-- integer key within alen holding a non-nil value.  Otherwise falls
@@ -891,383 +940,395 @@ local function compileProto(proto, region)
 		if chainSkip[i] then goto next end
 		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
-		if op == Op.CALL and inlineInfo[i] then
-			emitInlineCall(i, a, b, c)
-		elseif op == Op.CALL then
-			emitCall(i, a, b, c)
-		elseif op == Op.VARARG then
-			if b == 1 then
-				-- Pack the varargs into a table (`function f(...xs)`).
-				m:mov(rdi, r13)
-				if proto.numParams > 0 then m:add(rdi, 8 * proto.numParams) end
-				m:mov(rsi, r14)
-				if proto.numParams > 0 then m:sub(rsi, proto.numParams) end
-				m:mov(rax, rt.vpack)
+		-- Dispatch by opcode group: a few branches instead of one per opcode,
+		-- so the hot ops (moves, constants, arithmetic, tables) are reached
+		-- after at most two range checks.
+		if op <= Op.SAR then
+			-- MOVE..SAR: moves, constants, table ops, arithmetic, bitwise.
+			if op == Op.MOVE then
+				m:load(rax, rbp, slot(b))
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.LOADK then
+				if b >= 1 and b <= #consts and consts[b] then
+					m:load(rax, r12, 8 * (b - 1))
+				elseif b >= 1 and b <= #consts and strs[b] then
+					-- A string constant: intern the text stored after the Values.
+					-- Interned strings are immortal, so the result needs no guard.
+					m:mov(rdi, r12)
+					m:add(rdi, strOff[b])
+					m:mov(rsi, #strs[b])
+					m:mov(rax, rt.str)
+					m:call(rax)
+				else
+					loadBoxed(rax, 1)   -- the VM reads out-of-range constants as nil
+				end
+				m:store(rbp, slot(a), rax)
+			elseif BINARY[op] then
+				guardNum(slot(b))
+				guardNum(slot(c))
+				m:loadsd(xmm0, rbp, slot(b))
+				m:loadsd(xmm1, rbp, slot(c))
+				m[BINARY[op]](m, xmm0, xmm1)
+				m:storesd(rbp, slot(a), xmm0)
+			elseif op == Op.GETTAB then
+				m:load(rdi, rbp, slot(b))
+				m:load(rsi, rbp, slot(c))
+				emitFastGetTab("gts" .. i, "gtd" .. i, slot(c))
+				m:label("gts" .. i)
+				m:mov(rax, rt.gettab)
+				m:call(rax)
+				m:label("gtd" .. i)
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.SETTAB then
+				m:load(rdi, rbp, slot(a))
+				m:load(rsi, rbp, slot(b))
+				m:load(rdx, rbp, slot(c))
+				emitFastSetTab("sts" .. i, "std" .. i, slot(b))
+				m:label("sts" .. i)
+				m:mov(rax, rt.settab)
+				m:call(rax)
+				m:label("std" .. i)
+			elseif op == Op.GETFIELD then
+				-- The key is a constant: load it like LOADK does (directly for
+				-- live chunks, interning the text for image-compiled ones). The
+				-- intern call clobbers rdi, so it runs before the table loads.
+				loadKeyConst(rsi, c)
+				m:load(rdi, rbp, slot(b))
+				m:mov(rax, rt.gettab)
 				m:call(rax)
 				m:store(rbp, slot(a), rax)
-			elseif b == 0 then
-				-- All of the varargs; the count becomes the frame top.
-				m:mov(rdi, rbp)
-				m:add(rdi, slot(a))
-				m:mov(rsi, r13)
-				if proto.numParams > 0 then m:add(rsi, 8 * proto.numParams) end
-				m:mov(rdx, r14)
-				if proto.numParams > 0 then m:sub(rdx, proto.numParams) end
-				m:mov(rax, rt.vararg)
+			elseif op == Op.SETFIELD then
+				loadKeyConst(rsi, c)
+				m:load(rdi, rbp, slot(a))
+				m:load(rdx, rbp, slot(b))
+				m:mov(rax, rt.settab)
 				m:call(rax)
-				m:add(rax, a)
-				m:store(rbp, topOff, rax)
-			else
-				local n = b - 1
-				-- The varargs are the arguments past the declared parameters.
-				-- Fewer than wanted: bail; the interpreter pads with nil and
-				-- raises the proper error. Values load unguarded: every use site
-				-- that needs a number checks the tag itself.
-				if proto.numParams > 0 then
-					m:mov(r10, r14)
-					m:sub(r10, proto.numParams)
-					m:cmp(r10, n)
+			elseif op == Op.NEWTAB then
+				m:mov(rax, rt.newtab)
+				m:call(rax)
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.LEN then
+				m:load(rdi, rbp, slot(b))
+				m:mov(rax, rt.len)
+				m:call(rax)
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.NOT then
+				falsy(b)
+				m:jbe("not" .. i)   -- falsy -> true
+				loadBoxed(rax, 2)
+				m:jmp("notd" .. i)
+				m:label("not" .. i)
+				loadBoxed(rax, 3)
+				m:label("notd" .. i)
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.UNM then
+				guardNum(slot(b))
+				m:mov(r10, SIGN)
+				m:load(rax, rbp, slot(b))
+				m:bxor(rax, r10)
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.BNOT then
+				guardNum(slot(b))
+				m:loadsd(xmm0, rbp, slot(b))
+				m:cvttsd2si(rax, xmm0)
+				m:bnot(rax)
+				m:cvtsi2sd(xmm0, rax)
+				m:storesd(rbp, slot(a), xmm0)
+			elseif op == Op.IDIV or op == Op.MOD then
+				-- floor(x/y), and x - floor(x/y)*y: exactly the interpreter's
+				-- formulas, so the results are bit-identical.
+				guardNum(slot(b))
+				guardNum(slot(c))
+				m:loadsd(xmm0, rbp, slot(b))
+				m:loadsd(xmm1, rbp, slot(c))
+				m:divsd(xmm0, xmm1)
+				m:roundsd(xmm0, xmm0, 1)   -- toward -inf
+				if op == Op.MOD then
+					m:mulsd(xmm0, xmm1)
+					m:loadsd(xmm2, rbp, slot(b))
+					m:subsd(xmm2, xmm0)
+					m:storesd(rbp, slot(a), xmm2)
 				else
-					m:cmp(r14, n)
+					m:storesd(rbp, slot(a), xmm0)
 				end
-				m:jl("bail")
-				for j = 0, n - 1 do
-					m:load(rax, r13, 8 * (proto.numParams + j))
-					m:store(rbp, slot(a + j), rax)
+			elseif op == Op.POW then
+				-- A bare call to libm's pow (rt.pow), the same function the
+				-- interpreter's ARITH macro calls: bit-identical results. The
+				-- operand/result registers are the SysV f64 ones, as for the
+				-- inlined foreign calls.
+				guardNum(slot(b))
+				guardNum(slot(c))
+				m:loadsd(xmm0, rbp, slot(b))
+				m:loadsd(xmm1, rbp, slot(c))
+				m:mov(rax, rt.pow)
+				m:call(rax)
+				m:storesd(rbp, slot(a), xmm0)
+			elseif BITALU[op] or BITSH[op] then
+				-- The interpreter's BITOP: toInt() both operands ((int64_t)x is
+				-- cvttsd2si), operate, box (double)res (cvtsi2sd). A non-number
+				-- operand bails to the interpreter, whose coercion, cdata and
+				-- metamethod paths then apply.
+				guardNum(slot(b))
+				guardNum(slot(c))
+				m:loadsd(xmm0, rbp, slot(b))
+				m:cvttsd2si(rax, xmm0)
+				m:loadsd(xmm1, rbp, slot(c))
+				m:cvttsd2si(r10, xmm1)
+				if BITALU[op] then
+					m[BITALU[op]](m, rax, r10)
+				else
+					-- The count must be in cl; the hardware masks it to 6 bits,
+					-- exactly the interpreter's y & 63.
+					m:mov(rcx, r10)
+					m[BITSH[op]](m, rax, "cl")
 				end
-			end
-		elseif op == Op.LOADK then
-			if b >= 1 and b <= #consts and consts[b] then
-				m:load(rax, r12, 8 * (b - 1))
-			elseif b >= 1 and b <= #consts and strs[b] then
-				-- A string constant: intern the text stored after the Values.
-				-- Interned strings are immortal, so the result needs no guard.
-				m:mov(rdi, r12)
-				m:add(rdi, strOff[b])
-				m:mov(rsi, #strs[b])
-				m:mov(rax, rt.str)
-				m:call(rax)
-			else
-				loadBoxed(rax, 1)   -- the VM reads out-of-range constants as nil
-			end
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.GETTAB then
-			m:load(rdi, rbp, slot(b))
-			m:load(rsi, rbp, slot(c))
-			emitFastGetTab("gts" .. i, "gtd" .. i, slot(c))
-			m:label("gts" .. i)
-			m:mov(rax, rt.gettab)
-			m:call(rax)
-			m:label("gtd" .. i)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.GETFIELD then
-			-- The key is a constant: load it like LOADK does (directly for
-			-- live chunks, interning the text for image-compiled ones). The
-			-- intern call clobbers rdi, so it runs before the table loads.
-			loadKeyConst(rsi, c)
-			m:load(rdi, rbp, slot(b))
-			m:mov(rax, rt.gettab)
-			m:call(rax)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.SETTAB then
-			m:load(rdi, rbp, slot(a))
-			m:load(rsi, rbp, slot(b))
-			m:load(rdx, rbp, slot(c))
-			emitFastSetTab("sts" .. i, "std" .. i, slot(b))
-			m:label("sts" .. i)
-			m:mov(rax, rt.settab)
-			m:call(rax)
-			m:label("std" .. i)
-		elseif op == Op.SETFIELD then
-			loadKeyConst(rsi, c)
-			m:load(rdi, rbp, slot(a))
-			m:load(rdx, rbp, slot(b))
-			m:mov(rax, rt.settab)
-			m:call(rax)
-		elseif op == Op.NEWTAB then
-			m:mov(rax, rt.newtab)
-			m:call(rax)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.CONCAT then
-			m:load(rdi, rbp, slot(b))
-			m:load(rsi, rbp, slot(c))
-			m:mov(rax, rt.concat)
-			m:call(rax)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.LEN then
-			m:load(rdi, rbp, slot(b))
-			m:mov(rax, rt.len)
-			m:call(rax)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.CLOSURE then
-			-- jitRtClosure(proto, parent, &slot(0), &open): the sub-proto's
-			-- Value sits in the consts blob; the captured registers are
-			-- addressed off slot 0.
-			m:load(rdi, r12, 8 * (b - 1))
-			m:load(rsi, rbp, clsOff)
-			m:mov(rdx, rbp)
-			m:add(rdx, slot(0))
-			m:mov(rcx, rbp)
-			m:add(rcx, openOff)
-			m:mov(rax, rt.closure)
-			m:call(rax)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.GETUPV then
-			-- R[a] = *cl->upvals[b - 1]->slot (offsets: vm/value.h).
-			m:load(rax, rbp, clsOff)
-			m:load(rax, rax, 24)            -- cl->upvals
-			m:load(rax, rax, 8 * (b - 1))   -- the Upval
-			m:load(rax, rax, 16)            -- u->slot
-			m:load(rax, rax, 0)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.SETUPV then
-			-- *cl->upvals[a - 1]->slot = R[b].
-			m:load(r10, rbp, clsOff)
-			m:load(r10, r10, 24)
-			m:load(r10, r10, 8 * (a - 1))
-			m:load(r10, r10, 16)
-			m:load(rax, rbp, slot(b))
-			m:store(r10, 0, rax)
-		elseif op == Op.CLOSE then
-			-- Close the open upvalues at or above slot a (only reachable when
-			-- a CLOSURE op exists; otherwise the list is always empty).
-			if hasClosure then
-				m:mov(rdi, rbp)
-				m:add(rdi, openOff)
-				m:mov(rsi, rbp)
-				m:add(rsi, slot(a))
-				m:mov(rax, rt.close)
-				m:call(rax)
-			end
-		elseif op == Op.SETLIST then
-			-- jitRtSetlist(t, idx, &slot(b), top - b).
-			m:load(rdi, rbp, slot(a))
-			m:load(rsi, rbp, slot(c))
-			m:mov(rdx, rbp)
-			m:add(rdx, slot(b))
-			m:load(rcx, rbp, topOff)
-			m:sub(rcx, b)
-			m:mov(rax, rt.setlist)
-			m:call(rax)
-		elseif op == Op.MOVE then
-			m:load(rax, rbp, slot(b))
-			m:store(rbp, slot(a), rax)
-		elseif BINARY[op] then
-			guardNum(slot(b))
-			guardNum(slot(c))
-			m:loadsd(xmm0, rbp, slot(b))
-			m:loadsd(xmm1, rbp, slot(c))
-			m[BINARY[op]](m, xmm0, xmm1)
-			m:storesd(rbp, slot(a), xmm0)
-		elseif op == Op.UNM then
-			guardNum(slot(b))
-			m:mov(r10, SIGN)
-			m:load(rax, rbp, slot(b))
-			m:bxor(rax, r10)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.IDIV or op == Op.MOD then
-			-- floor(x/y), and x - floor(x/y)*y: exactly the interpreter's
-			-- formulas, so the results are bit-identical.
-			guardNum(slot(b))
-			guardNum(slot(c))
-			m:loadsd(xmm0, rbp, slot(b))
-			m:loadsd(xmm1, rbp, slot(c))
-			m:divsd(xmm0, xmm1)
-			m:roundsd(xmm0, xmm0, 1)   -- toward -inf
-			if op == Op.MOD then
-				m:mulsd(xmm0, xmm1)
-				m:loadsd(xmm2, rbp, slot(b))
-				m:subsd(xmm2, xmm0)
-				m:storesd(rbp, slot(a), xmm2)
-			else
+				m:cvtsi2sd(xmm0, rax)
 				m:storesd(rbp, slot(a), xmm0)
 			end
-		elseif op == Op.POW then
-			-- A bare call to libm's pow (rt.pow), the same function the
-			-- interpreter's ARITH macro calls: bit-identical results. The
-			-- operand/result registers are the SysV f64 ones, as for the
-			-- inlined foreign calls.
-			guardNum(slot(b))
-			guardNum(slot(c))
-			m:loadsd(xmm0, rbp, slot(b))
-			m:loadsd(xmm1, rbp, slot(c))
-			m:mov(rax, rt.pow)
-			m:call(rax)
-			m:storesd(rbp, slot(a), xmm0)
-		elseif BITALU[op] or BITSH[op] then
-			-- The interpreter's BITOP: toInt() both operands ((int64_t)x is
-			-- cvttsd2si), operate, box (double)res (cvtsi2sd). A non-number
-			-- operand bails to the interpreter, whose coercion, cdata and
-			-- metamethod paths then apply.
-			guardNum(slot(b))
-			guardNum(slot(c))
-			m:loadsd(xmm0, rbp, slot(b))
-			m:cvttsd2si(rax, xmm0)
-			m:loadsd(xmm1, rbp, slot(c))
-			m:cvttsd2si(r10, xmm1)
-			if BITALU[op] then
-				m[BITALU[op]](m, rax, r10)
-			else
-				-- The count must be in cl; the hardware masks it to 6 bits,
-				-- exactly the interpreter's y & 63.
-				m:mov(rcx, r10)
-				m[BITSH[op]](m, rax, "cl")
+		elseif op <= Op.RET then
+			-- CONCAT..RET: comparisons, jumps, calls, return.
+			if op == Op.JMP then
+				m:jmp(targetLabel(i + 1 + b))
+			elseif op == Op.JF then
+				falsy(a)
+				m:jbe(targetLabel(i + 1 + b))
+			elseif op == Op.LT or op == Op.LE then
+				guardNum(slot(b))
+				guardNum(slot(c))
+				m:loadsd(xmm0, rbp, slot(b))
+				m:loadsd(xmm1, rbp, slot(c))
+				m:ucomisd(xmm0, xmm1)
+				m:jp("ltf" .. i)   -- NaN: the compare is false
+				if op == Op.LT then m:jb("ltt" .. i) else m:jbe("ltt" .. i) end
+				m:label("ltf" .. i)
+				loadBoxed(rax, 2)
+				m:jmp("ltd" .. i)
+				m:label("ltt" .. i)
+				loadBoxed(rax, 3)
+				m:label("ltd" .. i)
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.EQ then
+				-- Bit equality, exactly the interpreter's first check; raw-unequal
+				-- numbers are unequal, anything else may have metamethods: bail.
+				m:load(rax, rbp, slot(b))
+				m:load(r10, rbp, slot(c))
+				m:cmp(rax, r10)
+				m:je("eq" .. i)
+				guardNonNum(rax)
+				guardNonNum(r10)
+				loadBoxed(rax, 2)
+				m:jmp("eqd" .. i)
+				m:label("eq" .. i)
+				loadBoxed(rax, 3)
+				m:label("eqd" .. i)
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.CALL and inlineInfo[i] then
+				emitInlineCall(i, a, b, c)
+			elseif op == Op.CALL then
+				emitCall(i, a, b, c)
+			elseif op == Op.CONCAT then
+				m:load(rdi, rbp, slot(b))
+				m:load(rsi, rbp, slot(c))
+				m:mov(rax, rt.concat)
+				m:call(rax)
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.RET then
+				if b >= 1 then
+					local n = b - 1
+					for j = 0, n - 1 do
+						m:load(rax, rbp, slot(a + j))
+						m:store(rbx, 8 * j, rax)
+					end
+					closeAll()
+					m:mov(rax, n)
+					epilogue()
+				else
+					-- A dynamic return: n = top - a, truncated to nres like the
+					-- interpreter (nres < 0 keeps everything).
+					m:load(r10, rbp, topOff)
+					m:sub(r10, a)
+					m:load(r11, rbp, nresOff)
+					m:test(r11, r11)
+					m:js("rtn" .. i)
+					m:cmp(r10, r11)
+					m:jle("rtn" .. i)
+					m:mov(r10, r11)
+					m:label("rtn" .. i)
+					m:bxor(r11, r11)
+					m:label("rtl" .. i)
+					m:cmp(r11, r10)
+					m:jae("rtd" .. i)
+					m:mov(rcx, r11)
+					m:shl(rcx, 3)
+					m:mov(rax, rbx)
+					m:add(rax, rcx)                -- &ret[j]
+					m:mov(rdx, rbp)
+					m:sub(rdx, rcx)
+					m:load(rdx, rdx, slot(a))      -- slot(a + j)
+					m:store(rax, 0, rdx)
+					m:inc(r11)
+					m:jmp("rtl" .. i)
+					m:label("rtd" .. i)
+					closeAll()
+					m:mov(rax, r10)
+					epilogue()
+				end
 			end
-			m:cvtsi2sd(xmm0, rax)
-			m:storesd(rbp, slot(a), xmm0)
-		elseif op == Op.BNOT then
-			guardNum(slot(b))
-			m:loadsd(xmm0, rbp, slot(b))
-			m:cvttsd2si(rax, xmm0)
-			m:bnot(rax)
-			m:cvtsi2sd(xmm0, rax)
-			m:storesd(rbp, slot(a), xmm0)
-		elseif op == Op.NOT then
-			falsy(b)
-			m:jbe("not" .. i)   -- falsy -> true
-			loadBoxed(rax, 2)
-			m:jmp("notd" .. i)
-			m:label("not" .. i)
-			loadBoxed(rax, 3)
-			m:label("notd" .. i)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.EQ then
-			-- Bit equality, exactly the interpreter's first check; raw-unequal
-			-- numbers are unequal, anything else may have metamethods: bail.
-			m:load(rax, rbp, slot(b))
-			m:load(r10, rbp, slot(c))
-			m:cmp(rax, r10)
-			m:je("eq" .. i)
-			guardNonNum(rax)
-			guardNonNum(r10)
-			loadBoxed(rax, 2)
-			m:jmp("eqd" .. i)
-			m:label("eq" .. i)
-			loadBoxed(rax, 3)
-			m:label("eqd" .. i)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.LT then
-			guardNum(slot(b))
-			guardNum(slot(c))
-			m:loadsd(xmm0, rbp, slot(b))
-			m:loadsd(xmm1, rbp, slot(c))
-			m:ucomisd(xmm0, xmm1)
-			m:jp("ltf" .. i)   -- NaN: the compare is false
-			m:jb("lt" .. i)
-			m:label("ltf" .. i)
-			loadBoxed(rax, 2)
-			m:jmp("ltd" .. i)
-			m:label("lt" .. i)
-			loadBoxed(rax, 3)
-			m:label("ltd" .. i)
-			m:store(rbp, slot(a), rax)
-		elseif op == Op.JMP then
-			m:jmp(targetLabel(i + 1 + b))
-		elseif op == Op.JF then
-			falsy(a)
-			m:jbe(targetLabel(i + 1 + b))
-		elseif op == Op.FPREP then
-			-- Skip the body when the range is empty; the C ternary treats a
-			-- NaN step as positive (jp before jb matches it).
-			guardNum(slot(a))      -- it
-			guardNum(slot(a + 1))  -- fin
-			guardNum(slot(a + 2))  -- step
-			m:loadsd(xmm0, rbp, slot(a))
-			m:loadsd(xmm2, rbp, slot(a + 1))
-			m:loadsd(xmm1, rbp, slot(a + 2))
-			zero3()
-			m:ucomisd(xmm1, xmm3)
-			m:jp("fpp" .. i)
-			m:jb("fpn" .. i)
-			m:label("fpp" .. i)
-			m:ucomisd(xmm0, xmm2)
-			m:ja(targetLabel(i + 1 + b))   -- it > fin: empty range
-			m:jmp("fpd" .. i)
-			m:label("fpn" .. i)
-			m:ucomisd(xmm0, xmm2)
-			m:jp("fpd" .. i)            -- NaN: the compare is false, run the body
-			m:jb(targetLabel(i + 1 + b))   -- it < fin: empty range
-			m:label("fpd" .. i)
-		elseif op == Op.FLOOP then
-			-- The FPREP (the region's first op) validated and coerced the
-			-- loop state, and when the body never writes it, the counter,
-			-- limit and step stay numbers for the whole loop — the guards
-			-- are pure per-iteration overhead.
-			local stateSafe = false
-			if region then
-				stateSafe = true
-				for j = first + 1, i - 1 do
-					local w = opWrites(ops[j])
-					if not w or w[a] or w[a + 1] or w[a + 2] then
-						stateSafe = false
-						break
+		else
+			-- CLOSURE..FLOOP: closures, upvalues, varargs, and the for-loop ops.
+			if op == Op.FLOOP then
+				-- The FPREP (the region's first op) validated and coerced the
+				-- loop state, and when the body never writes it, the counter,
+				-- limit and step stay numbers for the whole loop — the guards
+				-- are pure per-iteration overhead.
+				local stateSafe = false
+				if region then
+					stateSafe = true
+					for j = first + 1, i - 1 do
+						local w = opWrites(ops[j])
+						if not w or w[a] or w[a + 1] or w[a + 2] then
+							stateSafe = false
+							break
+						end
 					end
 				end
-			end
-			if not stateSafe then
-				guardNum(slot(a))
-				guardNum(slot(a + 1))
-				guardNum(slot(a + 2))
-			end
-			m:loadsd(xmm0, rbp, slot(a))
-			m:loadsd(xmm2, rbp, slot(a + 1))
-			m:loadsd(xmm1, rbp, slot(a + 2))
-			m:addsd(xmm0, xmm1)
-			m:storesd(rbp, slot(a), xmm0)
-			zero3()
-			m:ucomisd(xmm1, xmm3)
-			m:jp("flp" .. i)
-			m:jb("fln" .. i)
-			m:label("flp" .. i)
-			m:ucomisd(xmm0, xmm2)
-			m:jp("fld" .. i)            -- NaN: stop looping
-			m:jbe(targetLabel(i + 1 + b))  -- it <= fin: loop
-			m:jmp("fld" .. i)
-			m:label("fln" .. i)
-			m:ucomisd(xmm0, xmm2)
-			m:jae(targetLabel(i + 1 + b))  -- it >= fin: loop
-			m:label("fld" .. i)
-			if region and i == last then m:jmp("rexit") end
-		elseif op == Op.RET then
-			if b >= 1 then
-				local n = b - 1
-				for j = 0, n - 1 do
-					m:load(rax, rbp, slot(a + j))
-					m:store(rbx, 8 * j, rax)
+				if not stateSafe then
+					guardNum(slot(a))
+					guardNum(slot(a + 1))
+					guardNum(slot(a + 2))
 				end
-				closeAll()
-				m:mov(rax, n)
-				epilogue()
-			else
-				-- A dynamic return: n = top - a, truncated to nres like the
-				-- interpreter (nres < 0 keeps everything).
-				m:load(r10, rbp, topOff)
-				m:sub(r10, a)
-				m:load(r11, rbp, nresOff)
-				m:test(r11, r11)
-				m:js("rtn" .. i)
-				m:cmp(r10, r11)
-				m:jle("rtn" .. i)
-				m:mov(r10, r11)
-				m:label("rtn" .. i)
-				m:bxor(r11, r11)
-				m:label("rtl" .. i)
-				m:cmp(r11, r10)
-				m:jae("rtd" .. i)
-				m:mov(rcx, r11)
-				m:shl(rcx, 3)
-				m:mov(rax, rbx)
-				m:add(rax, rcx)                -- &ret[j]
+				m:loadsd(xmm0, rbp, slot(a))
+				m:loadsd(xmm2, rbp, slot(a + 1))
+				m:loadsd(xmm1, rbp, slot(a + 2))
+				m:addsd(xmm0, xmm1)
+				m:storesd(rbp, slot(a), xmm0)
+				zero3()
+				m:ucomisd(xmm1, xmm3)
+				m:jp("flp" .. i)
+				m:jb("fln" .. i)
+				m:label("flp" .. i)
+				m:ucomisd(xmm0, xmm2)
+				m:jp("fld" .. i)            -- NaN: stop looping
+				m:jbe(targetLabel(i + 1 + b))  -- it <= fin: loop
+				m:jmp("fld" .. i)
+				m:label("fln" .. i)
+				m:ucomisd(xmm0, xmm2)
+				m:jae(targetLabel(i + 1 + b))  -- it >= fin: loop
+				m:label("fld" .. i)
+				if region and i == last then m:jmp("rexit") end
+			elseif op == Op.FPREP then
+				-- Skip the body when the range is empty; the C ternary treats a
+				-- NaN step as positive (jp before jb matches it).
+				guardNum(slot(a))      -- it
+				guardNum(slot(a + 1))  -- fin
+				guardNum(slot(a + 2))  -- step
+				m:loadsd(xmm0, rbp, slot(a))
+				m:loadsd(xmm2, rbp, slot(a + 1))
+				m:loadsd(xmm1, rbp, slot(a + 2))
+				zero3()
+				m:ucomisd(xmm1, xmm3)
+				m:jp("fpp" .. i)
+				m:jb("fpn" .. i)
+				m:label("fpp" .. i)
+				m:ucomisd(xmm0, xmm2)
+				m:ja(targetLabel(i + 1 + b))   -- it > fin: empty range
+				m:jmp("fpd" .. i)
+				m:label("fpn" .. i)
+				m:ucomisd(xmm0, xmm2)
+				m:jp("fpd" .. i)            -- NaN: the compare is false, run the body
+				m:jb(targetLabel(i + 1 + b))   -- it < fin: empty range
+				m:label("fpd" .. i)
+			elseif op == Op.CLOSURE then
+				-- jitRtClosure(proto, parent, &slot(0), &open): the sub-proto's
+				-- Value sits in the consts blob; the captured registers are
+				-- addressed off slot 0.
+				m:load(rdi, r12, 8 * (b - 1))
+				m:load(rsi, rbp, clsOff)
 				m:mov(rdx, rbp)
-				m:sub(rdx, rcx)
-				m:load(rdx, rdx, slot(a))      -- slot(a + j)
-				m:store(rax, 0, rdx)
-				m:inc(r11)
-				m:jmp("rtl" .. i)
-				m:label("rtd" .. i)
-				closeAll()
-				m:mov(rax, r10)
-				epilogue()
+				m:add(rdx, slot(0))
+				m:mov(rcx, rbp)
+				m:add(rcx, openOff)
+				m:mov(rax, rt.closure)
+				m:call(rax)
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.GETUPV then
+				-- R[a] = *cl->upvals[b - 1]->slot (offsets: vm/value.h).
+				m:load(rax, rbp, clsOff)
+				m:load(rax, rax, 24)            -- cl->upvals
+				m:load(rax, rax, 8 * (b - 1))   -- the Upval
+				m:load(rax, rax, 16)            -- u->slot
+				m:load(rax, rax, 0)
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.SETUPV then
+				-- *cl->upvals[a - 1]->slot = R[b].
+				m:load(r10, rbp, clsOff)
+				m:load(r10, r10, 24)
+				m:load(r10, r10, 8 * (a - 1))
+				m:load(r10, r10, 16)
+				m:load(rax, rbp, slot(b))
+				m:store(r10, 0, rax)
+			elseif op == Op.CLOSE then
+				-- Close the open upvalues at or above slot a (only reachable when
+				-- a CLOSURE op exists; otherwise the list is always empty).
+				if hasClosure then
+					m:mov(rdi, rbp)
+					m:add(rdi, openOff)
+					m:mov(rsi, rbp)
+					m:add(rsi, slot(a))
+					m:mov(rax, rt.close)
+					m:call(rax)
+				end
+			elseif op == Op.VARARG then
+				if b == 1 then
+					-- Pack the varargs into a table (`function f(...xs)`).
+					m:mov(rdi, r13)
+					if proto.numParams > 0 then m:add(rdi, 8 * proto.numParams) end
+					m:mov(rsi, r14)
+					if proto.numParams > 0 then m:sub(rsi, proto.numParams) end
+					m:mov(rax, rt.vpack)
+					m:call(rax)
+					m:store(rbp, slot(a), rax)
+				elseif b == 0 then
+					-- All of the varargs; the count becomes the frame top.
+					m:mov(rdi, rbp)
+					m:add(rdi, slot(a))
+					m:mov(rsi, r13)
+					if proto.numParams > 0 then m:add(rsi, 8 * proto.numParams) end
+					m:mov(rdx, r14)
+					if proto.numParams > 0 then m:sub(rdx, proto.numParams) end
+					m:mov(rax, rt.vararg)
+					m:call(rax)
+					m:add(rax, a)
+					m:store(rbp, topOff, rax)
+				else
+					local n = b - 1
+					-- The varargs are the arguments past the declared parameters.
+					-- Fewer than wanted: bail; the interpreter pads with nil and
+					-- raises the proper error. Values load unguarded: every use site
+					-- that needs a number checks the tag itself.
+					if proto.numParams > 0 then
+						m:mov(r10, r14)
+						m:sub(r10, proto.numParams)
+						m:cmp(r10, n)
+					else
+						m:cmp(r14, n)
+					end
+					m:jl("bail")
+					for j = 0, n - 1 do
+						m:load(rax, r13, 8 * (proto.numParams + j))
+						m:store(rbp, slot(a + j), rax)
+					end
+				end
+			elseif op == Op.SETLIST then
+				-- jitRtSetlist(t, idx, &slot(b), top - b).
+				m:load(rdi, rbp, slot(a))
+				m:load(rsi, rbp, slot(c))
+				m:mov(rdx, rbp)
+				m:add(rdx, slot(b))
+				m:load(rcx, rbp, topOff)
+				m:sub(rcx, b)
+				m:mov(rax, rt.setlist)
+				m:call(rax)
 			end
 		end
 		::next::

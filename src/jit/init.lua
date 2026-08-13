@@ -155,6 +155,11 @@ function M._hot(closure, fromLoop)
 				local o = proto.ops[i]
 				io.stderr:write("  ", i, " ", NAMES[o[1]] or o[1], " ", o[2], " ", o[3], " ", o[4], "\n")
 			end
+			io.stderr:write("  consts: ")
+			for i = 1, #proto.consts do
+				if proto.strs[i] then io.stderr:write(i, "=str[", proto.strs[i], "] ") end
+			end
+			io.stderr:write("\n")
 		end
 		local code, consts = compileProto(proto)
 		local page, size, coff = exec(code, consts)

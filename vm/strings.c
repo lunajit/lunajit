@@ -44,11 +44,16 @@ Value newStr(const char *s, uint32_t len) {
         i = (i + 1) & (internCap - 1);
     }
 
-    Str *s2 = gcAlloc(sizeof(Str), O_STR);
+    Str *s2 = gcAlloc(sizeof(Str) + (len < sizeof(s2->small) ? len + 1 : 0), O_STR);
     s2->len = len;
     s2->hash = h;
-    s2->data = malloc(len + 1);
-    if (!s2->data) fail("out of memory");
+    if (len < sizeof(s2->small)) {
+        // Short strings keep their bytes in the object; long strings malloc.
+        s2->data = s2->small;
+    } else {
+        s2->data = malloc(len + 1);
+        if (!s2->data) fail("out of memory");
+    }
     memcpy(s2->data, s, len);
     s2->data[len] = 0;
     interned[i] = s2;
