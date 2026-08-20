@@ -207,6 +207,9 @@ local function compileProto(proto, region, closure)
 						if addr then
 							plan = ffunPlanAt(addr)
 							callee = objectValueAt(addr)
+							if jit and jit._dbg then
+								io.stderr:write("  resolved pc=", i, " fnaddr=", tostring(ffi.u64(addr)), " nargs=", plan and plan.nargs, "\n")
+							end
 						end
 					else
 						local lib = resolveGlobal(t.lib)
@@ -807,10 +810,16 @@ local function compileProto(proto, region, closure)
 			end
 		elseif r == F_PTR or r == F_STR then
 			-- NULL boxes as nil, anything else as a ptr cdata / a string.
-			m:mov(rdi, rax)
-			m:mov(rax, r == F_PTR and rt.ptrbox or rt.strbox)
-			m:call(rax)
-			if info.store then m:store(rbp, dst, rax) end
+			-- A statement call (c == 1: no results wanted) drops the result
+			-- without boxing it, exactly like the interpreter's want = 0
+			-- (callForeign skips the return): the ptrbox/strbox call would
+			-- allocate a fresh cdata per call for a value nobody reads.
+			if info.store then
+				m:mov(rdi, rax)
+				m:mov(rax, r == F_PTR and rt.ptrbox or rt.strbox)
+				m:call(rax)
+				m:store(rbp, dst, rax)
+			end
 		end
 		if c == 0 then
 			m:mov(rax, a + 1)
@@ -898,7 +907,7 @@ local function compileProto(proto, region, closure)
 	-- and k is a non-negative integer: the byte at p[k], boxed as a number
 	-- and stored to dstSlot.  Mirrors the interpreter's getByteCdata.  Falls
 	-- through to `slow` otherwise; success jumps to `done`.
-	-- O_CD = 7, CT_PTR = 10, CT_U8 = 2 (vm/value.h); the object test is the
+	-- O_CD = 7, CT_PTR = 10, CT_U8 = 3 (vm/value.h); the object test is the
 	-- sar-48 / -4 trick and the pointer mask is 2^48-1.
 	local function emitFastGetByte(slow, done, keySlot, dstSlot)
 		objTest(rdi, r11)
@@ -917,7 +926,7 @@ local function compileProto(proto, region, closure)
 		m:load(r11, r10, 16)
 		m:load(r11, r11, 40)
 		m:loadb(r11, r11, 16)
-		m:cmp(r11, 2)
+		m:cmp(r11, 3)   -- CT_U8
 		m:jne(slow)
 		-- The key: a number, an exact integer >= 0.
 		m:mov(r11, rsi)
@@ -1101,10 +1110,16 @@ local function compileProto(proto, region, closure)
 				m:load(rsi, rbp, slot(c))
 				emitFastGetTab("gts" .. i, "gtd" .. i, slot(c))
 				m:label("gts" .. i)
+				-- A byte-pointer cdata index (the pattern engine's zero-copy
+				-- scan) inlines to a raw byte load; the byte path stores its
+				-- own result, so it skips the shared rax store below.
+				emitFastGetByte("gbs" .. i, "gbd" .. i, slot(c), slot(a))
+				m:label("gbs" .. i)
 				m:mov(rax, rt.gettab)
 				m:call(rax)
 				m:label("gtd" .. i)
 				m:store(rbp, slot(a), rax)
+				m:label("gbd" .. i)
 			elseif op == Op.SETTAB then
 				m:load(rdi, rbp, slot(a))
 				m:load(rsi, rbp, slot(b))
@@ -1134,10 +1149,30 @@ local function compileProto(proto, region, closure)
 				m:call(rax)
 				m:store(rbp, slot(a), rax)
 			elseif op == Op.LEN then
+				-- A string's length is a u32 field load (Str.len at offset
+				-- 16); anything else — tables, __len metamethods, non-length
+				-- values — takes the full jitRtLen path.  The object test is
+				-- the sar-48 / -4 trick (never the QNAN-mask test: every
+				-- object value matches (v & QNAN) == QNAN because QNAN's low
+				-- 48 bits are zero).
+				m:load(rax, rbp, slot(b))
+				objTest(rax, r11)
+				m:jne("lens" .. i)     -- not an object
+				m:mov(r10, PAYL)
+				m:band(r10, rax)       -- the object pointer
+				m:loadb(r11, r10, 0)   -- the object kind
+				m:cmp(r11, 0)          -- O_STR
+				m:jne("lens" .. i)
+				m:loadl(rax, r10, 16)  -- Str.len, zero-extended
+				m:cvtsi2sd(xmm0, rax)
+				m:storesd(rbp, slot(a), xmm0)
+				m:jmp("lend" .. i)
+				m:label("lens" .. i)
 				m:load(rdi, rbp, slot(b))
 				m:mov(rax, rt.len)
 				m:call(rax)
 				m:store(rbp, slot(a), rax)
+				m:label("lend" .. i)
 			elseif op == Op.NOT then
 				falsy(b)
 				m:jbe("not" .. i)   -- falsy -> true

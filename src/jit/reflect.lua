@@ -203,12 +203,15 @@ local function objPtr(v)
 	return ffi.cast(ffi.ptr, v)
 end
 
--- The boxed Value of an object address (the inverse of objPtr).
+-- The boxed Value of an object address (the inverse of objPtr).  The
+-- address arrives as a ptr cdata, so the boxed value copies the cdata's
+-- payload bytes (the low 48 bits of the address), not the object's own
+-- bytes — reading the object would pick up its kind byte and padding.
 local function objectValueAt(addr)
 	ptrTypes()
 	local v = ffi.u64()
 	local p = ffi.cast(u8p, ffi.addr(v) + 32)
-	local ap = ffi.cast(u8p, addr)
+	local ap = ffi.cast(u8p, ffi.addr(addr) + 32)
 	for i = 0, 5 do p[i] = ap[i] end
 	p[6], p[7] = 0xFC, 0xFF
 	return v
@@ -238,6 +241,13 @@ local function tabGetValue(tabValue, keyValue)
 	local cap = ffi.cast(ffi.ptr(ffi.u32), tp + 20)[0]
 	if cap == 0 then return nil end
 	local slots = ffi.cast(ffi.ptr, ffi.cast(ffi.ptr(ffi.u64), tp + 40)[0])
+	-- objPtr zeroes the key's tag bytes in place, which would break the slot
+	-- comparison below; snapshot the pristine boxed value first.  Two u32
+	-- halves, never u64: the VM's cdata == coerces u64 to double, which is
+	-- lossy above 2^53 — pointer values near 2^48 that round to the same
+	-- double would compare equal and resolve the wrong table slot.
+	local kp32 = ffi.cast(u32p, ffi.addr(keyValue) + 32)
+	local k0, k1 = kp32[0], kp32[1]
 	local kp = ffi.cast(ffi.ptr(ffi.u8), objPtr(keyValue))
 	local hash = ffi.cast(ffi.ptr(ffi.u32), kp + 20)[0]   -- Str.hash
 	local i = hash & (cap - 1)
@@ -246,7 +256,8 @@ local function tabGetValue(tabValue, keyValue)
 		local b = ffi.cast(u8p, s)
 		-- The nil key (QNAN|1) ends the probe; other non-matching keys probe on.
 		if b[0] == 1 and b[6] == 0xFC and b[7] == 0x7F then return nil end
-		if loadU64(s, 0) == keyValue then return loadU64(s, 8) end
+		local sp = ffi.cast(u32p, s)
+		if sp[0] == k0 and sp[1] == k1 then return loadU64(s, 8) end
 		i = (i + 1) & (cap - 1)
 	end
 	return nil
@@ -261,9 +272,25 @@ local function resolveUpvalueCallee(closure, idx, keyBytes)
 	local upvals = peekPtr(ffi.addr(closure), 24)
 	local upv = peekPtr(upvals, 8 * (idx - 1))
 	local tabValue = loadU64(peekPtr(upv, 16), 0)
-	if ffi.cast(u8p, objPtr(tabValue))[7] ~= 0xFF then return nil end
+	-- The upvalue must hold a boxed object: SIGN|QNAN|ptr48, whose top byte
+	-- is 0xFF (NIL/FALSE are QNAN|1/2 with a 0x7F top byte).  objPtr would
+	-- zero the value's tag bytes, so read the byte before unboxing.
+	if ffi.cast(u8p, ffi.addr(tabValue) + 32)[7] ~= 0xFF then return nil end
 	local keyValue = loadU64(ffi.cast(ffi.ptr, keyBytes), 0)
+	if jit and jit._dbg then
+		local kb = ffi.cast(u8p, ffi.addr(keyValue) + 32)
+		io.stderr:write("  RUC keyBytes=", tostring(keyBytes), " keyValue=",
+			kb[0], ",", kb[1], ",", kb[2], ",", kb[3], ",", kb[4], ",", kb[5], ",", kb[6], ",", kb[7], "\n")
+	end
 	local v = tabGetValue(tabValue, keyValue)
+	if jit and jit._dbg then
+		if v then
+			local vb = ffi.cast(u8p, ffi.addr(v) + 32)
+			io.stderr:write("  RUC got=", vb[0], ",", vb[1], ",", vb[2], ",", vb[3], ",", vb[4], ",", vb[5], ",", vb[6], ",", vb[7], "\n")
+		else
+			io.stderr:write("  RUC got=nil\n")
+		end
+	end
 	if not v then return nil end
 	local bp = ffi.cast(u8p, objPtr(v))
 	if bp[0] % 256 ~= 5 then return nil end   -- only FFUNs inline

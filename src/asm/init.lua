@@ -269,6 +269,15 @@ function M.loadb(a, rd, base, disp)
 	mform(a, rn(rd), base, disp)
 end
 
+--- loadl rd, dword [base + disp]: 32-bit load (no REX.W), zero-extended
+--- into the full register, for the objects' uint32 fields (Str.len, ...).
+function M.loadl(a, rd, base, disp)
+	disp = disp or 0
+	rx(a, false, rn(rd), base and rn(base) or 0)
+	u8(a, 0x8B)
+	mform(a, rn(rd), base, disp)
+end
+
 -- ------------------------------------------------------------ arithmetic
 
 -- add sub band bor bxor cmp: dst, reg|imm32. test: both regs, or imm via F7.

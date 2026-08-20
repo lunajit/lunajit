@@ -1,5 +1,6 @@
 #include <dlfcn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cdata.h"
@@ -125,6 +126,11 @@ static void ffiMarshal(Value v, int type, uint64_t *iargs, int *ni, uint64_t *da
 }
 
 int callForeign(FFun *f, Value *args, int nargs, Value *ret, int nres) {
+    if (getenv("LJ_FFIDBG")) {
+        fprintf(stderr, "callForeign fn=%p nargs=%d args:", (void *)f, nargs);
+        for (int i = 0; i < nargs; i++) fprintf(stderr, " 0x%llx", (unsigned long long)args[i]);
+        fputc('\n', stderr);
+    }
     if (nargs != (int)f->nargs) fail("ffi: wrong number of arguments");
     uint64_t iargs[6] = { 0 };
     uint64_t dargs[8] = { 0 };

@@ -50,6 +50,7 @@ local bytecode = require("lj.jit.bytecode")
 local readChunk = bytecode.readChunk
 local reflect = require("lj.jit.reflect")
 local peek4, peekPtr, reflectProto = reflect.peek4, reflect.peekPtr, reflect.reflectProto
+local objectValueU64 = reflect.objectValueU64
 local codegen = require("lj.jit.codegen")
 local compileProto = codegen.compileProto
 local ffi = require("ffi")
@@ -113,6 +114,77 @@ local JitFn, C, MAP_FAILED
 -- jit.iscompiled.
 local compiledFns = {}
 
+-- Writes the boxed JitFn cdata into the proto's jit slot (offset 80,
+-- vm/value.h) so every closure of the proto dispatches to the machine
+-- code.  The VM's hot trigger (jitHot in vm/interp.c) does exactly this
+-- with _hot's return value, so the write is redundant on that path; doing
+-- it here makes direct jit._hot calls — the self-compiler below — work
+-- too.  The GC traces Proto.jit, so the cdata stays alive.
+local function wireJit(protoAddr, f)
+	local boxed = objectValueU64(f)
+	local slot = ffi.cast(ffi.ptr(ffi.u8), protoAddr) + 80
+	local bp = ffi.cast(ffi.ptr(ffi.u8), ffi.addr(boxed) + 32)
+	for i = 0, 7 do slot[i] = bp[i] end
+end
+
+-- ============================================================================
+-- Self-compilation (LJ_SELFJIT=1)
+-- ============================================================================
+-- The JIT compiler is itself interpreted Lua, and its compile cost is
+-- dominated by the assembler's byte emitters.  With LJ_SELFJIT=1 the
+-- assembler's hottest helpers are eagerly compiled to machine code on the
+-- first jit compile, so the compiler's own inner loop runs jitted.
+--
+-- Recursion is avoided two ways.  The eager compiles run outside any
+-- jitCompiling window (the VM sets that flag only around hot-triggered
+-- compiles), and while a compile runs the VM resets hot counters instead
+-- of recursing (jitCompiling in vm/interp.c), so the helpers' own hot
+-- triggers can never re-enter the compiler.  The proto->jit wiring that
+-- makes the compiled helpers dispatch is done by _hot itself (wireJit
+-- above), the same write the VM's hot trigger performs.
+--
+-- Off by default: each helper costs ~0.5-1ms to compile, so the feature
+-- only pays off for processes that compile many chunks (a long-running
+-- program, a build tool) — never for a one-shot benchmark.  LJ_SELFJIT is
+-- read through libc's getenv, since the stdlib's os has no getenv.
+local SELFJIT_TARGETS = {
+	-- byte emission and encoding (the innermost hot path)
+	"u8", "un", "rx", "rex", "mform", "modrm", "rn", "fits8", "fits32", "pos",
+	-- the data-movement and ALU emitters
+	"mov", "load", "store", "storel", "loadb", "loadl", "loadsd", "storesd",
+	"movsd", "movsxd", "add", "sub", "band", "bor", "bxor", "cmp", "test",
+	"bnot", "neg", "inc", "sar", "shl", "shr", "cvtsi2sd", "cvttsd2si",
+	"cvtsd2ss", "cvtss2sd", "roundsd", "ucomisd", "addsd", "subsd", "mulsd",
+	"divsd", "push", "pop", "ret", "call", "label", "je", "jne", "jmp", "jl",
+	"jle", "jb", "jbe", "jae", "jp", "js", "jg", "jge",
+}
+local selfJit, selfJitDone = false, false
+do
+	local getenvPtr
+	if onLj then
+		local ok, ec = pcall(ffi.lib, "c", { getenv = ffi.fn({ ffi.str }, ffi.ptr) })
+		if ok then getenvPtr = ec.getenv end
+	end
+	if getenvPtr then
+		-- getenv returns a NULL cdata (not Lua nil) when the variable is
+		-- unset, and ffi.string(NULL) is nil — distinguish the two.
+		local v = getenvPtr("LJ_SELFJIT")
+		if v ~= nil then
+			local s = ffi.string(v)
+			selfJit = s ~= nil and s ~= "" and s ~= "0"
+		end
+	end
+end
+local function maybeSelfJit()
+	if selfJitDone or not selfJit or not onLj then return end
+	selfJitDone = true   -- one attempt; failures stay interpreted
+	local asm = require("lj.asm")
+	for i = 1, #SELFJIT_TARGETS do
+		local fn = asm[SELFJIT_TARGETS[i]]
+		if type(fn) == "function" then M._hot(fn, false) end
+	end
+end
+
 local function setup()
 	if C then return end
 	C = ffi.lib("c", {
@@ -149,11 +221,17 @@ local function exec(code, consts)
 	return page, size, coff
 end
 
--- Self-compilation (asm._selfjit wired into the emitters' own protos) was
--- tried and reverted: the emitters' compiled code bailed on their type(x)
--- chains until the machine EQ landed, then produced garbage values once they
--- actually ran, and the measured compile-side win was nil (a 2400-op compile
--- went 483ms -> 457ms against a one-time ~10-25ms interpreted cost).
+-- Self-compilation (LJ_SELFJIT=1 above) replaces an earlier attempt wired
+-- into the emitters' own protos that was reverted: the compiled emitters
+-- bailed on their type(x) chains and produced garbage once they ran, and
+-- the compile-side win was nil.  The two blockers are gone — the garbage
+-- was the VM's lossy cdata equality (L_EQ coercing u64 to double; fixed in
+-- reflect.lua's table probe) and the missing proto->jit wiring (wireJit
+-- above); machine EQ now lands — but the measured economics are the same:
+-- the emitters are a small slice of a compile, so even a heavy 120-compile
+-- run loses to the ~15ms one-time self-compile cost.  The capability is
+-- kept for when the codegen's per-op dispatch is split into units small
+-- enough to compile.
 
 --- Compiles chunk source (or an ljbc image) to machine code and returns it
 --- as a callable value. Calls run the machine code; a guard failure bails
@@ -192,6 +270,7 @@ end
 ---@return cdata?
 function M._hot(closure, fromLoop)
 	if not onLj then return nil end
+	maybeSelfJit()
 	local protoAddr
 	local ok, fn = pcall(function()
 		setup()
@@ -217,6 +296,7 @@ function M._hot(closure, fromLoop)
 		ffi.jitbind(f, closure)
 		ffi.gc(f, function() C.munmap(page, size) end)
 		compiledFns[f] = true
+		wireJit(protoAddr, f)
 		return f
 	end)
 	if ok then return fn end
@@ -233,6 +313,7 @@ end
 ---@return cdata?
 function M._hotloop(closure, floopPc)
 	if not onLj then return nil end
+	maybeSelfJit()
 	local protoAddr
 	local ok, fn = pcall(function()
 		setup()
@@ -352,9 +433,13 @@ function M.watch(src, n)
 	end
 end
 
+-- ============================================================================
 -- Exposed for the tests running on the host toolchain.
+-- ============================================================================
+
 M._decode = readChunk
 M._compileProto = compileProto
 M._op = Op
+M._selfjit = maybeSelfJit
 
 return M

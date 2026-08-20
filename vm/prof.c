@@ -32,7 +32,7 @@
 
 int profEnabled;
 
-uint64_t profOps[FLOOP + 1];
+uint64_t profOps[FFLOOP + 1];
 uint64_t profExecCount;
 
 // ------------------------------------------------------------- hot-pc map
@@ -122,20 +122,23 @@ void profRt(int kind) { if (kind >= 0 && kind < RT_COUNT) rtCount[kind]++; }
 static uint64_t jitCalls, regionCompiled, fnCompiled, bails;
 
 void profJitCall(void) { jitCalls++; }
-void profCompiledRegion(void) { regionCompiled++; }
+void profCompiledRegion(void) {
+    regionCompiled++;
+}
 void profCompiledFn(void) { fnCompiled++; }
 void profBail(void) { bails++; }
 
 // -------------------------------------------------------------- report
 
-static const char *OP_NAMES[FLOOP + 1] = {
+static const char *OP_NAMES[FFLOOP + 1] = {
     "MOVE", "LOADK", "GETTAB", "SETTAB", "GETFIELD", "SETFIELD",
     "NEWTAB", "LEN", "NOT", "UNM", "BNOT",
     "ADD", "SUB", "MUL", "DIV", "IDIV", "MOD", "POW",
     "BAND", "BOR", "BXOR", "SHL", "SHR", "SAR",
     "CONCAT", "EQ", "LT", "LE", "JMP", "JF", "CALL", "RET",
     "CLOSURE", "GETUPV", "SETUPV", "CLOSE", "VARARG", "SETLIST",
-    "FPREP", "FLOOP"
+    "FPREP", "FLOOP",
+    "ADDK", "SUBK", "MULK", "FFLOOP"
 };
 
 static const char *SLOW_NAMES[4] = {
@@ -175,16 +178,26 @@ static void printFailures(void) {
 void profPrint(void) {
     if (!profEnabled) return;
 
+    // Temporary debug: map the static layout to confirm the OOB writes.
+    if (getenv("LJ_PROFLAYOUT")) {
+        fprintf(stderr, "LAYOUT profOps=%p profExecCount=%p hot=%p hotCap=%p hotLen=%p\n",
+                (void *)profOps, (void *)&profExecCount, (void *)&hot, (void *)&hotCap, (void *)&hotLen);
+        fprintf(stderr, "LAYOUT regionRuns=%p regionIters=%p slowCount=%p rtCount=%p\n",
+                (void *)&regionRuns, (void *)&regionIters, (void *)slowCount, (void *)rtCount);
+        fprintf(stderr, "LAYOUT jitCalls=%p regionCompiled=%p fnCompiled=%p bails=%p\n",
+                (void *)&jitCalls, (void *)&regionCompiled, (void *)&fnCompiled, (void *)&bails);
+    }
+
     uint64_t total = 0;
-    for (int i = 0; i <= FLOOP; i++) total += profOps[i];
+    for (int i = 0; i <= FFLOOP; i++) total += profOps[i];
     fputs("=== lj profile ===\n", stderr);
     fprintf(stderr, "  ops executed: %llu (interpreted + jit-region attribution)\n",
             (unsigned long long)total);
 
     // The ops that ran, most-executed first.
-    uint64_t ok[FLOOP + 1], ov[FLOOP + 1];
+    uint64_t ok[FFLOOP + 1], ov[FFLOOP + 1];
     size_t n = 0;
-    for (int i = 0; i <= FLOOP; i++)
+    for (int i = 0; i <= FFLOOP; i++)
         if (profOps[i]) { ok[n] = (uint64_t)i; ov[n] = profOps[i]; n++; }
     sortByCount(ok, ov, n);
     if (n) {
@@ -210,7 +223,7 @@ void profPrint(void) {
         for (size_t i = 0; i < show; i++) {
             Hot *h = &sorted[i];
             const char *name = h->p->srcName ? h->p->srcName : "?";
-            uint8_t op = h->p->code[(size_t)h->pc * 4] <= FLOOP
+            uint8_t op = h->p->code[(size_t)h->pc * 4] <= FFLOOP
                              ? h->p->code[(size_t)h->pc * 4] : 0;
             uint32_t line = h->p->lines && h->pc < h->p->numOps ? h->p->lines[h->pc] : 0;
             if (line)
