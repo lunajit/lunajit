@@ -27,19 +27,74 @@
 #include "interp.h"
 
 typedef struct GcLink {
-    uint8_t kind, gcMark;
+    // Layout-compatible with OBJ_HEADER (vm/value.h): kind@0, gcMark@1,
+    // next@8.  gcClass@2 sits in the padding the header macro leaves
+    // unused; it records the object's size class (see the arena below) so
+    // the sweep can recycle the object without knowing its concrete type.
+    uint8_t kind, gcMark, gcClass;
     struct GcLink *next;
 } GcLink;
 
 // Collect once the heap grows past this many objects (or twice the live
 // set after the last collection, whichever is larger).
 #ifndef GC_MIN_THRESHOLD
-#define GC_MIN_THRESHOLD (1 << 17)
+#define GC_MIN_THRESHOLD (1 << 18)
 #endif
 
 static GcLink *heapHead;
 static size_t heapCount, gcThreshold = GC_MIN_THRESHOLD;
 static void *stackBottom;
+
+// ---------------------------------------------------------------- arena
+//
+// The GC heap is a set of malloc'd blocks; gcAlloc bumps through the
+// current block instead of calling malloc per object, and dead objects are
+// recycled through size-classed free lists, so the sweep never calls free
+// for class-sized objects either.  Only requests larger than the biggest
+// class still go through malloc/free directly.  Objects never move: Values
+// are raw SIGN|QNAN|ptr, and the conservative C-stack scan assumes stable
+// addresses.  Blocks are freed wholesale at shutdown (the "arena, no frees
+// during a run" design the README describes).
+
+#define GC_NCLASS 7
+// The size classes, small-object sizes the VM allocates most (Str, Upval,
+// Closure, CType, Table, Proto and the small cdata/fn types).  A request
+// rounds up to the next class; a recycled object of a class is always at
+// least the size of any request that class serves.
+static const uint16_t gcClassSize[GC_NCLASS] = { 32, 48, 64, 96, 128, 192, 256 };
+#define GC_DIRECT 0xFF   // gcClass value for oversized malloc'd objects
+
+static GcLink *gcFree[GC_NCLASS];
+static void *gcBump, *gcBumpEnd;
+
+typedef struct GcBlock { struct GcBlock *next; size_t cap; uint8_t data[]; } GcBlock;
+static GcBlock *gcBlocks;
+
+// The size class of a request, or GC_DIRECT when it exceeds the arena.
+static int gcClassOf(size_t size) {
+    for (int i = 0; i < GC_NCLASS; i++)
+        if (size <= gcClassSize[i]) return i;
+    return GC_DIRECT;
+}
+
+// Bump-allocates from the current block, growing the block list when it
+// runs out.  Class requests are pre-rounded, so this keeps 16-byte
+// alignment (the class sizes are all multiples of 16).
+static void *gcBumpAlloc(size_t size) {
+    if ((uintptr_t)gcBump + size > (uintptr_t)gcBumpEnd) {
+        size_t cap = size > (1 << 20) ? size : (1 << 20);
+        GcBlock *b = malloc(sizeof(GcBlock) + cap);
+        if (!b) fail("out of memory");
+        b->next = gcBlocks;
+        b->cap = cap;
+        gcBlocks = b;
+        gcBump = b->data;
+        gcBumpEnd = b->data + cap;
+    }
+    void *p = gcBump;
+    gcBump = (uint8_t *)gcBump + size;
+    return p;
+}
 
 // ---------------------------------------------------------------- roots
 
@@ -235,6 +290,8 @@ void gcDrainFinalizers(void) {
 void gcCollect(void) {
     if (!stackBottom) return;   // before gcInit: nothing to do yet
 
+    size_t heapBefore = heapCount;
+
     size_t want = 16;
     while (want < heapCount * 2) want *= 2;
     if (want > heapSetCap) {
@@ -284,9 +341,18 @@ void gcCollect(void) {
         *link = o->next;
         heapCount--;
         gcFinalize(o);
-        free(o);
+        // Recycle class-sized objects on their class's free list (their
+        // sub-buffers are already gone); only oversized objects are freed.
+        if (o->gcClass == GC_DIRECT) free(o);
+        else { o->next = gcFree[o->gcClass]; gcFree[o->gcClass] = o; }
     }
-    gcThreshold = live * 2 > GC_MIN_THRESHOLD ? live * 2 : GC_MIN_THRESHOLD;
+    // Adapt the threshold: a collection that found most of the heap dead is
+    // a churn workload (allocate-and-discard), where the arena's free lists
+    // recycle anyway — collect less often so the full-heap walk is paid in
+    // bulk instead of on a tiny live set.  Otherwise keep the live set
+    // bounded: collect when the heap doubles the live set (or the floor).
+    if (live * 4 < heapBefore) gcThreshold = heapBefore * 2;
+    else gcThreshold = live * 2 > GC_MIN_THRESHOLD ? live * 2 : GC_MIN_THRESHOLD;
 }
 
 // -------------------------------------------------------- allocation
@@ -306,14 +372,23 @@ void gcInit(void *bottom) {
 
 void *gcAlloc(size_t size, uint8_t kind) {
     if (heapCount >= gcThreshold) gcCollect();
-    // malloc, not calloc: every constructor fills the fields it uses, and
-    // only the mark bit needs clearing for the collector.  (ffi payloads
-    // are the exception: newCdata zeroes them, so ffi.new/ffi.array return
-    // initialized memory.)
-    GcLink *o = malloc(size);
-    if (!o) fail("out of memory");
+    // A recycled object of the right class when one is free, else a bump
+    // from the arena (class requests) or a bare malloc (oversized).  The
+    // constructors initialize every field, so recycling is safe; only the
+    // mark bit needs clearing, as with a fresh allocation.
+    int c = gcClassOf(size);
+    GcLink *o;
+    if (c != GC_DIRECT && (o = gcFree[c])) {
+        gcFree[c] = o->next;
+    } else if (c != GC_DIRECT) {
+        o = gcBumpAlloc(gcClassSize[c]);
+    } else {
+        o = malloc(size);
+        if (!o) fail("out of memory");
+    }
     o->kind = kind;
     o->gcMark = 0;
+    o->gcClass = (uint8_t)c;
     o->next = heapHead;
     heapHead = o;
     heapCount++;
@@ -330,25 +405,47 @@ void gcAtShutdown(void (*fn)(void)) {
     shutdownFns[shutdownFnCount++] = fn;
 }
 
+// Full per-object cleanup at shutdown (gcFinalize + freeing the oversized
+// objects): only needed under a sanitizer, where leaked memory is reported.
+// Otherwise the OS reclaims the process's memory at exit, and the
+// per-object work would cost a full heap walk for no observable effect.
+#if defined(__SANITIZE_ADDRESS__)
+#define LJ_GC_FULL_CLEANUP 1
+#elif defined(__clang__) && defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LJ_GC_FULL_CLEANUP 1
+#endif
+#endif
+
 void gcShutdown(void) {
-    gcCollect();            // queue everything unreachable
+    // No mark-sweep at exit: everything dies, so the collector's liveness
+    // distinction is moot.  Queue every armed finalizer directly (the
+    // sweep would otherwise remove the dead cdata before this walk), run
+    // them, then free the heap.
+    for (GcLink *o = heapHead; o; o = o->next)
+        if (o->kind == O_CD && !isNil(((CData *)o)->fin)) queueFinalizer(o);
     gcDrainFinalizers();
     free(heapSet);
     heapSet = NULL;
     heapSetCap = 0;
-    // Process exit: run the finalizers of everything still reachable too.
-    for (GcLink *o = heapHead; o; o = o->next)
-        if (o->kind == O_CD && !isNil(((CData *)o)->fin)) queueFinalizer(o);
-    gcDrainFinalizers();
     for (int i = 0; i < shutdownFnCount; i++) shutdownFns[i]();
-    // Free the whole heap: finalize everything first (no frees happen under
-    // a finalizer's feet), then the objects themselves.
-    for (GcLink *o = heapHead; o; o = o->next) gcFinalize(o);
+#ifdef LJ_GC_FULL_CLEANUP
+    // Free every object so a sanitizer run reports no leaks.  The arena
+    // blocks are freed below either way (single mallocs; the free lists
+    // live inside them).
     while (heapHead) {
         GcLink *o = heapHead;
         heapHead = o->next;
-        free(o);
+        gcFinalize(o);
+        if (o->gcClass == GC_DIRECT) free(o);
     }
+#endif
+    while (gcBlocks) {
+        GcBlock *b = gcBlocks;
+        gcBlocks = b->next;
+        free(b);
+    }
+    gcBump = gcBumpEnd = NULL;
     heapCount = 0;
     rootCount = 0;
     shutdownFnCount = 0;
