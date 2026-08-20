@@ -25,11 +25,11 @@ void profHotAdd(Proto *p, uint32_t pc, uint64_t n);
 
 // One interpreted op executed. The per-op count is exact; the per-pc hot
 // map is sampled (every 64th op) to keep profiling overhead reasonable.
-// One slot per opcode; FFLOOP is the last op in the enum (bytecode.h), so
+// One slot per opcode; MODK is the last op in the enum (bytecode.h), so
 // the array covers every op the interpreter and the JIT can execute.  Keep
 // this in sync with bytecode.h — an OOB write here would land on the
 // other profiler statics (bails/fnCompiled/regionCompiled).
-extern uint64_t profOps[FFLOOP + 1];
+extern uint64_t profOps[MODK + 1];
 static inline void profExec(Proto *p, uint8_t op, uint32_t pc) {
     if (profEnabled) {
         profOps[op]++;

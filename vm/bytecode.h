@@ -24,7 +24,8 @@ enum {
     // Numeric-safe loop back-edge: like FLOOP, but the compiler proved the
     // body never writes the loop state (R[a..a+2]), so the FPREP's coerced
     // numbers survive — the handler skips FLOOP's per-iteration type checks.
-    FFLOOP
+    FFLOOP,
+    MODK
 };
 
 typedef struct { const uint8_t *p, *end; } Reader;

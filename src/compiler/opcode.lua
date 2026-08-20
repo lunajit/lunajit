@@ -122,6 +122,7 @@ local Op = {
 	MULK    = 42, -- R[a] = R[b] * K[c]
 	FFLOOP  = 43, -- like FLOOP, but the body cannot write R[a..a+2]: the FPREP's
 	              -- coerced numbers survive, so the interpreter skips its type checks  (WIDE, signed)
+	MODK    = 44, -- R[a] = R[b] %% K[c]
 }
 
 --- Ops whose b operand is a 16-bit field spanning encoded bytes 3-4.
@@ -227,7 +228,7 @@ end
 -- these instead of loadConstant + <op> when the constant index fits a byte,
 -- so a hot loop never re-loads the constant.  k must be 1..255 (0 reads nil,
 -- like LOADK, and is left to the register form).
-for name, op in pairs({ addK = Op.ADDK, subK = Op.SUBK, mulK = Op.MULK }) do
+for name, op in pairs({ addK = Op.ADDK, subK = Op.SUBK, mulK = Op.MULK, modK = Op.MODK }) do
 	Proto[name] = function(self, dst, a, k) return self:emit(op, dst, a, k) end
 end
 

@@ -415,7 +415,7 @@ local BINOPS = {
 	["*"]  = { fn = "mul",  kfn = "mulK", commutative = true },
 	["/"]  = { fn = "div" },
 	["//"] = { fn = "idiv" },
-	["%"]  = { fn = "mod" },
+	["%"]  = { fn = "mod", kfn = "modK" },
 	["^"]  = { fn = "pow" },
 	["|"]  = { fn = "bor" },
 	["~"]  = { fn = "bxor" },
@@ -1085,7 +1085,7 @@ for _, op in ipairs({
 	Op.MOVE, Op.LOADK, Op.GETTAB, Op.GETFIELD, Op.NEWTAB, Op.LEN,
 	Op.NOT, Op.UNM, Op.BNOT,
 	Op.ADD, Op.SUB, Op.MUL, Op.DIV, Op.IDIV, Op.MOD, Op.POW,
-	Op.ADDK, Op.SUBK, Op.MULK,
+	Op.ADDK, Op.SUBK, Op.MULK, Op.MODK,
 	Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.SAR,
 	Op.CONCAT, Op.EQ, Op.LT, Op.LE,
 	Op.CLOSURE, Op.GETUPV,
@@ -1285,7 +1285,14 @@ compileStmt = function(ctx, stmt)
 		ctx.regCount = condReg
 		jumpIfFalseTo(ctx, condReg, labelNext)
 		compileStmt(ctx, stmt.body)
-		jumpTo(ctx, labelEnd)
+		-- A branch whose last statement is a return never falls through
+		-- (any earlier statement either falls to the return or transfers
+		-- control out), so the jump over the remaining branches is dead.
+		local function bodyReturns(block)
+			local b = block.body
+			return #b > 0 and b[#b].type == "return"
+		end
+		if not bodyReturns(stmt.body) then jumpTo(ctx, labelEnd) end
 
 		for _, eif in ipairs(stmt.elseifs) do
 			defineLabel(ctx, labelNext)
@@ -1297,7 +1304,7 @@ compileStmt = function(ctx, stmt)
 				jumpIfFalseTo(ctx, cReg, labelNext)
 			end
 			compileStmt(ctx, eif.body)
-			if eif.cond then
+			if eif.cond and not bodyReturns(eif.body) then
 				jumpTo(ctx, labelEnd)
 			end
 		end

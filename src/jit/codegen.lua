@@ -66,7 +66,7 @@ local SUPPORTED = {
 	[Op.MOVE] = true, [Op.LOADK] = true,
 	[Op.ADD] = true, [Op.SUB] = true, [Op.MUL] = true, [Op.DIV] = true,
 	[Op.IDIV] = true, [Op.MOD] = true, [Op.POW] = true,
-	[Op.ADDK] = true, [Op.SUBK] = true, [Op.MULK] = true,
+	[Op.ADDK] = true, [Op.SUBK] = true, [Op.MULK] = true, [Op.MODK] = true,
 	[Op.BAND] = true, [Op.BOR] = true, [Op.BXOR] = true, [Op.BNOT] = true,
 	[Op.SHL] = true, [Op.SHR] = true, [Op.SAR] = true,
 	[Op.UNM] = true, [Op.NOT] = true, [Op.EQ] = true, [Op.LT] = true, [Op.LE] = true,
@@ -1374,11 +1374,12 @@ local function compileProto(proto, region, closure)
 			-- The constant-operand arithmetic ops (ADDK/SUBK/MULK) sit above
 			-- FLOOP; they are the fast path of the arithmetic group, so handle
 			-- them here with the other tail ops.
-			if op == Op.ADDK or op == Op.SUBK or op == Op.MULK then
+			if op == Op.ADDK or op == Op.SUBK or op == Op.MULK or op == Op.MODK then
 				local bin
 				if op == Op.ADDK then bin = "addsd"
 				elseif op == Op.SUBK then bin = "subsd"
-				else bin = "mulsd" end
+				elseif op == Op.MULK then bin = "mulsd"
+				end
 				guardNum(slot(b))
 				-- The constant operand: its boxed Value sits in the consts blob.
 				-- Guard that it is a number — the interpreter's ARITHK would
@@ -1399,8 +1400,18 @@ local function compileProto(proto, region, closure)
 				end
 				m:loadsd(xmm1, r12, 8 * (c - 1))
 				m:loadsd(xmm0, rbp, slot(b))
-				m[bin](m, xmm0, xmm1)
-				m:storesd(rbp, slot(a), xmm0)
+				if op == Op.MODK then
+					-- x - floor(x/y)*y, exactly the interpreter's formula.
+					m:divsd(xmm0, xmm1)
+					m:roundsd(xmm0, xmm0, 1)   -- toward -inf
+					m:mulsd(xmm0, xmm1)
+					m:loadsd(xmm2, rbp, slot(b))
+					m:subsd(xmm2, xmm0)
+					m:storesd(rbp, slot(a), xmm2)
+				else
+					m[bin](m, xmm0, xmm1)
+					m:storesd(rbp, slot(a), xmm0)
+				end
 			elseif op == Op.FLOOP or op == Op.FFLOOP then
 				-- The FPREP (the region's first op) validated and coerced the
 				-- loop state, and when the body never writes it, the counter,

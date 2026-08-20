@@ -13,6 +13,7 @@ local Op = {
 	FPREP = 38, FLOOP = 39,
 	ADDK = 40, SUBK = 41, MULK = 42,
 	FFLOOP = 43,
+	MODK = 44,
 }
 
 local NAMES = {}
@@ -32,7 +33,7 @@ local DST = {
 	[Op.LEN] = true, [Op.NOT] = true, [Op.UNM] = true, [Op.BNOT] = true,
 	[Op.ADD] = true, [Op.SUB] = true, [Op.MUL] = true, [Op.DIV] = true,
 	[Op.IDIV] = true, [Op.MOD] = true, [Op.POW] = true,
-	[Op.ADDK] = true, [Op.SUBK] = true, [Op.MULK] = true,
+	[Op.ADDK] = true, [Op.SUBK] = true, [Op.MULK] = true, [Op.MODK] = true,
 	[Op.BAND] = true, [Op.BOR] = true, [Op.BXOR] = true,
 	[Op.SHL] = true, [Op.SHR] = true, [Op.SAR] = true,
 	[Op.CONCAT] = true, [Op.EQ] = true, [Op.LT] = true, [Op.LE] = true,

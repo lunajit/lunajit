@@ -494,7 +494,33 @@ Value jitRtStrbox(const char *p) {
     return p ? newStr(p, (uint32_t)strlen(p)) : NIL;
 }
 
+// Inline Lua-to-Lua calls: L_CALL to a plain Lua closure pushes a frame on
+// the VM stack and continues this loop instead of recursing through
+// call()/run(), so Lua calling Lua never pays a C call per call (the same
+// design LuaJIT's interpreter uses).  The caller's interpreter state is
+// saved into st[depth] and restored by L_RET.  st[] lives on run()'s C
+// stack; the VM stack bounds the total frame count, so a full-depth
+// recursion no longer grows the C stack one run() frame per Lua call.
+// The ErrFrame of each inline frame also lives in st[], so error
+// tracebacks and pcall unwinding see the same chain as before.
+typedef struct {
+    Closure *cl;               // the caller's closure (GETUPV/CLOSURE read it)
+    Value *R;                  // the caller's register base
+    Proto *p;
+    const uint8_t *code, *ip;  // resume right after the CALL
+    Upval *open;               // the caller's open upvalue list
+    Value *va;                 // the caller's varargs (past the declared params)
+    size_t frame;              // the caller's stack offset
+    int top, nout;             // the caller's frame top and result count
+    int nva;                   // the caller's vararg count
+    int retOff, want;          // results land at R[retOff..], padded to want
+    ErrFrame ef;               // the caller's traceback frame
+} CallState;
+
 int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
+    // Inline call frames; the VM stack bounds the total Lua frame count.
+    CallState st[STACK / REGS];
+    int depth = 0;
     Proto *p = cl->proto;
     if (stackTop + REGS > STACK) fail("stack overflow");
 
@@ -552,7 +578,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         [ADD] = &&L_ADD, [SUB] = &&L_SUB, [MUL] = &&L_MUL,
         [DIV] = &&L_DIV, [IDIV] = &&L_IDIV, [MOD] = &&L_MOD,
         [POW] = &&L_POW,
-        [ADDK] = &&L_ADDK, [SUBK] = &&L_SUBK, [MULK] = &&L_MULK,
+        [ADDK] = &&L_ADDK, [SUBK] = &&L_SUBK, [MULK] = &&L_MULK, [MODK] = &&L_MODK,
         [BAND] = &&L_BAND, [BOR] = &&L_BOR, [BXOR] = &&L_BXOR,
         [SHL] = &&L_SHL, [SHR] = &&L_SHR, [SAR] = &&L_SAR,
         [CONCAT] = &&L_CONCAT, [EQ] = &&L_EQ, [LT] = &&L_LT,
@@ -675,6 +701,7 @@ L_POW: ARITH(pow(x, y))
 L_ADDK: ARITHK(MM_ADD, ARITH_ADD, x + y)
 L_SUBK: ARITHK(MM_ADD + 1, ARITH_SUB, x - y)
 L_MULK: ARITHK(MM_ADD + 2, ARITH_SUB + 1, x * y)
+L_MODK: ARITHK(MM_ADD + 5, ARITH_ADD + 5, x - floor(x / y) * y)
 L_BAND: BITOP(x & y)
 L_BOR: BITOP(x | y)
 L_BXOR: BITOP(x ^ y)
@@ -757,7 +784,57 @@ L_CALL: {
             int nargs2 = b ? b - 1 : top - a - 1;
             int want = c ? c - 1 : -1;
             if (a + 1 + nargs2 > REGS) fail("too many arguments");
-            int got = call(R[a], &R[a + 1], nargs2, &R[a], want);
+            int got;
+            Value fn = R[a];
+            if (isKind(fn, O_CLO)) {
+                Closure *cal = asObj(fn);
+                Proto *pp = cal->proto;
+                Value j = pp->jit;
+                if (isKind(j, O_CD)) {
+                    got = callJit(asObj(j), cal, &R[a + 1], nargs2, &R[a], want);
+                } else {
+                    // Inline: no C call and no run() re-entry — save the
+                    // caller's state, push a frame and continue the loop.
+                    // The hot counter still runs, so a closure that becomes
+                    // hot compiles and is dispatched through machine code
+                    // from its next call on.
+                    if (jitEnabled && isNil(j) && ++pp->calls >= jitThresholdGet()) jitHot(cal, 0);
+                    if (stackTop + REGS > STACK) fail("stack overflow");
+                    CallState *s = &st[depth++];
+                    s->cl = cl; s->R = R; s->p = p; s->code = code; s->ip = ip;
+                    s->open = open; s->frame = frame;
+                    s->va = va; s->nva = nva;
+                    s->top = top; s->nout = nout;
+                    s->retOff = a; s->want = want;
+                    s->ef = ef;
+                    // The arguments live in the caller's frame, which
+                    // outlives the callee (see the vararg note below).
+                    Value *argp = &R[a + 1];
+                    R = &stack[stackTop];
+                    frame = stackTop;
+                    stackTop += REGS;
+                    p = pp;
+                    cl = cal;
+                    int nregs2 = p->numRegs ? p->numRegs : REGS;
+                    for (int i = 0; i < nregs2; i++) R[i] = NIL;
+                    R[0] = globals;
+                    int np2 = p->numParams;
+                    for (int i = 0; i < np2 && i < nargs2; i++) R[i + 1] = argp[i];
+                    // Extra arguments stay in the caller's frame; they are
+                    // this frame's varargs.
+                    va = argp + np2;
+                    nva = nargs2 > np2 ? nargs2 - np2 : 0;
+                    open = NULL;
+                    code = p->code;
+                    ip = code;
+                    top = 0; nout = 0;
+                    ef = (ErrFrame){ errTop, cal, 0 };
+                    errTop = &ef;
+                    NEXT();
+                }
+            } else {
+                got = call(fn, &R[a + 1], nargs2, &R[a], want);
+            }
             if (a + got > REGS) fail("too many results");
             if (want < 0) top = a + got;
             else for (int j = got; j < want; j++) R[a + j] = NIL;
@@ -765,6 +842,31 @@ L_CALL: {
         }
 L_RET: {
             nout = b ? b - 1 : top - a;
+            if (depth > 0) {
+                // Inline return: write the results into the caller's frame
+                // and resume it, with no C call.
+                CallState *s = &st[depth - 1];
+                if (s->want >= 0 && nout > s->want) nout = s->want;
+                if (s->retOff + nout > REGS) fail("too many results");
+                Value *dst = &s->R[s->retOff];
+                for (int j = 0; j < nout; j++) dst[j] = R[a + j];
+                if (s->want < 0) s->top = s->retOff + nout;
+                else for (int j = nout; j < s->want; j++) dst[j] = NIL;
+                // The frame is going away: close its open upvalues.
+                while (open) {
+                    open->closed = *open->slot;
+                    open->slot = &open->closed;
+                    open = open->next;
+                }
+                stackTop = frame;
+                depth--;
+                cl = s->cl; R = s->R; p = s->p; code = s->code; ip = s->ip;
+                open = s->open; frame = s->frame;
+                va = s->va; nva = s->nva;
+                top = s->top; nout = s->nout;
+                ef = s->ef; errTop = &ef;
+                NEXT();
+            }
             if (nres >= 0 && nout > nres) nout = nres;
             for (int j = 0; j < nout; j++) ret[j] = R[a + j];
             goto done;

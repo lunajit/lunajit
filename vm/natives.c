@@ -23,16 +23,35 @@
 #define ARG(i) ((i) < n ? a[i] : NIL)
 #define RET(i, v) r[i] = (v)
 
+// type(): the seven result strings are interned and immortal (the GC marks
+// the intern table), so cache them once and return the same value every
+// call — the interpreter's type(x) is the hot path the JIT compiles to a
+// bit test over the tag, and re-interning "number"/"string"/... per call
+// costs a hash + probe + memcmp each time.
+static Value typeStrs[7];
+static bool typeStrsInit;
+
 NAT(natType) {
-    const char *t = "nil";
+    if (!typeStrsInit) {
+        typeStrsInit = true;
+        typeStrs[0] = newStr("nil", 3);
+        typeStrs[1] = newStr("number", 6);
+        typeStrs[2] = newStr("boolean", 7);
+        typeStrs[3] = newStr("string", 6);
+        typeStrs[4] = newStr("table", 5);
+        typeStrs[5] = newStr("cdata", 5);
+        typeStrs[6] = newStr("function", 8);
+    }
+    int k;
     Value v = ARG(0);
-    if (isNum(v)) t = "number";
-    else if (v == TRUE || v == FALSE) t = "boolean";
-    else if (isKind(v, O_STR)) t = "string";
-    else if (isKind(v, O_TAB)) t = "table";
-    else if (isKind(v, O_CD) || isKind(v, O_CT)) t = "cdata";
-    else if (!isNil(v)) t = "function";
-    RET(0, newStr(t, (uint32_t)strlen(t)));
+    if (isNum(v)) k = 1;
+    else if (v == TRUE || v == FALSE) k = 2;
+    else if (isKind(v, O_STR)) k = 3;
+    else if (isKind(v, O_TAB)) k = 4;
+    else if (isKind(v, O_CD) || isKind(v, O_CT)) k = 5;
+    else if (!isNil(v)) k = 6;
+    else k = 0;
+    RET(0, typeStrs[k]);
     return 1;
 }
 
@@ -45,6 +64,9 @@ NAT(natTostring) {
     char buf[32];
     uint32_t len;
     const char *s = toStr(ARG(0), buf, &len);
+    // A string argument is already its own string: returning it directly
+    // skips the intern lookup (hash + probe + memcmp) per call.
+    if (isKind(ARG(0), O_STR)) { RET(0, ARG(0)); return 1; }
     RET(0, newStr(s, len));
     return 1;
 }

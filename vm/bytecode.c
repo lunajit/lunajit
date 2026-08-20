@@ -104,7 +104,7 @@ Proto *readProto(Reader *r) {
                 fail("closure constant out of range");
             break;
         }
-        case GETFIELD: case SETFIELD: case ADDK: case SUBK: case MULK: {
+        case GETFIELD: case SETFIELD: case ADDK: case SUBK: case MULK: case MODK: {
             if (op[3] > p->numConsts) fail("constant index out of range");
             break;
         }
