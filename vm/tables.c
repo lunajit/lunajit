@@ -2,6 +2,7 @@
 
 #include "error.h"
 #include "gc.h"
+#include "prof.h"
 #include "tables.h"
 
 Table *newTable(void) {
@@ -52,6 +53,7 @@ Table *newTableSized(uint32_t n, uint32_t h) {
 }
 
 void tabSet(Table *t, Value key, Value v) {
+    if (profEnabled) profSlow(SLOW_TABSET);
     if (isNil(key)) fail("table index is nil");
     if (isNum(key) && asNum(key) != asNum(key)) fail("table index is NaN");
     uint32_t ai;

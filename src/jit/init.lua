@@ -62,6 +62,43 @@ local ceil = math.ceil
 local M = {}
 
 -- ============================================================================
+-- Profiler bridge (LJ_PROFILE=1)
+-- ============================================================================
+
+-- jit.on()/jit.off(): the VM publishes the natives on the `jit` global
+-- before this module loads (see openLibs); the bundle then replaces the
+-- global with this module, so capture them here. Off turns off both the hot
+-- counters and dispatch into already-compiled machine code, for
+-- before/after benchmark comparisons. `_prof` (a boolean the VM set when
+-- LJ_PROFILE is on) switches the compile-failure recorder on.
+local nativeOn, nativeOff, nativeRt, nativeProf
+local failures   -- compile failures (the JIT's NYI paths), for the report
+local recordFail
+do
+	local g = type(jit) == "table" and jit or nil
+	if g and g.version == nil then   -- not LuaJIT's own jit table (host toolchain)
+		nativeOn, nativeOff, nativeRt, nativeProf = g.on, g.off, g.rt, g._prof
+	end
+end
+if nativeProf then failures = {} end
+-- The code generator resolves the jitRt* helper addresses through jit.rt.
+codegen.setNativeRt(nativeRt)
+
+-- Records a compile failure for the profiler's report: the chunk name (the
+-- proto's srcName, a NUL-terminated C string at offset 72 of the Proto,
+-- vm/value.h) and the reason. Only when LJ_PROFILE is set.
+recordFail = function(base, where, err)
+	if not failures then return end
+	local p = ffi.cast(ffi.ptr(ffi.u8), base)
+	local src = ffi.cast(ffi.ptr, ffi.cast(ffi.ptr(ffi.u64), p + 72)[0])
+	local name = ffi.cast(ffi.u64, src) == 0 and "?" or ffi.string(src)
+	failures[#failures + 1] = name .. where .. ": " .. tostring(err)
+end
+
+-- The VM's profiler report reads this table at exit (profPrint in vm/prof.c).
+M._failures = failures
+
+-- ============================================================================
 -- Executable memory and the callable struct (lj VM only)
 -- ============================================================================
 
@@ -155,9 +192,11 @@ end
 ---@return cdata?
 function M._hot(closure, fromLoop)
 	if not onLj then return nil end
+	local protoAddr
 	local ok, fn = pcall(function()
 		setup()
-		local proto = reflectProto(peekPtr(ffi.addr(closure), 16))
+		protoAddr = peekPtr(ffi.addr(closure), 16)
+		local proto = reflectProto(protoAddr)
 		if M.debug then
 			io.stderr:write("jit: hot fromLoop=", tostring(fromLoop), " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")
 			for i = 1, #proto.ops do
@@ -182,10 +221,9 @@ function M._hot(closure, fromLoop)
 	end)
 	if ok then return fn end
 	if M.debug then io.stderr:write("jit: ", tostring(fn), "\n") end
+	recordFail(protoAddr, " (function)", fn)
 	return nil
 end
-
---- The VM's hot-loop trigger (see jitHotLoop in vm/interp.c): compiles the
 --- numeric for-loop whose FLOOP is at floopPc (1-based) into a machine-code
 --- region and returns it as a jit struct. The VM enters the region on the
 --- loop's back-edge (on-stack replacement); the region runs the loop to
@@ -195,9 +233,11 @@ end
 ---@return cdata?
 function M._hotloop(closure, floopPc)
 	if not onLj then return nil end
+	local protoAddr
 	local ok, fn = pcall(function()
 		setup()
-		local proto = reflectProto(peekPtr(ffi.addr(closure), 16))
+		protoAddr = peekPtr(ffi.addr(closure), 16)
+		local proto = reflectProto(protoAddr)
 		local ops = proto.ops
 		local hi = floopPc
 		if not ops[hi] or ops[hi][1] ~= Op.FLOOP then error("jit: not a for-loop edge", 0) end
@@ -226,6 +266,7 @@ function M._hotloop(closure, floopPc)
 	end)
 	if ok then return fn end
 	if M.debug then io.stderr:write("jit: ", tostring(fn), "\n") end
+	recordFail(protoAddr, " (loop pc " .. floopPc .. ")", fn)
 	return nil
 end
 
@@ -252,15 +293,31 @@ end
 -- global with this module, so capture them here. Off turns off both the hot
 -- counters and dispatch into already-compiled machine code, for
 -- before/after benchmark comparisons.
-local nativeOn, nativeOff, nativeRt
+local nativeOn, nativeOff, nativeRt, nativeProf
+local failures   -- profiler mode (LJ_PROFILE=1): compile failures (NYI paths)
 do
 	local g = type(jit) == "table" and jit or nil
 	if g and g.version == nil then   -- not LuaJIT's own jit table (host toolchain)
-		nativeOn, nativeOff, nativeRt = g.on, g.off, g.rt
+		nativeOn, nativeOff, nativeRt, nativeProf = g.on, g.off, g.rt, g._prof
 	end
 end
+if nativeProf then failures = {} end
 -- The code generator resolves the jitRt* helper addresses through jit.rt.
 codegen.setNativeRt(nativeRt)
+
+-- Records a compile failure for the profiler's report: the chunk name (the
+-- proto's srcName, a NUL-terminated C string at offset 72 of the Proto,
+-- vm/value.h) and the reason. Only when LJ_PROFILE is set.
+local function recordFail(base, where, err)
+	if not failures then return end
+	local p = ffi.cast(ffi.ptr(ffi.u8), base)
+	local src = ffi.cast(ffi.ptr, ffi.cast(ffi.ptr(ffi.u64), p + 72)[0])
+	local name = ffi.cast(ffi.u64, src) == 0 and "?" or ffi.string(src)
+	failures[#failures + 1] = name .. where .. ": " .. tostring(err)
+end
+
+--- Publishes the recorded failures for the VM's profiler report.
+M._failures = failures
 
 --- Turns the JIT on (the default; LJ_NOJIT starts it off).
 function M.on() if onLj and nativeOn then nativeOn() end end

@@ -10,6 +10,7 @@
 #include "gc.h"
 #include "interp.h"
 #include "meta.h"
+#include "prof.h"
 #include "strings.h"
 #include "tables.h"
 
@@ -105,7 +106,10 @@ static void jitHot(Closure *cl, int fromLoop) {
     jitCompiling++;
     int got = call(h, args, n, ret, 1);
     jitCompiling--;
-    if (got == 1 && isKind(ret[0], O_CD)) p->jit = ret[0];
+    if (got == 1 && isKind(ret[0], O_CD)) {
+        p->jit = ret[0];
+        if (profEnabled) profCompiledFn();
+    }
 }
 
 // A numeric for-loop's back-edge crossed the hot threshold: hand the closure
@@ -139,6 +143,7 @@ static void jitHotLoop(Closure *cl, int floopPc) {
     if (got == 1 && isKind(ret[0], O_CD)) {
         p->region = ret[0];
         p->regionPc = floopPc;
+        if (profEnabled) profCompiledRegion();
         // The region owns the loop now; zero the counter so the back-edge
         // bursts that triggered it don't immediately also trigger a
         // whole-function compile (wasteful for one-shot calls like a
@@ -167,6 +172,7 @@ static int callJit(CData *j, Closure *cl, Value *args, int nargs, Value *ret, in
     int got = jitRunCode(jit, cl, args, nargs, ret, nres);
     if (got >= 0) {
         if (nres >= 0 && got > nres) got = nres;
+        if (profEnabled) profJitCall();
         return got;
     }
     // The code ran and bailed (when it was skipped, jitRunCode left bails
@@ -188,6 +194,11 @@ static int callJit(CData *j, Closure *cl, Value *args, int nargs, Value *ret, in
 // code's register slots live in an ordinary stack frame on it.
 // The interpreter's own op cases call the same helpers, so the two never
 // drift apart.
+
+// The generated code's slow path: every jitRt* helper is a call out of
+// machine code, counted per helper so the report shows which VM services
+// the compiled code leans on.
+#define PROF_RT(k) do { if (profEnabled) profRt(k); } while (0)
 
 // The GETTAB/GETFIELD fast paths: a plain table answers directly, and so
 // does the common one-level __index chain (instance -> class table).  Fills
@@ -267,18 +278,21 @@ static inline Value constKey(const Proto *p, uint8_t c) {
 }
 
 Value jitRtGettab(Value t, Value k) {
+    PROF_RT(RT_GETTAB);
     Value v;
     if (gettabFast(t, k, &v)) return v;
     return index(t, k);
 }
 
 void jitRtSettab(Value t, Value k, Value v) {
+    PROF_RT(RT_SETTAB);
     if (!settabFast(t, k, v)) newindex(t, k, v);
 }
 
-Value jitRtNewtab(void) { return obj(newTable()); }
+Value jitRtNewtab(void) { PROF_RT(RT_NEWTAB); return obj(newTable()); }
 
 Value jitRtConcat(Value x, Value y) {
+    PROF_RT(RT_CONCAT);
     char xb[32], yb[32];
     uint32_t xl, yl;
     if ((!isNum(x) && !isKind(x, O_STR) && !isKind(x, O_CD)) ||
@@ -297,15 +311,16 @@ Value jitRtConcat(Value x, Value y) {
     return v;
 }
 
-Value jitRtGlobals(void) { return globals; }
+Value jitRtGlobals(void) { PROF_RT(RT_GLOBALS); return globals; }
 
 // pow for the POW op: not a Value helper like the others but a bare f64
 // function the generated code calls with its operands already in xmm
 // registers, exactly like an inlined foreign call. Calling the same libm
 // pow the interpreter's ARITH macro calls keeps results bit-identical.
-double jitRtPow(double x, double y) { return pow(x, y); }
+double jitRtPow(double x, double y) { PROF_RT(RT_POW); return pow(x, y); }
 
 Value jitRtLen(Value x) {
+    PROF_RT(RT_LEN);
     Value h = getmeta(x, MM_LEN);
     if (!isNil(h)) return call1(h, x, x);
     if (isKind(x, O_STR)) return num(((Str *)asObj(x))->len);
@@ -322,6 +337,7 @@ Value jitRtLen(Value x) {
 // with nil, exactly like the interpreter's CALL case. maxout bounds the
 // results to the slots the generated frame actually has.
 int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, int maxout) {
+    PROF_RT(RT_CALL);
     if (nargs < 0) nargs = 0;
     if (nargs > REGS) fail("too many arguments");
     Value args[REGS], out[REGS];
@@ -337,6 +353,7 @@ int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, in
 // slots at slotA and returns the count (the generated code turns it into
 // its frame top).
 int jitRtVararg(Value *slotA, const Value *va, int nva) {
+    PROF_RT(RT_VARARG);
     if (nva < 0) nva = 0;
     for (int j = 0; j < nva; j++) slotA[-j] = va[j];
     return nva;
@@ -345,6 +362,7 @@ int jitRtVararg(Value *slotA, const Value *va, int nva) {
 // VARARG packing (`function f(...xs)`): the varargs as a table with an `n`
 // field, like the interpreter's VARARG case.
 Value jitRtVarargPack(const Value *va, int nva) {
+    PROF_RT(RT_VPACK);
     if (nva < 0) nva = 0;
     Table *t = newTable();
     for (int j = 0; j < nva; j++) tabSet(t, num(j + 1), va[j]);
@@ -355,6 +373,7 @@ Value jitRtVarargPack(const Value *va, int nva) {
 // SETLIST: t[idx + j] = slotB[-j] for j in 0..count-1, like the
 // interpreter's case but reading the generated code's descending slots.
 void jitRtSetlist(Value t, Value idx, const Value *slotB, int count) {
+    PROF_RT(RT_SETLIST);
     if (!isKind(t, O_TAB)) fail("attempt to index a non-table value");
     Table *tt = asObj(t);
     double base = asNum(idx);
@@ -411,6 +430,7 @@ Value jitRtClosure(Value proto, Closure *parent, Value *slot0, Upval **open) {
 // all of them, at frame exit), like the interpreter's CLOSE case and its
 // frame teardown.
 void jitRtClose(Upval **open, Value *slotA) {
+    PROF_RT(RT_CLOSE);
     Upval **link = open;
     while (*link) {
         Upval *u = *link;
@@ -423,8 +443,9 @@ void jitRtClose(Upval **open, Value *slotA) {
 
 // Boxing helpers for inlined foreign calls with pointer or string results,
 // exactly callForeign's F_PTR and F_STR cases.
-Value jitRtPtrbox(void *p) { return p ? newPtrCdata(p) : NIL; }
+Value jitRtPtrbox(void *p) { PROF_RT(RT_PTRBOX); return p ? newPtrCdata(p) : NIL; }
 Value jitRtStrbox(const char *p) {
+    PROF_RT(RT_STRBOX);
     return p ? newStr(p, (uint32_t)strlen(p)) : NIL;
 }
 
@@ -490,6 +511,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         i = ip; ip += 4;                                        \
         a = i[1]; b = i[2]; c = i[3];                           \
         if (i[0] > FLOOP) fail("bad opcode");                  \
+        profExec(p, i[0], (uint32_t)CURPC);                     \
         goto *dispatch[i[0]];                                   \
     } while (0)
 
@@ -762,8 +784,22 @@ L_FLOOP: {
                         // The region reads and writes the registers in
                         // place; it returns the continuation pc (1-based)
                         // after the loop, or <= 0 after a guard failure.
+                        if (profEnabled && isNum(R[a]) && isNum(R[a + 1]) && isNum(R[a + 2])) {
+                            // The remaining iterations, from the loop state
+                            // at the back-edge: attribute the region's body
+                            // ops back to the proto's pcs.  The region runs
+                            // the loop to completion, so this is the exact
+                            // body count unless it bails (the rerun then
+                            // double-counts; profiling is approximate).
+                            double fin = asNum(R[a + 1]), step = asNum(R[a + 2]), it = asNum(R[a]);
+                            uint64_t iters = 1;
+                            if (step > 0 && it <= fin) iters = (uint64_t)((fin - it) / step) + 1;
+                            else if (step < 0 && it >= fin) iters = (uint64_t)((it - fin) / (-step)) + 1;
+                            profRegion(pp, thisPc, iters);
+                        }
                         int cont = jitRunCode(j, cl, R, 0, R, 0);
                         if (cont > 0) { ip = code + (size_t)(cont - 1) * 4; NEXT(); }
+                        if (profEnabled) profBail();
                         j->bails++;
                         // Fallback: resume at the FPREP (the back-edge
                         // targets the body's first op; the FPREP precedes it).

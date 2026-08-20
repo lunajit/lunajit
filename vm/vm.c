@@ -28,6 +28,7 @@
 #include "gc.h"
 #include "interp.h"
 #include "natives.h"
+#include "prof.h"
 #include "strings.h"
 #include "tables.h"
 #include "value.h"
@@ -86,6 +87,7 @@ int main(int argc, char **argv) {
     }
 
     gcInit(&argc);
+    profInit();
     globals = obj(newTable());
     gcRoot(&globals);
     gcRoot(&errValue);
@@ -96,6 +98,10 @@ int main(int argc, char **argv) {
     runImage(STDLIB, (size_t)(STDLIB_END - STDLIB), "src/stdlib/init.lua", &prims, 1, &ret);
     if (runImage(COMPILER, (size_t)(COMPILER_END - COMPILER), "<compiler>", NULL, 0, &ret) > 0)
         compilerFn = ret;
+    // Whether profiling is on, for the Lua-side jit bundle (it records
+    // compile failures for the profiler's report; see src/jit/init.lua).
+    // The stdlib has published the native jit table into globals by now.
+    tabSet(asObj(tabGet(asObj(globals), str("jit"))), str("_prof"), boo(profEnabled));
     runImage(JIT, (size_t)(JIT_END - JIT), "<jit>", NULL, 0, &ret);   // publishes the `jit` global
 
     if (runImage(data, size, path, NULL, 0, &ret) > 0) {
@@ -103,6 +109,7 @@ int main(int argc, char **argv) {
         putchar('\n');
     }
     free(data);
+    profPrint();
     gcShutdown();
     return 0;
 }
