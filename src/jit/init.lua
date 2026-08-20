@@ -240,7 +240,7 @@ function M._hotloop(closure, floopPc)
 		local proto = reflectProto(protoAddr)
 		local ops = proto.ops
 		local hi = floopPc
-		if not ops[hi] or ops[hi][1] ~= Op.FLOOP then error("jit: not a for-loop edge", 0) end
+		if not ops[hi] or (ops[hi][1] ~= Op.FLOOP and ops[hi][1] ~= Op.FFLOOP) then error("jit: not a for-loop edge", 0) end
 		-- The FLOOP jumps back to the body's first op; the FPREP precedes it
 		-- and skips to hi + 1 when the range is empty.
 		local lo = hi + ops[hi][3]
@@ -355,5 +355,6 @@ end
 -- Exposed for the tests running on the host toolchain.
 M._decode = readChunk
 M._compileProto = compileProto
+M._op = Op
 
 return M

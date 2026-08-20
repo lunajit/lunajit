@@ -89,6 +89,7 @@ static void jitHot(Closure *cl, int fromLoop) {
     if (name && (!strcmp(name, "<jit>") || !strcmp(name, "<compiler>"))) {
         p->jit = FALSE;
         p->region = FALSE;
+        p->region2 = FALSE;
         return;
     }
     // jit._hot is resolved fresh: at startup the counters can cross the
@@ -117,9 +118,17 @@ static void jitHot(Closure *cl, int fromLoop) {
 // region to machine code. From then on the FLOOP case runs the region
 // directly; a guard failure inside returns to the interpreter at the FPREP
 // (the region body has no observable side effects, so re-running it is
-// exact).
+// exact). Two region slots per proto: the two most common hot loops per
+// function each get their own region; a further hot loop stays interpreted.
 static void jitHotLoop(Closure *cl, int floopPc) {
     Proto *p = cl->proto;
+    // Pick a free slot before the blacklist checks, so a failure only
+    // blacklists the slot this loop would have used.
+    Value *slot;
+    int32_t *slotPc;
+    if (isNil(p->region)) { slot = &p->region; slotPc = &p->regionPc; }
+    else if (isNil(p->region2)) { slot = &p->region2; slotPc = &p->regionPc2; }
+    else { p->calls = 0; return; }   // both slots taken: stay interpreted
     // A trigger during another compile must not recursively start a compile
     // (the compiler itself is running, so this proto is a helper it called).
     // Reset instead of blacklisting: the blacklist is permanent, and a
@@ -129,20 +138,20 @@ static void jitHotLoop(Closure *cl, int floopPc) {
     // (the compiler inspects VM memory while it runs).
     const char *name = p->srcName;
     if (name && (!strcmp(name, "<jit>") || !strcmp(name, "<compiler>"))) {
-        p->region = FALSE;
+        *slot = FALSE;
         return;
     }
     Value m = tabGet(asObj(globals), str("jit"));
     Value h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hotloop")) : NIL;
     if (!isKind(h, O_CLO)) { p->calls = 0; return; }   // not loaded yet: retry later
-    p->region = FALSE;   // blacklist first: a failing compile never retries
+    *slot = FALSE;   // blacklist first: a failing compile never retries
     Value args[2] = { obj(cl), num(floopPc + 1) }, ret[1];
     jitCompiling++;
     int got = call(h, args, 2, ret, 1);
     jitCompiling--;
     if (got == 1 && isKind(ret[0], O_CD)) {
-        p->region = ret[0];
-        p->regionPc = floopPc;
+        *slot = ret[0];
+        *slotPc = floopPc;
         if (profEnabled) profCompiledRegion();
         // The region owns the loop now; zero the counter so the back-edge
         // bursts that triggered it don't immediately also trigger a
@@ -241,19 +250,39 @@ static inline bool getByteCdata(Value t, Value k, Value *out) {
 // common paths — an occupied array slot and a hash write on a table without
 // a metatable — write inline, so the interpreter's hot table stores never
 // call out to tabSet.  Returns true when handled; false sends the caller to
-// newindex().
+// newindex().  always_inline: the interpreter's SETTAB/SETFIELD cases are
+// its hottest stores, and gcc -O2 otherwise emits this as a call (it calls
+// the non-inlinable tabSet on its slow paths), which cost ~12% of the
+// tables benchmark.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
 static inline bool settabFast(Value t, Value k, Value v) {
     if (!isKind(t, O_TAB)) return false;
     Table *tt = asObj(t);
     if (isNil(k) || (isNum(k) && asNum(k) != asNum(k))) { tabSet(tt, k, v); return true; }
     uint32_t ai;
     if (arrayKey(k, &ai)) {
-        if (ai <= tt->alen && (!tt->meta || !isNil(tt->arr[ai - 1]))) {
+        if (ai <= tt->alen) {
+            if (!tt->meta || !isNil(tt->arr[ai - 1])) {
+                gcSet(&tt->arr[ai - 1], v);
+                return true;
+            }
+            // A nil slot behind a metatable: the key is absent, so __newindex
+            // decides (unless the key lives in the hash part).
+            if (!isNil(tabGet(tt, k))) { tabSet(tt, k, v); return true; }
+            return false;
+        }
+        // A plain append past the border with room in the array part needs no
+        // tabSet call: write the slot and extend the border, exactly like
+        // tabSet's append path (which still handles growth).  Metatables
+        // route through __newindex instead, as tabSet would.
+        if (!tt->meta && ai == tt->alen + 1 && !isNil(v) && ai <= tt->acap) {
             gcSet(&tt->arr[ai - 1], v);
+            tt->alen = ai;
             return true;
         }
-        // An array key past the border, or a nil slot behind a metatable:
-        // tabSet's append/delete rules and __newindex decide.
+        // Growth, sparse keys, or deletes: tabSet's full rules apply.
         if (!tt->meta || !isNil(tabGet(tt, k))) { tabSet(tt, k, v); return true; }
         return false;
     }
@@ -272,9 +301,10 @@ static inline bool settabFast(Value t, Value k, Value v) {
 }
 
 // The key of a GETFIELD/SETFIELD op: the constant index in c, with the
-// LOADK convention that out-of-range indices read as nil.
+// LOADK convention that out-of-range indices read as nil (the index is
+// validated at load, so only the nil constant 0 is special-cased here).
 static inline Value constKey(const Proto *p, uint8_t c) {
-    return c <= p->numConsts ? p->consts[c] : NIL;
+    return p->consts[c];
 }
 
 Value jitRtGettab(Value t, Value k) {
@@ -342,7 +372,18 @@ int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, in
     if (nargs > REGS) fail("too many arguments");
     Value args[REGS], out[REGS];
     for (int j = 0; j < nargs; j++) args[j] = argA[-j];
-    int got = call(fn, args, nargs, out, want);
+    int got;
+    if (isKind(fn, O_CLO)) {
+        // A compiled callee runs its machine code directly, skipping call()'s
+        // generic dispatch.  This is the recursion hot path (fib calls
+        // itself through here); callJit falls back to the interpreter on a
+        // bail, exactly as call() would.
+        Value j = ((Closure *)asObj(fn))->proto->jit;
+        if (isKind(j, O_CD)) got = callJit(asObj(j), asObj(fn), args, nargs, out, want);
+        else got = call(fn, args, nargs, out, want);
+    } else {
+        got = call(fn, args, nargs, out, want);
+    }
     int n = want >= 0 ? want : got;
     if (n > maxout) fail("too many results");
     for (int j = 0; j < n; j++) slotA[-j] = j < got ? out[j] : NIL;
@@ -472,8 +513,10 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
 
     Upval *open = NULL;   // unordered list of open upvalues into this frame
     const uint8_t *code = p->code;
-    // ip points at the next instruction; jumps advance it by offset*4.
-    const uint8_t *ip = code, *codeEnd = code + (size_t)p->numOps * 4;
+    // ip points at the next instruction; jumps advance it by offset*4.  Jump
+    // targets are validated when the bytecode is read, so the hot handlers
+    // need no per-jump bounds check.
+    const uint8_t *ip = code;
     int top = 0, nout = 0;
 
     // The traceback frame: an uncaught error reports this pc's position.
@@ -485,23 +528,42 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
 
     // Threaded dispatch: each op ends with NEXT(), which fetches the next
     // instruction and jumps straight to its handler.  Computed goto is a
-    // gcc/clang extension; the switch it replaces had one entry per op.
-    static const void *dispatch[FLOOP + 1] = {
-        [MOVE] = &&L_MOVE, [LOADK] = &&L_LOADK, [GETTAB] = &&L_GETTAB,
-        [SETTAB] = &&L_SETTAB, [GETFIELD] = &&L_GETFIELD, [SETFIELD] = &&L_SETFIELD,
-        [NEWTAB] = &&L_NEWTAB, [LEN] = &&L_LEN, [NOT] = &&L_NOT,
-        [UNM] = &&L_UNM, [BNOT] = &&L_BNOT,
-        [ADD] = &&L_ADD, [SUB] = &&L_SUB, [MUL] = &&L_MUL, [DIV] = &&L_DIV,
-        [IDIV] = &&L_IDIV, [MOD] = &&L_MOD, [POW] = &&L_POW,
+    // gcc/clang extension; the switch it replaced had one entry per op.  The
+    // table covers all 256 opcode bytes: the GNU range designator fills the
+    // no-handler bytes with the fail label (later entries override it), so
+    // the hot dispatch needs no range check and no runtime initialization.
+    // -Woverride-init is scoped off: the range-then-explicit pattern is the
+    // point, and the designator ordering makes the intent unambiguous.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Woverride-init"
+#endif
+    static const void *dispatch[256] = {
+        [0 ... 255] = &&L_BADOP,
+        [MOVE] = &&L_MOVE, [LOADK] = &&L_LOADK,
+        [GETTAB] = &&L_GETTAB, [SETTAB] = &&L_SETTAB,
+        [GETFIELD] = &&L_GETFIELD, [SETFIELD] = &&L_SETFIELD,
+        [NEWTAB] = &&L_NEWTAB, [LEN] = &&L_LEN,
+        [NOT] = &&L_NOT, [UNM] = &&L_UNM, [BNOT] = &&L_BNOT,
+        [ADD] = &&L_ADD, [SUB] = &&L_SUB, [MUL] = &&L_MUL,
+        [DIV] = &&L_DIV, [IDIV] = &&L_IDIV, [MOD] = &&L_MOD,
+        [POW] = &&L_POW,
+        [ADDK] = &&L_ADDK, [SUBK] = &&L_SUBK, [MULK] = &&L_MULK,
         [BAND] = &&L_BAND, [BOR] = &&L_BOR, [BXOR] = &&L_BXOR,
         [SHL] = &&L_SHL, [SHR] = &&L_SHR, [SAR] = &&L_SAR,
         [CONCAT] = &&L_CONCAT, [EQ] = &&L_EQ, [LT] = &&L_LT,
         [LE] = &&L_LE,
-        [JMP] = &&L_JMP, [JF] = &&L_JF, [CALL] = &&L_CALL, [RET] = &&L_RET,
-        [CLOSURE] = &&L_CLOSURE, [GETUPV] = &&L_GETUPV, [SETUPV] = &&L_SETUPV,
-        [CLOSE] = &&L_CLOSE, [VARARG] = &&L_VARARG, [SETLIST] = &&L_SETLIST,
-        [FPREP] = &&L_FPREP, [FLOOP] = &&L_FLOOP
+        [JMP] = &&L_JMP, [JF] = &&L_JF, [CALL] = &&L_CALL,
+        [RET] = &&L_RET,
+        [CLOSURE] = &&L_CLOSURE, [GETUPV] = &&L_GETUPV,
+        [SETUPV] = &&L_SETUPV,
+        [CLOSE] = &&L_CLOSE, [VARARG] = &&L_VARARG,
+        [SETLIST] = &&L_SETLIST, [FPREP] = &&L_FPREP,
+        [FLOOP] = &&L_FLOOP, [FFLOOP] = &&L_FFLOOP,
     };
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
     const uint8_t *i;
     uint8_t a, b, c;
     // Fetches the next instruction and jumps to its handler.  fail never
@@ -510,7 +572,6 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     do {                                                        \
         i = ip; ip += 4;                                        \
         a = i[1]; b = i[2]; c = i[3];                           \
-        if (i[0] > FLOOP) fail("bad opcode");                  \
         profExec(p, i[0], (uint32_t)CURPC);                     \
         goto *dispatch[i[0]];                                   \
     } while (0)
@@ -519,7 +580,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
 L_MOVE: R[a] = R[b]; NEXT();
 L_LOADK: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
-            R[a] = bc <= p->numConsts ? p->consts[bc] : NIL;
+            R[a] = p->consts[bc];   // index validated at load (readProto)
             NEXT();
         }
 L_GETTAB: {
@@ -583,6 +644,22 @@ L_BNOT:
                       int64_t x = toInt(R[b], "attempt to perform bitwise op on a non-number"), \
                               y = toInt(R[c], "attempt to perform bitwise op on a non-number"); \
                       R[a] = bitResult(R[b], R[c], (expr)); NEXT(); }
+// Constant-operand arithmetic (ADDK/SUBK/MULK): R[a] = R[b] <op> K[c], where
+// the constant follows the LOADK convention (index 0 reads as nil).  The
+// fast path checks only the register operand — the constant is a compiled
+// number — and the slow path shares the coerce/arithResult/metamethod
+// machinery with ARITH, with the constant as the second operand.
+#define ARITHK(mm, arith, expr) { Value kv = p->consts[c]; \
+    double x, y; \
+    if (isNum(R[b]) && isNum(kv)) { \
+        x = asNum(R[b]); y = asNum(kv); R[a] = num((expr)); \
+    } else { \
+        ef.pc = CURPC; \
+        if (coerce(R[b], &x) && coerce(kv, &y)) R[a] = arithResult(R[b], kv, arith, (expr)); \
+        else R[a] = metaBin(mm, R[b], kv, \
+                            "attempt to perform arithmetic on a non-number"); \
+    } \
+    NEXT(); }
 
 L_ADD: ARITH(x + y)
 L_SUB: ARITH(x - y)
@@ -591,6 +668,9 @@ L_DIV: ARITH(x / y)
 L_IDIV: ARITH(floor(x / y))
 L_MOD: ARITH(x - floor(x / y) * y)
 L_POW: ARITH(pow(x, y))
+L_ADDK: ARITHK(MM_ADD, ARITH_ADD, x + y)
+L_SUBK: ARITHK(MM_ADD + 1, ARITH_SUB, x - y)
+L_MULK: ARITHK(MM_ADD + 2, ARITH_SUB + 1, x * y)
 L_BAND: BITOP(x & y)
 L_BOR: BITOP(x | y)
 L_BXOR: BITOP(x ^ y)
@@ -612,13 +692,16 @@ L_EQ:
             else R[a] = FALSE;
             NEXT();
 L_LT:
-            if (isKind(R[b], O_STR) && isKind(R[c], O_STR)) {
+            // Numbers first: hot numeric loops (comparisons in fib, for-loop
+            // tests) skip the string kind checks; mixed types fall through to
+            // the same coerce/metamethod path either way.
+            if (isNum(R[b]) && isNum(R[c])) {
+                R[a] = boo(asNum(R[b]) < asNum(R[c]));
+            } else if (isKind(R[b], O_STR) && isKind(R[c], O_STR)) {
                 // Strings may contain NUL bytes, so compare by length, not strcmp.
                 Str *x = asObj(R[b]), *y = asObj(R[c]);
                 int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
                 R[a] = boo(d ? d < 0 : x->len < y->len);
-            } else if (isNum(R[b]) && isNum(R[c])) {
-                R[a] = boo(asNum(R[b]) < asNum(R[c]));
             } else {
                 ef.pc = CURPC;
                 double x, y;
@@ -630,12 +713,12 @@ L_LT:
 L_LE:
             // A native <=, not !(b < a): the latter would report NaN <= x as
             // true.  Lua's metamethod fallback: __le, or `not (b < a)`.
-            if (isKind(R[b], O_STR) && isKind(R[c], O_STR)) {
+            if (isNum(R[b]) && isNum(R[c])) {
+                R[a] = boo(asNum(R[b]) <= asNum(R[c]));
+            } else if (isKind(R[b], O_STR) && isKind(R[c], O_STR)) {
                 Str *x = asObj(R[b]), *y = asObj(R[c]);
                 int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
                 R[a] = boo(d ? d < 0 : x->len <= y->len);
-            } else if (isNum(R[b]) && isNum(R[c])) {
-                R[a] = boo(asNum(R[b]) <= asNum(R[c]));
             } else {
                 ef.pc = CURPC;
                 double x, y;
@@ -655,15 +738,13 @@ L_LE:
             NEXT();
 L_JMP: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
-            ip += (int16_t)bc * 4;
-            if (ip < code || ip >= codeEnd) fail("pc out of range");
+            ip += (int16_t)bc * 4;   // target validated at load (readProto)
             NEXT();
         }
 L_JF: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             if (isFalsy(R[a])) {
                 ip += (int16_t)bc * 4;
-                if (ip < code || ip >= codeEnd) fail("pc out of range");
             }
             NEXT();
         }
@@ -746,10 +827,62 @@ L_FPREP: {
             R[a] = num(it); R[a + 1] = num(fin); R[a + 2] = num(step);
             if (step < 0 ? it < fin : it > fin) {
                 ip += (int16_t)bc * 4;
-                if (ip < code || ip >= codeEnd) fail("pc out of range");
+                NEXT();
             }
             NEXT();
         }
+// The shared back-edge of the numeric-for ops (FLOOP and FFLOOP): run a
+// compiled region when one owns this loop, count towards compilation
+// otherwise, then jump.  The jump target was validated when the bytecode
+// was read (see readProto), so no per-iteration bounds check.
+#define LOOP_BACKEDGE(bc) do {                                         \
+            if (jitEnabled) {                                           \
+                ef.pc = CURPC;                                          \
+                int thisPc = CURPC;                                     \
+                Proto *pp = cl->proto;                                  \
+                /* Which slot owns this loop's region: 0, 1, or -1 (none). */ \
+                int which = -1;                                         \
+                if (isKind(pp->region, O_CD) && pp->regionPc == thisPc) which = 0; \
+                else if (isKind(pp->region2, O_CD) && pp->regionPc2 == thisPc) which = 1; \
+                if (which >= 0) {                                       \
+                    Value reg = which ? pp->region2 : pp->region;      \
+                    Jit *j = (Jit *)((CData *)asObj(reg))->data;       \
+                    if (j->bails > JIT_MAX_BAILS) {                    \
+                        if (which) pp->region2 = FALSE; else pp->region = FALSE;   /* bails out too often: blacklist */ \
+                        /* fall through to the ordinary back-edge below */ \
+                    } else {                                            \
+                        /* The region reads and writes the registers in  */ \
+                        /* place; it returns the continuation pc (1-based) */ \
+                        /* after the loop, or <= 0 after a guard failure. */ \
+                        if (profEnabled && isNum(R[a]) && isNum(R[a + 1]) && isNum(R[a + 2])) { \
+                            /* The remaining iterations, from the loop state */ \
+                            /* at the back-edge: attribute the region's body */ \
+                            /* ops back to the proto's pcs.  The region runs */ \
+                            /* the loop to completion, so this is the exact */ \
+                            /* body count unless it bails (the rerun then   */ \
+                            /* double-counts; profiling is approximate).    */ \
+                            double fin = asNum(R[a + 1]), step = asNum(R[a + 2]), it = asNum(R[a]); \
+                            uint64_t iters = 1;                         \
+                            if (step > 0 && it <= fin) iters = (uint64_t)((fin - it) / step) + 1; \
+                            else if (step < 0 && it >= fin) iters = (uint64_t)((it - fin) / (-step)) + 1; \
+                            profRegion(pp, thisPc, iters);              \
+                        }                                               \
+                        int cont = jitRunCode(j, cl, R, 0, R, 0);      \
+                        if (cont > 0) { ip = code + (size_t)(cont - 1) * 4; NEXT(); } \
+                        if (profEnabled) profBail();                    \
+                        j->bails++;                                     \
+                        /* Fallback: resume at the FPREP (the back-edge */ \
+                        /* targets the body's first op; the FPREP precedes it). */ \
+                        ip = i + (int64_t)(int16_t)(bc) * 4;            \
+                        NEXT();                                         \
+                    }                                                   \
+                } else if ((isNil(pp->region) || isNil(pp->region2)) && ++pp->calls >= jitThresholdGet()) { \
+                    jitHotLoop(cl, thisPc);                             \
+                }                                                       \
+            }                                                           \
+            ip += (int16_t)(bc) * 4;                                    \
+            NEXT();                                                     \
+        } while (0)
 L_FLOOP: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             int looping;
@@ -768,52 +901,19 @@ L_FLOOP: {
                 looping = step < 0 ? it >= fin : it <= fin;
             }
             if (!looping) NEXT();
-            // The back-edge: run a compiled region when there is one, count
-            // towards compilation otherwise.  The region and its counter are
-            // shared by every closure of the proto.
-            if (jitEnabled) {
-                ef.pc = CURPC;
-                int thisPc = CURPC;
-                Proto *pp = cl->proto;
-                if (isKind(pp->region, O_CD) && pp->regionPc == thisPc) {
-                    Jit *j = (Jit *)((CData *)asObj(pp->region))->data;
-                    if (j->bails > JIT_MAX_BAILS) {
-                        pp->region = FALSE;   // bails out too often: blacklist
-                        // fall through to the ordinary back-edge below
-                    } else {
-                        // The region reads and writes the registers in
-                        // place; it returns the continuation pc (1-based)
-                        // after the loop, or <= 0 after a guard failure.
-                        if (profEnabled && isNum(R[a]) && isNum(R[a + 1]) && isNum(R[a + 2])) {
-                            // The remaining iterations, from the loop state
-                            // at the back-edge: attribute the region's body
-                            // ops back to the proto's pcs.  The region runs
-                            // the loop to completion, so this is the exact
-                            // body count unless it bails (the rerun then
-                            // double-counts; profiling is approximate).
-                            double fin = asNum(R[a + 1]), step = asNum(R[a + 2]), it = asNum(R[a]);
-                            uint64_t iters = 1;
-                            if (step > 0 && it <= fin) iters = (uint64_t)((fin - it) / step) + 1;
-                            else if (step < 0 && it >= fin) iters = (uint64_t)((it - fin) / (-step)) + 1;
-                            profRegion(pp, thisPc, iters);
-                        }
-                        int cont = jitRunCode(j, cl, R, 0, R, 0);
-                        if (cont > 0) { ip = code + (size_t)(cont - 1) * 4; NEXT(); }
-                        if (profEnabled) profBail();
-                        j->bails++;
-                        // Fallback: resume at the FPREP (the back-edge
-                        // targets the body's first op; the FPREP precedes it).
-                        ip = i + (int64_t)(int16_t)bc * 4;
-                        NEXT();
-                    }
-	                } else if (isNil(pp->region) && ++pp->calls >= jitThresholdGet()) {
-	                    jitHotLoop(cl, thisPc);
-	                }
-            }
-            ip += (int16_t)bc * 4;
-            if (ip < code || ip >= codeEnd) fail("pc out of range");
-            NEXT();
+            LOOP_BACKEDGE(bc);
         }
+L_FFLOOP: {
+            uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
+            // The compiler proved the body never writes R[a..a+2], so the
+            // FPREP's coerced numbers survive: no per-iteration type checks.
+            double fin = asNum(R[a + 1]), step = asNum(R[a + 2]);
+            double it = asNum(R[a]) + step;
+            R[a] = num(it);
+            if (!(step < 0 ? it >= fin : it <= fin)) NEXT();
+            LOOP_BACKEDGE(bc);
+        }
+#undef LOOP_BACKEDGE
 L_SETLIST: {
             ef.pc = CURPC;
             if (!isKind(R[a], O_TAB)) fail("attempt to index a non-table value");
@@ -822,6 +922,7 @@ L_SETLIST: {
             for (int j = b; j < top; j++) tabSet(t, num(idx + (j - b)), R[j]);
             NEXT();
         }
+L_BADOP: fail("bad opcode");
 
 #undef NEXT
 #undef CURPC

@@ -7,7 +7,11 @@
 # variants of each platform are both shown; the header names are colored
 # by platform — lj cyan, luajit blue, lua dark blue.
 #
-# Usage: benchmarks/run.sh [runs]
+# Usage: benchmarks/run.sh [runs] [vm...]
+#
+# The trailing vm... arguments select which platforms to show (default:
+# every installed one); pass e.g. `lj lj-int lua` to compare against PUC
+# Lua without the jitted LuaJIT columns.
 #
 # Missing interpreters are skipped. Override the binaries with the
 # LJ, LUAJIT, and LUA environment variables.
@@ -16,6 +20,7 @@ set -u
 cd "$(dirname "$0")/.."
 
 RUNS=${1:-3}
+[ "$#" -gt 0 ] && shift
 LJ=${LJ:-vm/target/lj}
 LUAJIT=${LUAJIT:-luajit}
 LUA=${LUA:-lua}
@@ -35,9 +40,14 @@ BLUE=$(printf "\033[34m")          # luajit
 DBLUE=$(printf "\033[38;5;24m")    # lua — dark blue
 
 # The installed platforms (jitted and unjitted variants), in display order.
+# Explicit vm... arguments override the auto-detected list.
 vms="lj lj-int"
-command -v "$LUAJIT" >/dev/null 2>&1 && vms="$vms luajit luajit-int"
-command -v "$LUA" >/dev/null 2>&1 && vms="$vms lua"
+if [ "$#" -gt 0 ]; then
+    vms="$*"
+else
+    command -v "$LUAJIT" >/dev/null 2>&1 && vms="$vms luajit luajit-int"
+    command -v "$LUA" >/dev/null 2>&1 && vms="$vms lua"
+fi
 
 # The table geometry: the benchmark column, then one 13-char column per
 # platform, with " │ " separators (see the row and separator printers).

@@ -117,6 +117,11 @@ local Op = {
 	SETLIST = 37, -- R[a][R[c] + i] = R[b + i] for every value up to the stack top
 	FPREP   = 38, -- numeric-for entry: if R[a] crosses limit R[a+1] (step R[a+2]), pc += b  (WIDE, signed)
 	FLOOP   = 39, -- R[a] += R[a+2]; while R[a] has not crossed R[a+1], pc += b  (WIDE, signed)
+	ADDK    = 40, -- R[a] = R[b] + K[c]
+	SUBK    = 41, -- R[a] = R[b] - K[c]
+	MULK    = 42, -- R[a] = R[b] * K[c]
+	FFLOOP  = 43, -- like FLOOP, but the body cannot write R[a..a+2]: the FPREP's
+	              -- coerced numbers survive, so the interpreter skips its type checks  (WIDE, signed)
 }
 
 --- Ops whose b operand is a 16-bit field spanning encoded bytes 3-4.
@@ -126,6 +131,7 @@ local WIDE = {
 	[Op.JF] = true,
 	[Op.FPREP] = true,
 	[Op.FLOOP] = true,
+	[Op.FFLOOP] = true,
 	[Op.CLOSURE] = true,
 }
 
@@ -217,6 +223,14 @@ for name, op in pairs({
 	Proto[name] = function(self, dst, a, b) return self:emit(op, dst, a, b) end
 end
 
+-- Constant-operand arithmetic: R[dst] = R[a] <op> K[k].  The compiler emits
+-- these instead of loadConstant + <op> when the constant index fits a byte,
+-- so a hot loop never re-loads the constant.  k must be 1..255 (0 reads nil,
+-- like LOADK, and is left to the register form).
+for name, op in pairs({ addK = Op.ADDK, subK = Op.SUBK, mulK = Op.MULK }) do
+	Proto[name] = function(self, dst, a, k) return self:emit(op, dst, a, k) end
+end
+
 --- pc += offset
 function Proto:jmp(offset) return self:emit(Op.JMP, 0, offset) end
 
@@ -227,6 +241,10 @@ function Proto:fprep(a, offset) return self:emit(Op.FPREP, a, offset) end
 --- Numeric-for step: R[a] += R[a+2] and loop back (pc += offset) while the
 --- limit R[a+1] has not been crossed.
 function Proto:floop(a, offset) return self:emit(Op.FLOOP, a, offset) end
+
+--- Numeric-for step with a body that cannot write the loop state: the
+--- interpreter skips FLOOP's per-iteration type checks (see vm/interp.c).
+function Proto:ffloop(a, offset) return self:emit(Op.FFLOOP, a, offset) end
 
 --- if not R[cond] then pc += offset end
 function Proto:jmpIfFalse(cond, offset) return self:emit(Op.JF, cond, offset) end

@@ -523,6 +523,7 @@ NAT(natJitOff) {
         Proto *p = ((Closure *)asObj(ARG(0)))->proto;
         p->jit = FALSE;
         p->region = FALSE;
+        p->region2 = FALSE;
         return 0;
     }
     jitSetEnabled(0);

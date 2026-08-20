@@ -109,6 +109,12 @@ typedef struct Proto {
     Value region;      // the hot-loop region (see jitHotLoop), same encoding
     int32_t calls;     // the hot counter: calls and loop back-edges until compilation
     int32_t regionPc;  // the region's FLOOP op (0-based), -1 when none
+    // A second hot-loop region: one region per proto left the second hot
+    // loop of a function permanently interpreted, so two loops per proto can
+    // now compile.  Field order after srcName is free to change; the Lua-side
+    // reflection (src/jit) reads jit/region at their fixed offsets only.
+    Value region2;
+    int32_t regionPc2;
 } Proto;
 
 typedef struct Upval {

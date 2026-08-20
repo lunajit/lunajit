@@ -35,10 +35,14 @@ Proto *readProto(Reader *r) {
 
     // Hot-compilation state (see interp.c): every closure of the proto
     // shares it, so it starts empty here, at the only place a proto is born.
+    // Two region slots: the two most common hot loops per function each get
+    // their own machine-code region; further loops stay interpreted.
     p->calls = 0;
     p->jit = NIL;
     p->region = NIL;
     p->regionPc = -1;
+    p->region2 = NIL;
+    p->regionPc2 = -1;
 
     // Constant 0 is always nil, so LOADK dst,0 is the nil load.  calloc:
     // the GC can run mid-loop and treats the unfilled tail as nil.
@@ -75,6 +79,38 @@ Proto *readProto(Reader *r) {
     if (!p->code) fail("out of memory");
     memcpy(p->code, r->p, len);
     r->p += len;
+
+    // Validate every jump target once, here at load time, so the interpreter's
+    // hot jump handlers (JMP/JF/FPREP/FLOOP/FFLOOP) need no per-jump bounds
+    // check.  A jump's offset is pc-relative to the *next* instruction.
+    for (uint32_t i = 0; i < p->numOps; i++) {
+        const uint8_t *op = p->code + (size_t)i * 4;
+        switch (op[0]) {
+        case JMP: case JF: case FPREP: case FLOOP: case FFLOOP: {
+            uint16_t bc = (uint16_t)op[2] | ((uint16_t)op[3] << 8);
+            int32_t t = (int32_t)i + 1 + (int16_t)bc;
+            if (t < 0 || t >= (int32_t)p->numOps) fail("pc out of range");
+            break;
+        }
+        // Constant indexes are validated here too, so the hot LOADK,
+        // GETFIELD/SETFIELD, and CLOSURE handlers skip their bounds checks.
+        // 0 is the nil constant (see readProto); CLOSURE additionally needs a
+        // real proto there.  LOADK/CLOSURE carry a 16-bit index; the field
+        // ops a single byte.
+        case LOADK: case CLOSURE: {
+            uint16_t bc = (uint16_t)op[2] | ((uint16_t)op[3] << 8);
+            if (bc > p->numConsts) fail("constant index out of range");
+            if (op[0] == CLOSURE && (bc < 1 || !isKind(p->consts[bc], O_PRO)))
+                fail("closure constant out of range");
+            break;
+        }
+        case GETFIELD: case SETFIELD: case ADDK: case SUBK: case MULK: {
+            if (op[3] > p->numConsts) fail("constant index out of range");
+            break;
+        }
+        default: break;
+        }
+    }
 
     // Debug info: the source position of each op, for error tracebacks.
     size_t dlen = (size_t)p->numOps * 8;

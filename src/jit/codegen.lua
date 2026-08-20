@@ -66,10 +66,12 @@ local SUPPORTED = {
 	[Op.MOVE] = true, [Op.LOADK] = true,
 	[Op.ADD] = true, [Op.SUB] = true, [Op.MUL] = true, [Op.DIV] = true,
 	[Op.IDIV] = true, [Op.MOD] = true, [Op.POW] = true,
+	[Op.ADDK] = true, [Op.SUBK] = true, [Op.MULK] = true,
 	[Op.BAND] = true, [Op.BOR] = true, [Op.BXOR] = true, [Op.BNOT] = true,
 	[Op.SHL] = true, [Op.SHR] = true, [Op.SAR] = true,
 	[Op.UNM] = true, [Op.NOT] = true, [Op.EQ] = true, [Op.LT] = true, [Op.LE] = true,
 	[Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] = true,
+	[Op.FFLOOP] = true,
 	[Op.VARARG] = true, [Op.RET] = true,
 }
 
@@ -270,10 +272,15 @@ local function compileProto(proto, region, closure)
 	local needsCls = proto.numUpvals > 0   -- upvalue ops need the closure (r8)
 	local hasClosure = false        -- CLOSURE ops: an open-upvalue list lives in the frame
 	local needsScratch = false      -- an inlined call marshals integer-class arguments
+	local readsGlobals = false      -- slot 0 (the globals table) is read
 	for i = first, last do
 		if chainSkip[i] then goto continue end
 		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
+		-- The interpreter's R[0] is the globals table; the only way a chunk
+		-- reads it is as a table operand.
+		if (op == Op.GETTAB or op == Op.GETFIELD) and b == 0 then readsGlobals = true end
+		if (op == Op.SETTAB or op == Op.SETFIELD) and a == 0 then readsGlobals = true end
 		if op == Op.CALL then
 			if inlineInfo[i] then
 				touch(a)
@@ -374,7 +381,7 @@ local function compileProto(proto, region, closure)
 		elseif op == Op.JF then
 			touch(a)
 			targets[i + 1 + b] = true
-		elseif op == Op.FPREP or op == Op.FLOOP then
+		elseif op == Op.FPREP or op == Op.FLOOP or op == Op.FFLOOP then
 			touch(a) touch(a + 1) touch(a + 2)
 			targets[i + 1 + b] = true
 		elseif op == Op.NOT or op == Op.BNOT then
@@ -456,9 +463,11 @@ local function compileProto(proto, region, closure)
 		m:bxor(rax, rax)
 		m:store(rbp, openOff, rax)    -- the open-upvalue list starts empty
 	end
-	if rt and usesRt and not region then
+	if rt and not region and readsGlobals then
 		-- R[0] is the globals table: fetch it from the VM, so GETTAB/SETTAB
-		-- on globals work exactly like in the interpreter.
+		-- on globals work exactly like in the interpreter.  Only when the
+		-- chunk actually reads slot 0 — a hot recursive function that never
+		-- touches globals pays nothing for it.
 		m:mov(rax, rt.globals)
 		m:call(rax)
 		m:store(rbp, slot(0), rax)
@@ -1320,13 +1329,44 @@ local function compileProto(proto, region, closure)
 			end
 		else
 			-- CLOSURE..FLOOP: closures, upvalues, varargs, and the for-loop ops.
-			if op == Op.FLOOP then
+			-- The constant-operand arithmetic ops (ADDK/SUBK/MULK) sit above
+			-- FLOOP; they are the fast path of the arithmetic group, so handle
+			-- them here with the other tail ops.
+			if op == Op.ADDK or op == Op.SUBK or op == Op.MULK then
+				local bin
+				if op == Op.ADDK then bin = "addsd"
+				elseif op == Op.SUBK then bin = "subsd"
+				else bin = "mulsd" end
+				guardNum(slot(b))
+				-- The constant operand: its boxed Value sits in the consts blob.
+				-- Guard that it is a number — the interpreter's ARITHK would
+				-- otherwise take its coerce/metamethod slow path, which a bail
+				-- re-runs exactly.
+				m:load(rax, r12, 8 * (c - 1))
+				m:mov(r10, rax)
+				m:band(r10, r15)
+				m:cmp(r10, r15)
+				if region then
+					bailSeq = bailSeq + 1
+					local ok = "gok" .. bailSeq
+					m:jne(ok)
+					bailAt()
+					m:label(ok)
+				else
+					m:je("bail")
+				end
+				m:loadsd(xmm1, r12, 8 * (c - 1))
+				m:loadsd(xmm0, rbp, slot(b))
+				m[bin](m, xmm0, xmm1)
+				m:storesd(rbp, slot(a), xmm0)
+			elseif op == Op.FLOOP or op == Op.FFLOOP then
 				-- The FPREP (the region's first op) validated and coerced the
 				-- loop state, and when the body never writes it, the counter,
 				-- limit and step stay numbers for the whole loop — the guards
-				-- are pure per-iteration overhead.
-				local stateSafe = false
-				if region then
+				-- are pure per-iteration overhead.  FFLOOP is the compiler's
+				-- guarantee of exactly that, so it never needs the guards.
+				local stateSafe = op == Op.FFLOOP
+				if region and not stateSafe then
 					stateSafe = true
 					for j = first + 1, i - 1 do
 						local w = opWrites(ops[j])

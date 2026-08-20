@@ -1,4 +1,5 @@
 local Proto      = require("lj.compiler.opcode")
+local Op = Proto.Op
 
 local ENV_REG    = 0
 --- Passed as a value count to mean "as many as there are".
@@ -271,6 +272,11 @@ end
 
 local compileExpr
 local compileChunk
+local constOf
+-- Sentinel for "not a compile-time constant" (a folded value may itself be
+-- nil, so absence cannot be the signal).  Declared here so the K-op fold in
+-- compileBinaryOp can compare against it.
+local NO_CONST = {}
 
 ---@param node Node
 ---@param out Node[]
@@ -401,10 +407,12 @@ local function compileIdent(ctx, node, dst)
 end
 
 ---Map of binary-op AST types to { fn = Proto method, flip = swap a/b, invert = add NOT }.
+-- kfn names the constant-operand form (R[a] <op> K[k]); ops with it also
+-- carry `commutative` so a constant on the left still folds into the op.
 local BINOPS = {
-	["+"]  = { fn = "add" },
-	["-"]  = { fn = "sub" },
-	["*"]  = { fn = "mul" },
+	["+"]  = { fn = "add",  kfn = "addK", commutative = true },
+	["-"]  = { fn = "sub",  kfn = "subK" },
+	["*"]  = { fn = "mul",  kfn = "mulK", commutative = true },
 	["/"]  = { fn = "div" },
 	["//"] = { fn = "idiv" },
 	["%"]  = { fn = "mod" },
@@ -467,9 +475,49 @@ end
 ---@param ctx lj.Codegen.Context
 ---@param node Node
 ---@param dst number
----@param bo { fn: string, flip?: boolean, invert?: boolean }
+---@param bo { fn: string, kfn?: string, commutative?: boolean, flip?: boolean, invert?: boolean }
 local function compileBinaryOp(ctx, node, dst, bo)
 	local save = ctx.regCount
+
+	-- A constant operand goes in the instruction (ADDK/SUBK/MULK) instead of
+	-- LOADK + <op>, so a hot loop never re-loads the constant.  The constant
+	-- index must fit the op's byte field; nil stays on the register path.
+	-- Non-commutative ops take the constant only on the right (R[b] - K[c]);
+	-- + and * also take it on the left, evaluating the other operand first.
+	if bo.kfn then
+		if bo.commutative then
+			local cv = constOf(ctx, node.lhs)
+			if cv ~= NO_CONST and cv ~= nil then
+				local k = constIdx(ctx, cv)
+				if k <= 255 then
+					local bReg = plainLocalReg(ctx, node.rhs)
+					if not bReg then
+						bReg = allocReg(ctx)
+						compileExpr(ctx, node.rhs, bReg)
+					end
+					ctx.chunk[bo.kfn](ctx.chunk, dst, bReg, k)
+					ctx.regCount = save
+					return
+				end
+			end
+		end
+		local cv = constOf(ctx, node.rhs)
+		if cv ~= NO_CONST and cv ~= nil then
+			local k = constIdx(ctx, cv)
+			if k <= 255 then
+				local aReg = plainLocalReg(ctx, node.lhs)
+				if not aReg then
+					aReg = dst
+					if dst < save - 1 then aReg = allocReg(ctx) end
+					compileExpr(ctx, node.lhs, aReg)
+				end
+				ctx.chunk[bo.kfn](ctx.chunk, dst, aReg, k)
+				ctx.regCount = save
+				return
+			end
+		end
+	end
+
 	local aReg = plainLocalReg(ctx, node.lhs)
 	if not aReg then
 		aReg = dst
@@ -581,7 +629,7 @@ end
 
 --- Sentinel for "not a compile-time constant" (a folded value may itself be
 --- nil, so absence cannot be the signal).
-local NO_CONST = {}
+-- (declared with the forward declarations above)
 
 --- The compile-time constant `node` evaluates to, or NO_CONST.  Folding runs
 --- in the compiler's own Lua: the same IEEE double arithmetic, string
@@ -592,7 +640,7 @@ local NO_CONST = {}
 --- mixed types) are left to the VM to raise.
 ---@param ctx lj.Codegen.Context
 ---@param node Node
-local function constOf(ctx, node)
+constOf = function(ctx, node)
 	local t = node.type
 	if t == "number" or t == "string" or t == "bool" then return node.value end
 	if t == "nil" then return nil end
@@ -1029,6 +1077,29 @@ end
 
 ---@param ctx lj.Codegen.Context
 ---@param stmt Node
+--- Ops that write their destination register (R[ins[2]]); everything else
+--- writes no register.  Used to prove a numeric-for body leaves the loop
+--- state alone, so the loop can use FFLOOP (no per-iteration type checks).
+local WRITES_A = {}
+for _, op in ipairs({
+	Op.MOVE, Op.LOADK, Op.GETTAB, Op.GETFIELD, Op.NEWTAB, Op.LEN,
+	Op.NOT, Op.UNM, Op.BNOT,
+	Op.ADD, Op.SUB, Op.MUL, Op.DIV, Op.IDIV, Op.MOD, Op.POW,
+	Op.ADDK, Op.SUBK, Op.MULK,
+	Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.SAR,
+	Op.CONCAT, Op.EQ, Op.LT, Op.LE,
+	Op.CLOSURE, Op.GETUPV,
+}) do WRITES_A[op] = true end
+
+--- True when executing `ins` can write register `r` (conservative: dynamic
+--- ops count as writing anything).
+local function opWritesReg(ins, r)
+	local op, a = ins[1], ins[2]
+	if op == Op.CALL or op == Op.VARARG then return true end
+	if op == Op.FPREP then return r >= a and r <= a + 2 end
+	return WRITES_A[op] and a == r
+end
+
 local function compileNumericFor(ctx, stmt)
 	local labelStart = newLabel(ctx, "for_start")
 	local labelEnd = newLabel(ctx, "for_end")
@@ -1064,6 +1135,7 @@ local function compileNumericFor(ctx, stmt)
 	-- The FPREP/FLOOP pair keeps the whole loop test in the VM: FPREP skips
 	-- an empty range, FLOOP steps the counter and re-tests it in one op.
 	ctx.chunk:fprep(iterReg, 0)
+	local fprepIdx = ctx.chunk.opCount
 	do
 		local pos = patchPos(ctx)
 		ctx.patches[labelEnd] = ctx.patches[labelEnd] or {}
@@ -1079,7 +1151,20 @@ local function compileNumericFor(ctx, stmt)
 	if ctx.capturedRegs and ctx.capturedRegs[iterReg] then
 		ctx.chunk:closeUpval(iterReg)
 	end
-	ctx.chunk:floop(iterReg, 0)
+	-- The body ran from just after the FPREP to here; the loop state survives
+	-- it exactly when no emitted op can write the counter, limit, or step.
+	-- FFLOOP then skips FLOOP's per-iteration type checks in the interpreter
+	-- (and the JIT's per-iteration number guards).
+	local safe = true
+	for j = fprepIdx + 1, ctx.chunk.opCount do
+		if opWritesReg(ctx.chunk.ops[j], iterReg)
+		   or opWritesReg(ctx.chunk.ops[j], finReg)
+		   or opWritesReg(ctx.chunk.ops[j], stepReg) then
+			safe = false
+			break
+		end
+	end
+	if safe then ctx.chunk:ffloop(iterReg, 0) else ctx.chunk:floop(iterReg, 0) end
 	do
 		local pos = patchPos(ctx)
 		ctx.patches[labelStart] = ctx.patches[labelStart] or {}

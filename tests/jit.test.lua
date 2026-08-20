@@ -51,7 +51,8 @@ test.it("decodes an ljbc image", function()
 	local proto = jitm._decode(bytecode("local a, b = ... return a * 2 + b"))
 	test.equal(proto.numParams, 0)
 	test.equal(proto.numUpvals, 0)
-	test.equal(#proto.ops, 6)
+	-- a * 2 folds into MULK, so there is no separate constant LOADK.
+	test.equal(#proto.ops, 5)
 	test.equal(#proto.consts, 1)
 	-- The number constant 2 stays as its raw 8 bytes.
 	test.equal(type(proto.consts[1]), "string")

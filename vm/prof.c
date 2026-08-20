@@ -85,7 +85,7 @@ static uint64_t regionRuns, regionIters;
 void profRegion(Proto *p, int hiPc, uint64_t iters) {
     if (!iters) return;
     const uint8_t *f = p->code + (size_t)hiPc * 4;
-    if (f[0] != FLOOP) return;
+    if (f[0] != FLOOP && f[0] != FFLOOP) return;
     uint16_t bc = (uint16_t)f[2] | ((uint16_t)f[3] << 8);   // the offset bytes
     int lo = hiPc + (int16_t)bc;   // the FLOOP's back-edge target
     if (lo < 0 || p->code[(size_t)lo * 4] != FPREP) return;
