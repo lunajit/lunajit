@@ -601,6 +601,25 @@ test.it("compiled chunks read and write tables", function()
 	test.equal(p("f()", "local f = jit.compile('local t = {} t[2] = 19 t.x = 4 return t[2] + t.x')"), "23")
 end)
 
+test.it("compiled writes respect seal and freeze", function()
+	-- The inline SETTAB fast path bails to the runtime helper for flagged
+	-- tables, which enforces exactly like the interpreter: sealed tables
+	-- keep their existing keys writable, frozen tables reject every store.
+	test.equal(out([[
+		local f = jit.compile('local t = ... t[1] = t[1] + 1 return t[1]')
+		local s = table.seal({ 10 })
+		print(f(s), s[1], f.bails)
+	]]), "11\t11\t0")
+	test.equal(out([[
+		local f = jit.compile('local t = ... t[2] = 99 return 0')
+		print(select(2, pcall(f, table.seal({ 1 }))))
+	]]), "attempt to add a new field to a sealed table")
+	test.equal(out([[
+		local f = jit.compile('local t = ... t[1] = 99 return 0')
+		print(select(2, pcall(f, table.freeze({ 1 }))))
+	]]), "attempt to modify a frozen table")
+end)
+
 test.it("compiled chunks read and set globals", function()
 	test.equal(out([[
 		local f = jit.compile('g = (g or 40) + 1 return g')

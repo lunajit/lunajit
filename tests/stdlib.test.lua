@@ -338,6 +338,77 @@ test.it("table.unpack round-trips through table.pack", function()
 	test.equal(p("table.unpack(table.pack('a', 'b'))"), "a\tb")
 end)
 
+test.it("table.clone shallow-copies array and hash keys", function()
+	test.equal(out([[
+		local t = { 1, 2, x = 'a', y = 'b' }
+		local c = table.clone(t)
+		print(c[1], c[2], c.x, c.y, c ~= t)
+	]]), "1\t2\ta\tb\ttrue")
+end)
+
+test.it("table.clone shares values but not the table", function()
+	test.equal(out([[
+		local inner = { 1 }
+		local c = table.clone({ inner = inner })
+		c.inner[1] = 2
+		print(inner[1])
+	]]), "2")
+end)
+
+test.it("table.clone carries the metatable", function()
+	test.equal(p("c.x", "local mt = {__index = {x = 7}} local c = table.clone(setmetatable({}, mt))"), "7")
+end)
+
+test.it("table.clone of a frozen table is mutable", function()
+	test.equal(p("c.x", "local c = table.clone(table.freeze({x = 1})) c.x = 2"), "2")
+end)
+
+test.it("table.seal allows writes to existing keys", function()
+	test.equal(out("local s = table.seal({a = 1, [1] = 10}) s.a = 2 s[1] = 20 print(s.a, s[1])"), "2\t20")
+end)
+
+test.it("table.seal allows writes inside the array border", function()
+	test.equal(out("local s = table.seal({1, nil, 3}) s[2] = 2 print(s[1], s[2], s[3])"), "1\t2\t3")
+end)
+
+test.it("table.seal rejects new hash keys", function()
+	test.equal(p("pcall(function() s.b = 1 end)", "local s = table.seal({a = 1})"),
+		"false\tattempt to add a new field to a sealed table")
+end)
+
+test.it("table.seal rejects appends past the border", function()
+	test.equal(p("pcall(function() s[4] = 4 end)", "local s = table.seal({1, 2, 3})"),
+		"false\tattempt to add a new field to a sealed table")
+end)
+
+test.it("table.seal rejects new keys through rawset", function()
+	test.equal(p("pcall(function() rawset(s, 'b', 1) end)", "local s = table.seal({a = 1})"),
+		"false\tattempt to add a new field to a sealed table")
+end)
+
+test.it("table.seal returns the table", function()
+	test.equal(p("table.seal(t) == t", "local t = {}"), "true")
+end)
+
+test.it("table.freeze rejects writes to existing keys", function()
+	test.equal(p("pcall(function() f.x = 2 end)", "local f = table.freeze({x = 1})"),
+		"false\tattempt to modify a frozen table")
+end)
+
+test.it("table.freeze rejects new keys", function()
+	test.equal(p("pcall(function() f.x = 2 end)", "local f = table.freeze({})"),
+		"false\tattempt to modify a frozen table")
+end)
+
+test.it("table.freeze rejects setmetatable", function()
+	test.equal(p("pcall(function() setmetatable(f, {}) end)", "local f = table.freeze({})"),
+		"false\tattempt to set a metatable on a frozen table")
+end)
+
+test.it("table.freeze returns the table and still reads", function()
+	test.equal(p("table.freeze(t) == t and t.a + t[1]", "local t = table.freeze({a = 2, 3})"), "5")
+end)
+
 -- ============================================================================
 -- math
 -- ============================================================================

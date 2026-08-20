@@ -106,6 +106,7 @@ NAT(natNext) {
 
 NAT(natSetmetatable) {
     Table *t = checkTab(ARG(0), "setmetatable expects a table");
+    if (t->flags & TB_FROZEN) fail("attempt to set a metatable on a frozen table");
     Value mt = ARG(1);
     Table *m = isNil(mt) ? NULL : checkTab(mt, "metatable must be a table or nil");
     t->meta = m;
@@ -204,6 +205,52 @@ NAT(natTableNew) {
     uint32_t an = dn > 0 ? (uint32_t)dn : 0;
     uint32_t ah = dh > 0 ? (uint32_t)dh : 0;
     RET(0, obj(newTableSized(an, ah)));
+    return 1;
+}
+
+// table.clone(t): a shallow copy — the same keys and values, and the same
+// metatable.  The copy is fresh and mutable (flags are not carried over), so
+// cloning is also the way to thaw a sealed or frozen table.  One native call
+// from compiled code; the JIT can later specialize it — copy into a
+// preallocated shape, or elide the allocation when the clone is dead.
+NAT(natTableClone) {
+    Table *t = checkTab(ARG(0), "table.clone expects a table");
+    Table *c = newTable();
+    if (t->alen) {
+        uint32_t cap = 1;
+        while (cap < t->alen) cap *= 2;
+        Value *arr = malloc(cap * sizeof(Value));
+        if (!arr) fail("out of memory");
+        memcpy(arr, t->arr, t->alen * sizeof(Value));
+        for (uint32_t i = t->alen; i < cap; i++) arr[i] = NIL;
+        c->arr = arr;
+        c->acap = cap;
+        c->alen = t->alen;
+    }
+    for (uint32_t i = 0; i < t->cap; i++) {
+        if (isNil(t->slots[i].key) || isNil(t->slots[i].val)) continue;
+        tabSet(c, t->slots[i].key, t->slots[i].val);
+    }
+    c->meta = t->meta;
+    RET(0, obj(c));
+    return 1;
+}
+
+// table.seal(t): fixes the table's shape — existing keys stay writable (and
+// deletable back to a nil value), but no new key can be added.  Returns t.
+NAT(natTableSeal) {
+    Table *t = checkTab(ARG(0), "table.seal expects a table");
+    t->flags |= TB_SEALED;
+    RET(0, obj(t));
+    return 1;
+}
+
+// table.freeze(t): fully immutable — every store fails, and setmetatable is
+// refused.  Returns t.
+NAT(natTableFreeze) {
+    Table *t = checkTab(ARG(0), "table.freeze expects a table");
+    t->flags |= TB_FROZEN;
+    RET(0, obj(t));
     return 1;
 }
 
@@ -583,6 +630,9 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "string", "byte", natByte },
     { "string", "char", natChar },
     { "table", "new", natTableNew },
+    { "table", "clone", natTableClone },
+    { "table", "seal", natTableSeal },
+    { "table", "freeze", natTableFreeze },
     { NULL, "load", natLoad },
     { NULL, "loadbc", natLoadBc },
     { "ffi", "lib", natFfiLib },

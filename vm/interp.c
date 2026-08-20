@@ -260,6 +260,10 @@ __attribute__((always_inline))
 static inline bool settabFast(Value t, Value k, Value v) {
     if (!isKind(t, O_TAB)) return false;
     Table *tt = asObj(t);
+    // Sealed/frozen tables write through tabSet, which enforces the flags
+    // (existing keys stay writable on a sealed table).  The check is a byte
+    // load from the header's cache line, next to the kind check above.
+    if (tt->flags & (TB_FROZEN | TB_SEALED)) { tabSet(tt, k, v); return true; }
     if (isNil(k) || (isNum(k) && asNum(k) != asNum(k))) { tabSet(tt, k, v); return true; }
     uint32_t ai;
     if (arrayKey(k, &ai)) {

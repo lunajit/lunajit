@@ -1003,6 +1003,13 @@ local function compileProto(proto, region, closure)
 		m:loadb(r11, r10, 0)
 		m:cmp(r11, 1)
 		m:jne(slow)
+		-- Table layout (vm/value.h): kind@0, gcMark@1, flags@2, n@16, alen@24,
+		-- acap@28, arr@32, meta@112.  Sealed/frozen tables take the slow path:
+		-- the runtime helper routes through tabSet, which enforces the flags
+		-- (existing keys stay writable on a sealed table).
+		m:loadb(r11, r10, 2)   -- flags
+		m:test(r11, r11)
+		m:jne(slow)
 		m:mov(r11, rsi)
 		m:band(r11, r15)
 		m:cmp(r11, r15)

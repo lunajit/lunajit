@@ -13,8 +13,9 @@ Table *newTable(void) {
     t->slots = t->small;
     for (uint32_t i = 0; i < t->cap; i++) t->small[i].key = t->small[i].val = NIL;
     // gcAlloc no longer zeroes: the array and hash counts, the array
-    // pointer, and the metatable must start empty.
+    // pointer, the metatable, and the immutability flags must start empty.
     t->n = t->alen = t->acap = 0;
+    t->flags = 0;
     t->arr = NULL;
     t->meta = NULL;
     return t;
@@ -52,10 +53,31 @@ Table *newTableSized(uint32_t n, uint32_t h) {
     return t;
 }
 
+// Whether `k` is a key the table already has: inside the array border, or
+// occupying a hash slot.  nil-valued hash slots still own their key (they
+// are only reclaimed on rehash), so a sealed table may write them.
+static bool tabHas(Table *t, Value k) {
+    uint32_t ai;
+    if (arrayKey(k, &ai)) {
+        if (ai <= t->alen) return true;
+        if (!t->n || isNil(k)) return false;
+        return !isNil(findSlot(t->slots, t->cap, normKey(k))->key);
+    }
+    if (isNil(k) || !t->cap) return false;
+    return !isNil(findSlot(t->slots, t->cap, normKey(k))->key);
+}
+
 void tabSet(Table *t, Value key, Value v) {
     if (profEnabled) profSlow(SLOW_TABSET);
     if (isNil(key)) fail("table index is nil");
     if (isNum(key) && asNum(key) != asNum(key)) fail("table index is NaN");
+    // Immutable tables reject stores here, the single gate every write path
+    // (settabFast, newindex, rawset, SETLIST, the JIT runtime helpers) goes
+    // through.  A frozen table takes no writes at all; a sealed one takes
+    // writes to existing keys only.
+    if (t->flags & TB_FROZEN) fail("attempt to modify a frozen table");
+    if ((t->flags & TB_SEALED) && !tabHas(t, key))
+        fail("attempt to add a new field to a sealed table");
     uint32_t ai;
     if (arrayKey(key, &ai)) {
         if (ai <= t->alen) { gcSet(&t->arr[ai - 1], v); return; }

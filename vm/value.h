@@ -77,8 +77,25 @@ typedef struct {
 
 typedef struct Table Table;
 typedef struct { Value key, val; } Slot;
+
+// Immutability flags (Table.flags).  Sealed tables reject new keys — the
+// shape is fixed, which is what a future JIT needs to promote a table to a
+// statically-sized object.  Frozen tables reject every store.  Both are
+// enforced in tabSet, so every write path (settabFast, newindex, rawset,
+// SETLIST) inherits them.
+enum { TB_SEALED = 1, TB_FROZEN = 2 };
+
 struct Table {
-    OBJ_HEADER;
+    // The header is spelled out, not OBJ_HEADER, so the flags byte can sit in
+    // the padding after gcMark: kind@0, gcMark@1, flags@2, gcNext@8.  Every
+    // field after keeps OBJ_HEADER's offsets (n@16, alen@24, acap@28, arr@32,
+    // meta@112), which the JIT's hardcoded table layout relies on — and a
+    // gcNext at offset 8 keeps Obj*-typed views (the GC's list walk) intact.
+    uint8_t kind;
+    uint8_t gcMark;
+    uint8_t flags;    // TB_SEALED | TB_FROZEN, above
+    uint8_t pad;
+    void *gcNext;
     uint32_t n, cap;     // hash part; n counts occupied slots, including nil-valued ones
     uint32_t alen, acap; // array part: keys 1..alen used, capacity acap
     Value *arr;
@@ -88,6 +105,15 @@ struct Table {
     Slot small[4];
     Table *meta;
 };
+
+// The JIT (src/jit/codegen.lua) compiles table access against hardcoded
+// offsets; a field reordering here must update it in the same commit.
+_Static_assert(offsetof(Table, flags) == 2, "Table.flags must sit at offset 2 (JIT layout)");
+_Static_assert(offsetof(Table, n) == 16, "Table.n must sit at offset 16 (JIT layout)");
+_Static_assert(offsetof(Table, alen) == 24, "Table.alen must sit at offset 24 (JIT layout)");
+_Static_assert(offsetof(Table, acap) == 28, "Table.acap must sit at offset 28 (JIT layout)");
+_Static_assert(offsetof(Table, arr) == 32, "Table.arr must sit at offset 32 (JIT layout)");
+_Static_assert(offsetof(Table, meta) == 112, "Table.meta must sit at offset 112 (JIT layout)");
 
 typedef struct Proto {
     OBJ_HEADER;

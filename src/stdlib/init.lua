@@ -254,7 +254,13 @@ string.buffer = { new = bufferNew }
 -- table
 -- ============================================================================
 
-table = { unpack = unpack, new = raw.table.new }
+table = {
+	unpack = unpack,
+	new = raw.table.new,
+	clone = raw.table.clone,
+	seal = raw.table.seal,
+	freeze = raw.table.freeze,
+}
 
 --- (uint32_t)x for the concat index arguments: coerce, truncate, wrap,
 --- exactly like the C (uint32_t)toNum the native used.  The truncation uses

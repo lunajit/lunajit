@@ -167,6 +167,18 @@ dies; the finalizer closure is also what keeps the page alive.
 - Table access with a shape check (hash slot computed inline, bail out
   on a miss) — the runtime-call versions of GETTAB/SETTAB are the
   correct-but-unoptimized baseline this replaces.
+- `table.seal` / `table.freeze` feed the shape work: a sealed table's
+  key set never changes, and a frozen table's values never change either,
+  so the JIT can promote a hot table to a statically-sized object (an ffi
+  struct with one field per key) and read/write it with no probing or
+  growth checks.  A frozen table whose contents are all known at compile
+  time can have its allocation elided entirely — read it as an SSA value
+  and materialize it only when it escapes.  The flags are enforced in
+  `tabSet`, and the inline SETTAB fast path bails to the runtime helper
+  for flagged tables, so compiled and interpreted code always agree.
+- `table.clone` is a single native call (one dispatch from compiled
+  code), which is the hook the same machinery uses: a clone of a known
+  shape becomes a sized copy, or a pure no-op when the clone is dead.
 - Closures and upvalues.
 - Calls between two compiled functions stay in machine code.
 - Deoptimization with on-stack replacement, if it is ever necessary.
