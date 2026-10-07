@@ -125,6 +125,38 @@ has `extraSlot()` for this) instead of reaching for another register.
 `emitFastGetTab`, `emitFastGetByte` and `emitFastSetTab` fit because each
 keeps its live set to four.
 
+### The inline hash probe is a measured dead end, not just a hard one
+
+It was built, made correct, and then reverted on the numbers. Do not rebuild
+it without new evidence.
+
+Three separate bugs had to be fixed to make it stop crashing, and all three
+are traps worth knowing:
+
+1. A probe's miss must jump *forward* to the one junction the caller owns. If
+   it names a label at or behind its own head, the miss re-runs the probe and
+   loops forever. The array path's miss target is not free for this.
+2. Two probes in one op cannot share a miss label with a *done* label -- the
+   GETFIELD wiring had `gfd` emitted twice, so every jump to it landed past
+   the store it was supposed to reach.
+3. A register holding a value computed in the setup is not safe to read again
+   inside the walk; the walk reuses the same four registers. The byte mask had
+   to be re-derived at each step.
+
+Once correct, it was measurably worse: **+21% instructions** on a
+string-key hot loop (820M -> 993M), and slightly worse on `tables` and
+`methods`. The reason is that the probe never hits. By the time a GETTAB or
+GETFIELD reaches the hash probe, the array fast path has already answered
+every access that could hit a single slot -- and `gettabFast` in the
+interpreter already handles the rest in C. The probe therefore pays its
+guards (roughly 24 instructions) on every access and saves nothing.
+
+So the cost is not the register budget and not the walk. It is that a hash
+part on a small table is usually one or two slots, which the array path and
+the helper already cover. A useful version would have to subsume the array
+path rather than sit behind it, or prove from the bytecode that a key is a
+non-integer string constant *and* that the table has no metatable.
+
 ## What lj will not do
 
 lj does not keep compatibility with Lua or LuaJIT. These things will not
