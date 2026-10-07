@@ -199,6 +199,31 @@ that check belongs at the region entry.** The jump-target clearing rule that
 makes the register tracking sound is also what identifies the loop head, which
 is the only place an invariant check needs to run.
 
+### The numeric-for state is numeric at the loop head on every arrival
+
+The counter of a numeric for is the most-read value in the loop, and it was
+being guarded once per use per iteration. It does not need guarding at all.
+
+FPREP validates and coerces the counter, limit and step on entry to every
+iteration. If the body never writes them -- which `opWrites` already proves,
+because the FLOOP's own guards depend on the same fact -- then FLOOP's
+`counter = counter + step` is a numeric operation on numerics, so all three are
+numeric again at the loop head. They can be marked numeric there, right after
+the jump-target clear, and the guards on every use in the body disappear.
+
+This was attempted once before and measured as no change; the cause was scoping.
+The analysis reads `opWrites`, which is defined partway down `compileProto`, and
+placing the block above it made it a nil call -- the same "used before defined"
+error that had already cost two rounds. Verified this time by dumping the
+emitted code and watching the guard count fall.
+
+       instructions        before          after
+       loops            450,210,958     400,158,145   -11.1%
+
+`loops` wall time 32.4ms -> 30.0ms. Cumulative for the three JIT changes in this
+run of rounds: 600,321,383 -> 400,158,145 instructions (-33%), 44.9ms -> 30.0ms,
+and the ratio against LuaJIT goes 3.99x -> 2.69x.
+
 ### Debugging the generator: the embedded copy has no io, os or print
 
 A practical obstacle worth recording, because it cost a round. The generator is

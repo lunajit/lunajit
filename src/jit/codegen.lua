@@ -520,6 +520,7 @@ local function compileProto(proto, region, closure)
 	-- and only the first guard on each survives.
 	local numericReg = {}
 	local constNumOk = {}
+	local forState = {}
 
 	local function bailAt()
 		m:mov(rax, curOp)   -- the 1-based op to resume at
@@ -1117,6 +1118,31 @@ local function compileProto(proto, region, closure)
 		end
 	end
 
+	-- The region's numeric-for state (counter, limit, step).  FPREP validates
+	-- and coerces all three on entry to every iteration, the body must not write
+	-- them for this proof to hold, and FLOOP only adds the step to the counter
+	-- -- a numeric operation on numerics -- so they are numeric at the loop head
+	-- on every arrival.  Marking them there removes two guards per iteration
+	-- from the counter's uses in the body.
+	if region then
+		local ins0 = ops[first]
+		if ins0 and (ins0[1] == Op.FPREP or ins0[1] == Op.FFPREP) then
+			local a = ins0[2]
+			forState[a], forState[a + 1], forState[a + 2] = true, true, true
+			for j = first + 1, last do
+				local w = opWrites(ops[j])
+				if not w then
+					forState = {}
+					break
+				end
+				forState[a] = w[a] and nil or forState[a]
+				forState[a + 1] = w[a + 1] and nil or forState[a + 1]
+				forState[a + 2] = w[a + 2] and nil or forState[a + 2]
+				if not (forState[a] or forState[a + 1] or forState[a + 2]) then break end
+			end
+		end
+	end
+
 	for i = first, last do
 		curOp = i
 		if targets[i] and (not region or i <= last) then
@@ -1124,6 +1150,7 @@ local function compileProto(proto, region, closure)
 			-- control can arrive here from elsewhere: the proven-numeric
 			-- property does not hold across a jump target.
 			for k in pairs(numericReg) do numericReg[k] = nil end
+			for k in pairs(forState) do numericReg[k] = true end
 		end
 		if chainSkip[i] then goto next end
 		local ins = ops[i]
