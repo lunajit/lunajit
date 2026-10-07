@@ -36,6 +36,7 @@ local resolveGlobal = reflect.resolveGlobal
 local ffunPlan = reflect.ffunPlan
 local ffunPlanAt = reflect.ffunPlanAt
 local resolveUpvalueCallee = reflect.resolveUpvalueCallee
+local resolveUpvalueFFun = reflect.resolveUpvalueFFun
 local traceCall = reflect.traceCall
 local bakedFns = reflect.bakedFns
 local F_VOID, F_BOOL, F_INT, F_I64, F_U64, F_F32, F_DOUBLE, F_STR, F_PTR =
@@ -211,6 +212,16 @@ local function compileProto(proto, region, closure)
 								io.stderr:write("  resolved pc=", i, " fnaddr=", tostring(ffi.u64(addr)), " nargs=", plan and plan.nargs, "\n")
 							end
 						end
+					elseif t.upvdirect then
+						-- The callee is the upvalue itself (`local floor =
+						-- math.floor; floor(x)`).  Its GETUPV stays live code
+						-- (see below), so the callee register holds the real
+						-- value and the emitted call can guard against it.
+						local addr = closure and resolveUpvalueFFun(closure, t.upvdirect)
+						if addr then
+							plan = ffunPlanAt(addr)
+							callee = objectValueAt(addr)
+						end
 					else
 						local lib = resolveGlobal(t.lib)
 						fn = type(lib) == "table" and lib[t.name] or nil
@@ -231,13 +242,36 @@ local function compileProto(proto, region, closure)
 							if ty == F_DOUBLE or ty == F_F32 then ns = ns + 1 else ni = ni + 1 end
 						end
 						if ni <= 6 and ns <= 8 then
-							-- The chain ops drop out; the CALL emits both the
-							-- inlined fast path and a generic-call slow path.
-							for p = t.first, t.last do chainSkip[p] = true end
+							-- The CALL emits the inlined fast path, a guard on
+							-- the callee, and a generic-call slow path.
+							--
+							-- Only a bare-upvalue callee keeps its GETUPV as
+							-- live code, and only that shape can carry a guard.
+							-- The other chains are skipped — that is the point of
+							-- inlining them — so their callee register holds
+							-- whatever the last interpreter execution of the
+							-- chain left there.  In a region that value is stale
+							-- by construction: the region is entered at the
+							-- loop's back edge, after the CALL has already
+							-- overwritten the callee slot with its own result.
+							-- Those two forms therefore stay baked, exactly as
+							-- they were; see docs/jit.md.
+							local guard = t.upvdirect ~= nil
+							if not guard then
+								for p = t.first, t.last do chainSkip[p] = true end
+							end
 							if fn then bakedFns[fn] = true end
+							-- guardv: the FFun's boxed Value, compared against
+							-- the live callee before inlining.  callee: the baked
+							-- immediate for the slow path, used only where there
+							-- is no guard to guarantee the register still holds
+							-- it.  (Written as an if, not `guard and nil or x`:
+							-- that idiom can never produce nil.)
+							local gv, cv
+							if guard then gv = callee else cv = callee end
 							inlineInfo[i] = {
 								plan = plan, store = ops[i][4] == 2 or ops[i][4] == 0,
-								callee = callee,
+								guardv = gv, callee = cv,
 							}
 						end
 					end
@@ -714,6 +748,19 @@ local function compileProto(proto, region, closure)
 		local info = inlineInfo[i]
 		local plan = info.plan
 		local slow, done = "fsl" .. i, "fdn" .. i
+		if info.guardv then
+			-- The callee is a foreign function the compiler resolved; the call
+			-- below jumps straight to its address.  Guard that the register
+			-- still holds that same FFun, so a rebinding — `M.f = other`, or
+			-- an upvalue reassigned between two runs of this loop — takes the
+			-- generic path instead of calling a stale address.  Nothing here
+			-- is speculative: on a mismatch the slow path calls whatever the
+			-- register holds, with the runtime's own argument conversions.
+			m:load(rax, rbp, slot(a))
+			m:mov(r11, info.guardv)   -- movabs: the boxed FFun Value, exact
+			m:cmp(rax, r11)
+			m:jne(slow)
+		end
 		local si, ii = 0, 0   -- SSE and integer register counts
 		for j = 1, plan.nargs do
 			local ty = plan.args[j]

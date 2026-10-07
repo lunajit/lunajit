@@ -181,6 +181,15 @@ local function traceCall(ops, strs, consts, i)
 	   g1[1] == Op.GETUPV and g1[2] == a + 1 and consts and consts[g2[4]] then
 		return { upv = g1[3], keyIdx = g2[4], name = strs[g2[4]], first = j - 1, last = j }
 	end
+	-- The bare upvalue shape: R[a] = upvalue k — the callee *is* the upvalue.
+	-- This is how a foreign function is normally reached (`local floor =
+	-- math.floor`, then `floor(x)`), and the two table forms above do not
+	-- cover it: there is no GETFIELD in the chain at all, so the call used
+	-- to fall through to the generic runtime call.  The caller resolves the
+	-- upvalue through the live closure.
+	if g2[1] == Op.GETUPV and g2[2] == a then
+		return { upvdirect = g2[3], first = j, last = j }
+	end
 	-- The fallback shape: LOADK of the key into a register, then GETTAB
 	-- (a constant index wider than a byte).
 	if j >= 4 then
@@ -297,6 +306,26 @@ local function resolveUpvalueCallee(closure, idx, keyBytes)
 	return objPtr(v)
 end
 
+--- Resolves a bare-upvalue callee: upvalue idx of closure *is* the function.
+--- Returns its address (as cdata) when it is an FFun, else nil.  Used by the
+--- `local floor = math.floor; floor(x)` shape, where the call has no table
+--- walk in front of it.
+local function resolveUpvalueFFun(closure, idx)
+	ptrTypes()
+	local upvals = peekPtr(ffi.addr(closure), 24)
+	if ffi.cast(ffi.u64, upvals) == 0 then return nil end
+	local upv = peekPtr(upvals, 8 * (idx - 1))
+	if ffi.cast(ffi.u64, upv) == 0 then return nil end
+	local v = loadU64(peekPtr(upv, 16), 0)
+	-- The value must be a boxed object: SIGN|QNAN|ptr48, whose top byte is
+	-- 0xFF (NIL/FALSE are QNAN|1/2 with a 0x7F top byte).  Read that byte
+	-- before unboxing — objPtr zeroes the tag in place.
+	if ffi.cast(u8p, ffi.addr(v) + 32)[7] ~= 0xFF then return nil end
+	local p = objPtr(v)
+	if ffi.cast(u8p, p)[0] % 256 ~= 5 then return nil end   -- only FFUNs inline
+	return p
+end
+
 --- Reads a live Proto into the same decoded shape readChunk produces for an
 --- ljbc image. The Proto layout is in vm/value.h.
 ---@param base number  the Proto's address
@@ -365,6 +394,7 @@ return {
 	ffunPlan = ffunPlan,
 	ffunPlanAt = ffunPlanAt,
 	resolveUpvalueCallee = resolveUpvalueCallee,
+	resolveUpvalueFFun = resolveUpvalueFFun,
 	objectValueAt = objectValueAt,
 	bakedFns = bakedFns,
 	traceCall = traceCall,

@@ -579,6 +579,70 @@ test.it("a shadowed global is honored at runtime, never a wrong call", function(
 	]]), "999")
 end)
 
+-- The callee reached through a bare upvalue (`local floor = math.floor` then
+-- `floor(x)`) is the shape the module-local call actually compiles to, and
+-- the only one whose chain op can stay live code — so it is the one shape
+-- whose callee can be guarded rather than baked blindly.
+
+test.it("a call through an upvalue inlines, and the upvalue is guarded", function()
+	-- Reassigning the upvalue must take effect immediately: the emitted call
+	-- compares the register against the FFun it resolved and takes the
+	-- generic path when they differ.
+	test.equal(out([[
+		local f = math.floor
+		local function loop(n)
+			local acc = 0
+			for i = 1, n do acc = acc + f(i * 1.5) end
+			return acc
+		end
+		print(loop(300))       -- hot: the loop compiles into a region
+		f = math.ceil          -- rebind the upvalue the region guarded
+		print(loop(300))
+		local function ref(g) local a = 0 for i = 1, 300 do a = a + g(i * 1.5) end return a end
+		print(ref(math.ceil) == loop(300))
+	]]), "67650\n67800\ntrue")
+end)
+
+test.it("an upvalue call is inlined, not routed through the runtime helper", function()
+	-- The profile counts calls into jitRtCall; an inlined foreign call makes
+	-- none.  20000 iterations is well past the hot threshold.
+	local code, stdout = process.exec(VM, { "-" }, {
+		stdin = bytecode([[
+			local f = math.floor
+			local acc = 0
+			for i = 1, 20000 do acc = acc + f(i * 1.5) end
+			print(acc)
+		]]),
+		env = { LJ_PROFILE = "1" },
+	})
+	test.equal(code, 0)
+	test.equal(stdout:match("([^\n]*)\n") or "", "300010000")
+	test.equal((stdout or ""):match("    call +%d+") == nil, true)
+end)
+
+test.it("an upvalue rebind mid-call is seen by the guard", function()
+	-- The GETUPV stays live code inside the compiled loop, so the guard
+	-- re-reads it on every iteration rather than once per region entry.
+	test.equal(out([[
+		local f = math.floor
+		local function loop(n)
+			local acc = 0
+			for i = 1, n do
+				acc = acc + f(i * 1.5)
+				if i == 150 then f = math.ceil end
+			end
+			return acc
+		end
+		local got = loop(300)
+		local function ref()
+			local a = 0
+			for i = 1, 300 do a = a + (i <= 150 and math.floor(i * 1.5) or math.ceil(i * 1.5)) end
+			return a
+		end
+		print(got, ref(), got == ref())
+	]]), "67725\t67725\ttrue")
+end)
+
 -- ============================================================================
 -- End-to-end: runtime calls (tables, globals, concat, strings)
 --
