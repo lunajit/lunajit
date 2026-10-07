@@ -288,6 +288,26 @@ Any future attempt should write the ownership helper first, prove it against
 `a * 2 + b` specifically, and verify by dumping the emitted code before trusting
 an instruction-count delta.
 
+### The native-call path costs more per call than the JIT one
+
+Isolating a native call the same way (`s = s + math.abs(-i)` against the same
+loop without it, 2M iterations each) gives **~354 instructions per call** —
+*higher* than the ~183 measured for a JIT-compiled callee above, even though a
+native call sets up no frame and copies no registers.
+
+That is the useful number: it isolates the C boundary itself. `jitRtCall`,
+`callDispatch`, `call`'s kind ladder and the native dispatch together are the
+dominant part of both figures, and the JIT callee's extra ~50-instruction
+prologue and argument marshalling are a minority of its cost. So the calling
+convention is worth attacking where the boundary is, not where the generated
+code is.
+
+A signature-specialised fast path for the common native shapes (one number in,
+one number out) would shave a few instructions off the 354, but the ladder is
+already only a handful of compares per call and the rest is the call itself.
+Both call paths want the same structural change, and it is the one described in
+the section above.
+
 ### What a call costs, and why the fix is not a shortcut
 
 Isolating a trivial call (`s = s + leaf(i)` against the same loop without it,
