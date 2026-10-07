@@ -201,6 +201,52 @@ worth separating the two:
   marshalling guards have not been reduced, and no change has been kept that
   claimed otherwise.
 
+### More math opcodes would not close the interpreter gap
+
+The question worth answering before adding bytecodes: is lj's interpreter behind
+because it executes *more* ops, or because each op costs more?  Measured, both
+interpreters on the same 20M-iteration arithmetic loop with their JITs off:
+
+    lj, interpreter       2429.2M instructions   (121 per iteration)
+    LuaJIT, interpreter   1340.6M instructions   ( 67 per iteration)
+
+That is 1.8x, and the loop has the same shape in both (FPREP, ADD/ADDK,
+FLOAD, plus the compare).  So the gap is per-op cost, not op count.
+
+**The dispatch is already lean**, which is the part that decides the answer.
+The dispatch tail the interpreter emits for every op is six instructions:
+
+    movzbl (%r12),%edx          ; the opcode byte
+    movzbl 0x1(%r12),%r8d       ; operand a
+    movzbl 0x2(%r12),%eax       ; operand b
+    mov    0x4152a0(,%rdx,8),%rdx ; the computed-goto target
+    movzbl 0x3(%r12),%ecx       ; operand c
+    jmp    *%rdx
+
+That is as cheap as a register interpreter gets, and it is not where 1.8x
+hides.  What is left is the per-op body: roughly 10 machine instructions each
+once dispatch is subtracted, against LuaJIT's ~8 for the same work.  The
+differences are the ones a C interpreter pays and a hand-written one does not —
+GCC materialises the boxed operands into stack temporaries around the
+arithmetic fast path (visible as two `mov %rXX,0xNN(%rsp)` right before
+`addsd`), and LuaJIT's bytecode is built around a single fused loop opcode where
+lj dispatches FPREP, the compare and FLOOP separately.
+
+**So: more opcodes are not the lever.**  lj's compiler already emits
+`ADDK`/`SUBK`/`MULK`/`MODK` for constant operands and `EQ`/`LT`/`LE` that write
+a register instead of branching, which is the same design LuaJIT uses to avoid
+extra ops.  Adding a second family of arithmetic bytecodes would not remove a
+dispatch, because there is nothing left to fuse: the ops in the loop are
+already one per operation.
+
+What would move the number is cheaper per-op *code*, not fewer ops — and that
+work has a firm ceiling, because one interpreter op is already near the floor
+of what a register machine can do.  The place the suite actually loses is
+elsewhere and much larger: the call boundary (52.8% of `fib`'s cycles in
+`jitRtCall`/`callJit`/`callDispatch`) and `methods`, which never compiles at
+all.  Optimizing the interpreter's per-op body is the long tail; those two are
+the head.
+
 ### A table's length stops at the array part, and `type` pays 57x for it
 
 `benchmarks/src/benchmarks/type.lua` builds `{ 1, "s", nil, true, 2.5, {}, false }`
