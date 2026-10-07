@@ -427,6 +427,15 @@ local function compileProto(proto, region, closure)
 	-- scratch of inlined foreign calls. With dynamic ops the frame covers
 	-- the full register file, because the runtime top can run past the
 	-- statically touched registers.
+	-- Whether anything in range is a for-loop op.  Its 0.0 compare constant
+	-- costs a prologue store and a frame slot, so a chunk with no for loop --
+	-- most of them -- does not pay for either.
+	local usesFor = false
+	for j = first, last do
+		local k = ops[j] and ops[j][1]
+		if k == Op.FPREP or k == Op.FLOOP or k == Op.FFLOOP then usesFor = true break end
+	end
+
 	local frameReg = needsTop and 255 or maxReg
 	local extra = 0
 	local function extraSlot()
@@ -438,6 +447,8 @@ local function compileProto(proto, region, closure)
 	local clsOff = needsCls and extraSlot() or nil
 	local openOff = hasClosure and extraSlot() or nil
 	local scrOff = needsScratch and extraSlot() or nil
+	-- 0.0, for the for-loop step-sign compares (see zero3).
+	local zeroOff = usesFor and extraSlot() or nil
 	if needsScratch then extra = extra + 5 end   -- 6 u64 at scrOff - 8*j
 
 	local m = asm.new()
@@ -456,6 +467,16 @@ local function compileProto(proto, region, closure)
 	m:mov(r13, rdi)      -- argument Values (region: the register array)
 	m:mov(r14, rsi)      -- nargs
 	m:mov(r15, QNAN)     -- the NaN-box tag, for every number guard
+	-- 0.0, off the stack.  The for ops compare the step against zero once per
+	-- iteration, and materialising it each time (xor + cvtsi2sd) is two
+	-- instructions more than a load from a slot filled once here.  Keeping the
+	-- compare sequence itself unchanged: it is a three-way NaN/negative/positive
+	-- test and not worth restating.
+	if zeroOff then
+		m:bxor(rax, rax)
+		m:cvtsi2sd(xmm0, rax)
+		m:storesd(rbp, zeroOff, xmm0)
+	end
 	if topOff then
 		m:bxor(rax, rax)
 		m:store(rbp, topOff, rax)     -- the frame top starts at 0
@@ -868,10 +889,10 @@ local function compileProto(proto, region, closure)
 		m:cmp(rax, 1)
 	end
 
-	-- 0.0 in xmm3, for the step-sign compares of the for ops.
+	-- 0.0 in xmm3, for the step-sign compares of the for ops.  The value itself
+	-- is a constant written to zeroOff in the prologue; this is the load.
 	local function zero3()
-		m:bxor(rax, rax)
-		m:cvtsi2sd(xmm3, rax)
+		m:loadsd(xmm3, rbp, zeroOff)
 	end
 
 	local function epilogue()

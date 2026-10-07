@@ -448,6 +448,29 @@ and their labels, and the labels collide unless the macro parameterises them or
 the second instantiation renames them, so it wants a round of its own rather
 than the tail of one.
 
+### ...but the constant it compares against should not be built per iteration
+
+The compare sequence has to stay, and the three-way reasoning above is why. The
+*operand* is what was wasteful: `zero3()` built 0.0 from scratch (xor, cvtsi2sd)
+on every FLOOP and FPREP, when a constant only has to be written once.
+
+It now lives in a frame slot filled in the prologue, and `zero3` is a single
+`loadsd`. The compare is byte-for-byte what it was, so the NaN arm and both
+step arms are untouched — which is exactly the property the failed rewrite
+lacked.
+
+The slot costs a store in the prologue, so it is allocated only for a chunk that
+actually contains a for op (`usesFor`, decided by scanning the range up front);
+without that, `fib` — which has no for loop and calls the prologue 2.7M times —
+paid for it:
+
+| | before | after |
+|---|---|---|
+| loops | 399,770,014 | **389,796,415** (-2.5%) |
+| tables | 318,286,622 | **314,334,254** (-1.2%) |
+| fib | 613,836,392 | 613,850,770 (flat once conditional) |
+| churn | 1,197,627,897 | 1,195,662,177 (-0.2%) |
+
 ### Rewriting the for-loop compare is not a drop-in: `jp`/`jb` is not a sign test
 
 `zero3()` materialises 0.0 into xmm3 so the FLOOP and FPREP can compare the step
