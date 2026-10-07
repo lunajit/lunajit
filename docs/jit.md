@@ -200,6 +200,40 @@ worth separating the two:
   outlives a loop iteration.  Until then the honest reading is that the
   marshalling guards have not been reduced, and no change has been kept that
   claimed otherwise.
+
+### What a foreign call in a loop costs, against the other VMs
+
+`acc = acc + math.floor(f(i))` over 2,000,000 iterations, `perf stat -e
+instructions:u`, every VM printing the same result.  `math.floor` is a bound
+libc function in lj and a builtin in the others, but the shape being measured
+is the same one either way: a call in a loop that leaves and re-enters the
+compiled code:
+
+| | constant `floor(3.7)` | varying `floor(i * 1.5)` |
+|---|---|---|
+| lj (JIT) | 96.2M | 100.3M |
+| lj (`LJ_NOJIT`) | 3393.6M | — |
+| LuaJIT | 8.6M | 16.6M |
+| LuaJIT (`-joff`) | 316.6M | 330.6M |
+| Lua 5.4 | 843.5M | 879.5M |
+
+Two things to read out of this rather than one:
+
+- **The gap is not the call.** lj's JIT is ~14x faster than its own
+  interpreter and ~3.3x faster than LuaJIT's interpreter on the same loop, so
+  the generated code is not drowning in glue — the call itself is cheap.  What
+  LuaJIT's JIT adds is *specialisation*: on the constant case it hoists the
+  whole call out of the trace (8.6M is ~4 instructions per iteration), and it
+  narrows `floor` to one `roundsd`-class operation on the varying one.
+- **So the honest target for lj is not "call C faster" — it is "stop redoing
+  work the loop already answered".** Every remaining per-iteration cost is
+  either a guard whose answer cannot change, or a narrowing the trace
+  compiler does and a method JIT has to do as its own analysis.  That is
+  ordinary loop-invariant code motion and type specialisation in the
+  generator, not a different JIT architecture.
+
+The measurements above are the acceptance test for any such change: lj should
+move toward LuaJIT's column on both rows without regressing the others.
 - Counters decide what to compile. **Done**: the VM counts calls and
   loop back-edges per closure and compiles what crosses the threshold
   (`jit._hot`, `jit._hotloop`); `jit.watch(src, n)` remains as the
