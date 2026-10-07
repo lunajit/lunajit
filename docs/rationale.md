@@ -294,14 +294,79 @@ retried:
 - The fix has to delete the C frame, not reshape its arguments. Until
   compiled code can call compiled code without going through `callJit`, the
   boundary costs what it costs, and the honest reading of the table above is
-  that touching it by convention alone makes things worse.
+  that touching it by convention alone makes things worse. The next attempt
+  should leave this convention alone and go straight to the JIT-to-JIT call
+  below, which is what the ~53% is actually about.
 
-`tests/callconv.test.lua` stays: it is the one artifact of this worth
-keeping, and every future attempt at this boundary should start from it.  A
-JIT-to-JIT call is the next step and it needs the *other* half of this: the
-convention below is what makes a compiled caller's slots readable by a
-compiled callee, but until a caller enters the callee's machine code without
-`callJit` in between, nothing is saved by having them agree.
+`tests/callconv.test.lua` stays: it is the one artifact of *this* change
+worth keeping, and every future attempt at this boundary should start from
+it — it runs each call shape under the interpreter and under the JIT and
+compares them, which is the only thing that caught the bugs here.
+
+### The JIT-to-JIT call: designed, and not landed
+
+This is the fix that actually removes the cost, so here is what was built,
+what it measured, and the one thing that stopped it — rather than leaving the
+next attempt to rediscover all three.
+
+**The target is real.** `perf record -F 2000 -e cycles:u` on one warmed
+`fib(30)` call, HEAD, counts the cycles spent inside the three C functions
+that only move a call from one compiled function to another:
+
+| symbol | cycles |
+|---|---|
+| `jitRtCall` | 20.5% |
+| `callJit` | 20.0% |
+| `callDispatch` | 12.4% |
+| JIT-generated code | ~47% |
+
+**52.8%** — a compiled-to-compiled call spends more cycles crossing C than
+running. That is the prize, and it is much larger than the argument copy the
+convention change was chasing.
+
+**The design works, and the two sides already agree on it.** A callee reads
+parameter p at `r13 + 8*(p-1)` with r13 its own frame base, and a caller's
+slot for a call at register a is `slot(a+p)` where
+`slot(r) = -(SAVED + 8*(r+1))`. Handing the callee `slot(a+1) + 8` therefore
+makes its slot p land exactly on the caller's slot(a+p): one pointer move,
+no copy, no buffer. Everything else the callee's entry needs is either
+derived from the caller's frame (nargs, the result slot, the closure for its
+upvalues) or is a register the callee's own prologue already saves and
+restores — `rbx` and `r12` come back untouched, which is how the caller's own
+result slot and constants survive. The result slot and the caller's `rbx`
+swap through one frame slot; the result copy and its nil padding are unrolled,
+because `want` is a compile-time constant and the assembler's add/sub take an
+immediate rather than a register.
+
+**The guard is four cheap checks, and it is sound.** The callee is an object
+of kind `O_CLO`; its `proto` equals the one the call site was compiled
+against (an immediate); its `proto->jit` is an object (NIL when never
+compiled, FALSE when blacklisted); and `code` is non-NULL. A miss falls
+through to the existing C path, which handles every callee kind — so the fast
+path never needs to know what the callee is. Baked addresses stay valid
+because `proto->jit` and the code page have the same lifetime, and a
+recompile, a blacklist, or a different closure all fail the proto compare.
+
+**What stopped it: reading the callee's `code` at run time.** The generated
+code has to get the entry point from the callee's jit struct, and that struct
+is cdata whose `code` and `consts` are *Lua-side ptr cdata* — a boxed Value
+holding a cdata object whose payload at +32 is the pointer. Three steps and a
+mask in hand-written machine code, and every attempt to walk it misread an
+offset. The Lua-side equivalent is worse than it looks, and worth writing
+down for anyone who tries it:
+
+- `peekPtr(base, off)` goes through a **Lua number**, so a word whose low bits
+  matter above 2^53 comes back truncated — `0x7ffc...` loses its 15-bit tag to
+  rounding rather than dropping it, which looks exactly like a wrong offset.
+- The VM's own conversion leaves the QNAN tag set (`0xfffc7f...`), so masking
+  with `% 2^48` on a value that has already been rounded is not the C mask.
+- Masking has to happen on the *pointer*, with a byte store, not on a number.
+
+The way out is not to fix the walk: bake the callee struct's address as an
+immediate and read `code` and `consts` from that struct with two plain loads,
+using the proto compare to prove the struct is the one the immediate names.
+That was the last design tried and it is the one to start from — the guard and
+the entry sequence above need no changes.
 
 Until that lands, the honest ranking of the remaining gaps is: `fib` 6.99x
 (call overhead, above), `tables` 5.71x, `strings` 5.45x, `loops` 3.23x,
