@@ -288,6 +288,41 @@ Any future attempt should write the ownership helper first, prove it against
 `a * 2 + b` specifically, and verify by dumping the emitted code before trusting
 an instruction-count delta.
 
+### Instruction counts against LuaJIT, per benchmark
+
+Wall time is too noisy to rank the work; instruction counts are not. Measured
+with `perf stat -e instructions:u`:
+
+| benchmark | lj | LuaJIT | ratio |
+|---|---|---|---|
+| closures | 131,323,623 | 126,873,643 | 1.04x |
+| type | 523,816,835 | 249,925,069 | 2.10x |
+| loops | 389,796,459 | 120,869,108 | 3.23x |
+| strings | 60,275,140 | 11,060,750 | 5.45x |
+| tables | 314,334,518 | 55,025,114 | 5.71x |
+| fib | 613,850,886 | 87,784,824 | 6.99x |
+
+This is the honest ranking, and it disagrees with the wall-clock table in one
+important place.
+
+**`methods` is not a useful target.** It reports ~230x, but for 500k iterations
+LuaJIT retires only 3,152,436 instructions — about 6 per iteration, for a loop
+that allocates a table, makes two method calls and does four field reads. `p`,
+`q` and all their fields are loop-invariant, so LuaJIT hoists essentially the
+whole iteration away; the result is still correct (both engines print 18000000),
+which is why the harness's cross-check passes. Measuring against a number that
+is mostly loop-invariant strength tells you nothing about which of our costs to
+attack, and the 230x has been quoted in this file as a gap to close since round
+11. It should not have been.
+
+**`fib` is the real call-overhead target.** 47% of it is `jitRtCall` +
+`callJit`, and it works out to about 227 instructions per recursive call against
+LuaJIT's ~32. Every JIT-to-JIT call crosses into C, marshals arguments into
+buffers, and comes back. Closing that needs a direct compiled-to-compiled
+calling convention rather than shortcuts inside the existing one — and two
+attempts at the latter (inlining the guards; marshalling dynamic calls in the
+frame) both measured *worse*, because they relocate work instead of removing it.
+
 ### The helper traffic is not spread out; it is two benchmarks
 
 Counting the runtime-helper invocations per benchmark settles where call overhead
