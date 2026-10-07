@@ -657,7 +657,8 @@ typedef struct {
     int top, nout;             // the caller's frame top and result count
     int nva;                   // the caller's vararg count
     int retOff, want;          // results land at R[retOff..], padded to want
-    ErrFrame ef;               // the caller's traceback frame
+    ErrFrame ef;               // this frame's traceback record (see errTop)
+    int efDepth;               // the st[] slot holding this frame's record
 } CallState;
 
 // Lua's `%` for the constant-operand form, without libm.
@@ -707,7 +708,15 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     int top = 0, nout = 0;
 
     // The traceback frame: an uncaught error reports this pc's position.
+    //
+    // This frame's record is a local, and only this frame's: an inline call
+    // (see the CALL case) keeps its record in the CallState slot it pushes,
+    // and `curEf` is the one that is running.  A single local reused by every
+    // nested frame would make each one's `prev` point at itself — the frame
+    // it just left is the same object — and an uncaught error then walks that
+    // cycle instead of the traceback.
     ErrFrame ef = { errTop, cl, NULL };
+    ErrFrame *curEf = &ef;   // the running frame's record
     errTop = &ef;
 
     // The index of the instruction i is currently executing.
@@ -771,44 +780,44 @@ L_LOADK: {
             NEXT();
         }
 L_GETTAB: {
-            ef.ip = i;
+            curEf->ip = i;
             Value t = R[b], k = R[c];
             if (!gettabFast(t, k, &R[a]) && !getByteCdata(t, k, &R[a])) R[a] = index(t, k);
             NEXT();
         }
 L_GETFIELD: {
-            ef.ip = i;
+            curEf->ip = i;
             Value t = R[b], k = constKey(p, c);
             if (!gettabFast(t, k, &R[a])) R[a] = index(t, k);
             NEXT();
         }
 L_SETTAB: {
-            ef.ip = i;
+            curEf->ip = i;
             Value t = R[a], k = R[b], v = R[c];
             if (!settabFast(t, k, v)) newindex(t, k, v);
             NEXT();
         }
 L_SETFIELD: {
-            ef.ip = i;
+            curEf->ip = i;
             Value t = R[a], v = R[b], k = constKey(p, c);
             if (!settabFast(t, k, v)) newindex(t, k, v);
             NEXT();
         }
-L_NEWTAB: ef.ip = i; R[a] = obj(newTable()); NEXT();
-L_LEN: ef.ip = i; R[a] = isKind(R[b], O_STR) ? num(((Str *)asObj(R[b]))->len) : jitRtLen(R[b]); NEXT();
+L_NEWTAB: curEf->ip = i; R[a] = obj(newTable()); NEXT();
+L_LEN: curEf->ip = i; R[a] = isKind(R[b], O_STR) ? num(((Str *)asObj(R[b]))->len) : jitRtLen(R[b]); NEXT();
 L_NOT: R[a] = boo(isFalsy(R[b])); NEXT();
 L_UNM: {
     	        double x;
     	        if (isNum(R[b])) R[a] = num(-asNum(R[b]));
     	        else {
-    	            ef.ip = i;
+    	            curEf->ip = i;
     	            if (coerce(R[b], &x)) R[a] = arithResult(R[b], R[b], ARITH_UNM, -x);
     	            else R[a] = metaBin(MM_UNM, R[b], R[b], "attempt to negate a non-number");
     	        }
     	        NEXT();
     	    }
 L_BNOT:
-            ef.ip = i;
+            curEf->ip = i;
             R[a] = bitResult(R[b], R[b], ~toInt(R[b], "attempt to complement a non-number"));
             NEXT();
 
@@ -821,13 +830,13 @@ L_BNOT:
     	                      x = asNum(R[b]); y = asNum(R[c]); R[a] = num((expr)); \
     	                  } \
     	                  else { \
-    	                      ef.ip = i; \
+    	                      curEf->ip = i; \
     	                      if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = arithResult(R[b], R[c], (int)(i[0] - ADD), (expr)); \
     	                      else R[a] = metaBin(MM_ADD + (i[0] - ADD), R[b], R[c], \
     	                                          "attempt to perform arithmetic on a non-number"); \
     	                  } \
     	                  NEXT(); }
-#define BITOP(expr) { ef.ip = i; \
+#define BITOP(expr) { curEf->ip = i; \
                       int64_t x = toInt(R[b], "attempt to perform bitwise op on a non-number"), \
                               y = toInt(R[c], "attempt to perform bitwise op on a non-number"); \
                       R[a] = bitResult(R[b], R[c], (expr)); NEXT(); }
@@ -841,7 +850,7 @@ L_BNOT:
     if (isNum(R[b]) && isNum(kv)) { \
         x = asNum(R[b]); y = asNum(kv); R[a] = num((expr)); \
     } else { \
-        ef.ip = i; \
+        curEf->ip = i; \
         if (coerce(R[b], &x) && coerce(kv, &y)) R[a] = arithResult(R[b], kv, arith, (expr)); \
         else R[a] = metaBin(mm, R[b], kv, \
                             "attempt to perform arithmetic on a non-number"); \
@@ -865,7 +874,7 @@ L_BXOR: BITOP(x ^ y)
 L_SHL: BITOP((int64_t)((uint64_t)x << (y & 63)))
 L_SHR: BITOP((int64_t)((uint64_t)x >> (y & 63)))
 L_SAR: BITOP(x >> (y & 63))
-L_CONCAT: ef.ip = i; R[a] = jitRtConcat(R[b], R[c]); NEXT();
+L_CONCAT: curEf->ip = i; R[a] = jitRtConcat(R[b], R[c]); NEXT();
 L_EQ:
             if (R[b] == R[c]) R[a] = TRUE;
             else if ((isKind(R[b], O_CD) || isKind(R[c], O_CD))) {
@@ -874,7 +883,7 @@ L_EQ:
                 R[a] = boo(coerce(R[b], &x) && coerce(R[c], &y) && x == y);
             }
             else if (isKind(R[b], O_TAB) && isKind(R[c], O_TAB) && !isNil(getmeta(R[b], MM_EQ))) {
-                ef.ip = i;
+                curEf->ip = i;
                 R[a] = boo(!isFalsy(call1(getmeta(R[b], MM_EQ), R[b], R[c])));
             }
             else R[a] = FALSE;
@@ -891,7 +900,7 @@ L_LT:
                 int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
                 R[a] = boo(d ? d < 0 : x->len < y->len);
             } else {
-                ef.ip = i;
+                curEf->ip = i;
                 double x, y;
                 if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = boo(x < y);
                 else R[a] = boo(!isFalsy(metaBin(MM_LT, R[b], R[c],
@@ -908,7 +917,7 @@ L_LE:
                 int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
                 R[a] = boo(d ? d < 0 : x->len <= y->len);
             } else {
-                ef.ip = i;
+                curEf->ip = i;
                 double x, y;
                 if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = boo(x <= y);
                 else {
@@ -937,7 +946,7 @@ L_JF: {
             NEXT();
         }
 L_CALL: {
-            ef.ip = i;
+            curEf->ip = i;
             int nargs2 = b ? b - 1 : top - a - 1;
             int want = c ? c - 1 : -1;
             if (a + 1 + nargs2 > REGS) fail("too many arguments");
@@ -963,7 +972,12 @@ L_CALL: {
                     s->va = va; s->nva = nva;
                     s->top = top; s->nout = nout;
                     s->retOff = a; s->want = want;
-                    s->ef = ef;
+                    // A frame's traceback record lives in its own CallState
+                    // slot: it must outlive the frame, because the frames
+                    // below it link to it.  `efDepth` names the slot the
+                    // running record is in, so resuming a caller can point
+                    // the chain back at the caller's record again.
+                    s->efDepth = depth - 1;
                     // The arguments live in the caller's frame, which
                     // outlives the callee (see the vararg note below).
                     Value *argp = &R[a + 1];
@@ -986,8 +1000,9 @@ L_CALL: {
                     code = p->code;
                     ip = code;
                     top = 0; nout = 0;
-                    ef = (ErrFrame){ errTop, cal, NULL };
-                    errTop = &ef;
+                    curEf = &s->ef;
+                    *curEf = (ErrFrame){ errTop, cal, NULL };
+                    errTop = curEf;
                     NEXT();
                 }
             } else {
@@ -1024,7 +1039,13 @@ L_RET: {
                 *openCell = open;
                 va = s->va; nva = s->nva;
                 top = s->top; nout = s->nout;
-                ef = s->ef; errTop = &ef;
+                // Back in the caller: the record at the head of the chain is
+                // the caller's — a CallState slot, or this run()'s local when
+                // the caller is the frame run() pushed itself.  The head must
+                // say so, or the next call in the caller would link its own
+                // record to the callee's, which has already returned.
+                curEf = s->efDepth <= 0 ? &ef : &st[s->efDepth - 1].ef;
+                errTop = curEf;
                 NEXT();
             }
             if (nres >= 0 && nout > nres) nout = nres;
@@ -1033,7 +1054,7 @@ L_RET: {
         }
 L_CLOSURE: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
-            ef.ip = i;
+            curEf->ip = i;
             Proto *sub = asObj(p->consts[bc]);
             // Rooted across the allocation: newClosure may collect, and until it
             // returns the only reference to `sub` is this local (the constants
@@ -1076,7 +1097,7 @@ L_CLOSE: {
             NEXT();
         }
 L_VARARG: {
-            ef.ip = i;
+            curEf->ip = i;
             if (b == 1) {   // pack into a table: `function f(...xs)`
                 Table *t = newTable();
                 for (int j = 0; j < nva; j++) tabSet(t, num(j + 1), va[j]);
@@ -1093,7 +1114,7 @@ L_VARARG: {
 L_FPREP: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             // Coerce once and write back, so FLOOP stays on the number path.
-            ef.ip = i;
+            curEf->ip = i;
             double it = toNum(R[a], "'for' initial value must be a number");
             double fin = toNum(R[a + 1], "'for' limit must be a number");
             double step = toNum(R[a + 2], "'for' step must be a number");
@@ -1110,7 +1131,7 @@ L_FPREP: {
 // was read (see readProto), so no per-iteration bounds check.
 #define LOOP_BACKEDGE(bc) do {                                         \
             if (jitEnabled) {                                           \
-                ef.ip = i;                                          \
+                curEf->ip = i;                                          \
                 int thisPc = CURPC;                                     \
                 Proto *pp = cl->proto;                                  \
                 /* Which slot owns this loop's region: 0, 1, or -1 (none). */ \
@@ -1165,7 +1186,7 @@ L_FLOOP: {
                 R[a] = num(it);
                 looping = step < 0 ? it >= fin : it <= fin;
             } else {
-                ef.ip = i;
+                curEf->ip = i;
                 double it = toNum(R[a], "'for' counter must be a number");
                 double fin = toNum(R[a + 1], "'for' limit must be a number");
                 double step = toNum(R[a + 2], "'for' step must be a number");
@@ -1188,7 +1209,7 @@ L_FFLOOP: {
         }
 #undef LOOP_BACKEDGE
 L_SETLIST: {
-            ef.ip = i;
+            curEf->ip = i;
             if (!isKind(R[a], O_TAB)) fail("attempt to index a non-table value");
             Table *t = asObj(R[a]);
             double idx = asNum(R[c]);
@@ -1200,7 +1221,7 @@ L_BADOP: fail("bad opcode");
 #undef NEXT
 #undef CURPC
 done:
-    errTop = ef.prev;
+    errTop = curEf->prev;
     // Anything still open points into this frame, which is about to go away.
     while (open) {
         open->closed = *open->slot;
