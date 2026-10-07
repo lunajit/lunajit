@@ -302,6 +302,28 @@ optimisation — the region hangs off the `Proto`, not the closure, so a second
 closure of the same proto reaches the same machine code with a different upvalue
 value, and the check is what makes that correct.
 
+### A region bail that does not report a resume pc
+
+While verifying that every signature class inlines, one loop came back with
+300015193 where the interpreter gives 300010000 — 34 extra iterations' worth of
+accumulation.  The EQ emitter jumped straight to the bail label for its three
+interpreter cases (a cdata operand compared by value, two tables where `__eq`
+decides) instead of going through `bailAt`.  A region bail *must* leave the op
+to resume at in `rax`, because the VM reads `rax` to decide where the
+interpreter continues; skipping that left it holding whatever the last call had
+returned.  A non-positive value made the VM assume the region had run the loop
+to completion, so it resumed at the loop head and re-ran the iteration —
+committing that iteration's side effects again.  When the stale value happened
+to look positive it jumped to a garbage address and dumped core instead.
+
+Both symptoms were in the tree before this work: at `2f5321e`, four commits
+back, a hot loop containing `p ~= nil` on a ptr cdata crashes outright.  The
+suite had no EQ-in-a-region case, which is why it survived; it has three now.
+
+The lesson is worth stating plainly, because it applies to everything above: a
+region's contract with the VM is a *return value*, and every exit from generated
+code has to honour it.  Guards, hoists and inlining changes all add exits.
+
 ### Where that leaves the call
 
 An equivalent C loop, 2M iterations, `perf stat -e instructions:u`:
