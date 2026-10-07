@@ -288,6 +288,40 @@ Any future attempt should write the ownership helper first, prove it against
 `a * 2 + b` specifically, and verify by dumping the emitted code before trusting
 an instruction-count delta.
 
+### What a call costs, and why the fix is not a shortcut
+
+Isolating a trivial call (`s = s + leaf(i)` against the same loop without it,
+2M iterations each) gives **~183 instructions per call**. The pieces:
+
+- the generated prologue/epilogue: push rbp, five callee-saved pushes, frame
+  reservation, five moves of the calling-convention registers (`rbx`, `r12`-
+  `r15`), the QNAN tag materialisation, the 0.0 slot, and one load per
+  register the function touches — about 50 instructions before any work;
+- the C boundary: `jitRtCall` decides the callee is compiled, calls
+  `callDispatch` -> `callJit` -> `jitRunCode`, which is an indirect call
+  through a function pointer plus three C frames;
+- argument marshalling: the generated frame's slots descend in memory
+  (`slot(r) = -(SAVED + 8*(r+1))`) while C wants an ascending array, so every
+  call copies its arguments into a scratch buffer and its results back.
+
+Two attempts at shortcuts inside this path both measured *worse* (inlining the
+table guards: +1.1%; marshalling dynamic calls in the frame instead of the
+pool: +1.1%). They relocate work rather than remove it, which is the distinction
+the JIT section above draws.
+
+The structural obstacle is the third bullet. LuaJIT can call compiled code
+directly because its frames are laid out so a caller's registers *are* a
+callee's argument array; here they run the other way, so the copy is inherent to
+the convention rather than to any one function. Removing it means changing the
+slot layout and every hardcoded offset that depends on it — `slot()` itself, the
+region OSR entry which copies the interpreter's register array in, and the
+`_Static_assert`s in vm/value.h that pin the table layout. That is a round's
+work with a real chance of a subtle break, and it should be started as one
+rather than bolted onto the tail of another.
+
+Not attempted here. `fib` sits at 6.99x LuaJIT with 47% of it in this path, so
+it remains the largest measured gap.
+
 ### Instruction counts against LuaJIT, per benchmark
 
 Wall time is too noisy to rank the work; instruction counts are not. Measured
