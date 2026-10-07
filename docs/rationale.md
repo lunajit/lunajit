@@ -55,6 +55,42 @@ Add C code only when Lua cannot do the work.
 - The GC interface (`gc.h`) is the boundary. Change the collector behind
   this interface. Do not let the rest of the VM see the internals.
 
+### Every collection phase costs about the same per object, and the object order is why
+
+Instrumenting each phase of `gcCollect` on the churn workload (30 collections,
+600k objects, 0.18s wall) gives, in milliseconds over the whole run:
+
+| phase | ms | share of the run |
+|---|---|---|
+| heap-set build (inserts) | 18.6 | 10% |
+| mark from roots | 4.6 | 3% |
+| conservative C-stack scan | 3.6 | 2% |
+| sweep hooks (weak intern table) | 11.7 | 7% |
+| dead-finalized-cdata pass | 17.9 | 10% |
+| sweep | 19.4 | 11% |
+
+Two things follow, and both close off an obvious-looking optimization.
+
+**Do not gate the dead-finalized-cdata pass on "has a finalizer ever been
+armed".** That was tried (a counter bumped in `ffi.gc`) and saved 0.6ms. The
+count is nonzero in every program that uses the JIT at all, because the JIT
+arms finalizers on its own mapped pages. A useful gate would have to track
+live finalized cdata specifically, which is a list to maintain, not a flag.
+
+**The phases are all ~20-30ns per object, and that number is a memory-latency
+figure, not an algorithmic one.** The heap is a singly linked list built by
+prepending each new object, and freed objects are recycled through per-class
+free lists, so the list's order has almost nothing to do with address order.
+Every one of these passes therefore walks a list of scattered addresses, and
+each object it touches is a likely cache miss. Nothing about the loops is
+wasteful — they do one or two predictable things per object.
+
+That is the real conclusion: further constant-factor work on these loops is
+not where the time is. Getting the heap into address order would make every
+pass cheaper at once, and that is a property of the allocator and the free
+lists, not of any one loop. Reducing the *number* of objects swept — a
+generational collector — attacks it from the other side.
+
 ### A weak table needs a dense index of what it still holds
 
 Making the intern table weak fixed a 24x memory blowup, but left a cost that
