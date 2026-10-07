@@ -368,9 +368,18 @@ using the proto compare to prove the struct is the one the immediate names.
 That was the last design tried and it is the one to start from — the guard and
 the entry sequence above need no changes.
 
-Until that lands, the honest ranking of the remaining gaps is: `fib` 6.99x
-(call overhead, above), `tables` 5.71x, `strings` 5.45x, `loops` 3.23x,
-`type` 2.10x, `closures` 1.04x.
+Until that lands, the honest ranking of the remaining gaps is: `methods` 243x
+(the loop never compiles at all — a `t:add(q)` is a GETFIELD with a string key
+and has no inline path), `strings` 2.60x, `loops` 2.43x, `tables` 2.23x, `fib`
+1.87x (call overhead, above), `closures` 1.40x, `type` 1.28x.
+
+A compiled *foreign* call is no longer on that list.  It cost 109x LuaJIT
+because the callee shapes `traceCall` knew were not the shape the language
+produces for `local floor = math.floor; floor(x)`; with those traced, and the
+number-guard work that followed, it is 2.6x — see `docs/jit.md`, "Where that
+leaves the call".  What remains there is register traffic, not glue: the call
+is `movsd` / `movabs` / `call`, and everything around it is bytecode-level
+operand loads and result stores that a trace compiler would keep in registers.
 
 ## What lj will not do
 
