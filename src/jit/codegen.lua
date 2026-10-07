@@ -175,6 +175,17 @@ end
 local NUMERIC_RET = { [F_DOUBLE] = true, [F_F32] = true, [F_INT] = true,
                       [F_I64] = true, [F_U64] = true }
 
+-- Ops that can run a line of user Lua: every one of them can reach a
+-- metamethod, and a metamethod can reach anything — including an assignment
+-- to an upvalue a compiled call has already resolved and checked.  Anything
+-- in this set keeps a region's invariants from being hoisted.
+local OPAQUE = {}
+for _, op in ipairs({ Op.GETTAB, Op.SETTAB, Op.GETFIELD, Op.SETFIELD,
+                      Op.LEN, Op.CONCAT, Op.SETLIST, Op.VARARG,
+                      Op.CLOSURE, Op.SETUPV, Op.CLOSE }) do
+	OPAQUE[op] = true
+end
+
 local function slot(r) return -(SAVED + 8 * (r + 1)) end
 
 --- Compiles a decoded proto to machine code. Returns the code as a string
@@ -780,7 +791,7 @@ local function compileProto(proto, region, closure)
 		local info = inlineInfo[i]
 		local plan = info.plan
 		local slow, done = "fsl" .. i, "fdn" .. i
-		if info.guardv then
+		if info.guardv and not info.prologue then
 			-- The callee is a foreign function the compiler resolved; the call
 			-- below jumps straight to its address.  Guard that the register
 			-- still holds that same FFun, so a rebinding — `M.f = other`, or
@@ -788,6 +799,8 @@ local function compileProto(proto, region, closure)
 			-- generic path instead of calling a stale address.  Nothing here
 			-- is speculative: on a mismatch the slow path calls whatever the
 			-- register holds, with the runtime's own argument conversions.
+			-- (info.prologue: a sealed region already did this once, in its
+			-- own prologue, and nothing in the body can have changed it.)
 			m:load(rax, rbp, slot(a))
 			m:mov(r11, info.guardv)   -- movabs: the boxed FFun Value, exact
 			m:cmp(rax, r11)
@@ -1316,6 +1329,80 @@ local function compileProto(proto, region, closure)
 			table.sort(rs)
 			curOp = first   -- a failing check resumes at the FPREP
 			for _, r in ipairs(rs) do guardNum(slot(r)) end
+		end
+
+		-- The foreign callee, when the whole body is sealed.
+		--
+		-- An inlined call re-reads its upvalue and re-checks it against the
+		-- resolved FFun on every execution, because that upvalue can be
+		-- reassigned between one iteration and the next.  When nothing in
+		-- the body can run a line of Lua, nothing can reassign it either,
+		-- and both the load and the check belong in the prologue — leaving
+		-- the call itself as an argument move and a call.  The seal is what
+		-- makes that sound, so it is exact rather than hopeful:
+		--
+		--   * no SETUPV (this closure's own writes) and no CLOSURE (which
+		--     would create a second way to reach the same upvalue);
+		--   * no op that can reach a metamethod (GETTAB/SETTAB/GETFIELD/
+		--     SETFIELD/LEN/CONCAT/SETLIST) and no generic CALL;
+		--   * no inlined call taking a pointer or a string: a C function
+		--     can only call back into Lua through a function pointer, and
+		--     one can only arrive as an argument.
+		--
+		-- And one call site only: the prologue loads one register, so several
+		-- sites would each need their own prologue slot.  They keep the
+		-- per-execution form, which is already correct.
+		local sealed = region ~= nil
+		local calleeSite, calleeUpv
+		if sealed then
+			for i = first, last do
+				local ins = ops[i]
+				if not chainSkip[i] and OPAQUE[ins[1]] then sealed = false break end
+				local inf = inlineInfo[i]
+				if inf then
+					if not inf.guardv or calleeSite then sealed = false break end
+					for _, ty in ipairs(inf.plan.args) do
+						if ty == F_PTR or ty == F_STR then sealed = false break end
+					end
+					if not sealed then break end
+					calleeSite = i
+					calleeUpv = traceCall(ops, strs, consts, i).last
+				end
+			end
+		end
+		if sealed and calleeSite then
+			-- Nothing between here and the call may write the callee register,
+			-- or the prologue's check would be guarding a value the call site
+			-- no longer reads.  The two ops that do write it are the GETUPV
+			-- (skipped below) and the call's own result store.
+			local ca = ops[calleeSite][2]
+			for i = first, last do
+				if i ~= calleeSite and i ~= calleeUpv then
+					local w = opWrites(ops[i])
+					if not w or w[ca] then sealed = false break end
+				end
+			end
+		end
+		if sealed and calleeSite then
+			local ca, upvIdx = ops[calleeSite][2], ops[calleeUpv][3]
+			-- R[ca] = *cl->upvals[k - 1]->slot, the GETUPV emitter's sequence.
+			m:load(rax, rbp, clsOff)
+			m:load(rax, rax, 24)
+			m:load(rax, rax, 8 * (upvIdx - 1))
+			m:load(rax, rax, 16)
+			m:load(rax, rax, 0)
+			m:store(rbp, slot(ca), rax)
+			-- The same callee check the call site would have made, once.
+			-- Note this is not a number guard: the callee is an FFun object.
+			local ok = "chok" .. calleeSite
+			m:mov(r11, inlineInfo[calleeSite].guardv)
+			m:cmp(rax, r11)
+			m:je(ok)
+			m:mov(rax, first)  -- not the resolved FFun: leave it to the VM
+			m:jmp("bail")      -- by bailing to the FPREP, which continues
+			m:label(ok)        -- the loop in the interpreter
+			inlineInfo[calleeSite].prologue = true
+			chainSkip[calleeUpv] = true
 		end
 	end
 

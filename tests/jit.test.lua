@@ -643,6 +643,54 @@ test.it("an upvalue rebind mid-call is seen by the guard", function()
 	]]), "67725\t67725\ttrue")
 end)
 
+test.it("a region is shared by every closure of its proto, and the guard holds", function()
+	-- The compiled region hangs off the Proto, not the closure, but a
+	-- bare-upvalue callee is resolved through the closure that triggered the
+	-- compile.  A second closure of the same proto resolves a different
+	-- function, so its first run has to fail the check and stay correct.
+	test.equal(out([[
+		local function make(f)
+			return function(n)
+				local acc = 0
+				for i = 1, n do acc = acc + f(i * 1.5) end
+				return acc
+			end
+		end
+		local a, b = make(math.floor), make(math.ceil)
+		print(a(100000))   -- hot: compiles the region against floor
+		local function ref(g)
+			local s = 0
+			for i = 1, 1000 do s = s + g(i * 1.5) end
+			return s
+		end
+		print(b(1000) == ref(math.ceil), a(1000) == ref(math.floor))
+	]]), "7500050000\ntrue\ttrue")
+end)
+
+test.it("an upvalue the body reassigns is never cached in the prologue", function()
+	-- A SETUPV in the body is what makes a region unsealed: the prologue may
+	-- not latch the callee, because the body itself can change it.
+	test.equal(out([[
+		local f
+		local function loop(n)
+			local acc = 0
+			for i = 1, n do
+				if i == 200 then f = math.ceil end
+				acc = acc + f(i * 1.5)
+			end
+			return acc
+		end
+		local want = 0
+		for i = 1, 400 do
+			want = want + (i < 200 and math.floor(i * 1.5) or math.ceil(i * 1.5))
+		end
+		f = math.floor
+		print(loop(400), want)
+		f = math.floor
+		print(loop(400) == want)
+	]]), "120300\t120300\ntrue")
+end)
+
 -- ============================================================================
 -- End-to-end: runtime calls (tables, globals, concat, strings)
 --
