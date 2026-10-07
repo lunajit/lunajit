@@ -383,10 +383,11 @@ for _, name in ipairs(list) do
 	jsonRows[#jsonRows + 1] = jsonRow
 end
 
--- A second table when --mem: peak RSS per platform for the whole suite run.
+-- A second table when --mem: peak RSS per platform, taken as the largest
+-- single benchmark process rather than the suite (each benchmark runs in its own).
 if OPT.mem then
 	print()
-	print(BOLD .. "peak RSS" .. RESET .. DIM .. "   (whole-suite process, so shared startup included)" .. RESET)
+	print(BOLD .. "peak RSS" .. RESET .. DIM .. "   (largest single benchmark process)" .. RESET)
 	local row = pad("platform", NAME_W)
 	for _, p in ipairs(live) do
 		local rss = META[p.name] and META[p.name].rss
