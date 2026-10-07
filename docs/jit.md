@@ -201,6 +201,39 @@ worth separating the two:
   marshalling guards have not been reduced, and no change has been kept that
   claimed otherwise.
 
+### `methods` is 222x slower because the loop never compiles at all
+
+The suite's largest single gap is not a slow path — it is no path.  Profiling
+`benchmarks/src/benchmarks/methods.lua`, whose body is
+`acc = acc + p:add(q):dot(q)` in a half-million-iteration loop:
+
+```
+ops executed: 5499374 (interpreted)
+  MOVE     2499715      GETFIELD  999886      CALL  999886
+  ADD       499943      FLOOP     499943
+hot paths: all of them at methods.lua:12
+```
+
+Every op is interpreted.  The method lookup `p.add` is a `GETFIELD` on a table
+whose `__index` is the class table, so the inline array fast path fails, the
+region bails on its first iteration, the bail limit blacklists it, and the loop
+stays interpreted forever.  `perf` agrees: the profile is `run`, not generated
+code, which is why the benchmark is 222x LuaJIT rather than the 2-3x every
+other row shows.
+
+This is the `__index`-chain case `gettabFast` in `vm/interp.c` already handles
+in C, one level deep (instance -> class table).  The reason it is not in the
+JIT is the register budget this document records above: an inline probe wants a
+table pointer, a slots base, a Slot address, a slot key and a mask at once, and
+four scratch registers do not cover a walk that also needs a boxed-nil test.
+The documented way to do it is to spill through a frame slot instead
+(`extraSlot()` already exists for this) rather than reaching for a fifth
+register.
+
+Until that lands, the honest reading of the suite is: `methods` 222x is a
+missing compile, not a slow one, and fixing it is worth more than any further
+tuning of the paths that do compile.
+
 ### The JIT barely helps a call, and that is the whole gap
 
 Two workloads, both 2M iterations, `perf stat -e instructions:u`, every VM
