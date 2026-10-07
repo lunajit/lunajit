@@ -16,6 +16,31 @@
 
 Value stack[STACK];
 size_t stackTop;
+
+// The open-upvalue list of every live frame, one per frame slot.
+//
+// An Upval on such a list is reachable from nothing else: while it is open its
+// only owners are the list and the closures that captured it, and a closure
+// built before the Upval was linked (or a frame holding an Upval no closure
+// references yet) leaves the list as the sole reference.  The interpreter runs
+// with a C stack frame whose local would be the natural home for the head, but
+// the collector cannot reliably find a local — the conservative scan is a
+// heuristic, and its failure mode here is silent: the Upval is freed, its slot
+// freed, the arena recycles the object, and the frame later dereferences a null
+// slot pointer.
+//
+// So the heads live here instead, indexed the same way frames are (by their
+// offset in stack[]), and the collector marks the whole array.  The list a
+// frame owns is empty whenever the frame is not running, so a stale entry is
+// harmless: it is either NULL or an Upval some live frame still owns.
+#define MAXFRAMES (STACK / REGS)
+static Upval *openLists[MAXFRAMES];
+
+static void markOpenLists(void) {
+    for (size_t i = 0; i < MAXFRAMES; i++)
+        for (Upval *u = openLists[i]; u; u = u->next)
+            gcMarkObj(u);
+}
 Value globals = NIL;
 Value compilerFn = NIL;
 const CType *jitType;
@@ -30,6 +55,10 @@ typedef int (*JitFn)(Value *args, int nargs, Value *ret, const void *consts,
                      void *cl, long nres);
 
 #define JIT_MAX_BAILS 16
+
+// Registered once, from run()'s first entry: the collector must mark
+// openLists (see its definition) on every collection.
+static int openListsHooked;
 
 // ---------------------------------------------------------------- hot calls
 //
@@ -363,6 +392,70 @@ Value jitRtLen(Value x) {
     return NIL;   // unreachable: fail longjmps
 }
 
+// --------------------------------------------------- jitRtCall scratch
+//
+// Marshalling buffers for jitRtCall.  They cannot be locals: a REGS-sized
+// pair is 4 KB, and generated code calls this helper once per Lua call, so
+// every level of a recursive compiled function put another 4 KB on the C
+// stack — deep recursion then died with SIGSEGV instead of raising "stack
+// overflow", the same failure the CallState table below shows.
+//
+// They cannot be one shared static buffer either.  A call out of generated
+// code re-enters run() (a metamethod, pcall, another compiled function), and
+// that path can reach this helper again while the outer invocation is still
+// using its buffer.
+//
+// A stack of buffers keyed by nesting depth is both reentrant and cheap: the
+// first SCRATCH_INLINE levels are statics, so the ordinary non-reentrant call
+// allocates nothing, and the rest spill to the heap.  Depth is tracked as the
+// number of live slabs, so the arena is automatically back to empty when the
+// outermost invocation returns.
+typedef struct Scratch { Value args[REGS], out[REGS]; } Scratch;
+
+#define SMALL_ARGS 8
+#define SMALL_OUT  4
+
+#define SCRATCH_INLINE 64
+static Scratch scratchInline[SCRATCH_INLINE];
+// One slab per nesting level above SCRATCH_INLINE, grown on demand.  Only the
+// levels in use are dereferenced, so a longjmp that skips a release (a
+// metamethod or pcall raising through generated code) leaves an entry the next
+// use at that depth reclaims; the array is bounded by the deepest nesting the
+// program has reached.
+static Scratch **scratchSpill;
+static size_t scratchSpillCap;
+static size_t scratchDepth;      // live invocations, across all levels
+
+// The spilled path, kept out of line: the inline levels are the common case,
+// and this function's C stack frame would otherwise be added to every call.
+__attribute__((noinline))
+static Scratch *scratchSpillGet(size_t level) {
+    if (level >= scratchSpillCap) {
+        size_t cap = level + 16;
+        Scratch **grown = realloc(scratchSpill, cap * sizeof *grown);
+        if (!grown) fail("out of memory");
+        for (size_t i = scratchSpillCap; i < cap; i++) grown[i] = NULL;
+        scratchSpill = grown;
+        scratchSpillCap = cap;
+    }
+    if (!scratchSpill[level]) {
+        scratchSpill[level] = malloc(sizeof(Scratch));
+        if (!scratchSpill[level]) fail("out of memory");
+    }
+    return scratchSpill[level];
+}
+
+static inline Scratch *scratchEnter(void) {
+    size_t level = scratchDepth++;
+    if (level < SCRATCH_INLINE) return &scratchInline[level];
+    return scratchSpillGet(level);
+}
+
+static inline void scratchLeave(Scratch *s) {
+    scratchDepth--;
+    (void)s;
+}
+
 // A general CALL. The generated code's register slots descend from the
 // given addresses (slot r+1 is 8 bytes below slot r), so the arguments are
 // marshalled into ascending buffers for the VM's call() and the results
@@ -370,28 +463,69 @@ Value jitRtLen(Value x) {
 // generated code tracks it as the frame top); want >= 0 truncates and pads
 // with nil, exactly like the interpreter's CALL case. maxout bounds the
 // results to the slots the generated frame actually has.
+// The dispatch both paths use: a compiled callee runs its machine code
+// directly, skipping call()'s generic dispatch.  This is the recursion hot
+// path; callJit falls back to the interpreter on a bail, exactly as call() does.
+static int callDispatch(Value fn, Value *args, int nargs, Value *out, int want) {
+    if (isKind(fn, O_CLO)) {
+        Value j = ((Closure *)asObj(fn))->proto->jit;
+        if (isKind(j, O_CD)) return callJit(asObj(j), asObj(fn), args, nargs, out, want);
+    }
+    return call(fn, args, nargs, out, want);
+}
+
+// The slow path: argument lists or result counts too wide for the frame-local
+// buffers below.  Out of line, so its own C frame is not added to every call,
+// and it draws from the shared pool, which is bounded by nesting rather than by
+// frame size, so the C stack per call stays small however deep recursion goes.
+__attribute__((noinline))
+static int jitRtCallBig(Value fn, const Value *argA, int nargs, Value *slotA,
+                        int want, int maxout) {
+    Scratch *sc = scratchEnter();
+    Value *restrict args = sc->args, *restrict out = sc->out;
+    for (int j = 0; j < nargs; j++) args[j] = argA[-j];
+    int got = callDispatch(fn, args, nargs, out, want);
+    int n = want >= 0 ? want : got;
+    if (n > maxout) fail("too many results");
+    for (int j = 0; j < n; j++) slotA[-j] = j < got ? out[j] : NIL;
+    scratchLeave(sc);
+    return n;
+}
+
 int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, int maxout) {
     PROF_RT(RT_CALL);
     if (nargs < 0) nargs = 0;
     if (nargs > REGS) fail("too many arguments");
-    Value args[REGS], out[REGS];
-    for (int j = 0; j < nargs; j++) args[j] = argA[-j];
-    int got;
-    if (isKind(fn, O_CLO)) {
-        // A compiled callee runs its machine code directly, skipping call()'s
-        // generic dispatch.  This is the recursion hot path (fib calls
-        // itself through here); callJit falls back to the interpreter on a
-        // bail, exactly as call() would.
-        Value j = ((Closure *)asObj(fn))->proto->jit;
-        if (isKind(j, O_CD)) got = callJit(asObj(j), asObj(fn), args, nargs, out, want);
-        else got = call(fn, args, nargs, out, want);
-    } else {
-        got = call(fn, args, nargs, out, want);
+    // A call with a handful of arguments and a fixed small result count —
+    // every recursive numeric function — marshals in this frame.  These are
+    // local arrays, so the compiler addresses them directly and keeps the
+    // working set in registers; routing them through the pool instead costs
+    // ~20 instructions per call, which a call-heavy benchmark notices.  The
+    // arrays are deliberately small: a REGS-sized pair here would be 4 KB of C
+    // stack per compiled call, and that is what made deep recursion die with
+    // SIGSEGV instead of raising "stack overflow".
+    // want < 0 means "keep every result", which is what a call written as an
+    // operand (`f():g()`, `acc + f()`) compiles to — so it is the common case,
+    // not the exception.  The result buffer only has to hold as many results as
+    // the generated frame has slots, which is what maxout is, so that case fits
+    // the small buffers too; requiring want >= 0 pushed it through the pool's
+    // slower path for nothing.
+    if (nargs <= SMALL_ARGS && want >= 0 && want <= SMALL_OUT) {
+        Value args[SMALL_ARGS], out[SMALL_OUT];
+        for (int j = 0; j < nargs; j++) args[j] = argA[-j];
+        int got;
+        if (isKind(fn, O_CLO)) {
+            Value j = ((Closure *)asObj(fn))->proto->jit;
+            if (isKind(j, O_CD)) got = callJit(asObj(j), asObj(fn), args, nargs, out, want);
+            else got = call(fn, args, nargs, out, want);
+        } else {
+            got = call(fn, args, nargs, out, want);
+        }
+        if (want > maxout) fail("too many results");
+        for (int j = 0; j < want; j++) slotA[-j] = j < got ? out[j] : NIL;
+        return want;
     }
-    int n = want >= 0 ? want : got;
-    if (n > maxout) fail("too many results");
-    for (int j = 0; j < n; j++) slotA[-j] = j < got ? out[j] : NIL;
-    return n;
+    return jitRtCallBig(fn, argA, nargs, slotA, want, maxout);
 }
 
 // VARARG with a dynamic count: copies the nva varargs into the descending
@@ -435,12 +569,17 @@ Closure *newClosure(Proto *proto) {
     // same lifetime. Keeping them contiguous removes an allocator call from
     // every CLOSURE and improves locality for GETUPV/SETUPV.
     size_t bytes = sizeof(Closure) + (size_t)proto->numUpvals * sizeof(Upval *);
-    Closure *cl = gcAlloc(bytes, O_CLO);
+    Closure *cl = gcAllocZeroed(bytes, O_CLO);
+    // The proto goes in first, and it must: gcAllocZeroed is an allocation, so
+    // it can collect, and a collection that runs between the allocation and
+    // this store marks a closure whose proto field is still nil.  `proto` is
+    // then reachable only through the caller's local, which the conservative
+    // scan is not obliged to find — and the proto that gets collected is the
+    // one whose bytecode the closure is about to run.  Every other field here
+    // is a plain scalar the collector does not follow, so only the proto has
+    // to precede the rest.
     cl->proto = proto;
     cl->upvals = (Upval **)(cl + 1);
-    // gcAlloc no longer zeroes; a collection inside the CLOSURE op's
-    // upvalue loop would otherwise see uninitialized slots.
-    memset(cl->upvals, 0, (size_t)proto->numUpvals * sizeof(Upval *));
     cl->jit = NIL;
     cl->calls = 0;
     cl->region = NIL;
@@ -450,7 +589,12 @@ Closure *newClosure(Proto *proto) {
 
 Value jitRtClosure(Value proto, Closure *parent, Value *slot0, Upval **open) {
     Proto *sub = asObj(proto);
+    // Rooted across the allocation, for the same reason as the interpreter's
+    // CLOSURE case: generated code passes the proto in a register, which the
+    // collector is not obliged to find.
+    gcPushRoot(sub);
     Closure *n = newClosure(sub);
+    gcPopRoot();
     for (int j = 0; j < sub->numUpvals; j++) {
         int16_t d = sub->upvals[j];
         if (d < 0) { n->upvals[j] = parent->upvals[-d - 1]; continue; }
@@ -460,7 +604,7 @@ Value jitRtClosure(Value proto, Closure *parent, Value *slot0, Upval **open) {
         Upval *u = *open;
         while (u && u->slot != slot) u = u->next;
         if (!u) {
-            u = gcAlloc(sizeof(Upval), O_UPV);
+            u = gcAllocZeroed(sizeof(Upval), O_UPV);
             u->slot = slot;
             u->closed = NIL;
             u->next = *open;
@@ -517,6 +661,8 @@ typedef struct {
     ErrFrame ef;               // the caller's traceback frame
 } CallState;
 
+// Lua's `%` for the constant-operand form, without libm.
+//
 int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     // Inline call frames; the VM stack bounds the total Lua frame count.
     CallState st[STACK / REGS];
@@ -541,7 +687,19 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     Value *va = args + np;
     int nva = nargs > np ? nargs - np : 0;
 
-    Upval *open = NULL;   // unordered list of open upvalues into this frame
+    // Unordered list of open upvalues into this frame.  An Upval on it is
+    // reachable from nothing else while it is open, so it must be a GC root —
+    // but the head lives in a local, and the collector cannot reliably find a
+    // local.  Its failure mode is silent: the Upval is freed, the arena
+    // recycles the memory, and the frame later follows a null slot pointer.
+    //
+    // So the head is kept in this frame's slice of the global openLists array,
+    // which the collector marks as a whole.  `open` below is only an alias for
+    // that slice, kept so the handlers read like the linked list they walk.
+    Upval **openCell = &openLists[frame / REGS];
+    *openCell = NULL;
+    Upval *open = NULL;
+    if (!openListsHooked) { openListsHooked = 1; gcAtMark(markOpenLists); }
     const uint8_t *code = p->code;
     // ip points at the next instruction; jumps advance it by offset*4.  Jump
     // targets are validated when the bytecode is read, so the hot handlers
@@ -825,6 +983,7 @@ L_CALL: {
                     va = argp + np2;
                     nva = nargs2 > np2 ? nargs2 - np2 : 0;
                     open = NULL;
+                    *openCell = NULL;   // the callee frame takes its own slot
                     code = p->code;
                     ip = code;
                     top = 0; nout = 0;
@@ -862,6 +1021,8 @@ L_RET: {
                 depth--;
                 cl = s->cl; R = s->R; p = s->p; code = s->code; ip = s->ip;
                 open = s->open; frame = s->frame;
+                openCell = &openLists[frame / REGS];
+                *openCell = open;
                 va = s->va; nva = s->nva;
                 top = s->top; nout = s->nout;
                 ef = s->ef; errTop = &ef;
@@ -875,7 +1036,14 @@ L_CLOSURE: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             ef.pc = CURPC;
             Proto *sub = asObj(p->consts[bc]);
+            // Rooted across the allocation: newClosure may collect, and until it
+            // returns the only reference to `sub` is this local (the constants
+            // array belongs to `p`, which the collector reaches through the
+            // running closure — not through this instruction).  A collection
+            // that misses it frees the proto whose code is about to run.
+            gcPushRoot(sub);
             Closure *n = newClosure(sub);
+            gcPopRoot();
             for (int j = 0; j < sub->numUpvals; j++) {
                 int16_t d = sub->upvals[j];
                 if (d < 0) { n->upvals[j] = cl->upvals[-d - 1]; continue; }
@@ -884,7 +1052,7 @@ L_CLOSURE: {
                 Upval *u = open;
                 while (u && u->slot != &R[d]) u = u->next;
                 if (!u) {
-                    u = gcAlloc(sizeof(Upval), O_UPV);
+                    u = gcAllocZeroed(sizeof(Upval), O_UPV);
                     u->slot = &R[d];
                     u->closed = NIL;
                     u->next = open;
@@ -1041,6 +1209,7 @@ done:
         open = open->next;
     }
     stackTop = frame;
+    openLists[frame / REGS] = NULL;
     // An empty stack is a safe point for queued finalizers: no frame is
     // mid-flight, so the callbacks may run arbitrary Lua.
     if (frame == 0) gcDrainFinalizers();
@@ -1068,11 +1237,20 @@ int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
         return callJit(asObj(fn), NULL, args, nargs, ret, nres);
     Value h = getmeta(fn, MM_CALL);
     if (!isNil(h)) {
-        Value buf[REGS];
+        // A REGS-sized frame local would be 2 KB on every call(), including
+        // the native and foreign calls that never reach here; taking it from
+        // the shared scratch pool keeps the frame small and stays reentrant
+        // (the __call chain can run arbitrary Lua, which calls back in).
+        Scratch *sc = scratchEnter();
+        Value *buf = sc->args;
         if (nargs > REGS - 1) fail("too many arguments");
         buf[0] = fn;
         for (int i = 0; i < nargs; i++) buf[i + 1] = args[i];
-        return call(h, buf, nargs + 1, ret, nres);
+        // The buffer must live for the whole nested call: __call receives it as
+        // its argument list, and a vararg callee reads them from it.
+        int got = call(h, buf, nargs + 1, ret, nres);
+        scratchLeave(sc);
+        return got;
     }
     fail("attempt to call a non-function value");
     return 0;

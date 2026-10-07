@@ -192,7 +192,7 @@ Value ffiBindSig(void *h, const char *name, const uint8_t *sig, int nargs) {
         snprintf(msg, sizeof msg, "ffi: symbol '%s' not found", name);
         fail(msg);
     }
-    FFun *f = gcAlloc(sizeof(FFun) + (size_t)nargs, O_FFN);
+    FFun *f = gcAllocZeroed(sizeof(FFun) + (size_t)nargs, O_FFN);
     f->fn = sym;
     f->ret = sig[0];
     f->nargs = (uint16_t)nargs;

@@ -7,17 +7,19 @@
 
 Table *newTable(void) {
     Table *t = gcAlloc(sizeof(Table), O_TAB);
+    // The collector follows `arr`, `slots` and `meta`, so those must be valid
+    // before the next allocation can collect — but they only have to be valid,
+    // not zeroed, and clearing the whole struct was measurable on a
+    // table-heavy workload.  Everything else is a scalar the collector ignores.
+    t->arr = NULL;
+    t->slots = t->small;
+    t->meta = NULL;
     // Small object literals commonly receive a few named fields. Inline hash
     // storage avoids allocating a separate eight-slot hash array for them.
     t->cap = (uint32_t)(sizeof(t->small) / sizeof(t->small[0]));
-    t->slots = t->small;
-    for (uint32_t i = 0; i < t->cap; i++) t->small[i].key = t->small[i].val = NIL;
-    // gcAlloc no longer zeroes: the array and hash counts, the array
-    // pointer, the metatable, and the immutability flags must start empty.
     t->n = t->alen = t->acap = 0;
     t->flags = 0;
-    t->arr = NULL;
-    t->meta = NULL;
+    for (uint32_t i = 0; i < t->cap; i++) t->small[i].key = t->small[i].val = NIL;
     return t;
 }
 

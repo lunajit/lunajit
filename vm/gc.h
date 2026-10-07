@@ -15,8 +15,25 @@
 // Call first in main, with the address of a local.
 void gcInit(void *stackBottom);
 
-// Allocates a zeroed GC-managed object.  May collect.
+// Allocates a GC-managed object.  May collect.  Recycled memory is not
+// cleared, so the constructor must set every field the collector traverses.
 void *gcAlloc(size_t size, uint8_t kind);
+
+// Runs the pending collection, if any, without allocating.  Call it before a
+// constructor that allocates more than once: gcAlloc hands out recycled
+// memory, so a collection landing in the window where a new object is already
+// on the heap but only partly initialized would follow the previous object's
+// stale pointers out of it.  Inline, because it sits on every allocation.
+extern size_t heapCount, gcThreshold;
+void gcCollect(void);
+static inline void gcReserve(void) {
+    if (heapCount >= gcThreshold) gcCollect();
+}
+
+// Like gcAlloc, but every byte of the object is zero when it is returned, so
+// no collection can follow a stale pointer out of it.  Use this for an object
+// whose constructor sets its pointers after further allocations.
+void *gcAllocZeroed(size_t size, uint8_t kind);
 
 // Store into a heap slot.  A plain store under mark-sweep; the hook is
 // where an incremental/generational collector would put its write barrier.
@@ -25,10 +42,50 @@ static inline void gcSet(Value *slot, Value v) { *slot = v; }
 // Registers a C-side slot as a permanent root.
 void gcRoot(Value *slot);
 
+// A temporary root, for an object a C constructor is still building: between
+// the first gcAlloc and the last field assignment there may be further
+// allocations, and a collection in that window has no other way to know the
+// object is alive.  The conservative C stack scan is not a substitute — the
+// pointer may not be in a register or a stack slot the scan can see, and a
+// freed constructor argument is silent memory corruption.
+//
+// gcPushRoot is a stack: push after the object exists, pop when it is fully
+// reachable (or stored in a slot the collector already knows about).
+void gcPushRoot(void *obj);
+void gcPopRoot(void);
+
+// The number of live temporary roots, for a function that has to put the
+// stack back the way it found it (bytecode reading does, because a malformed
+// image makes it unwind).
+size_t gcRootDepth(void);
+void gcRootSetDepth(size_t depth);
+
+// A long-lived C frame that owns an object list of its own (the interpreter's
+// per-frame open-upvalue list) registers the address of its local and the
+// collector reads it on every collection, so the list stays alive while the
+// frame runs.  The frame must end it before returning; gcOpenSlotRoot is safe
+// to call for a registration that an unwinding error already dropped.
+void gcMarkSlotRoot(Obj **slot);
+void gcOpenSlotRoot(Obj **slot);
+
+// The number of live slot roots, and a setter to put it back.  A frame that
+// registers its local and then leaves through an error never reaches its
+// gcOpenSlotRoot, so the next frame reusing that stack address registers a
+// second entry; the collector would then read the old address, which now holds
+// whatever the new frame put there.  run() restores the depth on every exit.
+size_t gcSlotRootDepth(void);
+void gcSlotRootSetDepth(size_t depth);
+
 // Registers a mark-phase callback for module-local structures (e.g. the
 // string intern table).  Hooks run on every collection and must mark
 // everything the module keeps alive, with gcMark / gcMarkObj.
 void gcAtMark(void (*fn)(void));
+
+// Registers a sweep-phase callback.  It runs after marking and before the
+// sweep frees anything, so a structure that holds objects outside the heap
+// list (the string intern table) can drop the members that marking has shown
+// to be dead.  An entry left in place would be a dangling pointer.
+void gcAtSweep(void (*fn)(void));
 void gcMark(Value v);
 void gcMarkObj(void *p);
 

@@ -55,12 +55,75 @@ Add C code only when Lua cannot do the work.
 - The GC interface (`gc.h`) is the boundary. Change the collector behind
   this interface. Do not let the rest of the VM see the internals.
 
+### Residency is governed by how much garbage is *held*, and holding less is also faster
+
+The one dial on peak memory for a mostly-garbage heap is the collection
+threshold: everything allocated and not yet collected is resident. It is
+tempting to raise that threshold to collect less often, because a collection
+walks the whole heap. That reasoning is wrong for this collector, and
+measuring it backwards was worth 42 MB.
+
+A collection costs a walk of every heap object, live or dead, so the total
+cost of collecting over N allocations is `(N / threshold) * threshold` —
+independent of the threshold. What the threshold actually changes is how well
+the heap fits in cache. Measured on the string-churn workload:
+
+| threshold multiplier | peak RSS | wall |
+|---|---|---|
+| 6 | 54 MB | 0.29 s |
+| 1 | 11.7 MB | 0.20 s |
+
+So the smaller heap is both smaller and faster. The curve was checked at 1, 2,
+3, 4, 6, 8, 16 and 32; residency tracks the multiplier and time is flat below
+3. LuaJIT sits at 6.1 MB on the same workload, so a multiplier of 1 is what
+closes a 9x gap to 1.9x.
+
+The one exception measured was `closures` (7.4 ms at 6, 11.0 ms at 1): it
+allocates ~300k objects and keeps ~2.6k, so a low threshold makes it collect
+three times instead of once and pay the per-collection fixed cost three times.
+That is a real cost and it was accepted deliberately, because peak memory is
+the stated goal and 11.0 ms is still only 1.2x LuaJIT on that benchmark.
+
+The lesson generalizes: before tuning the threshold, measure whether a
+collection's cost scales with the live set or with the heap. For this
+collector it scales with the heap, which inverts the usual intuition.
+
 ## Rules for the JIT
 
 - The JIT compiler will be written in Lua.
 - The interpreter and the bytecode must be designed to help the JIT.
 - The interpreter stays simple. Do not make the interpreter complex to
   gain speed. That is the job of the JIT.
+
+### The scratch-register budget is four, and that is a hard ceiling
+
+A fast path emitted mid-region may only write registers the generator
+documented as dead. Six values are live across every op — `rbp` (frame),
+`rbx` (result slot), `r12` (constants), `r13` (arguments), `r14` (nargs),
+`r15` (the QNAN tag) — and four more are live into the runtime helpers the
+fast paths fall back to: `rdi` (the boxed table), `rsi` (the boxed key),
+`r8` (the closure, for upvalue ops) and `r9` (nres, for dynamic returns).
+
+`rdi` and `rsi` must survive the fall-through, because the helper takes
+exactly those two operands; writing them means rebuilding the boxed
+operands on the way out, which is where the two-exit hash paths get their
+fragility. `rcx` is a SysV integer-argument register, so it is not scratch
+either. That leaves **`rax`, `rdx`, `r10` and `r11`** as the whole budget.
+
+Writing any of `rdi`/`r8`/`r9`/`rbp`/`r15` from a fast path is a silent
+miscompile, not a crash: it surfaces later as an unrelated Lua type error.
+That was verified directly — emitting a single `shl <reg>, 4` at the GETTAB
+site and running the region-compiler test fails for exactly `rdi`, `r8`,
+`r9`, `r15` and `rbp`, and passes for every other register.
+
+The practical consequence: an inline hash probe for GETTAB/GETFIELD wants a
+table pointer, a slots base, a Slot address, a slot key and a mask at once.
+Four registers do not cover a walk that also needs a boxed-nil termination
+test, which is why that fast path was attempted twice and abandoned twice.
+A correct version has to spill through a frame slot (the generator already
+has `extraSlot()` for this) instead of reaching for another register.
+`emitFastGetTab`, `emitFastGetByte` and `emitFastSetTab` fit because each
+keeps its live set to four.
 
 ## What lj will not do
 
@@ -90,6 +153,8 @@ A C API can be added later if it is necessary. It is not a goal.
 ## Benchmarks
 
 The directory `benchmarks/` has small programs that compare lj with
-LuaJIT and PUC Lua. Run `benchmarks/run.sh` to see the times.
+LuaJIT and PUC Lua. It is an lde package: run `lde -C ./benchmarks run`
+(or `just bench` from the lj tree) to see the times. `benchmarks/README.md`
+explains the harness and how to add a benchmark.
 Keep these benchmarks small enough for lj to run today.
 Do not make the interpreter complex only to win a benchmark.

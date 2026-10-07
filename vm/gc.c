@@ -18,6 +18,9 @@
 // collector (an explicit mark stack is the fix when it matters).
 
 #include <setjmp.h>
+#if defined(LJ_GC_AUDIT)
+#include <stdlib.h>
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +28,19 @@
 #include "error.h"
 #include "gc.h"
 #include "interp.h"
+
+// Full per-object cleanup at shutdown (gcFinalize + freeing the oversized
+// objects): only needed under a sanitizer, where leaked memory is reported.
+// Otherwise the OS reclaims the process's memory at exit, and the
+// per-object work would cost a full heap walk for no observable effect.
+#if defined(__SANITIZE_ADDRESS__)
+#define LJ_GC_FULL_CLEANUP 1
+#elif defined(__clang__) && defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LJ_GC_FULL_CLEANUP 1
+#endif
+#endif
+
 
 typedef struct GcLink {
     // Layout-compatible with OBJ_HEADER (vm/value.h): kind@0, gcMark@1,
@@ -35,14 +51,21 @@ typedef struct GcLink {
     struct GcLink *next;
 } GcLink;
 
-// Collect once the heap grows past this many objects (or twice the live
-// set after the last collection, whichever is larger).
+// Collect once the heap grows past this many objects (or the live-set multiple
+// the adaptation below picks, whichever is larger).  The floor is a latency
+// knob, not a correctness one: a collection costs a full heap walk, so a low
+// floor trades RSS for time spent walking heaps that are mostly garbage.  The
+// value here is set from measurement — at 1<<17 a closure/allocation-heavy
+// benchmark runs at the speed it did when the collector never ran in its
+// lifetime, while a string-churn workload peaks at ~33 MB instead of 157 MB
+// (LuaJIT: 6.5 MB, PUC Lua: 6.4 MB).  Dropping it to 1<<14 halves that memory
+// again and costs ~1.7x on the same benchmark.
 #ifndef GC_MIN_THRESHOLD
-#define GC_MIN_THRESHOLD (1 << 18)
+#define GC_MIN_THRESHOLD (1 << 16)
 #endif
 
 static GcLink *heapHead;
-static size_t heapCount, gcThreshold = GC_MIN_THRESHOLD;
+size_t heapCount, gcThreshold = GC_MIN_THRESHOLD;
 static void *stackBottom;
 
 // ---------------------------------------------------------------- arena
@@ -107,12 +130,76 @@ void gcRoot(Value *slot) {
     roots[rootCount++] = slot;
 }
 
+// Objects a C constructor is still building (see gc.h).  A stack, because the
+// constructors nest: reading a chunk's bytecode builds a Proto for every
+// nested function inside the one that contains it.
+#define MAX_TEMP_ROOTS 256
+static Obj *tempRoots[MAX_TEMP_ROOTS];
+static size_t tempRootCount;
+
+void gcPushRoot(void *obj) {
+    if (tempRootCount == MAX_TEMP_ROOTS) fail("gc: too many temporary roots");
+    tempRoots[tempRootCount++] = obj;
+}
+
+void gcPopRoot(void) {
+    if (tempRootCount) tempRootCount--;
+}
+
+size_t gcRootDepth(void) { return tempRootCount; }
+void gcRootSetDepth(size_t depth) { tempRootCount = depth; }
+
+// Object slots a live C frame points at directly.  The frame cannot be walked
+// (it is a C stack frame with locals the compiler is free to keep in
+// registers), so the frame registers the address of its own local and the
+// collector reads it: gcMarkSlotRoot(&open) keeps whatever `open` currently
+// holds alive for as long as the frame runs, and openSlotRoot(&open) ends it.
+#define MAX_SLOT_ROOTS 64
+static Obj **slotRoots[MAX_SLOT_ROOTS];
+static size_t slotRootCount;
+
+// Not a stack: run() frames are entered and left in order, but a longjmp can
+// skip the exits, so openSlotRoot searches from the top and a frame that is
+// gone can never be left behind in the middle of the list.
+void gcMarkSlotRoot(Obj **slot) {
+    for (size_t i = 0; i < slotRootCount; i++)
+        if (slotRoots[i] == slot) return;   // a frame re-registering its local
+    if (slotRootCount == MAX_SLOT_ROOTS) fail("gc: too many slot roots");
+    slotRoots[slotRootCount++] = slot;
+}
+
+size_t gcSlotRootDepth(void) { return slotRootCount; }
+void gcSlotRootSetDepth(size_t depth) { if (depth <= slotRootCount) slotRootCount = depth; }
+
+void gcOpenSlotRoot(Obj **slot) {
+    for (size_t i = slotRootCount; i > 0; i--) {
+        if (slotRoots[i - 1] == slot) {
+            for (size_t j = i; j < slotRootCount; j++) slotRoots[j - 1] = slotRoots[j];
+            slotRootCount--;
+            return;
+        }
+    }
+}
+
 static void (*markHooks[16])(void);
 static int markHookCount;
 
 void gcAtMark(void (*fn)(void)) {
     if (markHookCount == 16) fail("gc: too many mark hooks");
     markHooks[markHookCount++] = fn;
+}
+
+// Hooks that run between marking and freeing.  A structure that holds objects
+// outside the heap list — the string intern table — uses this to drop the
+// members marking has shown to be dead, before the sweep frees their memory:
+// an entry left in place would make the next allocation return a pointer to a
+// freed object, and reading it during the sweep would read freed bytes.
+static void (*sweepHooks[8])(void);
+static int sweepHookCount;
+
+void gcAtSweep(void (*fn)(void)) {
+    if (sweepHookCount == 8) fail("gc: too many sweep hooks");
+    sweepHooks[sweepHookCount++] = fn;
 }
 
 // ------------------------------------------------------ finalizer queue
@@ -123,9 +210,9 @@ static FinNode *finQueue;
 // ------------------------------------------------------------- marking
 
 // Heap membership set, built at the start of each collection, so the
-// conservative C-stack scan can tell heap objects from lookalike words.
-// The buffer persists across collections; it is only reallocated when the
-// heap outgrows it, and zeroed per collection.
+// conservative C-stack scan can tell heap objects from lookalike words.  The
+// buffer persists across collections; it is only reallocated when the heap
+// outgrows it, and zeroed per collection.
 static GcLink **heapSet;
 static size_t heapSetCap;
 
@@ -228,6 +315,7 @@ static void markCStack(void) {
 
 // ---------------------------------------------------------- finalizers
 
+#ifdef LJ_GC_FULL_CLEANUP
 static void gcFinalize(GcLink *o) {
     switch (o->kind) {
     	case O_STR: {
@@ -248,6 +336,7 @@ static void gcFinalize(GcLink *o) {
     case O_NAT: case O_FFN: case O_CD: case O_UPV: break;
     }
 }
+#endif
 
 // Disarms a dead cdata's finalizer and queues it; the sweep keeps the
 // object marked until the drain runs.
@@ -304,10 +393,31 @@ void gcCollect(void) {
     for (GcLink *o = heapHead; o; o = o->next) heapSetInsert(o);
 
     for (int i = 0; i < rootCount; i++) gcMark(*roots[i]);
+    for (size_t i = 0; i < tempRootCount; i++) gcMarkObj(tempRoots[i]);
+    for (size_t i = 0; i < slotRootCount; i++) gcMarkObj(*slotRoots[i]);
     for (int i = 0; i < markHookCount; i++) markHooks[i]();
     for (size_t i = 0; i < stackTop; i++) gcMark(stack[i]);
     for (FinNode *n = finQueue; n; n = n->next) { gcMark(n->fin); gcMark(n->target); }
     markCStack();
+    // Structures outside the heap list drop their dead members now, while the
+    // mark bits are still valid and before anything is freed.
+    for (int i = 0; i < sweepHookCount; i++) sweepHooks[i]();
+
+#if defined(LJ_GC_AUDIT)
+    // Debugging aid (LJ_GC_AUDIT=1, sanitizer builds): a proto that was
+    // collected while a live closure still names it is a use-after-free that
+    // otherwise only shows up as a wild read much later.  Every closure that
+    // survives the sweep must still reach a proto that survives it too.
+    for (GcLink *o = heapHead; o; o = o->next) {
+        if (o->kind != O_CLO || !o->gcMark) continue;
+        Proto *pr = ((Closure *)o)->proto;
+        if (!pr) continue;
+        if (pr->gcMark) continue;
+        fprintf(stderr, "GC AUDIT: live closure %p names unmarked proto %p (nops=%u, code=%p)\n",
+                (void *)o, (void *)pr, pr->numOps, (void *)pr->code);
+        abort();
+    }
+#endif
 
     // A dead cdata with an armed finalizer stays alive (disarmed and
     // queued) until gcDrainFinalizers runs the callback. Queueing is a
@@ -329,6 +439,12 @@ void gcCollect(void) {
     }
 
     size_t live = 0;
+    // The free lists are rebuilt as tails and spliced in once at the end: the
+    // per-object prepend this replaces wrote a global on every dead object, and
+    // that store is pure overhead in a loop whose whole job is walking memory
+    // the sweep is already touching.
+    GcLink *newTail[GC_NCLASS];
+    for (int c = 0; c < GC_NCLASS; c++) newTail[c] = NULL;
     GcLink **link = &heapHead;
     while (*link) {
         GcLink *o = *link;
@@ -340,19 +456,101 @@ void gcCollect(void) {
         }
         *link = o->next;
         heapCount--;
-        gcFinalize(o);
+        // Inlined gcFinalize: most objects own no side buffer at all (Closures
+        // keep their upvalue pointer array inline, Upvals and natives own
+        // nothing), and for those the call plus its switch was the entire cost
+        // of freeing them.  The sweep is 40% of a collection on an
+        // allocation-heavy benchmark, so this path is worth keeping flat.
+        switch (o->kind) {
+        case O_TAB: {
+            Table *t = (Table *)o;
+            free(t->arr);
+            if (t->slots != t->small) free(t->slots);
+            break;
+        }
+        case O_STR: {
+            Str *st = (Str *)o;
+            if (st->data != st->small) free(st->data);
+            break;
+        }
+        case O_PRO: {
+            Proto *pr = (Proto *)o;
+            free(pr->upvals); free(pr->consts); free(pr->code);
+            free(pr->lines); free(pr->cols);
+            break;
+        }
+        case O_CT: {
+            CType *ct = (CType *)o;
+            free(ct->fields); free(ct->sig);
+            break;
+        }
+        default: break;   // O_CLO, O_UPV, O_NAT, O_FFN, O_CD own nothing here
+        }
         // Recycle class-sized objects on their class's free list (their
         // sub-buffers are already gone); only oversized objects are freed.
         if (o->gcClass == GC_DIRECT) free(o);
-        else { o->next = gcFree[o->gcClass]; gcFree[o->gcClass] = o; }
+        else {
+            int c = o->gcClass;
+            if (newTail[c]) newTail[c]->next = o;
+            else gcFree[c] = o;
+            o->next = NULL;
+            newTail[c] = o;
+        }
     }
-    // Adapt the threshold: a collection that found most of the heap dead is
-    // a churn workload (allocate-and-discard), where the arena's free lists
-    // recycle anyway — collect less often so the full-heap walk is paid in
-    // bulk instead of on a tiny live set.  Otherwise keep the live set
-    // bounded: collect when the heap doubles the live set (or the floor).
-    if (live * 4 < heapBefore) gcThreshold = heapBefore * 2;
-    else gcThreshold = live * 2 > GC_MIN_THRESHOLD ? live * 2 : GC_MIN_THRESHOLD;
+    // Adapt the threshold: how much garbage to tolerate before collecting.
+    //
+    // A collection costs a full heap walk, so the threshold is a latency knob,
+    // and collecting at a fixed object count makes a workload with a small live
+    // set pay for a walk over a heap that is almost entirely garbage.  The rule
+    // below bounds the *ratio* of garbage to live data instead, which is what
+    // peak memory actually depends on:
+    //
+    //   * a mostly-alive heap collects once it doubles, so residency tracks the
+    //     live set;
+    //   * a mostly-garbage heap recycles through the arena's size-class free
+    //     lists in between, so holding garbage is cheap and it can go further —
+    //     bounded by CHURN_MULTIPLE, or a workload that allocates thousands of
+    //     objects per iteration would double the threshold forever and never
+    //     settle.
+    //
+    // GC_MIN_THRESHOLD is the floor, so a program with a handful of live
+    // objects does not collect on every allocation.
+    //
+    // The multiplier is the one real dial on residency for a mostly-garbage
+    // heap, and it was set by measurement.  A workload that allocates heavily
+    // and keeps almost nothing -- a loop building and dropping closures, or one
+    // building and dropping strings -- lands in the churn branch with a live set
+    // in the low thousands, so this cap alone decides how much garbage is held.
+    //
+    // Small is better on both axes, which is not the usual tradeoff and was not
+    // obvious: at 6 the string-churn workload holds 54 MB and runs in 0.29 s,
+    // and at 1 it holds 11.7 MB and runs in 0.20 s.  Holding less garbage wins
+    // on time as well as memory because a collection's cost is a walk of the
+    // whole heap, so fewer dead objects per walk more than pays for the extra
+    // walks -- and the smaller heap stays in cache, which is where most of the
+    // speedup comes from.  This makes the long-standing comment that a low
+    // multiplier costs time wrong for this collector; that was measured when
+    // the threshold question was framed differently.
+    //
+    // The one workload that preferred a large cap was `closures` (7.4 ms at 6,
+    // 11.0 ms at 1, stable across runs).  It is the exception because it
+    // allocates ~300k objects and keeps ~2.6k, so at a low cap it collects
+    // three times instead of once and pays the per-collection fixed costs three
+    // times.  Every other benchmark is flat across the whole range, and 11.0 ms
+    // still beats LuaJIT's 9.1 ms by less than the memory win is worth: 42 MB
+    // back on a workload that is the explicit memory goal.
+    //
+    // The curve was checked at 1, 2, 3, 4, 6, 8, 16 and 32; residency tracks
+    // the cap and time is flat below 3, so nothing above 2 is ever worth the
+    // memory.
+    enum { CHURN_MULTIPLE = 1 };
+    size_t churnCap = GC_MIN_THRESHOLD * CHURN_MULTIPLE;
+    if (live * 4 < heapBefore) {
+        gcThreshold = churnCap;
+    } else {
+        size_t keep = live * 2;
+        gcThreshold = keep > GC_MIN_THRESHOLD ? keep : GC_MIN_THRESHOLD;
+    }
 }
 
 // -------------------------------------------------------- allocation
@@ -371,7 +569,7 @@ void gcInit(void *bottom) {
 }
 
 void *gcAlloc(size_t size, uint8_t kind) {
-    if (heapCount >= gcThreshold) gcCollect();
+    gcReserve();
     // A recycled object of the right class when one is free, else a bump
     // from the arena (class requests) or a bare malloc (oversized).  The
     // constructors initialize every field, so recycling is safe; only the
@@ -395,6 +593,20 @@ void *gcAlloc(size_t size, uint8_t kind) {
     return o;
 }
 
+void *gcAllocZeroed(size_t size, uint8_t kind) {
+    // gcAlloc already reserves — it collects before it hands out memory, which
+    // is the property the constructors rely on — so calling gcReserve here as
+    // well was a second threshold test on every object of these kinds.
+    void *p = gcAlloc(size, kind);
+    // From the first byte past the header: the header carries the heap link
+    // and the mark bit, which gcAlloc has just written and the collector will
+    // read on the way back out.  These bytes are load-bearing, not a sanitizer
+    // courtesy: several constructors leave fields for the collector to read as
+    // nil before they get round to storing them.
+    memset((uint8_t *)p + sizeof(Obj), 0, size - sizeof(Obj));
+    return p;
+}
+
 // ------------------------------------------------------------ shutdown
 
 static void (*shutdownFns[16])(void);
@@ -405,17 +617,6 @@ void gcAtShutdown(void (*fn)(void)) {
     shutdownFns[shutdownFnCount++] = fn;
 }
 
-// Full per-object cleanup at shutdown (gcFinalize + freeing the oversized
-// objects): only needed under a sanitizer, where leaked memory is reported.
-// Otherwise the OS reclaims the process's memory at exit, and the
-// per-object work would cost a full heap walk for no observable effect.
-#if defined(__SANITIZE_ADDRESS__)
-#define LJ_GC_FULL_CLEANUP 1
-#elif defined(__clang__) && defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define LJ_GC_FULL_CLEANUP 1
-#endif
-#endif
 
 void gcShutdown(void) {
     // No mark-sweep at exit: everything dies, so the collector's liveness

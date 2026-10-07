@@ -105,12 +105,13 @@ void scalarStore(uint8_t *p, int ct, double d) {
 
 Value newCdata(const CType *ct) {
     size_t sz = ct->size < 8 ? 8 : ct->size;
-    CData *c = gcAlloc(sizeof(CData) + sz, O_CD);
+    // Zeroed twice over: the payload because ffi.new/ffi.array must return
+    // initialized memory even when the constructor leaves fields untouched,
+    // and the header because `fin` is a Value the collector follows — a
+    // recycled slot would otherwise hand it the previous cdata's finalizer.
+    CData *c = gcAllocZeroed(sizeof(CData) + sz, O_CD);
     c->ct = ct;
     c->fin = NIL;
-    // gcAlloc no longer zeroes; ffi.new/ffi.array must return initialized
-    // memory even when the constructor leaves fields untouched.
-    memset(c->data, 0, sz);
     return obj(c);
 }
 

@@ -6,6 +6,17 @@
 #include "gc.h"
 #include "strings.h"
 
+// readFail throws for readProto, which roots the object it is building (see
+// gcPushRoot) and has to undo that on the way out: a malformed image throws
+// part-way through and the caller may catch it.  A stale root pinpoints a dead
+// object for the rest of the process, and enough of them exhaust the root
+// stack.  `base` is the depth readProto found on entry.
+static void readFail(size_t base, const char *msg) __attribute__((noreturn));
+static void readFail(size_t base, const char *msg) {
+    gcRootSetDepth(base);
+    fail(msg);
+}
+
 void tagProto(Proto *p, const char *name) {
     p->srcName = name;
     for (int i = 1; i <= p->numConsts; i++)
@@ -19,9 +30,23 @@ static uint8_t r8(Reader *r) {
 static uint16_t r16(Reader *r) { uint16_t a = r8(r); return a | ((uint16_t)r8(r) << 8); }
 
 Proto *readProto(Reader *r) {
-    // A plain local: setjmp in the conservative scan spills every register,
-    // so `p` is found on the C stack if gcAlloc collects mid-read.
-    Proto *p = gcAlloc(sizeof(Proto), O_PRO);
+    // The heap is left exactly as it was found, even though a malformed image
+    // makes this function throw part-way through: the temporary roots below
+    // are a stack and an unwinding caller would otherwise leave it dirty.
+    size_t rootBase = gcRootDepth();
+
+    // Zeroed: the fields below are filled in across several further
+    // allocations (the upvalue array, then the constants, which may recurse
+    // into nested protos, then the code and the debug arrays), and each of
+    // those allocations may collect.  A collection must never follow the
+    // previous occupant's pointers out of this object.
+    Proto *p = gcAllocZeroed(sizeof(Proto), O_PRO);
+    // Rooted until the caller has it.  gcAllocZeroed reserves, so no
+    // collection can happen between the allocation and this push — but every
+    // allocation after it can, and until the last field is assigned the only
+    // reference to `p` is this local, which the conservative C stack scan is
+    // not obliged to find.
+    gcPushRoot(p);
     p->numParams = r8(r);
     p->hasVararg = r8(r);
     p->numRegs = r8(r);
@@ -30,7 +55,7 @@ Proto *readProto(Reader *r) {
     p->numOps = r16(r);
 
     p->upvals = malloc(p->numUpvals * sizeof(int16_t) + 1);
-    if (!p->upvals) fail("out of memory");
+    if (!p->upvals) readFail(rootBase, "out of memory");
     for (int i = 0; i < p->numUpvals; i++) p->upvals[i] = (int16_t)r16(r);
 
     // Hot-compilation state (see interp.c): every closure of the proto
@@ -47,7 +72,7 @@ Proto *readProto(Reader *r) {
     // Constant 0 is always nil, so LOADK dst,0 is the nil load.  calloc:
     // the GC can run mid-loop and treats the unfilled tail as nil.
     p->consts = calloc(p->numConsts + 1, sizeof(Value));
-    if (!p->consts) fail("out of memory");
+    if (!p->consts) readFail(rootBase, "out of memory");
     p->consts[0] = NIL;
     for (int i = 1; i <= p->numConsts; i++) {
         switch (r8(r)) {
@@ -63,20 +88,20 @@ Proto *readProto(Reader *r) {
         }
         case 4: {
             uint16_t len = r16(r);
-            if (r->p + len > r->end) fail("truncated bytecode");
+            if (r->p + len > r->end) readFail(rootBase, "truncated bytecode");
             p->consts[i] = newStr((const char *)r->p, len);
             r->p += len;
             break;
         }
         case 5: p->consts[i] = obj(readProto(r)); break;
-        default: fail("bad constant tag");
+        default: readFail(rootBase, "bad constant tag");
         }
     }
 
     size_t len = (size_t)p->numOps * 4;
-    if (r->p + len > r->end) fail("truncated bytecode");
+    if (r->p + len > r->end) readFail(rootBase, "truncated bytecode");
     p->code = malloc(len + 1);
-    if (!p->code) fail("out of memory");
+    if (!p->code) readFail(rootBase, "out of memory");
     memcpy(p->code, r->p, len);
     r->p += len;
 
@@ -89,7 +114,7 @@ Proto *readProto(Reader *r) {
         case JMP: case JF: case FPREP: case FLOOP: case FFLOOP: {
             uint16_t bc = (uint16_t)op[2] | ((uint16_t)op[3] << 8);
             int32_t t = (int32_t)i + 1 + (int16_t)bc;
-            if (t < 0 || t >= (int32_t)p->numOps) fail("pc out of range");
+            if (t < 0 || t >= (int32_t)p->numOps) readFail(rootBase, "pc out of range");
             break;
         }
         // Constant indexes are validated here too, so the hot LOADK,
@@ -99,13 +124,13 @@ Proto *readProto(Reader *r) {
         // ops a single byte.
         case LOADK: case CLOSURE: {
             uint16_t bc = (uint16_t)op[2] | ((uint16_t)op[3] << 8);
-            if (bc > p->numConsts) fail("constant index out of range");
+            if (bc > p->numConsts) readFail(rootBase, "constant index out of range");
             if (op[0] == CLOSURE && (bc < 1 || !isKind(p->consts[bc], O_PRO)))
-                fail("closure constant out of range");
+                readFail(rootBase, "closure constant out of range");
             break;
         }
         case GETFIELD: case SETFIELD: case ADDK: case SUBK: case MULK: case MODK: {
-            if (op[3] > p->numConsts) fail("constant index out of range");
+            if (op[3] > p->numConsts) readFail(rootBase, "constant index out of range");
             break;
         }
         default: break;
@@ -114,10 +139,10 @@ Proto *readProto(Reader *r) {
 
     // Debug info: the source position of each op, for error tracebacks.
     size_t dlen = (size_t)p->numOps * 8;
-    if (r->p + dlen > r->end) fail("truncated bytecode");
+    if (r->p + dlen > r->end) readFail(rootBase, "truncated bytecode");
     p->lines = malloc(p->numOps * sizeof(uint32_t) + 1);
     p->cols = malloc(p->numOps * sizeof(uint32_t) + 1);
-    if (!p->lines || !p->cols) fail("out of memory");
+    if (!p->lines || !p->cols) readFail(rootBase, "out of memory");
     for (int i = 0; i < p->numOps; i++) {
         uint32_t ln = 0, cl = 0;
         for (int j = 0; j < 4; j++) ln |= (uint32_t)r8(r) << (j * 8);
@@ -125,5 +150,6 @@ Proto *readProto(Reader *r) {
         p->lines[i] = ln;
         p->cols[i] = cl;
     }
+    gcPopRoot();
     return p;
 }

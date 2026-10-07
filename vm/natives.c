@@ -301,11 +301,23 @@ NAT(natLoad) {
     Value err = NIL;
     Value bc = toBytecode(ARG(0), ARG(1), &err);
     if (isNil(bc)) { RET(0, NIL); RET(1, err); return 2; }
+    // Rooted for the whole load: readProto allocates (and can collect) while
+    // reading the image out of this string, and the string is reachable only
+    // through a C local until the closure below is returned.
+    gcPushRoot(asObj(bc));
     Str *b = asObj(bc);
     Reader rd = { (const uint8_t *)b->data + 4, (const uint8_t *)b->data + b->len };
     Proto *proto = readProto(&rd);
-    Closure *cl = newClosure(proto);   // the closure takes readProto's reference
+    // readProto roots the proto only until it returns, and newClosure allocates:
+    // the closure that would own the proto does not exist yet, so without this
+    // a collection here frees the proto (and its code array) that the caller is
+    // about to run.  tagProto then walks the constants, so it stays rooted
+    // across that too.
+    gcPushRoot(proto);
+    Closure *cl = newClosure(proto);
     tagProto(proto, "=(load)");
+    gcPopRoot();
+    gcPopRoot();   // the bytecode string
     RET(0, obj(cl));
     return 1;
 }
@@ -363,7 +375,7 @@ NAT(natFfiFn) {
     Table *argsT = isNil(ARG(0)) ? NULL : checkTab(ARG(0), "ffi.fn args must be a table");
     int nargs = argsT ? (int)tabLen(argsT) : 0;
     if (nargs > 255) fail("ffi.fn: too many arguments");
-    CType *ct = gcAlloc(sizeof(CType), O_CT);
+    CType *ct = gcAllocZeroed(sizeof(CType), O_CT);
     ct->ct = CT_FN;
     ct->nfields = (uint16_t)nargs;
     ct->size = 8;
@@ -411,7 +423,7 @@ NAT(natFfiStruct) {
         if (fa > align) align = fa;
     }
 
-    CType *st = gcAlloc(sizeof(CType), O_CT);
+    CType *st = gcAllocZeroed(sizeof(CType), O_CT);
     st->ct = CT_STRUCT;
     st->nfields = (uint16_t)nf;
     st->align = align;
@@ -439,7 +451,7 @@ NAT(natCdataNew) {
     if (ct->ct == CT_FN) {
         void *p = valueToPtr(init);
         if (!p) fail("ffi: a function type expects a code pointer");
-        FFun *f = gcAlloc(sizeof(FFun) + ct->nfields, O_FFN);
+        FFun *f = gcAllocZeroed(sizeof(FFun) + ct->nfields, O_FFN);
         f->fn = p;
         f->ret = ct->sig[0];
         f->nargs = ct->nfields;
@@ -451,7 +463,7 @@ NAT(natCdataNew) {
         if (n == 1) { r[0] = ARG(0); return 1; }   // ffi.ptr() is ffi.ptr
         if (isKind(init, O_CT)) {
             // Refined pointer type: ffi.ptr(ffi.u8) is a pointer to u8.
-            CType *p = gcAlloc(sizeof(CType), O_CT);
+            CType *p = gcAllocZeroed(sizeof(CType), O_CT);
             p->ct = CT_PTR;
             p->size = 8;
             p->align = 8;

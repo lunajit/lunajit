@@ -32,6 +32,14 @@ ffi = raw.ffi
 -- Lua-side jit module, which re-exposes them.
 jit = raw.jit
 
+--- The identity of this runtime.  Both names are deliberately lj's own: the
+--- Lua-side jit bundle decides whether it is running on lj or on the host
+--- toolchain by testing `jit.version == nil` (see src/jit/init.lua), so
+--- claiming LuaJIT's field name here would send the bundle down its
+--- host path and leave the VM with no jit._hot to call.
+_VERSION = "lj"
+lj = { version = "0.1.0" }
+
 -- The built-in types (ffi.f64, ffi.u32, ffi.ptr, ffi.str, ffi.void, ...)
 -- come from the C side. Types are values: they work anywhere a type is
 -- expected — ffi.cast, struct fields, ffi.fn signatures — and calling one
@@ -55,6 +63,9 @@ local libc = ffi.lib("c", {
 	-- os
 	clock = ffi.fn({}, ffi.i64), time = ffi.fn({ ffi.ptr }, ffi.i64),
 	exit  = ffi.fn({ ffi.i32 }, ffi.void),
+	getenv = ffi.fn({ ffi.str }, ffi.str),
+	remove = ffi.fn({ ffi.str }, ffi.i32), rename = ffi.fn({ ffi.str, ffi.str }, ffi.i32),
+	strlen = ffi.fn({ ffi.str }, ffi.u64),
 	-- io
 	fopen   = ffi.fn({ ffi.str, ffi.str }, ffi.ptr),
 	fdopen  = ffi.fn({ ffi.i32, ffi.str }, ffi.ptr),
@@ -412,7 +423,7 @@ function math.randomseed() end
 -- ============================================================================
 -- os
 --
--- clock, time and exit from libc through the ffi.
+-- clock, time, exit, getenv, remove and rename from libc through the ffi.
 -- ============================================================================
 
 os = {}
@@ -422,6 +433,18 @@ local CLOCKS_PER_SEC = ffi.os == "windows" and 1000 or 1000000
 function os.clock() return libc.clock() / CLOCKS_PER_SEC end
 function os.time() return libc.time(nil) end
 function os.exit(code) libc.exit(code ?? 0) end
+
+--- The value of an environment variable, or nil when it is not set.  libc's
+--- getenv returns a NUL-terminated C string, which ffi.string copies; the
+--- length comes from strlen because the value is not known to be NUL-free.
+function os.getenv(name)
+	local p = libc.getenv(name)
+	if not p or p == 0 then return nil end
+	return ffi.string(p, libc.strlen(p))
+end
+
+function os.remove(path) return libc.remove(path) == 0 end
+function os.rename(from, to) return libc.rename(from, to) == 0 end
 
 -- ============================================================================
 -- string
@@ -1571,11 +1594,20 @@ function dofile(path)
 	return fn()
 end
 
---- Turns "a.b" into every candidate path in package.path.
+--- Turns "a.b" into every candidate path in the module search path.
+---
+--- LUA_PATH overrides package.path when set and non-empty, as it does for PUC
+--- Lua and LuaJIT.  lj's own modules are compiled into the binary and reach
+--- require() through package.preload, so this only affects user code — but a
+--- Lua that silently ignores LUA_PATH surprises anyone embedding lj in a
+--- larger tool.
 local function searchPaths(name)
 	local base = string.gsub(name, "%.", "/")
+	local path = package.path
+	local override = os.getenv and os.getenv("LUA_PATH")
+	if override and override ~= "" then path = override end
 	local paths = {}
-	for pattern in string.gmatch(package.path, "[^;]+") do
+	for pattern in string.gmatch(path, "[^;]+") do
 		paths[#paths + 1] = string.gsub(pattern, "%?", base)
 	end
 	return paths

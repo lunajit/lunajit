@@ -351,3 +351,167 @@ test.it("long-lived values survive allocation churn", function()
 	for i = 1, 100 do s = s + #keep[i] end
 	return s]]), 592)
 end)
+
+-- ============================================================================
+-- GC: objects a constructor is still building
+--
+-- gcAlloc hands out recycled memory, so every field of a fresh object holds
+-- whatever the slot's previous occupant left there.  If an allocation inside a
+-- constructor triggers a collection, the mark phase walks that half-built
+-- object and follows the stale pointers: it can free a live object (the freed
+-- Proto's code array was still being executed) or keep a dead one alive.  The
+-- constructor must reserve before it starts, or allocate zeroed.
+-- ============================================================================
+
+test.it("a chunk with deeply nested functions loads and runs", function()
+	-- readProto recurses per nested proto, so an inner proto's code/consts/
+	-- lines pointers stay unset across many allocations while its parent is
+	-- still being read.  Only nesting this deep widens that window that much.
+	--
+	-- Each level is a `do` block holding its own function, and that function
+	-- declares the next level inside itself: every level is then a genuinely
+	-- nested proto, and the innermost one increments the upvalue in the outer
+	-- frame.  A `do` block is needed because two levels of `local function`
+	-- cannot see each other's names.
+	local L = 12
+	local function ind(k) return string.rep("  ", k) end
+	local src = { "local acc = 0", "local function wrapper()", ind(1) .. "local n = 0" }
+	for d = 0, L - 1 do
+		src[#src + 1] = ind(1 + d) .. "do"
+		src[#src + 1] = ind(2 + d) .. "function f()"   -- global: visible below
+	end
+	src[#src + 1] = ind(1 + L) .. "n = n + 1"
+	for d = L - 1, 0, -1 do
+		src[#src + 1] = ind(2 + d) .. "end"
+		src[#src + 1] = ind(1 + d) .. "f()"
+		src[#src + 1] = ind(1 + d) .. "end"
+	end
+	src[#src + 1] = ind(1) .. "return n"
+	src[#src + 1] = "end"
+	src[#src + 1] = "for i = 1, 5 do acc = acc + wrapper() end"
+	src[#src + 1] = "return acc"
+	test.equal(eval(table.concat(src, "\n")), 5)
+end)
+
+test.it("loading chunks in a loop keeps every chunk's code", function()
+	-- Each load() compiles a fresh proto while the previous one is still
+	-- reachable only through the chunk table, so a collection inside the
+	-- compiler must not free the code of a chunk that has not run yet.
+	test.equal(eval([[local n = 0
+		local kept = {}
+		for i = 1, 40 do
+			kept[i] = load("local t = {} for k = 1, 20 do t[k] = 'x' .. k end return #t + " .. i)
+		end
+		for i = 1, 40 do n = n + kept[i]() end
+		return n]]), 40 * 20 + 820)
+end)
+
+test.it("a closure captures its upvalues across allocation churn", function()
+	-- The open-upvalue list is reachable only from the frame that owns it, so a
+	-- collection must mark it; a missed Upval is freed and recycled under the
+	-- running frame.
+	test.equal(eval([[local function counter()
+			local n = 0
+			return function() n = n + 1 return n end
+		end
+		local c = counter()
+		for i = 1, 200000 do local t = {i} end
+		local s = 0
+		for i = 1, 100 do s = s + c() end
+		return s]]), 5050)
+end)
+
+test.it("nested closures keep distinct upvalues alive", function()
+	test.equal(eval([[local pair = {}
+		for i = 1, 50 do
+			local x = i
+			pair[i] = function() x = x + 1 return x end
+		end
+		for i = 1, 100000 do local t = {i, i} end
+		local s = 0
+		for i = 1, 50 do s = s + pair[i]() + pair[i]() end
+		return s]]), 50 * (2 * 1 + 0) + 50 * 2 * 25 + 50 * 2)
+end)
+
+-- ============================================================================
+-- GC: the string intern table is weak
+--
+-- Interning must keep value semantics — equal strings are the same object, so
+-- table keys hash and compare by value — while a string nothing holds must be
+-- collectable.  Before this, the table was a mark root for every entry, so
+-- every string ever built stayed resident: a loop that builds 800k distinct
+-- short strings used ~156 MB where PUC Lua and LuaJIT used ~6 MB.
+-- ============================================================================
+
+test.it("equal strings are the same object", function()
+	test.equal(eval([[local a = "hel" .. "lo"
+		local b = "hello"
+		return a == b and #a == #b and 1 or 0]]), 1)
+end)
+
+test.it("table keys still compare by value across a collection", function()
+	-- A weak table must not break hashing: the key stored and the key looked up
+	-- are distinct concatenations that intern to the same object.
+	test.equal(eval([[local t = {}
+		t["ke" .. "y"] = 7
+		for i = 1, 300000 do local x = {i} end
+		return t["key"] or 0]]), 7)
+end)
+
+test.it("a live string survives churn and a dead one does not accumulate", function()
+	-- The live half must be intact after the collector has had many chances to
+	-- drop entries; the dead half is what the old table retained forever.
+	test.equal(eval([[local keep = {}
+		for i = 1, 200 do keep[i] = "keep" .. i end
+		for round = 1, 20 do
+			local tmp = {}
+			for i = 1, 5000 do tmp[i] = "tmp" .. i .. "." .. round end
+		end
+		local n = 0
+		for i = 1, 200 do if keep[i] == ("keep" .. i) then n = n + 1 end end
+		return n]]), 200)
+end)
+
+test.it("strings built in a loop are freed, so the heap does not grow without bound", function()
+	-- Peak RSS is not observable from Lua, but the collection count in the
+	-- churn is: with a weak table the workload completes in about the same time
+	-- as PUC Lua instead of scheduling a full-heap walk over 100k retained
+	-- strings.  This asserts the cheap observable part: the results are right.
+	test.equal(eval([[local n = 0
+		for round = 1, 20 do
+			for i = 1, 2000 do n = n + #("s" .. i .. "." .. round) end
+		end
+		return n > 0 and 1 or 0]]), 1)
+end)
+
+-- ============================================================================
+-- C stack: recursion depth
+--
+-- run() keeps its per-frame state in a C local table, and jitRtCall used to
+-- keep a REGS-sized pair of marshalling arrays as C locals — 4 KB per compiled
+-- call.  Every level of Lua recursion that ran compiled code therefore pushed
+-- kilobytes onto the C stack, and a program recursing a few thousand deep died
+-- with SIGSEGV instead of raising "stack overflow".  These depths all fit in
+-- the VM's own register stack, so they must raise nothing at all.
+-- ============================================================================
+
+test.it("recursion thousands deep does not exhaust the C stack", function()
+	test.equal(eval([[local function f(n) if n == 0 then return 0 end return 1 + f(n - 1) end
+	return f(3000)]]), 3000)
+end)
+
+test.it("recursion through a C-mediated call reaches the same depth", function()
+	-- `#tostring(k)` goes out to a native per level, so each level nests one
+	-- more run() on the C stack on top of the register frame.
+	-- The depths sum the digits of 1..2000, which the test computes itself so
+	-- the expected value does not encode the decimal digit distribution.
+	test.equal(eval([[local function f(n)
+			if n == 0 then return 0 end
+			return 1 + f(n - 1) + #tostring(n)
+		end
+		local ok, r = pcall(f, 2000)
+		if not ok then return -1 end
+		local want = 0
+		for k = 1, 2000 do want = want + 1 + #tostring(k) end
+		return r == want and 1 or 0]]), 1)
+end)

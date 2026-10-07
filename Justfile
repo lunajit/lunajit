@@ -46,9 +46,17 @@ test-one name: build
 run file: build
     lde run -- run {{file}}
 
-# Run the benchmark suite (lj vs luajit vs lua).
-bench: build
-    benchmarks/run.sh
+# The benchmark suite is its own lde package (benchmarks/): an in-process
+# harness that runs each workload N times inside each VM and reports
+# best/median, so the numbers are not dominated by process startup or by a
+# 1 ms shell clock.  Extra arguments go to the package, e.g.
+# `just bench -n 4 -r 9 -- -p lj,lua`.
+bench *args: build
+    lde -C ./benchmarks run -- {{args}}
+
+# List the benchmarks and which platforms are available.
+bench-list: build
+    lde -C ./benchmarks run -- --list
 
 clean:
-    rm -rf vm/target
+    rm -rf vm/target benchmarks/target
