@@ -514,20 +514,14 @@ int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, in
         Value args[SMALL_ARGS];
         for (int j = 0; j < nargs; j++) args[j] = argA[-j];
         if (want > maxout) fail("too many results");
-        // One result is the overwhelming case (`s = s + f(x)`), and the caller
-        // holds a fixed slot for it: hand the callee that slot so the result is
-        // written once instead of into a buffer and then copied.  That copy was
-        // two more instructions on a path whose whole job is a call, and this is
-        // a call-heavy one.  The multi-result case still needs a buffer, since
-        // the callee may write more than the caller asked for.
-        if (want == 1) {
-            int got = callDispatch(fn, args, nargs, slotA, 1);
-            if (got < 1) *slotA = NIL;
-            return 1;
-        }
-        Value out[SMALL_OUT];
-        int got = callDispatch(fn, args, nargs, out, want);
-        for (int j = 0; j < want; j++) slotA[-j] = j < got ? out[j] : NIL;
+        // Hand the callee the caller's own result slots instead of a buffer to
+        // be copied out of.  They descend in memory, so the range the caller
+        // reserved is [&slotA[1-want], &slotA[0]]; writing ascending from that
+        // base lands result j in slotA[-j], which is where the copy put it.  A
+        // callee returning fewer results than asked leaves nils behind, which
+        // is the padding rule this path has always had.
+        int got = callDispatch(fn, args, nargs, slotA + 1 - want, want);
+        for (int j = got; j < want; j++) slotA[-j] = NIL;
         return want;
     }
     return jitRtCallBig(fn, argA, nargs, slotA, want, maxout);

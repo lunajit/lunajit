@@ -288,6 +288,29 @@ Any future attempt should write the ownership helper first, prove it against
 `a * 2 + b` specifically, and verify by dumping the emitted code before trusting
 an instruction-count delta.
 
+### ...and the general case is simpler than the special ones
+
+The `want == 1` path above was written as a special case, with `want == 2` added
+as a second one. Two branches is worse than none: the slots descend in memory,
+so the range the caller reserved is simply `[&slotA[1-want], &slotA[0]]`, and
+handing the callee that base covers every small `want` with one line:
+
+    int got = callDispatch(fn, args, nargs, slotA + 1 - want, want);
+    for (int j = got; j < want; j++) slotA[-j] = NIL;
+
+That replaced both special cases, and is marginally faster than either
+(206,654,343 vs 210,654,186 instructions on the two-result loop below).
+
+**A methodology note, because it nearly cost this change.** None of the seven
+benchmarks exercise a two-result call in a hot loop, so the `want == 2` branch
+measured as *exactly zero* on every one of them — and the honest reading of that
+is "unmeasured", not "worthless". An isolated loop (`local a, b = two()` a
+million times) puts it at 226,653,199 -> 206,654,343 instructions, an 8.8% cut
+on that shape. The benchmark suite is a filter, not an oracle: a change that is
+flat across it may still be a win, and the way to tell is to construct the shape
+the change targets. The same applies in reverse — `methods` has been in that
+suite since the start and turned out to be measuring loop-invariant strength.
+
 ### The single-result call writes its result once
 
 The commonest call shape in Lua is one result in a fixed slot (`s = s + f(x)`).
