@@ -30,12 +30,26 @@ void profHotAdd(Proto *p, uint32_t pc, uint64_t n);
 // this in sync with bytecode.h — an OOB write here would land on the
 // other profiler statics (bails/fnCompiled/regionCompiled).
 extern uint64_t profOps[MODK + 1];
+// The per-op gate.  `if (profEnabled)` here is a load of a mutable global plus
+// a test-and-branch at EVERY dispatch in the interpreter, inlined at all 46
+// handlers -- measured at 2.1 instructions per executed op, about 11% of
+// interpreted execution.  Profiling is a development tool turned on by
+// LJ_PROFILE before the VM runs anything, so the gate is compiled in only for
+// the translation units that report on it; everywhere else the compiler folds
+// the whole call away.  Build with -DLJ_PROFILE_BUILD to get the instrumented
+// form for diagnostics.
+#if !defined(LJ_PROFILE_BUILD)
+static inline void profExec(Proto *p, uint8_t op, uint32_t pc) {
+    (void)p; (void)op; (void)pc;
+}
+#else
 static inline void profExec(Proto *p, uint8_t op, uint32_t pc) {
     if (profEnabled) {
         profOps[op]++;
         if ((++profExecCount & 63) == 0) profHotAdd(p, pc, 1);
     }
 }
+#endif
 
 // A JIT region ran `iters` more iterations of the numeric for-loop whose
 // FLOOP sits at hiPc (0-based): attribute the body ops (FPREP+1 .. FLOOP)

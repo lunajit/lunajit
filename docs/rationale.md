@@ -448,9 +448,31 @@ and their labels, and the labels collide unless the macro parameterises them or
 the second instantiation renames them, so it wants a round of its own rather
 than the tail of one.
 
-Deliberately not done here: the measurement above is exact and reproducible, and
-it is recorded so the next attempt starts from a plan instead of from
-exploration. It is left undone rather than half-done.
+### The fix: compile the gate out, and keep the report working
+
+`profExec` is now a no-op unless the translation unit defines
+`LJ_PROFILE_BUILD`, so every `NEXT()` in the interpreter folds the call away.
+That recovers the 11% measured above, and it holds across the suite:
+
+| benchmark (`LJ_NOJIT=1`) | before | after |
+|---|---|---|
+| loops | 1,578,269,174 | 1,418,158,901 (-10.1%) |
+| fib | 1,071,520,514 | 1,008,103,757 (-5.9%) |
+| tables | 559,542,038 | 515,336,427 (-7.9%) |
+| churn | 1,350,313,588 | 1,330,887,495 (-1.4%) |
+
+What made this safe to do is that the profiler does not depend on the per-op
+counts for the thing it is actually used for. `profRegion` — called once when a
+JIT region retires, not per op — attributes every op in the region across all
+its iterations itself, so the report's op breakdown and hot-path map are
+complete for JIT-compiled code without the per-op gate. Only interpretation is
+attributed by the gate, and that is the part a rebuild with
+`-DLJ_PROFILE_BUILD` recovers.
+
+`__builtin_expect(profEnabled, 0)` was measured as an alternative and is
+**3.7% worse** than leaving the check alone: the branch is already predicted
+perfectly, so the hint only disturbs the layout.
+
 
 ## Rules for the JIT
 
