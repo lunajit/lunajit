@@ -224,6 +224,37 @@ emitted code and watching the guard count fall.
 run of rounds: 600,321,383 -> 400,158,145 instructions (-33%), 44.9ms -> 30.0ms,
 and the ratio against LuaJIT goes 3.99x -> 2.69x.
 
+### Most compiled regions contain no C call at all, which is what makes register caching viable
+
+Measured by dumping the emitted code and counting `call` instructions:
+
+| compiled chunk | calls | size |
+|---|---|---|
+| a numeric for loop | **0** | 664 B |
+| `fib` (recursive) | 2 | 661 B |
+| `tables` (table build) | 1 | 1046 B |
+| `methods` (method calls) | 4 | 923 B |
+
+This matters for any optimisation that wants to hold a value in a register
+across ops. Every XMM register and five of the GP registers are caller-saved
+under SysV, so a C call destroys them; that constraint is what makes the
+scratch budget four. But a numeric loop region — the shape that matters most for
+the arithmetic benchmarks — issues no call at all, so its xmm0-xmm3 are stable
+for the region's whole body.
+
+A general implementation still has to clear any such tracking at a call, and the
+generator emits calls from a dozen places (`jitRtCall`, `jitRtGettab`, the
+runtime helpers, the inlined foreign calls, `CLOSURE`, `SETLIST`), so it cannot
+simply assume the property. The honest scope is either to track calls centrally
+(funnel `m:call` through the generator) or to restrict the optimisation to
+regions the pre-scan proves call-free, which is cheap: the same pre-scan that
+hoists the constant guards can walk the ops and answer it.
+
+The prize, from the same dump: `% 7` compiles as store-to-slot then two
+independent reloads of that slot, and the FLOOP's compare reloads the counter it
+just wrote. Four of the fifteen XMM memory operations in that loop are reloads
+of a value already in a register, about 20% of the loop body.
+
 ### Debugging the generator: the embedded copy has no io, os or print
 
 A practical obstacle worth recording, because it cost a round. The generator is
