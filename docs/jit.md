@@ -201,6 +201,72 @@ worth separating the two:
   marshalling guards have not been reduced, and no change has been kept that
   claimed otherwise.
 
+### What a compiled call actually costs, instruction by instruction
+
+Disassembling what the JIT emits for `acc = acc + libc.floor(i * 1.5)` inside a
+loop makes the target concrete.  One iteration, from the loop head:
+
+```
+mov    rax,[rbp-0x40]        ; i
+mov    r10,rax
+and    r10,r15               ; guard: is i a number?      (4 instructions)
+cmp    r10,r15
+je     bail
+mov    rax,[r12+0x10]        ; the 1.5 constant
+mov    r10,rax
+and    r10,r15               ; guard: is 1.5 a number?    (4 instructions)
+cmp    r10,r15
+je     bail
+movsd  xmm1,[r12+0x10]
+movsd  xmm0,[rbp-0x40]
+mulsd  xmm0,xmm1
+movsd  [rbp-0x60],xmm0
+mov    rax,[rbp-0x60]
+mov    r10,rax
+and    r10,r15               ; guard: is the product a number?  (4)
+cmp    r10,r15
+je     bail
+movsd  xmm0,[rbp-0x60]
+mov    rax,0x1               ; al: live vector registers
+movabs r11,<floor address>
+call   r11                   ; <- the call itself.  Two instructions.
+movsd  [rbp-0x58],xmm0       ; box the result: one move
+```
+
+The call is already seamless — `movabs` + `call`, straight into libc with the
+argument in `xmm0` and the result left there.  What is not seamless is the five
+surrounding `mov`/`and`/`cmp`/`je` groups: **thirteen instructions of number
+guards for a two-instruction call**, and the third guard is on a product the
+`mulsd` one instruction earlier had already made a number.
+
+Three of those guards are removable, and each is a known technique rather than
+a new architecture:
+
+1. **The constant operand's guard is loop-invariant.**  `1.5` cannot change, so
+   the check belongs at the loop entry, not in the body.  This is what the
+   attempted hoist above was for; it needs a place to record "this operand was
+   validated at entry" that reaches `emitInlineCall`, which the existing
+   `numericReg` set is the natural home for.
+2. **A register proven numeric stays numeric until it is written.**  The
+   `numericReg` mechanism exists for exactly this, but it is cleared at every
+   jump target — and inside a loop the loop head *is* a jump target — so the
+   proof is rebuilt from scratch every iteration.  Carrying it across the back
+   edge for registers the body does not write is sound and is the single
+   largest lever here.  (Carrying it for registers the body *does* write, like
+   the accumulator, needs a proper iterative dataflow and is the honest way to
+   do the rest.)
+3. **The two `movsd [rbp-x]` pairs are spill/reload of a value that is already
+   in an xmm register.**  `mulsd`'s result is stored and immediately reloaded
+   purely so the guard can read it as an integer.  Keeping the operand in the
+   xmm register across the guard removes both.
+
+None of that needs a trace compiler, a template JIT, or hand-written assembly.
+It is loop-invariant code motion and a liveness property, in the generator that
+already exists — which is the hybrid this document's method-JIT choice was
+always going to need.  The measurements above are the acceptance test: a
+compiled foreign call in a loop should cost the two instructions of the call
+plus its argument move, not thirteen instructions of guard around it.
+
 ### More math opcodes would not close the interpreter gap
 
 The question worth answering before adding bytecodes: is lj's interpreter behind
