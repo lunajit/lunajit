@@ -201,6 +201,41 @@ worth separating the two:
   marshalling guards have not been reduced, and no change has been kept that
   claimed otherwise.
 
+### The JIT barely helps a call, and that is the whole gap
+
+Two workloads, both 2M iterations, `perf stat -e instructions:u`, every VM
+printing the same result.  The first is arithmetic (`s = s + i * 2 - 1`); the
+second makes one Lua call per iteration (`s = s + f(i)` with `f` a local, so
+neither frontend can fold or cache it):
+
+| | arithmetic | one call per iteration |
+|---|---|---|
+| lj, interpreter | 2428.8M | 866.3M |
+| lj, JIT | 790.7M (**3.07x**) | 692.9M (**1.25x**) |
+| LuaJIT, `-joff` | 1340.6M | 338.6M |
+| LuaJIT, JIT | 160.6M (8.35x) | **22.6M** (15.0x) |
+| Lua 5.4 | 2621.5M | 739.5M |
+
+Three readings, and the third is the one that matters:
+
+- **The interpreter is not the problem.** On the same call workload lj's
+  interpreter is 2.6x LuaJIT's (866M against 339M) and *faster than PUC Lua
+  5.4* (739M).  On arithmetic it is 1.8x LuaJIT's and again faster than 5.4.
+  A "10x slower interpreter" does not survive being measured on work both
+  interpreters actually do.
+- **The JIT is the problem, and only for calls.** lj's JIT buys 3.07x on
+  arithmetic and **1.25x on calls** — it is almost worth nothing where the
+  work is a call.  LuaJIT's buys 8.35x and 15.0x.
+- So `fib` at 6.99x and the `methods`-class gaps are not an interpreter
+  deficit and not a glue deficit.  They are lj's JIT **not removing the call
+  boundary**: the trace compiler inlines the callee into the loop, so
+  LuaJIT's call-heavy row is 22.6M where lj's is 692.9M.
+
+That is the target: a compiled call must stop costing what an interpreted one
+does.  It is the same conclusion the JIT-to-JIT section above reaches from the
+cycle profile, arrived at independently — and it is what the fast path there
+was for.
+
 ### What a foreign call in a loop costs, against the other VMs
 
 `acc = acc + math.floor(f(i))` over 2,000,000 iterations, `perf stat -e
