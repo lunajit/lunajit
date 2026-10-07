@@ -180,13 +180,26 @@ worth separating the two:
   kind, and type checks that decide whether the value can be marshalled
   inline at all.
 - When the operand is a **constant**, those checks have a fixed answer, and
-  hoisting them out of the loop is the next honest win.  Hoisting *interning*
-  was tried instead (interning each string constant once at entry rather than
-  per use) and measured flat on this workload — 188.06M instructions either
-  way, because the operand here is an upvalue value, not a `LOADK`, so no
-  interning happened per iteration to begin with.  It was reverted rather
-  than kept as dead weight.  The per-call guards are the thing to measure
-  next, not the interner.
+  hoisting them out of the loop is the next honest win.  Two attempts, both
+  measured flat and both reverted rather than kept as dead weight:
+  1. **Interning each string constant once at entry** rather than per use
+     (188.06M instructions either way).  The operand here is an upvalue
+     value, not a `LOADK`, so nothing was being interned per iteration.
+  2. **Hoisting the object/kind walk for a loop-invariant operand** — the
+     register is one the loop body never writes, so its type cannot change
+     and the walk could run once at region entry.  It never fired on the
+     workload that motivated it, because that loop compiles as a whole
+     function, not as a region, and the property is only computed for
+     regions.  A whole-function compile has no entry point inside the loop
+     to hoist to.
+
+  The shape of the next attempt: the checks are already inside
+  `emitInlineCall`, which knows the operand's register and the plan, so the
+  invariant test belongs where the region is set up — but it has to cover the
+  whole-function compile too, and that needs a place to put a value that
+  outlives a loop iteration.  Until then the honest reading is that the
+  marshalling guards have not been reduced, and no change has been kept that
+  claimed otherwise.
 - Counters decide what to compile. **Done**: the VM counts calls and
   loop back-edges per closure and compiles what crosses the threshold
   (`jit._hot`, `jit._hotloop`); `jit.watch(src, n)` remains as the
