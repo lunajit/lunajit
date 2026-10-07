@@ -154,6 +154,39 @@ dies; the finalizer closure is also what keeps the page alive.
   stage 4's runtime calls. A further refinement: recognize specific
   functions (`floor` → one `roundsd`, `sqrt` → `sqrtsd`) instead of
   calling libc.
+
+### The inlined foreign call has no glue, and that is confirmed
+
+A compiled call to a bound C function is a bare `call` to its address.  The
+emitted code marshals straight into the SysV argument registers and boxes the
+result as a plain move, so there is no trampoline, no `Value` marshalling
+buffer and no C helper frame anywhere on the path — `ffiCall`, `callForeign`
+and `ffiMarshal` are all bypassed.  Verified on the emitted bytes, not
+inferred: a loop calling `libc.floor(i * 1.5)` and `libc.strlen("hello,
+world")` compiles to a `movsd` into `xmm0`, a `movabs r11, <address>` and
+`call r11`, with the f64 result left in `xmm0` for the next op.
+
+`perf record` on that loop shows both callees inside `libc.so.6`
+(`__floor_sse41`, `__strlen_avx2`) and no `ffiCall` frame at all, which is
+what "no glue" means in a profile: the samples that are not in generated code
+are in the callee.
+
+What is *not* yet zero-overhead is the marshalling around that call, and it is
+worth separating the two:
+
+- The 2M-call loop above costs 100 instructions per iteration for both calls
+  together, against 13 for an equivalent C loop.  Most of that is the guards
+  and the argument extraction the inline path emits per call — the `isObj`,
+  kind, and type checks that decide whether the value can be marshalled
+  inline at all.
+- When the operand is a **constant**, those checks have a fixed answer, and
+  hoisting them out of the loop is the next honest win.  Hoisting *interning*
+  was tried instead (interning each string constant once at entry rather than
+  per use) and measured flat on this workload — 188.06M instructions either
+  way, because the operand here is an upvalue value, not a `LOADK`, so no
+  interning happened per iteration to begin with.  It was reverted rather
+  than kept as dead weight.  The per-call guards are the thing to measure
+  next, not the interner.
 - Counters decide what to compile. **Done**: the VM counts calls and
   loop back-edges per closure and compiles what crosses the threshold
   (`jit._hot`, `jit._hotloop`); `jit.watch(src, n)` remains as the
