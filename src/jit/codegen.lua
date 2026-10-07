@@ -519,6 +519,7 @@ local function compileProto(proto, region, closure)
 	-- `sum = sum + (i * 3) % 7` guards `sum`, `i` and the constants repeatedly,
 	-- and only the first guard on each survives.
 	local numericReg = {}
+	local constNumOk = {}
 
 	local function bailAt()
 		m:mov(rax, curOp)   -- the 1-based op to resume at
@@ -1092,6 +1093,30 @@ local function compileProto(proto, region, closure)
 		m:jmp(done)
 	end
 
+	-- Every constant operand the region's ARITHK ops read, validated once here.
+	-- The loop head is a jump target and the back edge re-enters it, so a check
+	-- left at the use site runs on every iteration; the consts blob is
+	-- immutable, so its answer cannot change and one check at the entry -- which
+	-- runs once per region invocation -- is enough.  A constant that is not a
+	-- number bails here, before any iteration.
+	if region then
+		for j = first, last do
+			local o = ops[j]
+			local k = o and o[1]
+			if k == Op.ADDK or k == Op.SUBK or k == Op.MULK or k == Op.MODK then
+				local c = o[4]
+				if c >= 1 and c <= #consts and not constNumOk[c] then
+					constNumOk[c] = true
+					m:load(rax, r12, 8 * (c - 1))
+					m:mov(r10, rax)
+					m:band(r10, r15)
+					m:cmp(r10, r15)
+					m:je("bail")
+				end
+			end
+		end
+	end
+
 	for i = first, last do
 		curOp = i
 		if targets[i] and (not region or i <= last) then
@@ -1409,22 +1434,25 @@ local function compileProto(proto, region, closure)
 				elseif op == Op.MULK then bin = "mulsd"
 				end
 				guardNum(slot(b))
-				-- The constant operand: its boxed Value sits in the consts blob.
-				-- Guard that it is a number — the interpreter's ARITHK would
-				-- otherwise take its coerce/metamethod slow path, which a bail
-				-- re-runs exactly.
-				m:load(rax, r12, 8 * (c - 1))
-				m:mov(r10, rax)
-				m:band(r10, r15)
-				m:cmp(r10, r15)
-				if region then
-					bailSeq = bailSeq + 1
-					local ok = "gok" .. bailSeq
-					m:jne(ok)
-					bailAt()
-					m:label(ok)
-				else
-					m:je("bail")
+				-- The constant operand: its boxed Value sits in the consts blob,
+				-- which is immutable for the life of the compiled code, so this
+				-- check cannot change its answer between iterations.  It is
+				-- hoisted to the region entry (see below) and skipped here; a
+				-- constant that is not a number bails before the loop runs.
+				if not constNumOk[c] then
+					m:load(rax, r12, 8 * (c - 1))
+					m:mov(r10, rax)
+					m:band(r10, r15)
+					m:cmp(r10, r15)
+					if region then
+						bailSeq = bailSeq + 1
+						local ok = "gok" .. bailSeq
+						m:jne(ok)
+						bailAt()
+						m:label(ok)
+					else
+						m:je("bail")
+					end
 				end
 				m:loadsd(xmm1, r12, 8 * (c - 1))
 				m:loadsd(xmm0, rbp, slot(b))

@@ -168,6 +168,37 @@ The lesson generalizes: before tuning the threshold, measure whether a
 collection's cost scales with the live set or with the heap. For this
 collector it scales with the heap, which inverts the usual intuition.
 
+### A constant operand never needs a second look
+
+The same read-the-disassembly method found a much bigger redundancy than the
+per-register guard. `ADDK`/`SUBK`/`MULK`/`MODK` load their constant operand from
+the consts blob and then guard that it is a number, with the same five
+instructions a register guard costs. **The consts blob is immutable for the life
+of the compiled code**, so that check cannot change its answer between
+iterations — and it sat inside the loop, re-running on every pass.
+
+Hoisting it to the region entry validates each constant once per region
+invocation instead of once per iteration. The loop head is a jump target and the
+back edge re-enters it, so leaving the check at the use site is exactly the wrong
+place for an invariant. A constant that is not a number bails at the entry,
+before any iteration runs, which is the same observable behaviour.
+
+       instructions        before          after
+       loops            550,257,032     450,210,958   -18.2%
+       tables           339,229,780     329,217,540    -2.9%
+       fib              614,259,247     614,268,235    ~0%
+       methods        1,164,811,560   1,154,711,442    -0.9%
+
+`loops` wall time 39.7ms -> 32.4ms. Together with the register-tracking win above
+that is 44.9ms -> 32.4ms on this benchmark, and its ratio against LuaJIT goes
+from 3.99x to 2.90x.
+
+The general rule this and the two sections above share: **when the generator
+emits a check inside a loop for something that cannot change within the region,
+that check belongs at the region entry.** The jump-target clearing rule that
+makes the register tracking sound is also what identifies the loop head, which
+is the only place an invariant check needs to run.
+
 ### Debugging the generator: the embedded copy has no io, os or print
 
 A practical obstacle worth recording, because it cost a round. The generator is
