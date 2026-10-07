@@ -234,30 +234,43 @@ local function runPlatform(p, list)
 		return
 	end
 	local dir = platforms.BENCH_DIR
-	local cmd = platforms.commandline(p, exe, dir, OPT.n, OPT.reps, OPT.warmup)
-	local rssFile = os.tmpname and os.tmpname()
-	if OPT.mem and HAS_TIME then
-		-- Through a shell: the platform command starts with VAR=value
-		-- assignments, which /usr/bin/time would take as its own program name.
-		cmd = "/usr/bin/time -f 'BENCHRSS=%M' -o " .. rssFile .. " /bin/sh -c '"
-			.. cmd:gsub("'", "'\\''") .. "'"
-	end
-	local pipe = io.popen(cmd .. " 2>&1")
-	if not pipe then
-		FAILED[p.name] = "cannot spawn"
-		return
-	end
-	local out = pipe:read("*a") or ""
-	pipe:close()
+	-- One process per benchmark.  Every VM keeps the memory a benchmark
+	-- allocated until its own collector gets round to it, and `tables`
+	-- allocates 100k-entry arrays; run back to back with `reps` repetitions in
+	-- a single process the suite reaches the VM's memory limit and dies with
+	-- "not enough memory" (measured at 1 GB before, with the workload itself
+	-- only ever holding one such array at a time).  A process per benchmark
+	-- releases all of it between benchmarks, which is what makes the suite
+	-- runnable at all; the timed runs are still in-process, which is what the
+	-- numbers are for.
+	local out = ""
 	local rss
-	if rssFile then
-		local f = io.open(rssFile, "r")
-		if f then
-			local t = f:read("*a") or ""
-			rss = tonumber(t:match("BENCHRSS=(%d+)"))
-			f:close()
+	for _, name in ipairs(defs.discover(dir)) do
+		local cmd = platforms.commandline(p, exe, dir, OPT.n, OPT.reps, OPT.warmup, name)
+		local rssFile = os.tmpname and os.tmpname()
+		if OPT.mem and HAS_TIME then
+			-- Through a shell: the platform command starts with VAR=value
+			-- assignments, which /usr/bin/time would take as its own program name.
+			cmd = "/usr/bin/time -f 'BENCHRSS=%M' -o " .. rssFile .. " /bin/sh -c '"
+				.. cmd:gsub("'", "'\\''") .. "'"
 		end
-		os.remove(rssFile)
+		local pipe = io.popen(cmd .. " 2>&1")
+		if not pipe then
+			FAILED[p.name] = "cannot spawn"
+			return
+		end
+		out = out .. (pipe:read("*a") or "")
+		pipe:close()
+		if rssFile then
+			local f = io.open(rssFile, "r")
+			if f then
+				local t = f:read("*a") or ""
+				local v = tonumber(t:match("BENCHRSS=(%d+)"))
+				if v and v > (rss or 0) then rss = v end
+				f:close()
+			end
+			os.remove(rssFile)
+		end
 	end
 	local recs = parse(out)
 	if #recs == 0 then
@@ -277,7 +290,7 @@ local function runPlatform(p, list)
 		if r.median then r.median = tonumber(r.median) end
 		if r.warmup then r.warmup = tonumber(r.warmup) end
 		RESULTS[p.name][name] = r
-		if r.error then FAILED[r.name] = nil end
+		if r.error then FAILED[name] = nil end
 	end
 	if rss then META[p.name].rss = rss end
 	-- Keep the harness's reported identity if it said something useful.

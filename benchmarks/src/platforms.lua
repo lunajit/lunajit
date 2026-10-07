@@ -143,7 +143,7 @@ end
 ---@param reps number
 ---@param warmup number
 ---@return string
-function M.commandline(p, exe, dir, n, reps, warmup)
+function M.commandline(p, exe, dir, n, reps, warmup, only)
 	exe, dir = normalize(exe), normalize(dir)
 	-- The module directory's *parent*: "bench.defs" -> <parent>/bench/defs.lua.
 	local parent = dirname(M.MODULES)
@@ -165,6 +165,9 @@ function M.commandline(p, exe, dir, n, reps, warmup)
 		"BENCH_REPS=" .. shq(reps),
 		"BENCH_WARMUP=" .. shq(warmup),
 	}
+	-- A single benchmark by name, when the harness runs one per process so the
+	-- memory a benchmark allocates is released before the next one starts.
+	if only then env[#env + 1] = "BENCH_ONLY=" .. shq(only) end
 	for k, v in pairs(p.env or {}) do
 		env[#env + 1] = k .. "=" .. shq(v)
 	end

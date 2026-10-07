@@ -76,7 +76,9 @@ end
 field("platform", platform)
 field("version", version())
 
+local only = env("BENCH_ONLY", "")
 for _, name in ipairs(defs.discover(dir)) do
+	if only ~= "" and name ~= only then goto continue end
 	field("bench", name)
 	local src, serr = defs.source(dir, name)
 	if not src then
@@ -126,4 +128,5 @@ for _, name in ipairs(defs.discover(dir)) do
 	-- Lower median for an even count, so the value always comes from a run
 	-- that actually happened rather than an average of two.
 	field("median", string.format("%.4f", sorted[math.floor((#sorted + 1) / 2)]))
+	::continue::
 end

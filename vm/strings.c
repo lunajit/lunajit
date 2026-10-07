@@ -176,6 +176,7 @@ Value newStr(const char *s, uint32_t len) {
     } else {
         s2->data = malloc(len + 1);
         if (!s2->data) fail("out of memory");
+        gcSideAlloc(len + 1);
     }
     memcpy(s2->data, s, len);
     s2->data[len] = 0;

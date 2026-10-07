@@ -33,6 +33,7 @@ Table *newTableSized(uint32_t n, uint32_t h) {
         }
         Value *arr = malloc(cap * sizeof(Value));
         if (!arr) fail("out of memory");
+        gcSideAlloc((size_t)cap * sizeof(Value));
         for (uint32_t i = 0; i < cap; i++) arr[i] = NIL;
         t->arr = arr;
         t->acap = cap;
@@ -47,6 +48,7 @@ Table *newTableSized(uint32_t n, uint32_t h) {
         if (cap != t->cap) {
             Slot *slots = malloc(cap * sizeof(Slot));
             if (!slots) fail("out of memory");
+            gcSideAlloc((size_t)cap * sizeof(Slot));
             for (uint32_t i = 0; i < cap; i++) slots[i].key = slots[i].val = NIL;
             t->slots = slots;
             t->cap = cap;
@@ -99,6 +101,7 @@ void tabSet(Table *t, Value key, Value v) {
                 while (cap < ai) cap *= 2;
                 Value *arr = realloc(t->arr, cap * sizeof(Value));
                 if (!arr) fail("out of memory");
+                gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
                 for (uint32_t i = t->acap; i < cap; i++) arr[i] = NIL;
                 t->arr = arr;
                 t->acap = cap;
@@ -116,6 +119,7 @@ void tabSet(Table *t, Value key, Value v) {
         uint32_t cap = t->cap ? t->cap * 2 : 8;
         Slot *slots = malloc(cap * sizeof(Slot));
         if (!slots) fail("out of memory");
+        gcSideAlloc((size_t)cap * sizeof(Slot));
         for (uint32_t i = 0; i < cap; i++) slots[i].key = slots[i].val = NIL;
         uint32_t n = 0;
         for (uint32_t i = 0; i < t->cap; i++) {
@@ -123,7 +127,7 @@ void tabSet(Table *t, Value key, Value v) {
             *findSlot(slots, cap, t->slots[i].key) = t->slots[i];
             n++;
         }
-        if (t->slots != t->small) free(t->slots);
+        if (t->slots != t->small) { gcSideFree((size_t)t->cap * sizeof(Slot)); free(t->slots); }
         t->slots = slots;
         t->cap = cap;
         t->n = n;

@@ -44,10 +44,19 @@
 
 typedef struct GcLink {
     // Layout-compatible with OBJ_HEADER (vm/value.h): kind@0, gcMark@1,
-    // next@8.  gcClass@2 sits in the padding the header macro leaves
-    // unused; it records the object's size class (see the arena below) so
-    // the sweep can recycle the object without knowing its concrete type.
-    uint8_t kind, gcMark, gcClass;
+    // next@8.  gcClass sits in the header padding and records the object's size
+    // class (see the arena below), so the sweep can recycle it without knowing
+    // its concrete type.
+    //
+    // It is at offset 3, NOT 2.  Offset 2 is claimed by Table.flags (see the
+    // struct comment in value.h) and newTable writes it -- `t->flags = 0` -- so
+    // a class byte there was zeroed by every table constructor.  The sweep then
+    // read class 0 for a 128-byte table, pushed it onto the 32-byte free list,
+    // and every later table allocation missed and extended the arena instead of
+    // recycling: a workload allocating tables grew without bound and the
+    // benchmark suite hit "not enough memory".  Offset 3 is padding in Table
+    // (flags@2, pad@3, and `pad` is never written) and unused elsewhere.
+    uint8_t kind, gcMark, pad2, gcClass;
     struct GcLink *next;
 } GcLink;
 
@@ -67,6 +76,22 @@ typedef struct GcLink {
 static GcLink *heapHead;
 size_t heapCount, gcThreshold = GC_MIN_THRESHOLD;
 static void *stackBottom;
+
+// Side-buffer accounting (see gc.h).
+size_t gcSideBytes, gcSideThreshold = (1u << 25);
+// Note the bytes; do NOT collect here.  A side buffer is allocated by its
+// object's constructor, which calls this before the pointer field that owns the
+// buffer is set -- collecting inside the constructor walks an object whose
+// fields are still NULL.  The budget is checked in gcReserve instead, which
+// runs before a new object exists and the heap is consistent.
+void gcSideAlloc(size_t bytes) { gcSideBytes += bytes; }
+void gcSideFree(size_t bytes) {
+    if (gcSideBytes > bytes) gcSideBytes -= bytes; else gcSideBytes = 0;
+}
+void gcSideRealloc(size_t oldBytes, size_t newBytes) {
+    if (newBytes > oldBytes) gcSideAlloc(newBytes - oldBytes);
+    else gcSideFree(oldBytes - newBytes);
+}
 
 // ---------------------------------------------------------------- arena
 //
@@ -464,13 +489,14 @@ void gcCollect(void) {
         switch (o->kind) {
         case O_TAB: {
             Table *t = (Table *)o;
-            free(t->arr);
-            if (t->slots != t->small) free(t->slots);
+            gcSideFree((size_t)t->acap * sizeof(Value));
+            if (t->slots != t->small) { gcSideFree((size_t)t->cap * sizeof(Slot)); free(t->slots); }
+            if (t->arr) free(t->arr);
             break;
         }
         case O_STR: {
             Str *st = (Str *)o;
-            if (st->data != st->small) free(st->data);
+            if (st->data != st->small) { gcSideFree((size_t)st->len + 1); free(st->data); }
             break;
         }
         case O_PRO: {
@@ -497,6 +523,11 @@ void gcCollect(void) {
             newTail[c] = o;
         }
     }
+    // The byte budget: enough room for another run's buffers, never below the
+    // floor, so a workload whose buffers are most of its allocation collects on
+    // them and one with a single large buffer does not thrash.
+    gcSideThreshold = gcSideBytes + (1u << 24);
+
     // Adapt the threshold: how much garbage to tolerate before collecting.
     //
     // A collection costs a full heap walk, so the threshold is a latency knob,

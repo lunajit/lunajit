@@ -243,6 +243,7 @@ NAT(natTableClone) {
         while (cap < t->alen) cap *= 2;
         Value *arr = malloc(cap * sizeof(Value));
         if (!arr) fail("out of memory");
+        gcSideAlloc((size_t)cap * sizeof(Value));
         memcpy(arr, t->arr, t->alen * sizeof(Value));
         for (uint32_t i = t->alen; i < cap; i++) arr[i] = NIL;
         c->arr = arr;

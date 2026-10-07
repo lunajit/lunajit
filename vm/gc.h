@@ -26,8 +26,30 @@ void *gcAlloc(size_t size, uint8_t kind);
 // stale pointers out of it.  Inline, because it sits on every allocation.
 extern size_t heapCount, gcThreshold;
 void gcCollect(void);
+// Side buffers: a table's array or hash slots, a long string's bytes.  These
+// are malloc'd by their constructors rather than by gcAlloc, so the object
+// count alone does not see them -- and a workload that allocates few objects
+// but large buffers then never collects while its RSS grows without bound.  The
+// tables benchmark is exactly that shape: 20 tables a run, each with an 800 KB
+// array, so 16 MB of buffer per run against a threshold that counted 20
+// objects.
+//
+// They get their own byte budget rather than being folded into the object
+// count: mixing the two made collections fire on every allocation (a single
+// large array outweighed thousands of objects).  The budget is a floor plus the
+// number of bytes already allocated, so one big buffer raises it instead of
+// re-triggering.
+extern size_t gcSideBytes, gcSideThreshold;
+void gcSideAlloc(size_t bytes);
+void gcSideFree(size_t bytes);
+void gcSideRealloc(size_t oldBytes, size_t newBytes);
+
+// The byte budget is checked here rather than where the bytes are counted: a
+// side buffer is allocated inside its object's constructor, and collecting
+// there would walk an object whose fields are not yet set.  gcReserve runs
+// before a new object exists, so the heap is consistent.
 static inline void gcReserve(void) {
-    if (heapCount >= gcThreshold) gcCollect();
+    if (heapCount >= gcThreshold || gcSideBytes >= gcSideThreshold) gcCollect();
 }
 
 // Like gcAlloc, but every byte of the object is zero when it is returned, so
