@@ -415,6 +415,43 @@ and a call into a small, hot, non-virtual C function is nearly free.
 That is why the last one works: the dense intern index does not move work, it
 removes a scan that was O(table capacity) and turned it into O(entries). The
 distinction to carry forward is **removing work** versus **relocating it**.
+## Rules for the interpreter
+
+### The per-op profiler check costs 11% of interpreted execution
+
+Measured on a numeric for loop (20M iterations, `LJ_NOJIT=1`, `perf stat -e
+instructions:u`):
+
+| build | instructions |
+|---|---|
+| as shipped | 2,728,110,900 |
+| `profExec` compiled out (`if (0)`) | 2,428,007,900 |
+| `__builtin_expect(profEnabled, 0)` | 2,828,187,600 |
+
+`NEXT()` calls `profExec(p, i[0], CURPC)` at every dispatch, and `profExec`
+begins `if (profEnabled)`. `profEnabled` is a plain `int` in prof.c, so the
+compiler cannot fold it away and emits a load plus a test-and-branch at **every
+op of every handler**, inlined at 46 dispatch sites. That is about 2.1
+instructions per executed op, or 11% of the loop.
+
+Two things this rules out. Hinting the branch does not help — `expect(0)`
+measured **worse** by 3.7%, because the branch is already perfectly predicted
+and the hint only changes code layout. And the cost is not the branch but the
+fact that it sits in an `if` at all: it is a load of a mutable global in the
+hottest loop in the VM.
+
+The fix is to not have the check on the hot path, which means two dispatch
+paths: the handlers are wrapped in a macro and instantiated twice, once with a
+`NEXT` that profiles and once with a `NEXT` that does not, and the entry chooses
+between them on `profEnabled`. That is mechanical but it touches all 46 handlers
+and their labels, and the labels collide unless the macro parameterises them or
+the second instantiation renames them, so it wants a round of its own rather
+than the tail of one.
+
+Deliberately not done here: the measurement above is exact and reproducible, and
+it is recorded so the next attempt starts from a plan instead of from
+exploration. It is left undone rather than half-done.
+
 ## Rules for the JIT
 
 - The JIT compiler will be written in Lua.
