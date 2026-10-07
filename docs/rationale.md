@@ -85,11 +85,35 @@ Every one of these passes therefore walks a list of scattered addresses, and
 each object it touches is a likely cache miss. Nothing about the loops is
 wasteful — they do one or two predictable things per object.
 
-That is the real conclusion: further constant-factor work on these loops is
-not where the time is. Getting the heap into address order would make every
-pass cheaper at once, and that is a property of the allocator and the free
-lists, not of any one loop. Reducing the *number* of objects swept — a
-generational collector — attacks it from the other side.
+Address ordering looked like the answer and is not. The list really is
+unordered — measuring adjacent pairs, 60.7% are inversions — so relinking it
+in address order after each sweep was implemented and measured. It does help
+one pass and hurts another:
+
+| phase (ms over 30 collections) | list order | address order |
+|---|---|---|
+| membership-set build | 18.6 | **17.0** |
+| mark from roots | 4.6 | 4.7 |
+| conservative C-stack scan | 3.6 | 4.9 |
+| weak intern-table hook | 11.7 | 11.5 |
+| finalized-cdata pass | 17.9 | 28.7 |
+| sweep | 19.4 | **37.8** |
+| sort | — | 9.1 |
+| **total** | **75.8** | **113.7** |
+
+The sweep roughly doubles. The reason is that the list's prepend order is
+*allocation* order, and the arena bumps forward, so consecutive list entries
+are usually consecutive arena memory: the sweep's per-object work — the
+kind switch and the free-list push — already runs over mostly-sequential
+memory. Sorting by address discards that to buy locality for a read-only pass
+that needed it less. The passes are not independent either; they share the
+same objects, so improving one pass's locality can destroy another's.
+
+So the honest conclusion after three rounds of collector work: the per-pass
+constant factors are done, address ordering is a measured loss, and the
+remaining lever is reducing the *number* of objects a collection touches — a
+generational collector. That is a real design, not a tuning change, and it
+should be scoped as one.
 
 ### A weak table needs a dense index of what it still holds
 
