@@ -193,6 +193,67 @@ not. A version worth building would have to hoist the guards out of the loop --
 resolving the slot once and guarding only that the layout has not changed --
 rather than re-deriving everything on every access.
 
+## The call boundary is the next thing to fix (measured, not landed)
+
+`fib(30)` costs lj 594.7M instructions against LuaJIT's 91.3M — 6.5x, and the
+largest single gap in the suite. Profiling it (`perf record -e cycles:u` on a
+one-call `fib(30)`) says the gap is not the generated arithmetic:
+
+| symbol | cycles |
+|---|---|
+| `callJit` | 19.7% |
+| `callDispatch` | 16.5% |
+| `jitRtCall` | 13.2% |
+| JIT-generated code | ~49% |
+
+So ~49% of the cycles go to three C functions that exist only to move a call
+from generated code to another compiled function. A trivial call is measurable
+on its own: `for i = 1, 3000000 do s = s + f(i) end` with `f` trivial costs
+598.7M instructions, and the same loop with the call removed costs 72.6M — about
+175 instructions per call, almost all of it the boundary.
+
+### Why the obvious fix was attempted and reverted
+
+The structural fix is a JIT-to-JIT calling convention: generated code checks
+that the callee is a compiled closure and calls its machine code directly,
+skipping the C frame, `call()`'s dispatch and the argument copy.
+
+The obstacle is that the two sides index arguments in opposite directions.
+Generated code's frame slots descend as the register number rises
+(`slot(r) = -(SAVED + 8*(r+1))`), so a callee's argument *i* sits at
+`argA[-(i-1)]` — the same as the interpreter's `args[i-1]`. Read that way, a
+compiled callee can consume a compiled caller's frame with no copy at all. But
+the C runtime that sits in the middle (`jitRtCall` → `callDispatch` → `callJit`
+→ `run`) passes plain ascending arrays, so today every call crosses the
+boundary in both directions.
+
+Making `args` mean "one past the last argument, argument *i* at `args[1-i]`"
+throughout is the way to do it, and it did compile — but it is a convention
+change across every caller in the VM at once: `run`'s parameter copy, the
+inline frame push in the `CALL` handler, the vararg descriptor `va` (which must
+stay ascending for `jitRtVararg`), the native and foreign-call marshalling, the
+`__call` path, `call1`, the finalizer queue, `natPcall`, `natUnpack`, and the
+JIT's own inlined foreign-call emitter. Two of those (the parameter offsets
+*and* the inline frame push) have to be right for anything at all to run, and
+each one that was missed showed up as an unrelated-looking failure much later —
+`os.getenv` reading `nil` for its argument, then an infinite traceback loop.
+The attempt was abandoned rather than landed half-verified.
+
+Two things a future attempt needs, in this order:
+
+1. **A convention test first.** A script that exercises two/three-argument
+   Lua calls, a vararg function, a native call, a foreign call, a `__call`
+   metamethod and a multiret call — under the *interpreter* and under the
+   *JIT* separately, because `LJ_NOJIT=1` isolates them. Every failure above
+   would have been caught in seconds by that and nothing else caught it.
+2. **One rule, written down beside both implementations:** `values` is
+   ascending; `args` is descending, one past the last element. `run`,
+   `callJit`, `call` and the generated prologue all read `args[1-i]`.
+
+Until that lands, the honest ranking of the remaining gaps is: `fib` 6.99x
+(call overhead, above), `tables` 5.71x, `strings` 5.45x, `loops` 3.23x,
+`type` 2.10x, `closures` 1.04x.
+
 ## What lj will not do
 
 lj does not keep compatibility with Lua or LuaJIT. These things will not
