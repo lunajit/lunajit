@@ -9,7 +9,31 @@
 static Str **interned;
 static uint32_t internCap, internCount;
 
-static void freeInternTable(void) { free(interned); interned = NULL; internCap = internCount = 0; }
+// A dense list of the slots the table actually occupies, so the per-collection
+// pass does not have to scan internCap slots to find internCount entries.  The
+// capacity is sized for the *peak* set of distinct strings ever interned and
+// never grows back down by much, so on a churn workload the table sits at 131k
+// slots while holding ~20k live strings: scanning the slots to count the live
+// ones cost more than everything else the pass did.  Entries removed from the
+// table become NULL holes here and are compacted during a rehash.
+static Str **internList;
+static uint32_t internListLen, internListCap;
+
+static void internListAdd(Str *e) {
+    if (internListLen == internListCap) {
+        uint32_t cap = internListCap ? internListCap * 2 : 1024;
+        Str **nl = realloc(internList, cap * sizeof(Str *));
+        if (!nl) fail("out of memory");
+        internList = nl;
+        internListCap = cap;
+    }
+    internList[internListLen++] = e;
+}
+
+static void freeInternTable(void) {
+    free(interned); interned = NULL; internCap = internCount = 0;
+    free(internList); internList = NULL; internListLen = internListCap = 0;
+}
 
 static void rehashInterned(void);
 
@@ -35,17 +59,26 @@ static void sweepInterned(void) {
 // strings no longer ratchets the table up to the high-water mark.
 static void rehashInterned(void) {
     uint32_t live = 0;
-    for (uint32_t i = 0; i < internCap; i++)
-        if (interned[i] && interned[i]->gcMark) live++;
+    for (uint32_t k = 0; k < internListLen; k++)
+        if (internList[k] && internList[k]->gcMark) live++;
 
     // The mark bit is cleared by the sweep that follows, so read it here and
     // nowhere else.  gcMarkObj sets it for anything marking reached.
     if (live * 2 >= internCap) {
         // Keep the capacity, just clear the garbage.
-        for (uint32_t i = 0; i < internCap; i++) {
-            Str *e = interned[i];
-            if (e && !e->gcMark) { interned[i] = NULL; internCount--; }
+        uint32_t w = 0;
+        for (uint32_t k = 0; k < internListLen; k++) {
+            Str *e = internList[k];
+            if (e && !e->gcMark) {
+                uint32_t j = e->hash & (internCap - 1);
+                while (interned[j] != e) j = (j + 1) & (internCap - 1);
+                interned[j] = NULL;
+                internCount--;
+                continue;            // drop it from the list
+            }
+            internList[w++] = e;     // keep, compacting away the holes
         }
+        internListLen = w;
         return;
     }
 
@@ -59,21 +92,33 @@ static void rehashInterned(void) {
         // Out of memory during a collection.  The dead entries must still go,
         // or the next allocation would hand out a pointer into a string the
         // sweep is about to free: clear them in place and accept the tombstones.
-        for (uint32_t i = 0; i < internCap; i++) {
-            Str *e = interned[i];
-            if (e && !e->gcMark) { interned[i] = NULL; internCount--; }
+        uint32_t w = 0;
+        for (uint32_t k = 0; k < internListLen; k++) {
+            Str *e = internList[k];
+            if (e && !e->gcMark) {
+                uint32_t j = e->hash & (internCap - 1);
+                while (interned[j] != e) j = (j + 1) & (internCap - 1);
+                interned[j] = NULL;
+                internCount--;
+                continue;
+            }
+            internList[w++] = e;
         }
+        internListLen = w;
         return;
     }
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < internCap; i++) {
-        Str *e = interned[i];
-        if (!e || !e->gcMark) continue;
+    uint32_t n = 0, w = 0;
+    for (uint32_t k = 0; k < internListLen; k++) {
+        Str *e = internList[k];
+        if (!e) continue;
+        if (!e->gcMark) { internCount--; continue; }
         uint32_t j = e->hash & (cap - 1);
         while (tbl[j]) j = (j + 1) & (cap - 1);
         tbl[j] = e;
+        internList[w++] = e;
         n++;
     }
+    internListLen = w;
     free(interned);
     interned = tbl;
     internCap = cap;
@@ -136,6 +181,7 @@ Value newStr(const char *s, uint32_t len) {
     s2->data[len] = 0;
     interned[i] = s2;
     internCount++;
+    internListAdd(s2);
     return obj(s2);
 }
 

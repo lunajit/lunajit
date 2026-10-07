@@ -55,6 +55,26 @@ Add C code only when Lua cannot do the work.
 - The GC interface (`gc.h`) is the boundary. Change the collector behind
   this interface. Do not let the rest of the VM see the internals.
 
+### A weak table needs a dense index of what it still holds
+
+Making the intern table weak fixed a 24x memory blowup, but left a cost that
+only shows up under churn. The table's capacity is sized for the *peak* set of
+distinct strings ever interned and does not grow back down (sizing it by the
+live set instead would just re-double it on the next round), so a churn
+workload sits at 131k slots while holding ~20k live strings. Every collection
+then scanned all 131k slots to count the ~20k live ones — a full pass over the
+table to learn almost nothing.
+
+Keeping a dense `Str **` list of the occupied slots, parallel to the table,
+makes that count O(occupied) instead of O(capacity). Entries removed from the
+table become holes in the list and are compacted during a rehash. On the churn
+workload this is 1,214M -> 1,198M instructions and 0.20s -> 0.18s wall, at
+about 0.9 MB of extra residency for the list itself.
+
+The same lesson as the heap-set entry above, in a different structure: when a
+hash table is sized for a peak and swept often, do not let a per-collection
+pass iterate its capacity. Iterate what it holds.
+
 ### Residency is governed by how much garbage is *held*, and holding less is also faster
 
 The one dial on peak memory for a mostly-garbage heap is the collection
