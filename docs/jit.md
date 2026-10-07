@@ -30,6 +30,13 @@ The JIT is written in Lua. Only the parts that Lua cannot do are in C.
   globals at compile time; a shadowed global resolves to a non-FFun and
   is a compile error, never a wrong call. `ffi.addr(x)` (new) lets the
   Lua-side compiler read the FFun's signature and entry point.
+  The three shapes a callee actually arrives in are traced — `_G[K]`,
+  `upvalue(k)[K]`, and a bare `upvalue(k)`, plus the `MOVE` the compiler
+  inserts when the callee is a local — and a bare-upvalue callee is
+  *checked* against the resolved FFun rather than trusted, because the
+  region is shared by every closure of its proto. When the region is
+  sealed (nothing in it can run Lua) that check moves to the prologue.
+  See "Where that leaves the call" below for what this costs now.
 - **Done: the compilation counter.** `jit.watch(src, n)` interprets a
   chunk for n calls, then compiles it. A chunk that fails to compile
   stays interpreted.
@@ -171,35 +178,28 @@ world")` compiles to a `movsd` into `xmm0`, a `movabs r11, <address>` and
 what "no glue" means in a profile: the samples that are not in generated code
 are in the callee.
 
-What is *not* yet zero-overhead is the marshalling around that call, and it is
-worth separating the two:
+What that paragraph did **not** say is that the call below it went through the
+generic runtime helper — it did not inline at all.  The shapes `traceCall`
+recognised were not the shape the language produces for a module-local C
+function, so `acc = acc + floor(i * 1.5)` and `acc = acc + M.f(i * 1.5)` were
+compiling to `jitRtCall` once per iteration while the disassembly above was
+taken from a case the tracer did match.  Two earlier attempts at hoisting the
+marshalling checks measured flat and were reverted rather than kept as dead
+weight:
 
-- The 2M-call loop above costs 100 instructions per iteration for both calls
-  together, against 13 for an equivalent C loop.  Most of that is the guards
-  and the argument extraction the inline path emits per call — the `isObj`,
-  kind, and type checks that decide whether the value can be marshalled
-  inline at all.
-- When the operand is a **constant**, those checks have a fixed answer, and
-  hoisting them out of the loop is the next honest win.  Two attempts, both
-  measured flat and both reverted rather than kept as dead weight:
-  1. **Interning each string constant once at entry** rather than per use
-     (188.06M instructions either way).  The operand here is an upvalue
-     value, not a `LOADK`, so nothing was being interned per iteration.
-  2. **Hoisting the object/kind walk for a loop-invariant operand** — the
-     register is one the loop body never writes, so its type cannot change
-     and the walk could run once at region entry.  It never fired on the
-     workload that motivated it, because that loop compiles as a whole
-     function, not as a region, and the property is only computed for
-     regions.  A whole-function compile has no entry point inside the loop
-     to hoist to.
+1. **Interning each string constant once at entry** rather than per use
+   (188.06M instructions either way).  The operand is an upvalue value, not a
+   `LOADK`, so nothing was being interned per iteration.
+2. **Hoisting the object/kind walk for a loop-invariant operand** — the
+   register is one the loop body never writes, so its type cannot change and
+   the walk could run once at region entry.  It never fired, because the
+   property was only computed for regions and the workload compiled as a whole
+   function.  A whole-function compile has no entry point inside the loop to
+   hoist to.
 
-  The shape of the next attempt: the checks are already inside
-  `emitInlineCall`, which knows the operand's register and the plan, so the
-  invariant test belongs where the region is set up — but it has to cover the
-  whole-function compile too, and that needs a place to put a value that
-  outlives a loop iteration.  Until then the honest reading is that the
-  marshalling guards have not been reduced, and no change has been kept that
-  claimed otherwise.
+Both were fixing the wrong thing.  The marshalling checks were not what the
+loop was paying for; the missing trace shape was.  It and the guard work that
+follows are measured below.
 
 ### What a compiled call actually costs, instruction by instruction
 
@@ -237,34 +237,90 @@ The call is already seamless — `movabs` + `call`, straight into libc with the
 argument in `xmm0` and the result left there.  What is not seamless is the five
 surrounding `mov`/`and`/`cmp`/`je` groups: **thirteen instructions of number
 guards for a two-instruction call**, and the third guard is on a product the
-`mulsd` one instruction earlier had already made a number.
+`mulsd` one instruction earlier had already made a number.  (This listing is
+from a case that did inline — see the correction above.)
 
-Three of those guards are removable, and each is a known technique rather than
-a new architecture:
+All three were removed, and the acceptance test above was met — but not before
+finding out that the guards were not the main cost.
 
-1. **The constant operand's guard is loop-invariant.**  `1.5` cannot change, so
-   the check belongs at the loop entry, not in the body.  This is what the
-   attempted hoist above was for; it needs a place to record "this operand was
-   validated at entry" that reaches `emitInlineCall`, which the existing
-   `numericReg` set is the natural home for.
-2. **A register proven numeric stays numeric until it is written.**  The
-   `numericReg` mechanism exists for exactly this, but it is cleared at every
-   jump target — and inside a loop the loop head *is* a jump target — so the
-   proof is rebuilt from scratch every iteration.  Carrying it across the back
-   edge for registers the body does not write is sound and is the single
-   largest lever here.  (Carrying it for registers the body *does* write, like
-   the accumulator, needs a proper iterative dataflow and is the honest way to
-   do the rest.)
-3. **The two `movsd [rbp-x]` pairs are spill/reload of a value that is already
-   in an xmm register.**  `mulsd`'s result is stored and immediately reloaded
-   purely so the guard can read it as an integer.  Keeping the operand in the
-   xmm register across the guard removes both.
+**The call was not being inlined at all.**  `traceCall` knew two shapes for a
+callee reached through a table — `R[a] = _G[K]` and `R[a] = upvalue(k)[K]` — and
+a bare `R[a] = upvalue(k)`, which is what `local floor = math.floor` followed by
+`floor(x)` compiles to, matched neither.  Nor did the `MOVE` the compiler inserts
+when the callee is a *local*: at a chunk's top level the same code is
 
-None of that needs a trace compiler, a template JIT, or hand-written assembly.
-It is loop-invariant code motion and a liveness property, in the generator that
-already exists — which is the hybrid this document's method-JIT choice was
-always going to need.  The measurements above are the acceptance test: a
-compiled foreign call in a loop should cost the two instructions of the call
+```
+GETFIELD R1, R2, K   ; R1 = _G.math.floor
+MOVE     R7, R1      ; the call's base register
+CALL     R7, ...
+```
+
+Every such call compiled to the generic `jitRtCall` helper — a full Lua call per
+iteration, ~1460 instructions, fifty times what the inlined path needs.  The
+emitted code was glue-free for the shapes it recognised; the shape the language
+actually produces for a module-local C function was not among them.  Both
+missing shapes are traced now, and the `MOVE` hops are followed.
+
+**The proof set was never invalidated by a write.**  `numericReg` marked a
+register numeric when an operand guard proved it, and nothing removed the mark,
+so reusing a register for a non-number and then doing arithmetic on it skipped
+the guard outright:
+
+```lua
+local s = 5
+local q = s + 1     -- proves s numeric
+s = "hi"            -- same register, not a number
+local r = s + 1     -- guard skipped; the compiled chunk returned "hi"
+```
+
+An interpreted run raises `attempt to perform arithmetic on a non-number`; the
+compiled chunk returned the string.  Proofs are now killed by whatever wrote the
+register, at the end of the op, when the store has happened.
+
+With the proofs sound, two things that were pure waste became visible:
+
+- **Ops that cannot produce anything but a number now establish a proof** rather
+  than only consuming one.  A compiled add, multiply, bitwise op or foreign call
+  returning a double leaves a plain number in its target — reaching the next op
+  proves it.  The guard on the product in `f(i * 1.5)` was checking a value
+  `mulsd` had made one instruction earlier.
+- **A region's loop-invariant registers are checked once, in its prologue.** The
+  loop head is a jump target and jump targets clear the proof set, so the
+  accumulator was re-proved every iteration — and it holds the loop's own
+  previous result.  A register whose every write in the body is numeric-producing
+  is a number everywhere in the body as soon as it is one on entry, so one check
+  per region run settles it.  A failed check bails to the FPREP, which re-coerces
+  the current loop state in place and falls through rather than restarting the
+  loop (`vm/interp.c`).
+
+And the callee check itself is latched in the prologue when the region is
+*sealed* — no `SETUPV`, no `CLOSURE`, no op that can reach a metamethod, no
+generic `CALL`, and no inlined call taking an `F_PTR` or `F_STR`.  The seal is
+exact rather than hopeful: a C function can only call back into Lua through a
+function pointer, and one can only arrive as an argument.  This is not merely an
+optimisation — the region hangs off the `Proto`, not the closure, so a second
+closure of the same proto reaches the same machine code with a different upvalue
+value, and the check is what makes that correct.
+
+### Where that leaves the call
+
+An equivalent C loop, 2M iterations, `perf stat -e instructions:u`:
+
+| | instructions | vs C |
+|---|---|---|
+| C (`acc += floor(i * 1.5)`) | 26.2M | 1.00x |
+| LuaJIT, JIT on | 26.8M | 1.02x |
+| **lj, JIT on** | **69.4M** | **2.65x** |
+| LuaJIT, `-joff` | 1.50G | 57x |
+| lj, `LJ_NOJIT=1` | 3.18G | 122x |
+
+The call is a `movsd` into `xmm0`, a `movabs r11, <address>`, `call r11`, and a
+`movsd` to box the result.  What is left between lj and LuaJIT is not the call
+and not glue: it is bytecode-level register traffic, because every op still
+loads its operands from the frame and stores its result back.  LuaJIT's trace
+compiler keeps them in registers; this generator does not, and that is the next
+honest piece of work rather than a guard to delete.
+
 plus its argument move, not thirteen instructions of guard around it.
 
 ### More math opcodes would not close the interpreter gap
@@ -413,33 +469,42 @@ was for.
 instructions:u`, every VM printing the same result.  `math.floor` is a bound
 libc function in lj and a builtin in the others, but the shape being measured
 is the same one either way: a call in a loop that leaves and re-enters the
-compiled code:
+compiled code.
 
-| | constant `floor(3.7)` | varying `floor(i * 1.5)` |
-|---|---|---|
-| lj (JIT) | 96.2M | 100.3M |
-| lj (`LJ_NOJIT`) | 3393.6M | — |
-| LuaJIT | 8.6M | 16.6M |
-| LuaJIT (`-joff`) | 316.6M | 330.6M |
-| Lua 5.4 | 843.5M | 879.5M |
+Those numbers were the acceptance test for the work above; here is the same
+table after it, plus the row that turned out to matter most.  The first two
+columns are the literal `math.floor(x)` spelling — the shape `traceCall` did
+recognise, which is why this table looked as good as it did.  The third is
+`local floor = math.floor` then `floor(x)`, which is how the call is normally
+written and which used to miss the tracer entirely:
 
-Two things to read out of this rather than one:
+| | constant `floor(3.7)` | `math.floor(i * 1.5)` | `local floor` |
+|---|---|---|---|
+| lj (JIT), before | 96.2M | 100.3M | 2910.6M |
+| **lj (JIT), now** | **65.0M** | **69.2M** | **69.4M** |
+| lj (`LJ_NOJIT`) | 3393.6M | — | 3182.6M |
+| LuaJIT | 22.8M | 26.8M | 26.8M |
+| LuaJIT (`-joff`) | 2134.7M | 2158.7M | 1498.7M |
+| C (`acc += floor(i * 1.5)`) | — | 26.2M | — |
 
-- **The gap is not the call.** lj's JIT is ~14x faster than its own
-  interpreter and ~3.3x faster than LuaJIT's interpreter on the same loop, so
-  the generated code is not drowning in glue — the call itself is cheap.  What
-  LuaJIT's JIT adds is *specialisation*: on the constant case it hoists the
-  whole call out of the trace (8.6M is ~4 instructions per iteration), and it
-  narrows `floor` to one `roundsd`-class operation on the varying one.
-- **So the honest target for lj is not "call C faster" — it is "stop redoing
-  work the loop already answered".** Every remaining per-iteration cost is
-  either a guard whose answer cannot change, or a narrowing the trace
-  compiler does and a method JIT has to do as its own analysis.  That is
-  ordinary loop-invariant code motion and type specialisation in the
-  generator, not a different JIT architecture.
+Three things to read out of this:
 
-The measurements above are the acceptance test for any such change: lj should
-move toward LuaJIT's column on both rows without regressing the others.
+- **The gap was not the call, and it was not the guards.** It was a callee
+  shape the tracer did not know, costing a full Lua call per iteration.  The
+  row that was missing from this table is the one where the deficit actually
+  lived — 2910.6M against 26.8M, 109x — and the other two rows were within
+  3.8x the whole time.
+- **What is left is register traffic, not glue.** lj's loop is 2.6x LuaJIT and
+  2.65x the equivalent C.  The call itself is `movsd` / `movabs` / `call`; the
+  rest is that every bytecode op loads its operands from the frame and stores
+  its result back.  LuaJIT's trace compiler keeps them in registers.
+- **A method JIT can still reach the constant case.** On literal `floor(3.7)`
+  LuaJIT does 22.8M against lj's 65.0M because the trace folds a call whose
+  argument never changes.  That is loop-invariant code motion of a known-pure
+  foreign call, which the generator here could do too — the prologue hoist
+  above is already the mechanism, it just does not yet know that a call with
+  all-constant arguments is itself invariant.
+
 - Counters decide what to compile. **Done**: the VM counts calls and
   loop back-edges per closure and compiles what crosses the threshold
   (`jit._hot`, `jit._hotloop`); `jit.watch(src, n)` remains as the
