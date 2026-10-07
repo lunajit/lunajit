@@ -41,6 +41,46 @@ Add C code only when Lua cannot do the work.
   decisions and limits that the code cannot show.
 - One module does one thing. Each module has one header.
 
+## Known bug: table objects are not collected, so a repeated workload grows without bound
+
+Found while checking that the benchmark harness still runs. It does not: the
+full `lde -C ./benchmarks run` now fails with "not enough memory".
+
+**The measurement.** A loop that allocates a table per iteration and drops it --
+`for i = 1, 400000 do local t = { x = i, y = i } end` -- allocates 400k tables
+and collects **5** of them:
+
+    TABLES live=2550 dead=5 | 32B live=1188 dead=376105
+
+The 32-byte class (strings, upvalues) recycles fine: 376k freed. The table
+class does not. It is the same with `LJ_NOJIT=1`, so it is not the JIT keeping
+them reachable.
+
+**The consequence.** The arena is a set of 1 MB blocks that are never returned
+to malloc, so unmet allocation demand is unmet *memory* demand. Running the
+methods benchmark once grows the arena by 62 blocks (62 MB); running it six
+times in one process peaks at 383 MB, one block per ~1.4k allocations, exactly
+linear. The harness runs each benchmark `reps` times in one process, so the
+suite reaches ~1 GB and the allocator fails.
+
+**What is established.** The tables are not reaching the sweep's dead path at
+all. Per collection the sweep frees ~62,915 objects and they are overwhelmingly
+class 0; class 4 sees 502,748 allocations against 18 frees over a whole run. The
+free lists themselves are populated (62k-70k entries across 5-6 classes at the
+end of each collection), so this is not an empty-list problem -- the table
+objects are staying marked, or are not on the heap list the sweep walks.
+
+**What is not established.** Why they stay marked. Candidates not yet ruled out:
+the conservative C-stack scan retaining a stale pointer into a freed frame; the
+register file above the live top still holding references at collection time;
+`gcRoot` slots; or an open-upvalue list. Each is testable and none has been.
+
+This is the most valuable thing left to fix: it is a correctness bug that the
+objective explicitly covers ("the collector must be able to free"), it caps what
+any long-running program can do, and it currently blocks the benchmark harness,
+which is the first deliverable. It wants a round of its own rather than the tail
+of one.
+
 ## Rules for the garbage collector
 
 - The garbage collector must stay in C. Lua cannot implement it.
