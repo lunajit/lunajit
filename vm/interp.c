@@ -708,10 +708,10 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     int top = 0, nout = 0;
 
     // The traceback frame: an uncaught error reports this pc's position.
-    ErrFrame ef = { errTop, cl, 0 };
+    ErrFrame ef = { errTop, cl, NULL };
     errTop = &ef;
 
-    // The index of the instruction i is currently executing (for ef.pc).
+    // The index of the instruction i is currently executing.
 #define CURPC ((int)((i - code) / 4))
 
     // Threaded dispatch: each op ends with NEXT(), which fetches the next
@@ -772,44 +772,44 @@ L_LOADK: {
             NEXT();
         }
 L_GETTAB: {
-            ef.pc = CURPC;
+            ef.ip = i;
             Value t = R[b], k = R[c];
             if (!gettabFast(t, k, &R[a]) && !getByteCdata(t, k, &R[a])) R[a] = index(t, k);
             NEXT();
         }
 L_GETFIELD: {
-            ef.pc = CURPC;
+            ef.ip = i;
             Value t = R[b], k = constKey(p, c);
             if (!gettabFast(t, k, &R[a])) R[a] = index(t, k);
             NEXT();
         }
 L_SETTAB: {
-            ef.pc = CURPC;
+            ef.ip = i;
             Value t = R[a], k = R[b], v = R[c];
             if (!settabFast(t, k, v)) newindex(t, k, v);
             NEXT();
         }
 L_SETFIELD: {
-            ef.pc = CURPC;
+            ef.ip = i;
             Value t = R[a], v = R[b], k = constKey(p, c);
             if (!settabFast(t, k, v)) newindex(t, k, v);
             NEXT();
         }
-L_NEWTAB: ef.pc = CURPC; R[a] = obj(newTable()); NEXT();
-L_LEN: ef.pc = CURPC; R[a] = isKind(R[b], O_STR) ? num(((Str *)asObj(R[b]))->len) : jitRtLen(R[b]); NEXT();
+L_NEWTAB: ef.ip = i; R[a] = obj(newTable()); NEXT();
+L_LEN: ef.ip = i; R[a] = isKind(R[b], O_STR) ? num(((Str *)asObj(R[b]))->len) : jitRtLen(R[b]); NEXT();
 L_NOT: R[a] = boo(isFalsy(R[b])); NEXT();
 L_UNM: {
     	        double x;
     	        if (isNum(R[b])) R[a] = num(-asNum(R[b]));
     	        else {
-    	            ef.pc = CURPC;
+    	            ef.ip = i;
     	            if (coerce(R[b], &x)) R[a] = arithResult(R[b], R[b], ARITH_UNM, -x);
     	            else R[a] = metaBin(MM_UNM, R[b], R[b], "attempt to negate a non-number");
     	        }
     	        NEXT();
     	    }
 L_BNOT:
-            ef.pc = CURPC;
+            ef.ip = i;
             R[a] = bitResult(R[b], R[b], ~toInt(R[b], "attempt to complement a non-number"));
             NEXT();
 
@@ -822,13 +822,13 @@ L_BNOT:
     	                      x = asNum(R[b]); y = asNum(R[c]); R[a] = num((expr)); \
     	                  } \
     	                  else { \
-    	                      ef.pc = CURPC; \
+    	                      ef.ip = i; \
     	                      if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = arithResult(R[b], R[c], (int)(i[0] - ADD), (expr)); \
     	                      else R[a] = metaBin(MM_ADD + (i[0] - ADD), R[b], R[c], \
     	                                          "attempt to perform arithmetic on a non-number"); \
     	                  } \
     	                  NEXT(); }
-#define BITOP(expr) { ef.pc = CURPC; \
+#define BITOP(expr) { ef.ip = i; \
                       int64_t x = toInt(R[b], "attempt to perform bitwise op on a non-number"), \
                               y = toInt(R[c], "attempt to perform bitwise op on a non-number"); \
                       R[a] = bitResult(R[b], R[c], (expr)); NEXT(); }
@@ -842,7 +842,7 @@ L_BNOT:
     if (isNum(R[b]) && isNum(kv)) { \
         x = asNum(R[b]); y = asNum(kv); R[a] = num((expr)); \
     } else { \
-        ef.pc = CURPC; \
+        ef.ip = i; \
         if (coerce(R[b], &x) && coerce(kv, &y)) R[a] = arithResult(R[b], kv, arith, (expr)); \
         else R[a] = metaBin(mm, R[b], kv, \
                             "attempt to perform arithmetic on a non-number"); \
@@ -866,7 +866,7 @@ L_BXOR: BITOP(x ^ y)
 L_SHL: BITOP((int64_t)((uint64_t)x << (y & 63)))
 L_SHR: BITOP((int64_t)((uint64_t)x >> (y & 63)))
 L_SAR: BITOP(x >> (y & 63))
-L_CONCAT: ef.pc = CURPC; R[a] = jitRtConcat(R[b], R[c]); NEXT();
+L_CONCAT: ef.ip = i; R[a] = jitRtConcat(R[b], R[c]); NEXT();
 L_EQ:
             if (R[b] == R[c]) R[a] = TRUE;
             else if ((isKind(R[b], O_CD) || isKind(R[c], O_CD))) {
@@ -875,7 +875,7 @@ L_EQ:
                 R[a] = boo(coerce(R[b], &x) && coerce(R[c], &y) && x == y);
             }
             else if (isKind(R[b], O_TAB) && isKind(R[c], O_TAB) && !isNil(getmeta(R[b], MM_EQ))) {
-                ef.pc = CURPC;
+                ef.ip = i;
                 R[a] = boo(!isFalsy(call1(getmeta(R[b], MM_EQ), R[b], R[c])));
             }
             else R[a] = FALSE;
@@ -892,7 +892,7 @@ L_LT:
                 int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
                 R[a] = boo(d ? d < 0 : x->len < y->len);
             } else {
-                ef.pc = CURPC;
+                ef.ip = i;
                 double x, y;
                 if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = boo(x < y);
                 else R[a] = boo(!isFalsy(metaBin(MM_LT, R[b], R[c],
@@ -909,7 +909,7 @@ L_LE:
                 int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
                 R[a] = boo(d ? d < 0 : x->len <= y->len);
             } else {
-                ef.pc = CURPC;
+                ef.ip = i;
                 double x, y;
                 if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = boo(x <= y);
                 else {
@@ -938,7 +938,7 @@ L_JF: {
             NEXT();
         }
 L_CALL: {
-            ef.pc = CURPC;
+            ef.ip = i;
             int nargs2 = b ? b - 1 : top - a - 1;
             int want = c ? c - 1 : -1;
             if (a + 1 + nargs2 > REGS) fail("too many arguments");
@@ -987,7 +987,7 @@ L_CALL: {
                     code = p->code;
                     ip = code;
                     top = 0; nout = 0;
-                    ef = (ErrFrame){ errTop, cal, 0 };
+                    ef = (ErrFrame){ errTop, cal, NULL };
                     errTop = &ef;
                     NEXT();
                 }
@@ -1034,7 +1034,7 @@ L_RET: {
         }
 L_CLOSURE: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
-            ef.pc = CURPC;
+            ef.ip = i;
             Proto *sub = asObj(p->consts[bc]);
             // Rooted across the allocation: newClosure may collect, and until it
             // returns the only reference to `sub` is this local (the constants
@@ -1077,7 +1077,7 @@ L_CLOSE: {
             NEXT();
         }
 L_VARARG: {
-            ef.pc = CURPC;
+            ef.ip = i;
             if (b == 1) {   // pack into a table: `function f(...xs)`
                 Table *t = newTable();
                 for (int j = 0; j < nva; j++) tabSet(t, num(j + 1), va[j]);
@@ -1094,7 +1094,7 @@ L_VARARG: {
 L_FPREP: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             // Coerce once and write back, so FLOOP stays on the number path.
-            ef.pc = CURPC;
+            ef.ip = i;
             double it = toNum(R[a], "'for' initial value must be a number");
             double fin = toNum(R[a + 1], "'for' limit must be a number");
             double step = toNum(R[a + 2], "'for' step must be a number");
@@ -1111,7 +1111,7 @@ L_FPREP: {
 // was read (see readProto), so no per-iteration bounds check.
 #define LOOP_BACKEDGE(bc) do {                                         \
             if (jitEnabled) {                                           \
-                ef.pc = CURPC;                                          \
+                ef.ip = i;                                          \
                 int thisPc = CURPC;                                     \
                 Proto *pp = cl->proto;                                  \
                 /* Which slot owns this loop's region: 0, 1, or -1 (none). */ \
@@ -1166,7 +1166,7 @@ L_FLOOP: {
                 R[a] = num(it);
                 looping = step < 0 ? it >= fin : it <= fin;
             } else {
-                ef.pc = CURPC;
+                ef.ip = i;
                 double it = toNum(R[a], "'for' counter must be a number");
                 double fin = toNum(R[a + 1], "'for' limit must be a number");
                 double step = toNum(R[a + 2], "'for' step must be a number");
@@ -1189,7 +1189,7 @@ L_FFLOOP: {
         }
 #undef LOOP_BACKEDGE
 L_SETLIST: {
-            ef.pc = CURPC;
+            ef.ip = i;
             if (!isKind(R[a], O_TAB)) fail("attempt to index a non-table value");
             Table *t = asObj(R[a]);
             double idx = asNum(R[c]);

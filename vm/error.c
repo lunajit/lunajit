@@ -23,9 +23,13 @@ void throwValue(Value v) {
     if (errTop) fputs("stack traceback:\n", stderr);
     for (ErrFrame *f = errTop; f; f = f->prev) {
         Proto *p = f->cl->proto;
-        if (p->lines && f->pc >= 0 && f->pc < p->numOps && p->lines[f->pc])
+        // The frame stores the code pointer; the line table is indexed by op
+        // number, so convert here -- once per frame in the report, instead of
+        // at every interpreted op.
+        int pc = f->ip ? (int)((f->ip - p->code) / 4) : -1;
+        if (p->lines && pc >= 0 && pc < p->numOps && p->lines[pc])
             fprintf(stderr, "  at %s:%d:%d\n", p->srcName ? p->srcName : "?",
-                    p->lines[f->pc], p->cols[f->pc]);
+                    p->lines[pc], p->cols[pc]);
         else
             fprintf(stderr, "  at %s: (unknown position)\n", p->srcName ? p->srcName : "?");
     }

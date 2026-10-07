@@ -19,7 +19,12 @@ extern Value errValue;
 typedef struct ErrFrame {
     struct ErrFrame *prev;
     Closure *cl;
-    int pc;   // index of the op currently executing
+    // The instruction being executed, as a code pointer.  This is a per-op
+    // store -- the traceback's position comes from it -- so it is kept as the
+    // pointer the interpreter already has rather than the op *index* the
+    // traceback wants: converting costs arithmetic at every op, and the
+    // conversion is only needed when an uncaught error actually prints.
+    const uint8_t *ip;
 } ErrFrame;
 
 extern ErrFrame *errTop;

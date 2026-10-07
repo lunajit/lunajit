@@ -448,6 +448,34 @@ and their labels, and the labels collide unless the macro parameterises them or
 the second instantiation renames them, so it wants a round of its own rather
 than the tail of one.
 
+### The traceback position is a pointer, not an index
+
+The same pass over `NEXT()` found a second per-op cost. The traceback frame
+stores where the interpreter currently is, and the handlers wrote
+`ef.pc = CURPC` — 22 sites — where `CURPC` is `(i - code) / 4`, an index into
+the line and column tables.
+
+That conversion is arithmetic at every op, and it is only needed when an
+uncaught error actually prints. Storing the code pointer the interpreter already
+has, `ef.ip = i`, is a plain store, and the index is derived once per frame
+inside the traceback report. Measured:
+
+| (`LJ_NOJIT=1`) | after the profiler gate | after this |
+|---|---|---|
+| numeric loop, 20M iters | 2,428,007,900 | 2,387,914,900 |
+| loops | 1,418,158,901 | 1,398,060,204 |
+| fib | 1,008,103,757 | 981,052,099 |
+| tables | 515,336,427 | 497,157,095 |
+
+Together with the profiler gate that is **fib -8.4%, tables -11.1%** of
+interpreted execution. Nothing observable changed: `throwValue` still prints the
+same source positions, and the 1068 tests pass.
+
+The general shape, third instance now: **work done per op that is only needed
+when something exceptional happens belongs on the exceptional path.** The
+profiler gate and this store were both in the dispatch loop for a report that is
+printed at most once, if ever.
+
 ### The fix: compile the gate out, and keep the report working
 
 `profExec` is now a no-op unless the translation unit defines
