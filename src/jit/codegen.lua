@@ -622,6 +622,18 @@ local function compileProto(proto, region, closure)
 		m:mov(rax, curOp)   -- the 1-based op to resume at
 		m:jmp("bail")
 	end
+	-- Every jump to the bail label has to go through here.  A region bail
+	-- *must* leave the op to resume at in rax, because the VM reads rax to
+	-- decide where the interpreter continues; a whole-function bail ignores
+	-- it and returns -1.  The EQ comparisons below used to jump straight to
+	-- the label, which in a region left rax holding whatever the last call
+	-- returned: the VM saw a non-positive continuation, assumed the region
+	-- had finished the loop, and re-ran the iteration from the loop head —
+	-- duplicating work it had already committed, or jumping to a garbage
+	-- address when the stale value happened to look positive.
+	local function bailTo()
+		if region then bailAt() else m:jmp("bail") end
+	end
 	-- slot(r) is -(SAVED + 8*(r+1)); recover r when this is a register slot,
 	-- or -1 when it is one of the frame's scratch slots.  Pure integer
 	-- arithmetic: pulling in floor() here would read a global that user code
@@ -1646,7 +1658,7 @@ local function compileProto(proto, region, closure)
 				m:band(r11, rax)
 				m:loadb(r11, r11, 0)
 				m:cmp(r11, 7)
-				m:je("bail")              -- cdata: compare by value in the interpreter
+				bailTo()                  -- cdata: compare by value in the interpreter
 				m:cmp(r11, 1)
 				m:jne("eqf" .. i)         -- strings and other objects: unequal
 				-- b is a table: the interpreter decides when c is a table too.
@@ -1657,10 +1669,10 @@ local function compileProto(proto, region, closure)
 				m:band(r11, r10)
 				m:loadb(r11, r11, 0)
 				m:cmp(r11, 7)
-				m:je("bail")              -- cdata: compare by value in the interpreter
+				bailTo()                  -- cdata: compare by value in the interpreter
 				m:cmp(r11, 1)
 				m:jne("eqf" .. i)         -- strings and other objects: unequal
-				m:jmp("bail")             -- both tables: the interpreter checks __eq
+				bailTo()                  -- both tables: the interpreter checks __eq
 				m:label("eqf" .. i)
 				loadBoxed(rax, 2)
 				m:jmp("eqd" .. i)

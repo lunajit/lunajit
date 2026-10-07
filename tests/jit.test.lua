@@ -620,6 +620,76 @@ test.it("an upvalue call is inlined, not routed through the runtime helper", fun
 	test.equal((stdout or ""):match("    call +%d+") == nil, true)
 end)
 
+test.it("a region bail reports the op to resume at, so nothing is re-run", function()
+	-- The EQ op used to jump straight to the bail label without leaving a
+	-- resume pc in rax.  In a region that meant the VM read whatever the last
+	-- call had left there: a non-positive continuation made it assume the
+	-- loop was done and re-run the iteration from the loop head, committing
+	-- its side effects twice.  A cdata operand is what makes EQ bail.
+	test.equal(out([[
+		local p = ffi.cast(ffi.ptr, 0)   -- never nil, so EQ must decide by value
+		local n = 0
+		for i = 1, 2000 do
+			if p ~= nil then n = n + 1 end
+		end
+		print(n)
+	]]), "2000")
+	-- Same shape with a running sum, where a duplicated iteration shows up as
+	-- a wrong number rather than a wrong count.
+	test.equal(out([[
+		local p = ffi.cast(ffi.ptr, 0)
+		local acc = 0
+		for i = 1, 500 do
+			acc = acc + math.floor(i * 1.5)
+			if p ~= nil then acc = acc + 0 end
+		end
+		print(acc)
+	]]), "187750")
+	-- Two tables: the interpreter decides, so that bails too.
+	test.equal(out([[
+		local a, b = {}, {}
+		local n = 0
+		for i = 1, 2000 do
+			if a == b then n = n + 1 end
+		end
+		print(n)
+	]]), "0")
+end)
+
+test.it("every signature lj binds inlines, not just the double ones", function()
+	-- One hot loop exercising f64, f32, i32, i64, u64 and ptr parameters and
+	-- results.  The profile counts calls into jitRtCall; an inlined foreign
+	-- call makes none of them, whatever the SysV register class.
+	local code, stdout = process.exec(VM, { "-" }, {
+		stdin = bytecode([[
+			local libc = ffi.lib("c", {
+				floor   = ffi.fn({ ffi.f64 }, ffi.f64),
+				sqrtf   = ffi.fn({ ffi.f32 }, ffi.f32),
+				toupper = ffi.fn({ ffi.i32 }, ffi.i32),
+				llabs   = ffi.fn({ ffi.i64 }, ffi.i64),
+				strlen  = ffi.fn({ ffi.str }, ffi.u64),
+			})
+			local function run(n)
+				local d, f, i, l, u = 0, 0, 0, 0, 0
+				local s = string.rep("x", 8)
+				for k = 1, n do
+					d = d + libc.floor(k * 1.5)
+					f = f + libc.sqrtf(k * 4.0)
+					i = i + libc.toupper(97)
+					l = l + libc.llabs(-7)
+					u = u + libc.strlen(s)
+				end
+				return d, i, l, u
+			end
+			print(run(20000))
+		]]),
+		env = { LJ_PROFILE = "1" },
+	})
+	test.equal(code, 0)
+	test.equal(stdout:match("([^\n]*)\n") or "", "300010000\t1300000\t140000\t160000")
+	test.equal((stdout or ""):match("    call +%d+") == nil, true)
+end)
+
 test.it("a local held callee inlines too, MOVE hop and all", function()
 	-- At the top level of a chunk the callee is a local, so the compiler
 	-- copies it into the call's base register first:
