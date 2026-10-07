@@ -246,9 +246,62 @@ Two things a future attempt needs, in this order:
    metamethod and a multiret call — under the *interpreter* and under the
    *JIT* separately, because `LJ_NOJIT=1` isolates them. Every failure above
    would have been caught in seconds by that and nothing else caught it.
+   That test now exists: `tests/callconv.test.lua`. It runs each case under
+   both, and it is what caught the three bugs the change below introduced.
 2. **One rule, written down beside both implementations:** `values` is
-   ascending; `args` is descending, one past the last element. `run`,
-   `callJit`, `call` and the generated prologue all read `args[1-i]`.
+   ascending, and `args` points at the first argument, so argument *i* is
+   `args[i-1]` in C. `run`, `call`, `callJit`, the generated prologue,
+   `callForeign` and every native read it that way. (The first attempt
+   instead made `args` point one past the *last* argument, which is the same
+   block read backwards; that is a second way to write the same convention,
+   and having two is exactly how the pieces drift apart.)
+
+### The convention change on its own was made, and it is a measured dead end
+
+The change was made: every caller passes `&R[a+1]` (the slot after the
+callable), the generated prologue reads its parameters at `8*(p-1)` instead
+of copying them, the vararg base moves with it, and `jitRtCall` stops
+copying arguments into a scratch buffer. It compiles, all 1088 tests pass,
+and the cross-checks agree — including on the pieces that made the first
+attempt fail (`os.getenv` reads its argument; `pcall`, `unpack` and the
+`__call` path all forward correctly).
+
+It is slower everywhere. Instructions, `perf stat -e instructions:u`, same
+workload, same machine:
+
+| workload | HEAD | convention change |
+|---|---|---|
+| `fib(30)`, one call, not in a loop | 594.70M | 4033.66M |
+| recursion loop calling `fib(30)` twice | 1181.49M | 1448.22M |
+| `fib(24)`, one call | 42.98M | 58.80M |
+| 3M calls in a hot loop, `s = s + f(i)` | 989.26M | 1002.48M |
+| the same loop with the call removed | 368.66M | 378.25M |
+
+The last row is the one that matters: **a loop with no calls in it gets 2.6%
+slower.** It is not paying for itself where it acts and it costs everywhere
+else, which is code layout in `run()` — the single hottest function in the
+system — not the argument convention.
+
+Two conclusions, and they are the reason this is written down rather than
+retried:
+
+- The removed copy was never the cost. `jitRtCall`'s copy is a handful of
+  instructions; the three C functions around it (`jitRtCall`, `callDispatch`,
+  `callJit`) are ~49% of a call's cycles, and a convention change does not
+  remove one of them. It also does not remove the interpreted path's copy of
+  the parameters into its own frame — it only changes where that copy reads
+  from — so what it "saves" is the compiled-callee case alone.
+- The fix has to delete the C frame, not reshape its arguments. Until
+  compiled code can call compiled code without going through `callJit`, the
+  boundary costs what it costs, and the honest reading of the table above is
+  that touching it by convention alone makes things worse.
+
+`tests/callconv.test.lua` stays: it is the one artifact of this worth
+keeping, and every future attempt at this boundary should start from it.  A
+JIT-to-JIT call is the next step and it needs the *other* half of this: the
+convention below is what makes a compiled caller's slots readable by a
+compiled callee, but until a caller enters the callee's machine code without
+`callJit` in between, nothing is saved by having them agree.
 
 Until that lands, the honest ranking of the remaining gaps is: `fib` 6.99x
 (call overhead, above), `tables` 5.71x, `strings` 5.45x, `loops` 3.23x,
