@@ -620,6 +620,40 @@ test.it("an upvalue call is inlined, not routed through the runtime helper", fun
 	test.equal((stdout or ""):match("    call +%d+") == nil, true)
 end)
 
+test.it("a local held callee inlines too, MOVE hop and all", function()
+	-- At the top level of a chunk the callee is a local, so the compiler
+	-- copies it into the call's base register first:
+	-- `GETFIELD R1, R2, K; MOVE R7, R1; CALL R7, ...`.  The trace follows
+	-- that hop to the table walk that produced R1.  Without it a script's
+	-- main loop — the most common place a hot loop lives — stayed on the
+	-- generic runtime call.
+	local code, stdout = process.exec(VM, { "-" }, {
+		stdin = bytecode([[
+			local f = math.floor
+			local acc = 0
+			for i = 1, 20000 do acc = acc + f(i * 1.5) end
+			print(acc)
+		]]),
+		env = { LJ_PROFILE = "1" },
+	})
+	test.equal(code, 0)
+	test.equal(stdout:match("([^\n]*)\n") or "", "300010000")
+	test.equal((stdout or ""):match("    call +%d+") == nil, true)
+	-- A local that is reassigned between runs of the loop still has to win:
+	-- the shape is baked, so the region has to be re-entered to see it.
+	test.equal(out([[
+		local f = math.floor
+		local function loop(n)
+			local acc = 0
+			for i = 1, n do acc = acc + f(i * 1.5) end
+			return acc
+		end
+		print(loop(300))
+		f = math.ceil
+		print(loop(300))
+	]]), "67650\n67800")
+end)
+
 test.it("an upvalue rebind mid-call is seen by the guard", function()
 	-- The GETUPV stays live code inside the compiled loop, so the guard
 	-- re-reads it on every iteration rather than once per region entry.

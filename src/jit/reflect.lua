@@ -143,62 +143,97 @@ end
 local bakedFns = {}
 
 --- Traces a CALL op back through its callee chain. Returns the resolution
---- path and the chain's pc range, or nil when the shape doesn't match.
+--- path and the pcs that set the callee up, or nil when the shape doesn't
+--- match.
+---
 --- The chain is one of:
----   lib = "_G"      R[a] = _G[K]                (type, rawget, ...)
----   lib = <name>     R[a] = _G[lib][K]           (math.floor, ...)
----   upv = k          R[a] = upvalue(k)[K]        (libc.memcpy, ...)
+---   lib = "_G"      R[r] = _G[K]                (type, rawget, ...)
+---   lib = <name>     R[r] = _G[lib][K]           (math.floor, ...)
+---   upv = k          R[r] = upvalue(k)[K]        (libc.memcpy, ...)
+---   upvdirect = k    R[r] = upvalue(k)           the callee is the upvalue
+---
+--- `r` is the call's base register unless the callee is a *local*, in which
+--- case the compiler copies it into the base register first:
+--- `local floor = math.floor` at the top level of a chunk compiles to
+--- `GETFIELD R1, R2, K; MOVE R7, R1; CALL R7, ...`.  The MOVE hops are
+--- followed here and reported in `hops`; `skip` is everything the compiled
+--- code must not emit — the chain ops and those hops, and nothing else,
+--- because a call's argument ops sit between them.
 local function traceCall(ops, strs, consts, i)
 	local ins = ops[i]
 	local a, b, c = ins[2], ins[3], ins[4]
 	if b < 1 or b > 9 then return nil end   -- dynamic, or more than 8 arguments
 	if c > 2 then return nil end            -- at most one result used
-	-- The op that produced the callee, over the argument setup.
-	local j = i - 1
+	-- The op that produced the callee, over the argument setup.  A MOVE is
+	-- a hop: step over it and keep looking for the real producer.
+	local hops, r = nil, a
+	local j, guard = i - 1, 0
 	while j >= 1 do
-		if DST[ops[j][1]] and ops[j][2] == a then break end
-		j = j - 1
+		local o = ops[j]
+		if DST[o[1]] and o[2] == r then
+			if o[1] ~= Op.MOVE then break end
+			guard = guard + 1
+			if guard > 2 then return nil end
+			hops = hops or {}
+			table.insert(hops, 1, j)
+			r = o[3]
+			j = j - 1
+		else
+			j = j - 1
+		end
 	end
 	if j < 1 then return nil end
+	-- One `skip` list for every shape: the chain pcs plus the MOVE hops.
+	local function shape(t)
+		local set, list = {}, {}
+		local function add(p)
+			if not set[p] then set[p] = true list[#list + 1] = p end
+		end
+		for p = t.first, t.last do add(p) end
+		for _, p in ipairs(hops or {}) do add(p) end
+		table.sort(list)
+		t.skip, t.hops = list, hops
+		return t
+	end
 	local g2 = ops[j]
-	-- The single-op shape: R[a] = _G[K] — a bare global call (type, rawget,
+	-- The single-op shape: R[r] = _G[K] — a bare global call (type, rawget,
 	-- ...), where the callee is the global itself.
-	if g2[1] == Op.GETFIELD and g2[2] == a and g2[3] == 0 and strs[g2[4]] then
-		return { lib = "_G", name = strs[g2[4]], first = j, last = j }
+	if g2[1] == Op.GETFIELD and g2[2] == r and g2[3] == 0 and strs[g2[4]] then
+		return shape({ lib = "_G", name = strs[g2[4]], first = j, last = j })
 	end
 	if j < 2 then return nil end
 	local g1 = ops[j - 1]
-	-- The common shape: R[a] = R[a+1][K] and R[a+1] = _G[K], both GETFIELD
+	-- The common shape: R[r] = R[r+1][K] and R[r+1] = _G[K], both GETFIELD
 	-- (the compiler's constant-key form; the key index must be a string).
-	if g2[1] == Op.GETFIELD and g2[2] == a and g2[3] == a + 1 and strs[g2[4]] and
-	   g1[1] == Op.GETFIELD and g1[2] == a + 1 and g1[3] == 0 and strs[g1[4]] then
-		return { lib = strs[g1[4]], name = strs[g2[4]], first = j - 1, last = j }
+	if g2[1] == Op.GETFIELD and g2[2] == r and g2[3] == r + 1 and strs[g2[4]] and
+	   g1[1] == Op.GETFIELD and g1[2] == r + 1 and g1[3] == 0 and strs[g1[4]] then
+		return shape({ lib = strs[g1[4]], name = strs[g2[4]], first = j - 1, last = j })
 	end
-	-- The upvalue shape: R[a] = R[a+1][K] with R[a+1] = upvalue k (a
+	-- The upvalue shape: R[r] = R[r+1][K] with R[r+1] = upvalue k (a
 	-- module-local like libc.memcpy).  keyIdx is the string constant; the
 	-- caller resolves the upvalue's value through the live closure.
-	if g2[1] == Op.GETFIELD and g2[2] == a and g2[3] == a + 1 and strs[g2[4]] and
-	   g1[1] == Op.GETUPV and g1[2] == a + 1 and consts and consts[g2[4]] then
-		return { upv = g1[3], keyIdx = g2[4], name = strs[g2[4]], first = j - 1, last = j }
+	if g2[1] == Op.GETFIELD and g2[2] == r and g2[3] == r + 1 and strs[g2[4]] and
+	   g1[1] == Op.GETUPV and g1[2] == r + 1 and consts and consts[g2[4]] then
+		return shape({ upv = g1[3], keyIdx = g2[4], name = strs[g2[4]], first = j - 1, last = j })
 	end
-	-- The bare upvalue shape: R[a] = upvalue k — the callee *is* the upvalue.
+	-- The bare upvalue shape: R[r] = upvalue k — the callee *is* the upvalue.
 	-- This is how a foreign function is normally reached (`local floor =
 	-- math.floor`, then `floor(x)`), and the two table forms above do not
 	-- cover it: there is no GETFIELD in the chain at all, so the call used
 	-- to fall through to the generic runtime call.  The caller resolves the
 	-- upvalue through the live closure.
-	if g2[1] == Op.GETUPV and g2[2] == a then
-		return { upvdirect = g2[3], first = j, last = j }
+	if g2[1] == Op.GETUPV and g2[2] == r then
+		return shape({ upvdirect = g2[3], first = j, last = j })
 	end
 	-- The fallback shape: LOADK of the key into a register, then GETTAB
 	-- (a constant index wider than a byte).
 	if j >= 4 then
 		local k2, k1 = ops[j - 2], ops[j - 3]
-		if g2[1] == Op.GETTAB and g2[2] == a and g2[3] == a + 1 and g2[4] == a + 2 and
-		   k2[1] == Op.LOADK and k2[2] == a + 2 and strs[k2[3]] and
-		   g1[1] == Op.GETTAB and g1[2] == a + 1 and g1[3] == 0 and g1[4] == a + 2 and
-		   k1[1] == Op.LOADK and k1[2] == a + 2 and strs[k1[3]] then
-			return { lib = strs[k1[3]], name = strs[k2[3]], first = j - 3, last = j }
+		if g2[1] == Op.GETTAB and g2[2] == r and g2[3] == r + 1 and g2[4] == r + 2 and
+		   k2[1] == Op.LOADK and k2[2] == r + 2 and strs[k2[3]] and
+		   g1[1] == Op.GETTAB and g1[2] == r + 1 and g1[3] == 0 and g1[4] == r + 2 and
+		   k1[1] == Op.LOADK and k1[2] == r + 2 and strs[k1[3]] then
+			return shape({ lib = strs[k1[3]], name = strs[k2[3]], first = j - 3, last = j })
 		end
 	end
 	return nil

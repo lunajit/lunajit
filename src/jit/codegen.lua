@@ -265,7 +265,7 @@ local function compileProto(proto, region, closure)
 						-- type(x): a bit test over the operand's tag, no call.  The
 						-- result strings are baked into the consts blob.
 						if ops[i][3] == 2 and ops[i][4] <= 2 then
-							for p = t.first, t.last do chainSkip[p] = true end
+							for _, p in ipairs(t.skip) do chainSkip[p] = true end
 							typeInfo[i] = true
 						end
 					elseif plan and plan.nargs == ops[i][3] - 1 and ops[i][4] <= 2 and plan.nargs <= 14 then
@@ -289,9 +289,14 @@ local function compileProto(proto, region, closure)
 							-- overwritten the callee slot with its own result.
 							-- Those two forms therefore stay baked, exactly as
 							-- they were; see docs/jit.md.
-							local guard = t.upvdirect ~= nil
+							-- The callee register holds the resolved FFun only
+							-- when the chain that writes it is still emitted,
+							-- and a MOVE hop means the callee is a local whose
+							-- copy the fast path does not need — so a guard is
+							-- possible only for a bare upvalue reached directly.
+							local guard = t.upvdirect ~= nil and not t.hops
 							if not guard then
-								for p = t.first, t.last do chainSkip[p] = true end
+								for _, p in ipairs(t.skip) do chainSkip[p] = true end
 							end
 							if fn then bakedFns[fn] = true end
 							-- guardv: the FFun's boxed Value, compared against
@@ -1353,7 +1358,7 @@ local function compileProto(proto, region, closure)
 		-- sites would each need their own prologue slot.  They keep the
 		-- per-execution form, which is already correct.
 		local sealed = region ~= nil
-		local calleeSite, calleeUpv
+		local calleeSite
 		if sealed then
 			for i = first, last do
 				local ins = ops[i]
@@ -1366,26 +1371,28 @@ local function compileProto(proto, region, closure)
 					end
 					if not sealed then break end
 					calleeSite = i
-					calleeUpv = traceCall(ops, strs, consts, i).last
 				end
 			end
 		end
+		local calleeSkip
 		if sealed and calleeSite then
+			calleeSkip = traceCall(ops, strs, consts, calleeSite).skip
 			-- Nothing between here and the call may write the callee register,
 			-- or the prologue's check would be guarding a value the call site
 			-- no longer reads.  The two ops that do write it are the GETUPV
 			-- (skipped below) and the call's own result store.
 			local ca = ops[calleeSite][2]
+			local written = {}
+			for _, p in ipairs(calleeSkip) do written[p] = true end
 			for i = first, last do
-				if i ~= calleeSite and i ~= calleeUpv then
+				if i ~= calleeSite and not written[i] then
 					local w = opWrites(ops[i])
 					if not w or w[ca] then sealed = false break end
 				end
 			end
 		end
 		if sealed and calleeSite then
-			local ca, upvIdx = ops[calleeSite][2], ops[calleeUpv][3]
-			-- R[ca] = *cl->upvals[k - 1]->slot, the GETUPV emitter's sequence.
+			local ca, upvIdx = ops[calleeSite][2], ops[calleeSkip[1]][3]
 			m:load(rax, rbp, clsOff)
 			m:load(rax, rax, 24)
 			m:load(rax, rax, 8 * (upvIdx - 1))
@@ -1402,7 +1409,7 @@ local function compileProto(proto, region, closure)
 			m:jmp("bail")      -- by bailing to the FPREP, which continues
 			m:label(ok)        -- the loop in the interpreter
 			inlineInfo[calleeSite].prologue = true
-			chainSkip[calleeUpv] = true
+			for _, p in ipairs(calleeSkip) do chainSkip[p] = true end
 		end
 	end
 
