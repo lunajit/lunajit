@@ -935,7 +935,38 @@ L_LE:
             NEXT();
 L_JMP: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
-            ip += (int16_t)bc * 4;   // target validated at load (readProto)
+            int16_t off = (int16_t)bc;
+            // A backwards jump is a while/repeat back edge: the same hot-loop
+            // trigger the numeric-for ops use, so those loops get a compiled
+            // region too instead of waiting for a whole-function compile (which
+            // is slower than the interpreter for a loop-heavy function — see
+            // docs/jit.md).
+            if (jitEnabled && off < 0) {
+                Proto *pp = cl->proto;
+                int thisPc = CURPC;
+                int which = -1;
+                if (isKind(pp->region, O_CD) && pp->regionPc == thisPc) which = 0;
+                else if (isKind(pp->region2, O_CD) && pp->regionPc2 == thisPc) which = 1;
+                if (which >= 0) {
+                    Value reg = which ? pp->region2 : pp->region;
+                    Jit *j = (Jit *)((CData *)asObj(reg))->data;
+                    if (j->bails > JIT_MAX_BAILS) {
+                        if (which) pp->region2 = FALSE; else pp->region = FALSE;
+                    } else {
+                        ef.ip = i;
+                        int cont = jitRunCode(j, cl, R, 0, R, 0);
+                        // The region runs the loop to completion and returns
+                        // the pc after the loop, or <= 0 after a guard failure
+                        // (which resumed at the failing op).
+                        ip = code + (size_t)(cont > 0 ? cont - 1 : thisPc) * 4;
+                        if (cont <= 0) { if (profEnabled) profBail(); j->bails++; }
+                        NEXT();
+                    }
+                } else if ((isNil(pp->region) || isNil(pp->region2)) && ++pp->calls >= jitThresholdGet()) {
+                    jitHotLoop(cl, thisPc);
+                }
+            }
+            ip += off * 4;   // target validated at load (readProto)
             NEXT();
         }
 L_JF: {

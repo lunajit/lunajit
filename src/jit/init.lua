@@ -321,12 +321,45 @@ function M._hotloop(closure, floopPc)
 		local proto = reflectProto(protoAddr)
 		local ops = proto.ops
 		local hi = floopPc
-		if not ops[hi] or (ops[hi][1] ~= Op.FLOOP and ops[hi][1] ~= Op.FFLOOP) then error("jit: not a for-loop edge", 0) end
-		-- The FLOOP jumps back to the body's first op; the FPREP precedes it
-		-- and skips to hi + 1 when the range is empty.
-		local lo = hi + ops[hi][3]
-		if lo < 1 or ops[lo][1] ~= Op.FPREP or ops[lo][3] ~= hi - lo then
-			error("jit: no matching FPREP for the FLOOP", 0)
+		local lo
+		local ins = ops[hi]
+		if not ins then error("jit: not a loop edge", 0) end
+		if ins[1] == Op.FLOOP or ins[1] == Op.FFLOOP then
+			-- The FLOOP jumps back to the body's first op; the FPREP precedes
+			-- it and skips to hi + 1 when the range is empty.
+			lo = hi + ins[3]
+			if lo < 1 or ops[lo][1] ~= Op.FPREP or ops[lo][3] ~= hi - lo then
+				error("jit: no matching FPREP for the FLOOP", 0)
+			end
+		elseif ins[1] == Op.JMP and ins[3] < 0 then
+			-- A while/repeat back edge: an unconditional backwards jump.  The
+			-- region is the loop body, from the jump's target through the jump
+			-- itself, and the jump target is where a region entry resumes.
+			-- This is the same shape the for-loop region uses, so the loop
+			-- gets the same treatment: no per-op guards, and the body runs to
+			-- completion in machine code.
+			lo = hi + 1 + ins[3]
+			if lo < 1 or lo > hi then error("jit: backwards jump out of range", 0) end
+			-- A jump out of the body must leave the loop, or bailling back to
+			-- `lo` would re-run work instead of resuming after it.
+			for k = lo, hi - 2 do
+				local o = ops[k]
+				if o[1] == Op.JMP then
+					local t = k + 1 + o[3]
+					if t ~= hi + 1 and (t < lo or t > hi) then
+						error("jit: a jump out of the loop body is not supported in a region", 0)
+					end
+				elseif o[1] == Op.JF then
+					local t = k + 1 + o[3]
+					if t ~= hi + 1 and (t < lo or t > hi) then
+						error("jit: a jump out of the loop body is not supported in a region", 0)
+					end
+				elseif o[1] == Op.RET then
+					error("jit: a return inside the loop body is not supported in a region", 0)
+				end
+			end
+		else
+			error("jit: not a loop edge", 0)
 		end
 		if M.debug then
 			io.stderr:write("jit: hotloop lo=", lo, " hi=", hi, " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")

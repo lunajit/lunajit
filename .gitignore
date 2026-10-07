@@ -5,3 +5,4 @@ Cargo.lock
 vm/compiler.h
 vm/jit.h
 vm/stdlib.h
+.s*/

@@ -66,6 +66,73 @@ local function both(src, want)
 end
 
 -- ============================================================================
+-- Loop edges: while and repeat compile into the same regions as for
+--
+-- A backwards jump is a loop back edge, and the interpreter hands it to the
+-- same hot-loop trigger the numeric for ops use, so a while or repeat loop
+-- gets a compiled region instead of waiting for a whole-function compile.
+-- These cases check the results the interpreter produces, and check the two
+-- loop forms against each other under the JIT.
+-- ============================================================================
+
+test.it("a hot while loop keeps its count and its early exits", function()
+	both([[
+		local N = 300
+		local hits = 0
+		local function count()
+			local i = 1
+			while i <= N do hits = hits + 1 i = i + 1 end
+			return i
+		end
+		print(count(), hits)
+		local function brk()
+			local i, s = 1, 0
+			while i <= 100 do if i > 10 then break end s = s + i i = i + 1 end
+			return i, s
+		end
+		print(brk())
+		local function ret()
+			local i = 1
+			while true do if i > 7 then return i end i = i + 1 end
+		end
+		print(ret())
+	]])
+end)
+
+test.it("a hot repeat loop matches the while form", function()
+	both([[
+		local N = 300
+		local function rep()
+			local i, s = 1, 0
+			repeat s = s + i i = i + 1 until i > N
+			return s
+		end
+		local function whi()
+			local i, s = 1, 0
+			while i <= N do s = s + i i = i + 1 end
+			return s
+		end
+		print(rep(), whi(), rep() == whi())
+	]])
+end)
+
+test.it("nested while loops run their inner region correctly", function()
+	both([[
+		local function nest(n)
+			local s, a, b = 0, 1, 1
+			while a <= n do
+				b = 1
+				while b <= n do s = s + a * b b = b + 1 end
+				a = a + 1
+			end
+			return s
+		end
+		print(nest(20))
+		print(nest(50))
+	]])
+end)
+
+-- ============================================================================
 -- Fixed-arity Lua calls
 -- ============================================================================
 
