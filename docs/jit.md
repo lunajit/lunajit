@@ -201,6 +201,32 @@ worth separating the two:
   marshalling guards have not been reduced, and no change has been kept that
   claimed otherwise.
 
+### A table's length stops at the array part, and `type` pays 57x for it
+
+`benchmarks/src/benchmarks/type.lua` builds `{ 1, "s", nil, true, 2.5, {}, false }`
+and indexes it in the loop.  `#t` on a table whose array part ends on a nil
+reports the array border and never looks in the hash part — so this table
+reports 2 where Lua 5.4 and LuaJIT both report 7 — but the length itself is not
+the cost.  The cost is that `tabSet` parks an appended nil at `alen + 1` in the
+hash part, the next non-nil value then misses the `ai == alen + 1` append test
+and goes there too, and every later element lives in the hash part.  The JIT's
+inline array access then misses for all of them, calls `jitRtGettab`, and —
+because the loop also reads a length the region cannot compile — the whole loop
+stays interpreted: 22% of the benchmark's cycles in `jitRtGettab`.
+
+Making `tabLen` search above the array part was tried and gave a **57x**
+speedup on that benchmark (523.8M instructions to 9.2M) — and broke 27 tests.
+A number that large is a red flag, not a win: the length the change reported let
+the region compile and take an inline path that then produced wrong results, so
+the benchmark's own printed value stopped matching Lua 5.4.  It was reverted
+with no part kept.
+
+The lesson is the one this document keeps relearning: the *eligible* change is
+to the length rule, not to how fast anything runs.  Any fix here has to make
+`#t` **agree with Lua 5.4 on the sparse cases first** — `{1, 2, nil, 4}` is 4,
+not 2 — and only then can the JIT's array fast path be trusted with the
+elements that were landing in the hash part.
+
 ### `methods` is 222x slower because the loop never compiles at all
 
 The suite's largest single gap is not a slow path — it is no path.  Profiling
