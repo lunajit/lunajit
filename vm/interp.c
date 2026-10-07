@@ -510,18 +510,23 @@ int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, in
     // the generated frame has slots, which is what maxout is, so that case fits
     // the small buffers too; requiring want >= 0 pushed it through the pool's
     // slower path for nothing.
-    if (nargs <= SMALL_ARGS && want >= 0 && want <= SMALL_OUT) {
-        Value args[SMALL_ARGS], out[SMALL_OUT];
+    if (nargs <= SMALL_ARGS && want > 0 && want <= SMALL_OUT) {
+        Value args[SMALL_ARGS];
         for (int j = 0; j < nargs; j++) args[j] = argA[-j];
-        int got;
-        if (isKind(fn, O_CLO)) {
-            Value j = ((Closure *)asObj(fn))->proto->jit;
-            if (isKind(j, O_CD)) got = callJit(asObj(j), asObj(fn), args, nargs, out, want);
-            else got = call(fn, args, nargs, out, want);
-        } else {
-            got = call(fn, args, nargs, out, want);
-        }
         if (want > maxout) fail("too many results");
+        // One result is the overwhelming case (`s = s + f(x)`), and the caller
+        // holds a fixed slot for it: hand the callee that slot so the result is
+        // written once instead of into a buffer and then copied.  That copy was
+        // two more instructions on a path whose whole job is a call, and this is
+        // a call-heavy one.  The multi-result case still needs a buffer, since
+        // the callee may write more than the caller asked for.
+        if (want == 1) {
+            int got = callDispatch(fn, args, nargs, slotA, 1);
+            if (got < 1) *slotA = NIL;
+            return 1;
+        }
+        Value out[SMALL_OUT];
+        int got = callDispatch(fn, args, nargs, out, want);
         for (int j = 0; j < want; j++) slotA[-j] = j < got ? out[j] : NIL;
         return want;
     }

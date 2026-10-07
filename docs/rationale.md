@@ -288,6 +288,30 @@ Any future attempt should write the ownership helper first, prove it against
 `a * 2 + b` specifically, and verify by dumping the emitted code before trusting
 an instruction-count delta.
 
+### The single-result call writes its result once
+
+The commonest call shape in Lua is one result in a fixed slot (`s = s + f(x)`).
+`jitRtCall` still marshalled it through a buffer and copied it out, because the
+multi-result case needs a buffer (the callee may write more than the caller
+asked for) and both cases shared one path.
+
+`want == 1` now hands `callDispatch` the caller's slot directly, so the callee
+writes the result once.  Removing a copy is the kind of change this file's
+section on the JIT distinguishes from relocating work, and unlike the two
+call-path shortcuts that were reverted, it does not add instructions anywhere:
+
+| | before | after |
+|---|---|---|
+| fib | 613,850,837 | **595,003,583** (-3.1%) |
+| closures | 131,326,721 | **128,530,343** (-2.1%) |
+| trivial-call loop | 416,972,257 | **402,972,619** (-3.4%) |
+| methods | 1,152,801,942 | 1,146,815,490 (-0.5%) |
+| loops | 389,796,459 | unchanged (its calls are already `want` = 2) |
+
+The padding rule is unchanged and still load-bearing: a callee returning fewer
+results than `want` must leave nil in the remaining slots, which for `want == 1`
+is the explicit `if (got < 1) *slotA = NIL`.
+
 ### The native-call path costs more per call than the JIT one
 
 Isolating a native call the same way (`s = s + math.abs(-i)` against the same
