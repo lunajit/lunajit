@@ -255,6 +255,39 @@ independent reloads of that slot, and the FLOOP's compare reloads the counter it
 just wrote. Four of the fifteen XMM memory operations in that loop are reloads
 of a value already in a register, about 20% of the loop body.
 
+### A register cache in the generator is a two-way invariant, and two attempts got it wrong
+
+Following the numeric-register and constant-guard wins, the next redundancy is
+real and measured: `% 7` compiles as a store to its slot followed by a reload of
+that slot, and four of the fifteen XMM memory operations in that loop are
+reloads of a value already in a register.
+
+Caching slot values in XMM registers was implemented twice and reverted twice.
+Both versions stored a `slot -> register` map and got a wrong value out of it,
+and the reason is the same in both: **the map is not the invariant**.  A
+register holds one value at a time, so the property that actually matters is
+ownership in both directions:
+
+- a register gaining a value must release the slot it used to hold, because that
+  slot's value is no longer anywhere;
+- storing a register to a slot must release any *other* register that claimed
+  that slot, because that register is now stale.
+
+The first version kept only `slot -> register` and so handed back a register
+that had since been given a different value. The second added `reg -> slot` but
+dropped the reverse entry without releasing the slot, so a stale `slot -> reg`
+survived and produced a wrong result in `a * 2 + b` (and an infinite loop in the
+jit suite). Both passed a simple loop and failed on the second op.
+
+The lesson is not "this is impossible" -- with one ownership helper that
+releases both directions on every assignment it should work -- but that a cache
+in a code generator is a global invariant that every emitted instruction
+participates in. The blunt alternative used here (drop the whole cache on any op
+that writes a slot) is sound but gives up the reuse the optimisation exists for.
+Any future attempt should write the ownership helper first, prove it against
+`a * 2 + b` specifically, and verify by dumping the emitted code before trusting
+an instruction-count delta.
+
 ### Debugging the generator: the embedded copy has no io, os or print
 
 A practical obstacle worth recording, because it cost a round. The generator is
