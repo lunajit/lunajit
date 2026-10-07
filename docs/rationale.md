@@ -151,11 +151,34 @@ every access that could hit a single slot -- and `gettabFast` in the
 interpreter already handles the rest in C. The probe therefore pays its
 guards (roughly 24 instructions) on every access and saves nothing.
 
-So the cost is not the register budget and not the walk. It is that a hash
-part on a small table is usually one or two slots, which the array path and
-the helper already cover. A useful version would have to subsume the array
-path rather than sit behind it, or prove from the bytecode that a key is a
-non-integer string constant *and* that the table has no metatable.
+So the cost is not the register budget and not the walk.
+
+A later round disproved the guess that it never hits, and did so precisely.
+Counting the runtime helper's outcomes on the method-call workload: of 6.0M
+calls, **5.0M are a direct hit on a table with no metatable**, 1.0M go through
+`__index`, and none take the slow path. So the case the probe covers *is* 83%
+of the traffic, and the probe should have been a large win.
+
+It still measured worse, and the reason is the guards. Every access pays the
+whole detection chain -- object test, kind, metatable, key kind, capacity --
+before it can walk, and only then does it read the slot. Measured against the
+unmodified VM:
+
+| build | methods instructions |
+|---|---|
+| HEAD | 1,165.06M |
+| GETTAB probe only | 1,177.49M |
+
++1.1%, with no reduction anywhere else. The guards cost more than the helper
+call they avoid, because the helper's own fast path is already inline-friendly
+C that the compiler optimizes well, while the emitted guards are ~24
+instructions that no optimizer can remove.
+
+The lesson worth keeping: "this avoids a call" is not a reason to inline. The
+call being avoided has to cost more than the inlined guards, and here it does
+not. A version worth building would have to hoist the guards out of the loop --
+resolving the slot once and guarding only that the layout has not changed --
+rather than re-deriving everything on every access.
 
 ## What lj will not do
 
