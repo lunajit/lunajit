@@ -168,6 +168,39 @@ The lesson generalizes: before tuning the threshold, measure whether a
 collection's cost scales with the live set or with the heap. For this
 collector it scales with the heap, which inverts the usual intuition.
 
+### Do not re-guard a value the run already proved numeric
+
+The one place emitted code was genuinely redundant. `guardNum` emits seven
+instructions — load the slot, copy it, mask the tag, compare, branch, and on
+the failure path materialise the resume pc and jump.
+
+The disassembly of a compiled numeric loop showed those seven instructions
+repeated on *every* operand of *every* arithmetic op, once per iteration, even
+for operands the loop prologue had already proved numeric. `sum = sum + (i*3)
+% 7` guards `sum`, `i`, and the literals over and over, and each guard's
+failure path is six more instructions that never execute but still occupy the
+instruction cache.
+
+Tracking which registers a straight-line run has already proved numeric, and
+skipping a guard on one of them, removes the duplication. The property is
+cleared at every jump target, which is enough to keep it sound with no dataflow
+analysis: control can only arrive at a target from elsewhere, so nothing proven
+before it survives. Writing to a register that was proven numeric is also safe
+to leave alone, because every write site in the generator already guards its
+own input — the tracking only ever suppresses a *second* check of the same
+value.
+
+       instructions        before          after
+       loops            600,321,383     550,267,377   -8.3%
+       fib              621,027,228     614,269,653   -1.1%
+       methods        1,164,811,560   1,154,641,993   -0.9%
+       tables           339,208,282     339,243,324   ~0%
+
+and `loops` wall time 44.9ms -> 39.7ms with the emitted code for that loop
+shrinking from 750 to 719 bytes.
+
+This is the "removing work" shape the section below distinguishes from
+relocating it, and it is the largest single win from the JIT side so far.
 ### The runtime helpers are not an obvious target: seven measured attempts, one gain
 
 Recorded so the pattern is not rediscovered. Everything below was implemented,

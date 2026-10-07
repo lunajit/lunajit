@@ -505,11 +505,33 @@ local function compileProto(proto, region, closure)
 	-- exactly there: the region may have committed side effects, so it must
 	-- never be re-run from the loop head.
 	local bailSeq = 0
+
+	-- Registers already proven numeric in the current straight-line run, so a
+	-- second guard on the same register is dead weight.  `guardNum` emits seven
+	-- instructions (load, tag copy, and, cmp, jne, resume-pc materialise, jump),
+	-- which the disassembly shows repeated on every operand of every arithmetic
+	-- op in a region -- including operands the loop prologue already proved
+	-- numeric, once per iteration.
+	--
+	-- The property only holds until control can arrive from elsewhere, so it is
+	-- cleared at every jump target.  That keeps it sound without any dataflow
+	-- analysis, and it still removes the duplication inside a single run:
+	-- `sum = sum + (i * 3) % 7` guards `sum`, `i` and the constants repeatedly,
+	-- and only the first guard on each survives.
+	local numericReg = {}
+
 	local function bailAt()
 		m:mov(rax, curOp)   -- the 1-based op to resume at
 		m:jmp("bail")
 	end
 	local function guardNum(off)
+		-- slot(r) is -(SAVED + 8*(r+1)); recover r when this is a register
+		-- slot.  Pure integer arithmetic: pulling in floor() here would read a
+		-- global that user code can shadow.
+		local d = -(off + SAVED)
+		local r = -1
+		if d > 0 and d % 8 == 0 then r = d / 8 - 1 end
+		if r >= 0 and numericReg[r] then return end
 		m:load(rax, rbp, off)
 		m:mov(r10, rax)
 		m:band(r10, r15)
@@ -523,6 +545,7 @@ local function compileProto(proto, region, closure)
 		else
 			m:je("bail")
 		end
+		if r >= 0 then numericReg[r] = true end
 	end
 
 	-- reg = the boxed nil / boolean Value (QNAN|1, QNAN|2, QNAN|3).
@@ -1071,7 +1094,12 @@ local function compileProto(proto, region, closure)
 
 	for i = first, last do
 		curOp = i
-		if targets[i] and (not region or i <= last) then m:label("pc" .. i) end
+		if targets[i] and (not region or i <= last) then
+			m:label("pc" .. i)
+			-- control can arrive here from elsewhere: the proven-numeric
+			-- property does not hold across a jump target.
+			for k in pairs(numericReg) do numericReg[k] = nil end
+		end
 		if chainSkip[i] then goto next end
 		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
