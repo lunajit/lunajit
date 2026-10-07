@@ -153,6 +153,28 @@ local BINARY = { [Op.ADD] = "addsd", [Op.SUB] = "subsd", [Op.MUL] = "mulsd", [Op
 local BITALU = { [Op.BAND] = "band", [Op.BOR] = "bor", [Op.BXOR] = "bxor" }
 local BITSH = { [Op.SHL] = "shl", [Op.SHR] = "shr", [Op.SAR] = "sar" }
 
+-- Ops that leave a plain number in R[a] on every path that reaches the next
+-- op.  A non-number operand does not produce a wrong-but-quiet result: the
+-- guard bails (or the op raises) and the interpreter takes over, so compiled
+-- code only ever continues past these holding a double.  The comparisons and
+-- NOT produce booleans and are absent on purpose.
+local NUMERIC_RESULT = {}
+do
+	for _, t in ipairs({ BINARY, BITALU, BITSH }) do
+		for op in pairs(t) do NUMERIC_RESULT[op] = true end
+	end
+	for _, op in ipairs({ Op.IDIV, Op.MOD, Op.POW, Op.ADDK, Op.SUBK, Op.MULK, Op.MODK,
+	                      Op.UNM, Op.BNOT }) do
+		NUMERIC_RESULT[op] = true
+	end
+end
+
+-- The F_* result codes that box as a plain number (see the return handling in
+-- emitInlineCall): a compiled foreign call with one of these leaves R[a] a
+-- double, so the next op's guard on it is dead weight.
+local NUMERIC_RET = { [F_DOUBLE] = true, [F_F32] = true, [F_INT] = true,
+                      [F_I64] = true, [F_U64] = true }
+
 local function slot(r) return -(SAVED + 8 * (r + 1)) end
 
 --- Compiles a decoded proto to machine code. Returns the code as a string
@@ -576,18 +598,25 @@ local function compileProto(proto, region, closure)
 	local numericReg = {}
 	local constNumOk = {}
 	local forState = {}
+	-- The 1-based op a bail resumes at.  A real local: this used to be an
+	-- implicit global, which the compiled chunk's own environment could see.
+	local curOp = 0
 
 	local function bailAt()
 		m:mov(rax, curOp)   -- the 1-based op to resume at
 		m:jmp("bail")
 	end
-	local function guardNum(off)
-		-- slot(r) is -(SAVED + 8*(r+1)); recover r when this is a register
-		-- slot.  Pure integer arithmetic: pulling in floor() here would read a
-		-- global that user code can shadow.
+	-- slot(r) is -(SAVED + 8*(r+1)); recover r when this is a register slot,
+	-- or -1 when it is one of the frame's scratch slots.  Pure integer
+	-- arithmetic: pulling in floor() here would read a global that user code
+	-- can shadow.
+	local function regOf(off)
 		local d = -(off + SAVED)
-		local r = -1
-		if d > 0 and d % 8 == 0 then r = d / 8 - 1 end
+		if d > 0 and d % 8 == 0 then return d / 8 - 1 end
+		return -1
+	end
+	local function guardNum(off)
+		local r = regOf(off)
 		if r >= 0 and numericReg[r] then return end
 		m:load(rax, rbp, off)
 		m:mov(r10, rax)
@@ -621,9 +650,12 @@ local function compileProto(proto, region, closure)
 		m:cmp(scratch, -4)
 	end
 
-	-- Like guardNum, but jumps to a given label instead of bailing (the
-	-- slow path of an inlined foreign call).
+	-- Like guardNum, but jumps to a given label instead of bailing (the slow
+	-- path of an inlined foreign call), and never records a proof of its own:
+	-- only the caller's slow path knows the value survived the conversion.
 	local function guardNumTo(off, label)
+		local r = regOf(off)
+		if r >= 0 and numericReg[r] then return end
 		m:load(rax, rbp, off)
 		m:mov(r10, rax)
 		m:band(r10, r15)
@@ -974,6 +1006,17 @@ local function compileProto(proto, region, closure)
 		end
 	end
 
+	-- True when constant k is a plain number Value.  The NaN-box tags put
+	-- every non-number at 0x7FFC / 0xFFFC in the top 16 bits, so the test is
+	-- on the two high bytes of the raw 8 the image carries (a string constant
+	-- has no bytes here at all — its text lives after the Values).
+	local function constIsNum(k)
+		local raw = k >= 1 and k <= #consts and consts[k]
+		if not raw then return false end
+		local b7, b8 = raw:byte(7), raw:byte(8)
+		return not (b7 == 0xFC and (b8 == 0x7F or b8 == 0xFF))
+	end
+
 	-- The registers an op writes (nil when a dynamic op may write any).
 	-- Used to prove the numeric-for state survives the region body, so the
 	-- FLOOP's per-iteration number guards can be dropped.
@@ -1211,14 +1254,82 @@ local function compileProto(proto, region, closure)
 		end
 	end
 
+	-- The region's loop-invariant number proofs.
+	--
+	-- A register whose every write in the body is a numeric-producing op is a
+	-- number everywhere in the body as soon as it is one on entry.  So the
+	-- proof can be established once, in the prologue, and then survive the
+	-- back edge — which matters because the loop head *is* a jump target and
+	-- a jump target clears the proof set.  Without this, every iteration
+	-- re-derives a fact one check per region run already settled: the
+	-- accumulator in `for i = 1, n do acc = acc + f(i * 1.5) end` holds the
+	-- loop's own previous result, and paid seven instructions to be told so
+	-- again before every add.
+	--
+	-- A bailout here resumes at the region's first op, the FPREP, which
+	-- coerces the loop state in place and falls through (vm/interp.c): it
+	-- re-checks the current counter rather than restarting the loop, which is
+	-- exactly right — the region has not run yet.
+	local hoisted = {}
+	if region then
+		local unsafe = {}
+		for i = first, last do
+			if not chainSkip[i] then
+				local ins = ops[i]
+				local w = opWrites(ins)
+				if not w then
+					for r = 0, maxReg do unsafe[r] = true end
+				else
+					local num = NUMERIC_RESULT[ins[1]]
+						or (inlineInfo[i] and NUMERIC_RET[inlineInfo[i].plan.ret])
+						or (ins[1] == Op.LOADK and constIsNum(ins[3]))
+					if not num then
+						for r in pairs(w) do unsafe[r] = true end
+					end
+				end
+			end
+		end
+		-- Only registers an arithmetic op — or an inlined call's argument —
+		-- would guard are worth a prologue check.  R[0] is the globals table
+		-- and never an arithmetic operand; leaving it out keeps the check set
+		-- to registers the body actually reads as numbers.
+		local function want(r)
+			if r >= 1 and r <= maxReg and not unsafe[r] then hoisted[r] = true end
+		end
+		for i = first, last do
+			if not chainSkip[i] then
+				local ins = ops[i]
+				local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
+				if BINARY[op] or op == Op.IDIV or op == Op.MOD or op == Op.POW
+				   or BITALU[op] or BITSH[op] then
+					want(b) want(c)
+				elseif op == Op.ADDK or op == Op.SUBK or op == Op.MULK or op == Op.MODK then
+					want(b)
+				elseif op == Op.CALL and inlineInfo[i] then
+					for j = 1, inlineInfo[i].plan.nargs do want(a + j) end
+				end
+			end
+		end
+		local rs = {}
+		for r in pairs(hoisted) do rs[#rs + 1] = r end
+		if #rs > 0 then
+			table.sort(rs)
+			curOp = first   -- a failing check resumes at the FPREP
+			for _, r in ipairs(rs) do guardNum(slot(r)) end
+		end
+	end
+
 	for i = first, last do
 		curOp = i
 		if targets[i] and (not region or i <= last) then
 			m:label("pc" .. i)
-			-- control can arrive here from elsewhere: the proven-numeric
-			-- property does not hold across a jump target.
+			-- Control can arrive here from elsewhere, so the proofs derived
+			-- along the straight-line run just ended do not hold.  The two
+			-- that do — the loop-invariant ones from the prologue, and the
+			-- numeric-for state FPREP validated — are re-established.
 			for k in pairs(numericReg) do numericReg[k] = nil end
 			for k in pairs(forState) do numericReg[k] = true end
+			for k in pairs(hoisted) do numericReg[k] = true end
 		end
 		if chainSkip[i] then goto next end
 		local ins = ops[i]
@@ -1717,6 +1828,33 @@ local function compileProto(proto, region, closure)
 				m:sub(rcx, b)
 				m:mov(rax, rt.setlist)
 				m:call(rax)
+			end
+		end
+		-- The op has run: it invalidated the proof for every register it
+		-- wrote, and some ops establish a new one.  Doing this at the end
+		-- (rather than at the top) is what makes the set sound — the guard
+		-- for `a` inside `ADD a a b` must still see the proof for `a`, and
+		-- the proof only dies once the store to `a` has happened.
+		do
+			local wasNum = op == Op.MOVE and numericReg[b] or false
+			local w = opWrites(ins)
+			if w then
+				for r in pairs(w) do numericReg[r] = nil end
+			else
+				-- A dynamic CALL/VARARG may write any register.
+				for r in pairs(numericReg) do numericReg[r] = nil end
+			end
+			-- Reaching the next op means the arithmetic succeeded, so these
+			-- ops leave a plain number in R[a] whatever the operands were
+			-- (a non-number operand bails to the interpreter, which raises
+			-- the error).  Without this every use of a computed value pays
+			-- the full seven-instruction guard again.
+			if NUMERIC_RESULT[op] or (inlineInfo[i] and NUMERIC_RET[inlineInfo[i].plan.ret]) then
+				if not w or w[a] then numericReg[a] = true end
+			elseif op == Op.MOVE and wasNum then
+				numericReg[a] = true
+			elseif op == Op.LOADK and constIsNum(b) then
+				numericReg[a] = true
 			end
 		end
 		::next::

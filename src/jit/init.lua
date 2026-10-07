@@ -369,6 +369,7 @@ function M._hotloop(closure, floopPc)
 			end
 		end
 		local code, consts = compileProto(proto, { lo = lo, hi = hi }, closure)
+		local d = os.getenv("LJ_DUMP"); if d then local f = io.open(d, "wb"); f:write(code); f:close() end
 		local page, size, coff = exec(code, consts)
 		local f = JitFn()
 		f.code = page
