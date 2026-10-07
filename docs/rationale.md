@@ -168,6 +168,32 @@ The lesson generalizes: before tuning the threshold, measure whether a
 collection's cost scales with the live set or with the heap. For this
 collector it scales with the heap, which inverts the usual intuition.
 
+### The runtime helpers are not an obvious target: seven measured attempts, one gain
+
+Recorded so the pattern is not rediscovered. Everything below was implemented,
+passed all 1068 tests, and was reverted on measurement.
+
+| attempt | result |
+|---|---|
+| inline hash probe for GETTAB/GETFIELD | **+1.1%** instructions |
+| same, extended to a two-level `__index` path | **+21%** |
+| size the heap membership set from the live set | 0% |
+| generation stamp instead of clearing the membership set | **+0.5%** |
+| gate the finalized-cdata pass on an "armed" counter | saved 0.6 ms of 490 |
+| relink the heap in address order after each sweep | **+50%** collector time |
+| marshal dynamic calls (`want < 0`) in the frame instead of the pool | **+1.1%** |
+| dense index for the weak intern table | **-1.3%**, kept |
+
+The common thread in the losses: they re-implement, in emitted code or in a
+second copy, work that already exists once in optimizable C. The helper's
+`gettabFast` is compiled C that the optimizer can schedule; the emitted
+equivalent is a fixed instruction sequence that cannot be. Moving work from C
+into generated code only wins when it removes a *cost* rather than a *call*,
+and a call into a small, hot, non-virtual C function is nearly free.
+
+That is why the last one works: the dense intern index does not move work, it
+removes a scan that was O(table capacity) and turned it into O(entries). The
+distinction to carry forward is **removing work** versus **relocating it**.
 ## Rules for the JIT
 
 - The JIT compiler will be written in Lua.
