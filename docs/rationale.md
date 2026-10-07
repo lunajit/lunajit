@@ -168,6 +168,43 @@ The lesson generalizes: before tuning the threshold, measure whether a
 collection's cost scales with the live set or with the heap. For this
 collector it scales with the heap, which inverts the usual intuition.
 
+### Debugging the generator: the embedded copy has no io, os or print
+
+A practical obstacle worth recording, because it cost a round. The generator is
+compiled into the VM twice over: the version `require("lj.jit.codegen")` loads
+on the host toolchain, and an embedded copy that `just build` bakes into
+`vm/target/jit.s` for the VM to run. **The embedded copy has no `io`, no `os`,
+and no `print`** — in fact `print` is nil, so writing to it raises a nil-call
+error at compile time, and `io.stderr` raises "attempt to index a nil value".
+
+The consequence is that a `print` used to trace code generation compiles and
+runs perfectly on the host and then fails the `stdlib` build step with
+`attempt to call a nil value`, several steps away from the edit. Do not
+instrument the generator with stdio. Dump to a file from the assembler instead
+(`asm`'s `resolve` is the right place, and it does have the VM's ffi), or run
+the host copy directly through `luajit` with a `package.path` that maps `lj` to
+`src`.
+
+### A loop-invariant guard costs nothing to skip, but skipping it saved nothing
+
+Following the guard-elimination win above, the next redundancy looked obvious in
+the same disassembly: the back edge re-enters at the loop head, so a guard on a
+register the body never writes re-executes on every iteration even though its
+value cannot have changed. Hoisting such a guard to the loop head — emit it once
+per entry, remember that it was emitted, and have the back edge jump past it —
+is sound, and the analysis to find the registers already exists (`opWrites`,
+which the FLOOP's own guards use).
+
+Implemented and measured: **no change at all** (loops 550.30M vs 550.27M,
+byte-identical emitted code, same guard count). The registers that analysis
+proves invariant are not the ones being re-guarded on this path — the guards
+that remain are on the loop state, which the FLOOP writes, and on the
+temporaries of each op, which change every iteration. Reverted.
+
+The honest reading is that on this generator, after the numeric-register
+tracking landed, the guards that are left are all on values that genuinely can
+change. Further guard work needs a different proof, not a different mechanism.
+
 ### Do not re-guard a value the run already proved numeric
 
 The one place emitted code was genuinely redundant. `guardNum` emits seven
