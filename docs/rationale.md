@@ -448,6 +448,40 @@ and their labels, and the labels collide unless the macro parameterises them or
 the second instantiation renames them, so it wants a round of its own rather
 than the tail of one.
 
+### Rewriting the for-loop compare is not a drop-in: `jp`/`jb` is not a sign test
+
+`zero3()` materialises 0.0 into xmm3 so the FLOOP and FPREP can compare the step
+against zero — five instructions per loop iteration (xor, cvtsi2sd, ucomisd and
+the two branches that consume it) for a constant. Replacing it with a sign-bit
+test looked like a clean win: `movq r10, xmm1; test r10, r10; js negative` reads
+the double's top bit directly, which is exactly what the sign is.
+
+It is not equivalent, and the failure is subtle enough to be worth recording.
+The original is:
+
+    zero3(); ucomisd xmm1, xmm3; jp fpp; jb fpn
+
+`ucomisd` on a *NaN* sets ZF=PF=CF=1, so `jp` takes the positive-step path. On a
+negative step it sets CF=1 only, so `jp` falls through and `jb` takes the
+negative path. A sign test gets the NaN case right (positive NaN has the sign
+bit clear) but it is not a rewrite of that pair — the two paths then run
+*different* comparisons (`ja` on the positive side, `jb` on the negative), and
+getting the boundary case wrong does not crash or misreport: it makes an empty
+range loop forever, or a negative-step loop never run at all.
+
+Measured before the rewrite: `for i = 10, 1, -2` returned 0 instead of 30, and
+`for i = 1, 3, -1` (an empty range) hung. Both were caught by
+`tests/jit.test.lua`, which is why that test exists in the shape it does.
+
+The `movq` instruction added to the assembler for this is correct — verified
+against gcc's encoding (`movq rax, xmm0` is `f3 48 0f 7e c0`) and against the
+disassembler — and is worth keeping available. The loop rewrite is what failed.
+
+Reverted. The lesson generalises to any rewrite of these compares: `jp`/`jb` is
+a three-way classification (NaN, negative, otherwise), not a boolean, and a
+replacement has to reproduce all three arms rather than the two that look
+obvious.
+
 ### The traceback position is a pointer, not an index
 
 The same pass over `NEXT()` found a second per-op cost. The traceback frame
