@@ -288,6 +288,37 @@ Any future attempt should write the ownership helper first, prove it against
 `a * 2 + b` specifically, and verify by dumping the emitted code before trusting
 an instruction-count delta.
 
+### The helper traffic is not spread out; it is two benchmarks
+
+Counting the runtime-helper invocations per benchmark settles where call overhead
+comes from:
+
+| benchmark | `jitRtGettab` | `jitRtSettab` | `jitRtCall` |
+|---|---|---|---|
+| fib | 0 | 0 | 2,692,456 |
+| loops | 0 | 0 | 0 |
+| closures | 0 | 0 | 399,772 |
+| methods | **5,999,328** | 0 | 1,999,776 |
+| strings | 20 | 0 | 4,954 |
+| tables | 0 | 0 | 0 |
+| type | **1,428,531** | 0 | 0 |
+
+So the aggregate profile's "jitRtGettab 10.8%" is **entirely** `methods` plus
+`type`, and its "jitRtCall 10.6%" is `fib`, `methods` and `closures`. The
+table-heavy benchmark (`tables`) makes no helper call at all for its stores --
+`emitFastSetTab` covers it -- and `loops` makes none for anything.
+
+Two things follow. First, the interesting helper optimisation is narrower than
+the aggregate profile suggests: it is the method-call lookup path, and nothing
+else. Second, a change that helps `methods` is worth about ten times as much as
+an equally-sized change anywhere else, which is worth knowing before spending a
+round on a broad mechanism.
+
+`methods` remains the outlier at ~230x LuaJIT while everything else is 1.2x to
+2.7x. Its 6.0M GETTAB calls are the shape measured against in the sections
+above, where inlining the guards made things *worse* by 1.1% -- so the remaining
+idea there is to remove lookups rather than speed them up.
+
 ### Debugging the generator: the embedded copy has no io, os or print
 
 A practical obstacle worth recording, because it cost a round. The generator is
