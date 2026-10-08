@@ -1387,3 +1387,149 @@ test.it("parses named varargs", function()
 	test.equal(func.varargName, "args")
 	test.equal(#func.params, 1)
 end)
+
+-- ============================================================================
+-- Type annotations
+--
+-- Types are documentation: the parser records the text and nothing reads it,
+-- so the only thing under test is that it finds where a type ends.  The hard
+-- cases are the ones where a naive "skip to the next comma or equals" would
+-- stop in the middle of the type.
+-- ============================================================================
+
+test.it("parses a local annotated with a simple type", function()
+	local node = p("local x: number = 5")
+	test.equal(node.body[1].type, "local")
+	test.equal(node.body[1].vars[1].value, "x")
+	test.equal(node.body[1].vars[1].annotation, "number")
+	test.equal(node.body[1].exprs[1].value, 5)
+end)
+
+test.it("parses an array type", function()
+	local node = p("local f: number[] = {}")
+	test.equal(node.body[1].vars[1].annotation, "number[]")
+end)
+
+test.it("keeps a comma inside a generic type argument list", function()
+	local node = p("local a: number, b: class<number, string, bool> = 1, 2")
+	test.equal(#node.body[1].vars, 2)
+	test.equal(node.body[1].vars[1].annotation, "number")
+	test.equal(node.body[1].vars[2].annotation, "class<number, string, bool>")
+	test.equal(#node.body[1].exprs, 2)
+end)
+
+test.it("closes a nested generic on a shift token", function()
+	-- `>>` is one token, so `list<number>>` must still return to depth zero.
+	local node = p("local m: map<string, list<number>> = {}")
+	test.equal(node.body[1].vars[1].annotation, "map<string, list<number>>")
+end)
+
+test.it("stops an uninitialized annotation at the line break", function()
+	local node = p("local bare: string\nlocal other = 1")
+	test.equal(#node.body, 2)
+	test.equal(node.body[1].vars[1].annotation, "string")
+	test.equal(#node.body[1].exprs, 0)
+	test.equal(node.body[2].vars[1].value, "other")
+end)
+
+test.it("parses annotated parameters", function()
+	local node = p("local function f(n: number, s: string) return n end")
+	local fn = node.body[1].exprs[1]
+	test.deepEqual(fn.params, { "n", "s" })
+	test.equal(fn.paramTypes[1], "number")
+	test.equal(fn.paramTypes[2], "string")
+end)
+
+test.it("parses annotated for-loop variables", function()
+	local numeric = p("for i: number = 1, 2 do end").body[1]
+	test.equal(numeric.type, "ifor")
+	test.deepEqual(numeric.idents, { "i" })
+	local generic = p("for k: string, v: number in pairs({}) do end").body[1]
+	test.equal(generic.type, "tfor")
+	test.deepEqual(generic.idents, { "k", "v" })
+end)
+
+test.it("leaves an unannotated name without an annotation field", function()
+	local node = p("local x = 1")
+	test.equal(node.body[1].vars[1].annotation, nil)
+end)
+
+-- ============================================================================
+-- Call arguments without parentheses
+-- ============================================================================
+
+test.it("parses a call with a table constructor argument", function()
+	local node = p("foo { x = 1 }").body[1]
+	test.equal(node.type, "call")
+	test.equal(node.prefix.value, "foo")
+	test.equal(#node.args, 1)
+	test.equal(node.args[1].type, "table")
+end)
+
+test.it("parses a call with a string argument", function()
+	local node = p("foo 'bar'").body[1]
+	test.equal(node.type, "call")
+	test.equal(node.args[1].value, "bar")
+end)
+
+test.it("parses a method call with a table constructor argument", function()
+	local node = p("obj:m { x = 1 }").body[1]
+	test.equal(node.type, "call")
+	test.equal(node.method, "m")
+	test.equal(node.args[1].type, "table")
+end)
+
+test.it("keeps suffixes after a table-argument call", function()
+	local node = p("local x = foo{ 1 }.bar").body[1].exprs[1]
+	test.equal(node.type, "dot")
+	test.equal(node.prefix.type, "call")
+end)
+
+-- ============================================================================
+-- Decorators
+-- ============================================================================
+
+test.it("rewrites a decorated local function", function()
+	local node = p("@dec\nlocal function f() end").body[1]
+	test.equal(node.type, "local")
+	-- The name is not in scope inside its own body, unlike `local function`.
+	test.equal(node.recursive, nil)
+	local call = node.exprs[1]
+	test.equal(call.type, "call")
+	test.equal(call.prefix.value, "dec")
+	test.equal(call.args[1].type, "func")
+end)
+
+test.it("rewrites a decorated global function", function()
+	local node = p("@dec\nfunction f() end").body[1]
+	test.equal(node.type, "assign")
+	test.equal(node.vars[1].value, "f")
+	test.equal(node.exprs[1].prefix.value, "dec")
+end)
+
+test.it("rewrites a decorated dotted function", function()
+	local node = p("@dec\nfunction a.b.f() end").body[1]
+	test.equal(node.vars[1].type, "dot")
+	test.equal(node.vars[1].field, "f")
+	test.equal(node.vars[1].prefix.type, "dot")
+end)
+
+test.it("rewrites a decorated method with self in front", function()
+	local node = p("@dec\nfunction a:m() end").body[1]
+	test.equal(node.vars[1].type, "dot")
+	test.equal(node.vars[1].field, "m")
+	test.deepEqual(node.exprs[1].args[1].params, { "self" })
+end)
+
+test.it("applies stacked decorators innermost first", function()
+	local node = p("@outer\n@inner\nlocal function f() end").body[1]
+	local outer = node.exprs[1]
+	test.equal(outer.prefix.value, "outer")
+	local inner = outer.args[1]
+	test.equal(inner.prefix.value, "inner")
+	test.equal(inner.args[1].type, "func")
+end)
+
+test.it("rejects a decorator that is not followed by a function", function()
+	test.falsy(pcall(function() p("@dec local x = 1") end))
+end)

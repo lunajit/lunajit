@@ -96,20 +96,65 @@ local function compileFile(path)
 	print("wrote " .. out)
 end
 
---- Writes `image` to `<out>.ljbc` as raw bytes and `<out>.s` as an assembly
---- file that embeds it with .incbin, so the C compiler never parses the
---- image. The VM sees the bytes as `extern const unsigned char NAME[]`, with
---- the length `NAME_END - NAME`.
+--- Writes `image` to `<out>.ljbc` as raw bytes, its compressed form to
+--- `<out>.deflate`, and `<out>.s` as an assembly file that embeds the
+--- compressed form with .incbin, so the C compiler never parses it. The VM
+--- sees the bytes as `extern const unsigned char NAME[]`, with the length
+--- `NAME_END - NAME`, and decodes them with vm/inflate.c at startup.
+---
+--- The images are compressed because they are most of the binary and raw
+--- DEFLATE takes them to 40% of their size. The encoder is `gzip -9 -n`, run
+--- here at build time: its 10-byte header and 8-byte trailer are stripped, so
+--- what is embedded is a bare DEFLATE stream, and the uncompressed length is
+--- prefixed as a little-endian u32 so the decoder allocates once. Writing the
+--- encoder in Lua was the alternative and is several hundred lines of match
+--- searching and Huffman coding to reach what gzip already does.
 ---@param name string  C symbol prefix (STDLIB, COMPILER, JIT)
 ---@param image string
 ---@param out string  output stem, e.g. "vm/target/stdlib"
 local function writeImage(name, image, out)
+	-- LJ_EMBED_RAW names the bundles to embed uncompressed: "stdlib", "all",
+	-- or empty for none.  A raw bundle skips inflate entirely and readProto
+	-- reads the image straight out of .rodata, so there is no decoded buffer,
+	-- no copy into it, and none of the page faults that filling it costs --
+	-- roughly 220us of the startup, at the price of 17KB for the stdlib
+	-- (32KB raw against 15KB compressed) and 105KB for all three.
+	local rawSel = os.getenv("LJ_EMBED_RAW") or ""
+	local raw = rawSel == "all"
+		or (rawSel == "stdlib" and name == "STDLIB")
 	local f, err = io.open(out .. ".ljbc", "wb")
 	if not f then
 		io.stderr:write("lj: " .. out .. ".ljbc: " .. tostring(err) .. "\n")
 		os.exit(1)
 	end
 	f:write(image)
+	f:close()
+
+	local code, gz, why = process.exec("gzip", { "-9", "-n", "-c", out .. ".ljbc" })
+	if code ~= 0 or type(gz) ~= "string" or #gz < 18 then
+		io.stderr:write("lj: gzip failed on " .. out .. ".ljbc: "
+			.. tostring(why or gz) .. "\n")
+		os.exit(1)
+	end
+	local size = #image
+	-- The payload is prefixed with a mode byte: 0 means "u32 length then a
+	-- bare DEFLATE stream", 1 means "the bytes themselves".
+	local deflate
+	if raw then
+		deflate = "\1" .. image
+	else
+		deflate = "\0" .. string.char(
+			size % 256, math.floor(size / 256) % 256,
+			math.floor(size / 65536) % 256, math.floor(size / 16777216) % 256)
+			.. gz:sub(11, #gz - 8)
+	end
+
+	f, err = io.open(out .. ".deflate", "wb")
+	if not f then
+		io.stderr:write("lj: " .. out .. ".deflate: " .. tostring(err) .. "\n")
+		os.exit(1)
+	end
+	f:write(deflate)
 	f:close()
 
 	-- .incbin paths are relative to the assembler's working directory
@@ -126,8 +171,11 @@ local function writeImage(name, image, out)
 .incbin "%s"
 .globl %s_END
 %s_END:
-]], name, name, out .. ".ljbc", name, name))
+]], name, name, out .. ".deflate", name, name))
 	f:close()
+
+	print(string.format("%s: %d bytes of bytecode -> %d embedded%s", out, size, #deflate,
+		raw and " (raw)" or ""))
 end
 
 --- Compile src/stdlib/init.lua into a binary image the VM embeds.

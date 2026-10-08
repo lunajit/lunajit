@@ -14,6 +14,9 @@ local Op = {
 	ADDK = 40, SUBK = 41, MULK = 42,
 	FFLOOP = 43,
 	MODK = 44,
+	SELF = 45,
+	SETLISTK = 46,
+	NEWREC = 47,
 }
 
 local NAMES = {}
@@ -29,7 +32,7 @@ local SIGNED = { [Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] 
 -- backwards to the op that produced the callee).
 local DST = {
 	[Op.MOVE] = true, [Op.LOADK] = true, [Op.GETTAB] = true, [Op.GETFIELD] = true,
-	[Op.NEWTAB] = true,
+	[Op.SELF] = true, [Op.SETLISTK] = true, [Op.NEWREC] = true, [Op.NEWTAB] = true,
 	[Op.LEN] = true, [Op.NOT] = true, [Op.UNM] = true, [Op.BNOT] = true,
 	[Op.ADD] = true, [Op.SUB] = true, [Op.MUL] = true, [Op.DIV] = true,
 	[Op.IDIV] = true, [Op.MOD] = true, [Op.POW] = true,

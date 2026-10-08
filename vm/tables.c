@@ -137,6 +137,20 @@ void tabSet(Table *t, Value key, Value v) {
     gcSet(&s->val, v);   // gcSet is the write-barrier hook, not ref counting
 }
 
+void tabSetListPrefix(Table *t, const Value *src, int n, int stride) {
+    if (n <= 0) return;
+    if ((uint32_t)n > t->acap) {
+        // No hint, or a hint the table outgrew: fall back to the ordinary
+        // store, which takes whatever path the key needs.
+        for (int j = 0; j < n; j++) tabSet(t, num(j + 1), src[j * stride]);
+        return;
+    }
+    for (int j = 0; j < n; j++) gcSet(&t->arr[j], src[j * stride]);
+    // The array is filled -- nils included -- up to n.  tabLen finds the real
+    // border when the last one is nil, so reporting the filled extent is right.
+    if ((uint32_t)n > t->alen) t->alen = (uint32_t)n;
+}
+
 double tabLen(Table *t) {
     uint32_t n = 0;
     if (t->alen) {

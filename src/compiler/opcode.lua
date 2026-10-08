@@ -123,6 +123,9 @@ local Op = {
 	FFLOOP  = 43, -- like FLOOP, but the body cannot write R[a..a+2]: the FPREP's
 	              -- coerced numbers survive, so the interpreter skips its type checks  (WIDE, signed)
 	MODK    = 44, -- R[a] = R[b] %% K[c]
+	SELF    = 45, -- R[a] = R[b][K[c]]; R[a+1] = R[b]   (a method call's two halves)
+	SETLISTK = 46, -- R[a][1..c] = R[b..b+c-1], a known count (table literal prefix)
+	NEWREC  = 47, -- R[a+1] = record(R[a], R[a+2..a+1+b], K[c])  (see Proto:newRecord)
 }
 
 --- Ops whose b operand is a 16-bit field spanning encoded bytes 3-4.
@@ -179,7 +182,20 @@ function Proto:mark(line, col)
 end
 
 --- R[dst] = R[src]
-function Proto:move(dst, src) return self:emit(Op.MOVE, dst, src) end
+---
+--- A move onto itself is dropped rather than emitted.  The code generator has
+--- several places that copy a value into the register a caller asked for, and
+--- whether that copy is needed depends on where the value was computed, which
+--- they do not always know; `MOVE Rx, Rx` was 1,149 of the instructions in the
+--- project's own sources, doing nothing but costing the interpreter a dispatch
+--- and the JIT a load and a store.  Dropping it here rather than guarding each
+--- caller also means the jump patching is unaffected: `applyPatches` records
+--- absolute op indexes, and an emitted-then-dropped instruction never gets
+--- one.
+function Proto:move(dst, src)
+	if dst == src then return self end
+	return self:emit(Op.MOVE, dst, src)
+end
 
 --- R[dst] = K[idx]  (idx 0 loads nil)
 function Proto:loadConstant(dst, idx) return self:emit(Op.LOADK, dst, idx) end
@@ -199,8 +215,32 @@ function Proto:getFieldConst(dst, tbl, k) return self:emit(Op.GETFIELD, dst, tbl
 --- R[tbl][K[k]] = R[val]  (k must be 1..255)
 function Proto:setFieldConst(tbl, val, k) return self:emit(Op.SETFIELD, tbl, val, k) end
 
---- R[dst] = {}
-function Proto:newTable(dst) return self:emit(Op.NEWTAB, dst) end
+--- R[dst] = R[tbl][K[k]] and R[dst+1] = R[tbl]  (k must be 1..255)
+---
+--- The two halves of a method call in one instruction.  `t:m(...)` needs the
+--- method in the call's base register and the receiver in the slot after it,
+--- which without this opcode is a MOVE plus a GETFIELD -- 642 of them across
+--- this project's own sources.  Lua 5.4 carries the same opcode as SELF.
+---
+--- The receiver is stored as the table itself, not as the result of the
+--- lookup: a method reached through __index still receives the original
+--- object as self.
+function Proto:selfGet(dst, tbl, k) return self:emit(Op.SELF, dst, tbl, k) end
+
+--- R[dst] = {}, with room for `asize` array entries and `hsize` hash entries.
+---
+--- The hints are what put a table literal's fields in the right half.  Without
+--- them every field is a separate SETTAB that grows the table, and growth only
+--- appends a *non-nil* value to the array part (see tabSet) -- so one nil among
+--- the fields pushes that element and every element after it into the hash
+--- part, where the JIT's inline array path can never reach them.  Both fields
+--- are one byte; a larger table is hinted at 255 and grows as usual.
+function Proto:newTableSized(dst, asize, hsize)
+	return self:emit(Op.NEWTAB, dst, math.min(asize, 255), math.min(hsize, 255))
+end
+
+--- R[dst] = {} with no size hint.
+function Proto:newTable(dst) return self:emit(Op.NEWTAB, dst, 0, 0) end
 
 --- R[dst] = #R[src]
 function Proto:length(dst, src) return self:emit(Op.LEN, dst, src) end
@@ -278,6 +318,23 @@ function Proto:closeUpval(reg) return self:emit(Op.CLOSE, reg) end
 ---@param n number  wanted count, -1 for "all" (sets the stack top), 0 to pack them into a table
 function Proto:vararg(dst, n) return self:emit(Op.VARARG, dst, n + 1) end
 
+--- R[tbl][1..n] = R[src..src+n-1]: a table literal's positional prefix, whose
+--- count the compiler knows.  The table was allocated with room for it (see
+--- Proto:newTableSized), so the values go straight into the array part.
+function Proto:setListK(tbl, src, n) return self:emit(Op.SETLISTK, tbl, src, n) end
+
+--- R[dst + 1] = the record `R[dst] { name = v, ... }`: the field values are in
+--- R[dst+2..dst+1+n] and K[k..k+n-1] are their (already interned) names.
+---
+--- `X { foo = 5 }` is a constructor call, and the table it used to build
+--- existed only to be read back by the ctype's __call.  This opcode hands the
+--- values straight to the struct, so a struct ctype is filled in place and no
+--- table is allocated at all, while a callee that is not a struct ctype gets
+--- exactly the table it always did (see newRecord in vm/cdata.c).  The record
+--- lands one slot above the callee -- where the call's single argument belongs
+--- -- so an ordinary CALL follows and nothing else about the call changes.
+function Proto:newRecord(dst, n, k) return self:emit(Op.NEWREC, dst, n, k) end
+
 --- Append every value from R[src] up to the stack top to the table in R[tbl],
 --- starting at the integer index held in R[idx].
 ---@param tbl number
@@ -329,21 +386,35 @@ end
 --- Serialize this proto to the ljbc binary format (without the leading magic).
 ---
 ---   proto := u8 numParams, u8 hasVararg, u8 numRegs, u16 nupvals, u16 nconsts, u16 nops,
----            nupvals * i16, nconsts * const, nops * 4 bytes, nops * (u32 line, u32 col)
+---            nupvals * i16, nconsts * const, nops * 4 bytes, runs(debug)
 ---   const := u8 tag  -- 0 nil, 1 false, 2 true, 3 f64, 4 string (u16 len), 5 proto
+---   debug := run*       -- until nops ops are covered
+---   run   := leb128 count, zigzag-leb128 dline, zigzag-leb128 dcol
 ---
---- The line/col pairs are debug info: the source position of each op, for
---- error tracebacks. 0,0 means no information.
+--- Debug info is the source position of each op, for error tracebacks; 0,0
+--- means no information.  It is run-length encoded because the compiler marks
+--- once per statement (see Proto:mark) and a statement is many ops, so long
+--- runs of one position are the common case: the fixed u32 line + u32 col
+--- pair this replaces cost 8 bytes per op, and encoding the same data as runs
+--- of position deltas costs about 0.5.  That ratio is what the embedded
+--- images are made of, so it is worth the encoding.
 ---
 ---@return string
 function Proto:serialize()
 	local buf = {}
 	local function w8(v)  buf[#buf+1] = string.char(bit.band(v, 0xFF)) end
 	local function w16(v) buf[#buf+1] = string.char(bit.band(v, 0xFF), bit.band(bit.rshift(v, 8), 0xFF)) end
-	local function w32(v)
-		buf[#buf+1] = string.char(
-			bit.band(v, 0xFF), bit.band(bit.rshift(v, 8), 0xFF),
-			bit.band(bit.rshift(v, 16), 0xFF), bit.band(bit.rshift(v, 24), 0xFF))
+	--- Unsigned LEB128: 7 bits per byte, high bit set on every byte but the last.
+	local function wvar(v)
+		while v >= 0x80 do
+			buf[#buf+1] = string.char(bit.bor(bit.band(v, 0x7F), 0x80))
+			v = bit.rshift(v, 7)
+		end
+		buf[#buf+1] = string.char(bit.band(v, 0x7F))
+	end
+	--- Zigzag then LEB128: a delta either way maps to a small unsigned number.
+	local function wzig(v)
+		wvar(v >= 0 and v * 2 or -v * 2 - 1)
 	end
 	local wf64
 	if hasFfi then
@@ -379,9 +450,23 @@ function Proto:serialize()
 			if WIDE[ins[1]] then w16(ins[3]) else w8(ins[3]) w8(ins[4]) end
 		end
 
-		for i = 1, p.opCount do
-			w32(p.lines and p.lines[i] or 0)
-			w32(p.cols and p.cols[i] or 0)
+		-- Debug info: one run per maximal stretch of ops sharing a position,
+		-- each a count and the position as a delta from the previous run's.
+		local at, prevLine, prevCol = 1, 0, 0
+		while at <= p.opCount do
+			local line = p.lines and p.lines[at] or 0
+			local col = p.cols and p.cols[at] or 0
+			local last = at
+			while last < p.opCount
+				and (p.lines and p.lines[last + 1] or 0) == line
+				and (p.cols and p.cols[last + 1] or 0) == col do
+				last = last + 1
+			end
+			wvar(last - at + 1)
+			wzig(line - prevLine)
+			wzig(col - prevCol)
+			prevLine, prevCol = line, col
+			at = last + 1
 		end
 	end
 
@@ -390,9 +475,14 @@ function Proto:serialize()
 end
 
 --- Serialize to a complete, loadable ljbc image.
+---
+--- The magic carries a format version: "ljb2" is the run-length-encoded debug
+--- table above, "ljbc" the fixed u32 line/col pairs it replaced.  The version
+--- is here so an image from an older build fails loudly at the magic instead
+--- of misreading the debug table as bytecode.
 ---@return string
 function Proto:bytecode()
-	return "ljbc" .. self:serialize()
+	return "ljb2" .. self:serialize()
 end
 
 ---@return string
@@ -413,7 +503,11 @@ function Proto:disasm(name)
 		if ins[1] == Op.LOADK or ins[1] == Op.CLOSURE then
 			local k = self.constants[ins[3]]
 			line = line .. "  ; " .. (type(k) == "string" and string.format("%q", k) or tostring(k))
-		elseif ins[1] == Op.GETFIELD or ins[1] == Op.SETFIELD then
+		elseif ins[1] == Op.NEWREC then
+			local ns = {}
+			for j = 0, ins[3] - 1 do ns[#ns + 1] = tostring(self.constants[ins[4] + j]) end
+			line = line .. "  ; " .. table.concat(ns, ", ")
+		elseif ins[1] == Op.GETFIELD or ins[1] == Op.SETFIELD or ins[1] == Op.SELF then
 			local k = self.constants[ins[4]]
 			line = line .. "  ; " .. (type(k) == "string" and string.format("%q", k) or tostring(k))
 		elseif ins[1] == Op.JMP or ins[1] == Op.JF then

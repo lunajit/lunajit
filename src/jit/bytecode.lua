@@ -67,7 +67,7 @@ end
 ---@param img string  a complete ljbc image
 ---@return lj.jit.Proto
 local function readChunk(img)
-	if img:sub(1, 4) ~= "ljbc" then error("jit: not an ljbc image", 0) end
+	if img:sub(1, 4) ~= "ljb2" then error("jit: not an ljbc image", 0) end
 	local p = 5
 	local function u8()
 		local v = img:byte(p)
@@ -78,6 +78,18 @@ local function readChunk(img)
 		local lo, hi = img:byte(p, p + 1)
 		p = p + 2
 		return lo + hi * 256
+	end
+	--- Unsigned LEB128, as Proto:serialize writes it.
+	local function varint()
+		local v, shift = 0, 1
+		while true do
+			local b = img:byte(p)
+			if not b then error("jit: truncated bytecode", 0) end
+			p = p + 1
+			v = v + (b % 0x80) * shift
+			if b < 0x80 then return v end
+			shift = shift * 128
+		end
 	end
 	local function readProto()
 		local numParams = u8()
@@ -105,7 +117,16 @@ local function readChunk(img)
 		end
 		local ops = decodeOps(img, p, nops)
 		p = p + nops * 4
-		p = p + nops * 8   -- per-op line/col debug info; the jit doesn't use it
+		-- Debug info: run-length encoded (line, col) runs (see Proto:serialize).
+		-- The jit does not use it, so skip the runs without decoding positions.
+		local covered = 0
+		while covered < nops do
+			local count = varint()
+			if count == 0 then error("jit: bad debug info", 0) end
+			varint()       -- dline
+			varint()       -- dcol
+			covered = covered + count
+		end
 		return {
 			numParams = numParams, hasVararg = hasVararg, numUpvals = nupv,
 			consts = consts, strs = strs, ops = ops,

@@ -16,6 +16,7 @@
 #include "interp.h"
 #include "meta.h"
 #include "natives.h"
+#include "prof.h"
 #include "strings.h"
 #include "tables.h"
 
@@ -279,7 +280,11 @@ NAT(natTableFreeze) {
 
 Value toBytecode(Value src, Value name, Value *err) {
     Str *s = asObj(src);
-    if (s->len >= 4 && !memcmp(s->data, "ljbc", 4)) return src;
+    if (s->len >= 4 && !memcmp(s->data, "ljb2", 4)) return src;
+    // Source needs the compiler bundle; bytecode never does.  Loading it here
+    // instead of at startup is what lets a program that only ever loads .ljbc
+    // skip inflating it altogether.
+    loadCompilerBundle();
     if (isNil(compilerFn)) { *err = str("not an lj bytecode chunk"); return NIL; }
     Value args[2] = { src, name }, out[2] = { NIL, NIL };
     // The compiler runs Lua helpers (lexer/parser/codegen) that call the
@@ -578,11 +583,21 @@ NAT(natJitRt) {
     tabSet(t, str("len"), newPtrCdata((void *)jitRtLen));
     tabSet(t, str("pow"), newPtrCdata((void *)jitRtPow));
     tabSet(t, str("globals"), newPtrCdata((void *)jitRtGlobals));
+    // The interned metamethod names (vm/meta.c).  Generated code needs
+    // mmName[MM_INDEX] to look up `__index` itself, and the name of the
+    // symbol is the only thing that ties the two sides together.
+    tabSet(t, str("mmname"), newPtrCdata((void *)mmName));
+    // The direct self-call in generated code checks the profiler flag, so
+    // that a profile run measures the generic call path instead.  It is a
+    // live flag, so the address is what is published, not a copy.
+    tabSet(t, str("profenabled"), newPtrCdata((void *)&profEnabled));
     tabSet(t, str("str"), newPtrCdata((void *)newStr));
     tabSet(t, str("call"), newPtrCdata((void *)jitRtCall));
     tabSet(t, str("vararg"), newPtrCdata((void *)jitRtVararg));
     tabSet(t, str("vpack"), newPtrCdata((void *)jitRtVarargPack));
     tabSet(t, str("setlist"), newPtrCdata((void *)jitRtSetlist));
+    tabSet(t, str("setlistk"), newPtrCdata((void *)jitRtSetlistK));
+    tabSet(t, str("newrec"), newPtrCdata((void *)jitRtNewrec));
     tabSet(t, str("closure"), newPtrCdata((void *)jitRtClosure));
     tabSet(t, str("close"), newPtrCdata((void *)jitRtClose));
     tabSet(t, str("ptrbox"), newPtrCdata((void *)jitRtPtrbox));
@@ -596,6 +611,16 @@ NAT(natJitRt) {
 // jit.off(fn) permanently blacklists one Lua closure from automatic JIT
 // compilation; this is used by implementation code that must stay interpreted.
 // The jit bundle republishes these on the Lua-side jit table.
+// `jit.missing` -- see openLibs.  Loads the bundle (once) and looks the key up
+// again; a key the bundle never defines still comes back nil, which is the
+// same answer the caller would have got before.
+NAT(natJitIndex) {
+    loadJitBundle();
+    Value m = tabGet(asObj(globals), str("jit"));
+    r[0] = isKind(m, O_TAB) ? tabGet(asObj(m), ARG(1)) : NIL;
+    return 1;
+}
+
 NAT(natJitOn) { (void)a; (void)n; (void)r; jitSetEnabled(1); return 0; }
 NAT(natJitOff) {
     (void)r;
@@ -711,6 +736,21 @@ Value openLibs(void) {
         }
         k = str(NATIVES[i].name);
         tabSet(dst, k, obj(fn));
+    }
+
+    // `jit` is a native table (on/off/rt) that the embedded jit bundle adds to
+    // when it loads.  The bundle is loaded on demand, so the parts that only
+    // exist once it has run -- jit.iscompiled, jit.watch, ... -- have to be
+    // reachable on a program that has not got anything hot yet.  __index pulls
+    // it in, so `jit.iscompiled(f)` works whether or not f ever compiled.
+    k = str("jit");
+    Value jitLib = tabGet(g, k);
+    if (isKind(jitLib, O_TAB)) {
+        Table *jm = newTable();
+        Native *idx = gcAlloc(sizeof(Native), O_NAT);
+        idx->fn = natJitIndex;
+        tabSet(jm, str("__index"), obj(idx));
+        ((Table *)asObj(jitLib))->meta = jm;   // a metatable, not a `__metatable` field
     }
 
     // The built-in types live in the ffi table: ffi.u64, ffi.ptr, ...

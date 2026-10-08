@@ -14,6 +14,10 @@ extern Value stack[STACK];
 extern size_t stackTop;      // first free register slot
 extern Value globals;        // the globals table
 extern Value compilerFn;     // the embedded compiler's compile(), or NIL
+
+// Inflates and runs the embedded bundles, once each, on demand.
+void loadJitBundle(void);
+void loadCompilerBundle(void);
 extern const CType *jitType; // the jit function struct, registered by ffi.jitbind
 // Guards the JIT's own compilation (jitHot/jitHotLoop reset hot counters while
 // it is set): compiling must not recursively make its own helpers hot.
@@ -42,7 +46,7 @@ typedef struct {
 // published through the jit.rt native); the interpreter shares them.
 Value jitRtGettab(Value t, Value k);
 void jitRtSettab(Value t, Value k, Value v);
-Value jitRtNewtab(void);
+Value jitRtNewtab(int asize, int hsize);
 Value jitRtConcat(Value x, Value y);
 Value jitRtGlobals(void);
 Value jitRtLen(Value x);
@@ -51,7 +55,9 @@ int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, in
 int jitRtVararg(Value *slotA, const Value *va, int nva);
 Value jitRtVarargPack(const Value *va, int nva);
 void jitRtSetlist(Value t, Value idx, const Value *slotB, int count);
+Value jitRtSetlistK(Value t, const Value *src, int count);
 Value jitRtClosure(Value proto, Closure *parent, Value *slot0, Upval **open);
+Value jitRtNewrec(Value fn, const Value *vals, int n, const Value *names);
 void jitRtClose(Upval **open, Value *slotA);
 Value jitRtPtrbox(void *p);
 Value jitRtStrbox(const char *p);

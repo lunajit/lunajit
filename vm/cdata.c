@@ -6,6 +6,7 @@
 #include "error.h"
 #include "gc.h"
 #include "strings.h"
+#include "tables.h"
 
 static const struct { const char *name; uint8_t ct; uint32_t size, align; } CT_DEFS[] = {
     { "f32", CT_F32, 4, 4 }, { "f64", CT_F64, 8, 8 },
@@ -295,4 +296,22 @@ void cdataInit(CData *c, Value v) {
         return;
     }
     scalarStore(c->data, c->ct->ct, toNum(v, "ffi: a number expected"));
+}
+
+// See cdata.h.  Both paths share the field lookup (cdataSet) so a record and
+// a table initializer can never disagree about which fields exist or how a
+// value converts.
+Value newRecord(Value fn, const Value *vals, int stride, int n, const Value *names) {
+    if (isKind(fn, O_CT) && ((CType *)asObj(fn))->ct == CT_STRUCT) {
+        Value v = newCdata(asObj(fn));
+        CData *c = asObj(v);
+        for (int i = 0; i < n; i++) {
+            if (!cdataSet(c, names[i], vals[i * stride]))
+                fail("ffi: unknown struct field in constructor");
+        }
+        return v;
+    }
+    Table *t = newTableSized(0, (uint32_t)(n > 0 ? n : 1));
+    for (int i = 0; i < n; i++) tabSet(t, names[i], vals[i * stride]);
+    return obj(t);
 }

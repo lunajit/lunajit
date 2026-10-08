@@ -125,13 +125,75 @@ static void rehashInterned(void) {
     internCount = n;
 }
 
+// The intern table's hash.  Only ever compared against itself inside this file
+// and against the cached Str.hash from vm/tables.h's key hash, so the algorithm
+// is free to change with the process.
+//
+// It used to be byte-at-a-time FNV-1a, which is ~42 us for a 44 KB string: on
+// `table.concat` of 5000 pieces that is 65% of everything `newStr` does, and
+// `newStr` was 20% of the phase.  Reading eight bytes per round takes the same
+// 44 KB to ~5 us -- an 8x difference measured standalone, and the whole reason
+// `strings`' concat phase has a hashing cost worth attacking at all.
+//
+// The multiply/xorshift rounds are the standard 64-bit mixers (MurmurHash3's
+// finalizer for the tail, xxHash's prime for the body), and the length is folded
+// in only through the loop structure -- collisions are handled by the memcmp in
+// newStr, so this is a distribution concern, not a correctness one.
+static uint32_t hashStr(const char *s, uint32_t len) {
+    uint32_t h = 2166136261u;
+    // Short strings -- every identifier, keyword and field name in a program --
+    // keep the byte loop exactly as it was.  It is not the slow part (3.5 ns
+    // measured for a five-byte string, against ~44 ns of real work in newStr),
+    // and switching them to a block mixer measurably *hurt*: `strings`' build
+    // phase went from 220 to 265 us/rep even though the block version executes
+    // 2.7% fewer instructions in total.  The counters say why -- branch misses
+    // 3.90M -> 6.89M, L1 misses +13% -- so the cost was the intern table's
+    // bucket distribution, not the hash's throughput.  A block mixer's low bits
+    // are only as good as its finalizer, and FNV's byte-at-a-time diffusion is
+    // what the table has always been tuned against.
+    if (len < 32) {
+        for (uint32_t i = 0; i < len; i++) h = (h ^ (uint8_t)s[i]) * 16777619u;
+        return h;
+    }
+    // Long strings are where hashing cost real time: a 44 KB `table.concat`
+    // result took 42 us to FNV byte by byte, which was 65% of everything newStr
+    // did for that call.  Eight bytes a round and a 64-bit body takes it to
+    // ~5 us.
+    uint64_t g = 1469598103934665603ull;
+    uint32_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t k;
+        memcpy(&k, s + i, 8);
+        k *= 0x9E3779B97F4A7C15ull;
+        k ^= k >> 29;
+        g ^= k;
+        g *= 0xff51afd7ed558ccdull;
+        i += 8;
+    }
+    while (i < len) {
+        g ^= (uint8_t)s[i];
+        g *= 0x100000001b3ull;
+        i++;
+    }
+    g ^= g >> 33;
+    g *= 0xff51afd7ed558ccdull;
+    g ^= g >> 29;
+    // The low bits of the block hash are what the table indexes with, and they
+    // must not correlate with FNV's for the strings that mix lengths.  Fold the
+    // two halves together and re-mix so the result is a function of the whole
+    // 64-bit state.
+    h = (uint32_t)(g ^ (g >> 32));
+    h = (h ^ (h >> 16)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13)) * 0xc2b2ae35u;
+    return (h ^ (h >> 16)) | 1u;
+}
+
 Value newStr(const char *s, uint32_t len) {
     if (!internCap && !interned) {
         gcAtShutdown(freeInternTable);
         gcAtSweep(sweepInterned);
     }
-    uint32_t h = 2166136261u;
-    for (uint32_t i = 0; i < len; i++) h = (h ^ (uint8_t)s[i]) * 16777619u;
+    uint32_t h = hashStr(s, len);
 
     if (internCount * 2 >= internCap) {
         uint32_t cap = internCap ? internCap * 2 : 256;

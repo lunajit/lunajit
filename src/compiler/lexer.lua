@@ -25,7 +25,7 @@ local special = {
 	"function", "return", "local", "break", "goto", "not", "and", "or", "(", ")", "[", "]", "{", "}",
 	"for", "in", "repeat", "until", "=", "==", "...", ".", "..", ",", ";", ":", "+", "-", "*", "/", "//",
 	"%", "^", "<", ">", "<=", ">=", "~=", "#", "<<", ">>", "~>>", "|", "~", "&",
-	"!", "&&", "||", "!=", "??", "?.", "?", "->",
+	"!", "&&", "||", "!=", "??", "?.", "?", "->", "@",
 	"+=", "-=", "*=", "/=", "//=", "%=", "&=", "|=", "<<=", ">>=", "~>>=", "..="
 }
 
@@ -452,7 +452,10 @@ function Lexer:lex()
 
 			local one = sub(self.src, self.ptr, self.ptr)
 			if special[one] then
-				self.tokens[#self.tokens + 1] = { type = one, s = start, e = self.ptr + 2 }
+				-- `e` is the exclusive end of the token, and the pointer has
+				-- not moved yet, so a one-character token ends one byte on --
+				-- not two, which is the offset a two-character token needs.
+				self.tokens[#self.tokens + 1] = { type = one, s = start, e = self.ptr + 1 }
 				self.ptr = self.ptr + 1
 				break
 			end

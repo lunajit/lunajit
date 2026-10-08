@@ -296,6 +296,12 @@ end
 --- hot loop makes no table accesses of its own — the memcpy is the only
 --- call per piece, and it resolves to a bare machine-code call (libc is an
 --- upvalue the JIT reflects at compile time).
+---
+--- Sizing the buffer up front from a first pass over the elements was tried
+--- and measured *slower* — 215 us/rep against 190 for this grow-as-you-go
+--- version over 5000 pieces (docs/jit.md).  That pass costs one array load,
+--- one `type` test and one `#` per element, which is more than the ten
+--- `realloc`s and the per-piece capacity test it removes.
 function table.concat(t, sep, i, j)
 	if type(t) ~= "table" then error("table.concat expects a table", 2) end
 	sep = sep ?? ""
@@ -452,28 +458,38 @@ function os.rename(from, to) return libc.rename(from, to) == 0 end
 
 function string.len(s) return #s end
 
+-- These three build their result through a string.buffer, not by `..=` in the
+-- loop.  Concatenating is quadratic: every step copies everything written so
+-- far, so `string.rep("x", 80000)` spent 3.5 seconds and allocated 3.2 GB of
+-- intermediate strings where one allocation is needed.  The rule in
+-- docs/rationale.md says exactly this, and these three were the standard
+-- library's own counter-examples to it.
 function string.rep(s, n, sep)
-	local out = ""
+	n = math.floor(tonumber(n) or error("string.rep expects a number", 2))
+	if n <= 0 then return "" end
+	local seplen = sep ~= nil and #tostring(sep) or 0
+	local out = bufferNew(#s * n + seplen * (n - 1))
 	for i = 1, n do
-		if i > 1 and sep then out ..= sep end
-		out ..= s
+		if i > 1 and seplen > 0 then out:put(sep) end
+		out:put(s)
 	end
-	return out
+	return out:tostring()
 end
 
 function string.reverse(s)
-	local out = ""
-	for i = #s, 1, -1 do out ..= sub(s, i, i) end
-	return out
+	local n = #s
+	local out = bufferNew(n)
+	for i = n, 1, -1 do out:put(sub(s, i, i)) end
+	return out:tostring()
 end
 
 local function shiftCase(s, from, to, delta)
-	local out = ""
+	local out = bufferNew(#s)
 	for i = 1, #s do
 		local c = byte(s, i)
-		out ..= (c >= from and c <= to) ? char(c + delta) : sub(s, i, i)
+		out:put((c >= from and c <= to) ? char(c + delta) : sub(s, i, i))
 	end
-	return out
+	return out:tostring()
 end
 
 function string.upper(s) return shiftCase(s, 97, 122, -32) end
@@ -1044,11 +1060,22 @@ function string.gmatch(s, p)
 				if nr == 1 and neg == 1 then
 					-- A negated range (e.g. "[^,]+"): match bytes outside [lo1, hi1].
 					-- sbp is zero-based (sbp[0] is the first byte), so position i
-					-- lives at sbp[i - 1].  A libc memchr per match was tried and
-					-- measured slower: this VM's ffi call plus two cdata-arithmetic
-					-- ops cost more per match than the per-byte scan they replace,
-					-- and the cdata ops bail the JIT out of the whole closure.
+					-- lives at sbp[i - 1].  A libc memchr per match was tried twice
+					-- and measured slower both times: the ffi call is a foreign
+					-- call, and its marshalling costs more per match than the
+					-- per-byte scan it replaces, while the per-byte scan is
+					-- inline loads.  The second attempt ran the scan through a
+					-- refined pointer and a bounded memchr over the *delimiter*
+					-- (the natural shape for "[^X]+"): 46 us for one match,
+					-- 12.4 ms for the benchmark's 5000.  Do not retry without a
+					-- compiled iterator to call memchr from.
+					-- The match is handed back through `got` and a single
+					-- break rather than an early return: both a return and a
+					-- `return sub(...)` (a CALL with c == 0) inside the loop
+					-- body keep a region from compiling, so the scan above
+					-- stayed interpreted while the loop was hot.
 					return function()
+						local got
 						while pos <= slen + 1 do
 							local n2 = 0
 							while true do
@@ -1063,13 +1090,17 @@ function string.gmatch(s, p)
 								pos = pos + 1
 							else
 								pos = pos + (n2 > 0 and n2 or 1)
-								return sub(s, from, from + n2 - 1)
+								got = sub(s, from, from + n2 - 1)
+								break
 							end
 						end
+						return got
 					end
 				elseif nr == 1 then
 					-- A plain range (e.g. "%d+"): match bytes inside [lo1, hi1].
+					-- Same shape as the negated range above: see the note there.
 					return function()
+						local got
 						while pos <= slen + 1 do
 							local n2 = 0
 							while true do
@@ -1083,14 +1114,18 @@ function string.gmatch(s, p)
 								pos = pos + 1
 							else
 								pos = pos + (n2 > 0 and n2 or 1)
-								return sub(s, from, from + n2 - 1)
+								got = sub(s, from, from + n2 - 1)
+								break
 							end
 						end
+						return got
 					end
 				else
 					-- A set with ranges: the first range is in lo1/hi1, the walk
 					-- adds the rest (ranges holds the pairs after the first).
+					-- Same shape as the negated range above: see the note there.
 					return function()
+						local got
 						while pos <= slen + 1 do
 							local n2 = 0
 							while true do
@@ -1111,9 +1146,11 @@ function string.gmatch(s, p)
 								pos = pos + 1
 							else
 								pos = pos + (n2 > 0 and n2 or 1)
-								return sub(s, from, from + n2 - 1)
+								got = sub(s, from, from + n2 - 1)
+								break
 							end
 						end
+						return got
 					end
 				end
 			end
@@ -1126,7 +1163,8 @@ function string.gmatch(s, p)
 				local from, to = doFindPlain(sb, slen, items, anchored, pos)
 				if not from then return nil end
 				pos = to < from ? from + 1 : to + 1
-				return sub(s, from, to)
+				local r = sub(s, from, to)   -- one value: see the note above
+				return r
 			end
 		end
 	end

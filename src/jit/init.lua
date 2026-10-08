@@ -45,11 +45,12 @@
 -- therefore only happens on the lj VM, as does jit.compile itself.
 
 local opcode = require("lj.jit.opcode")
-local Op, NAMES = opcode.Op, opcode.NAMES
+local Op, NAMES, DST = opcode.Op, opcode.NAMES, opcode.DST
 local bytecode = require("lj.jit.bytecode")
 local readChunk = bytecode.readChunk
 local reflect = require("lj.jit.reflect")
 local peek4, peekPtr, reflectProto = reflect.peek4, reflect.peekPtr, reflect.reflectProto
+local peekStr = reflect.peekStr
 local objectValueU64 = reflect.objectValueU64
 local codegen = require("lj.jit.codegen")
 local compileProto = codegen.compileProto
@@ -59,6 +60,202 @@ local ffi = require("ffi")
 -- have shadowed the math library; capture the unshadowed functions at load
 -- time, before any user code runs.
 local ceil = math.ceil
+
+--- Which comparisons can compile to a compare-and-branch (see codegen's LT/LE
+--- case).  `if x < y then` is LT/LE followed by a JF on the value the
+--- comparison just wrote, so the boolean exists only for that test; when
+--- nothing can observe it afterwards the pair compiles to a compare and a
+--- branch.
+---
+--- The proof is one pass: the comparison's destination must be written by that
+--- comparison and by nothing else, and read by the JF and by nothing else.
+--- Then the boolean cannot escape -- no other op can see it, no upvalue can
+--- (registers a sub-proto captures are excluded), and nothing can jump straight
+--- to the JF.  An earlier version used a liveness fixpoint; it was correct and
+--- cost more than the fusion saved, so what is left is this.
+---
+--- Everything is done with arrays indexed by register, reused between calls, so
+--- the analysis allocates nothing and never walks a table with `pairs` (a
+--- traversal can cycle forever on a table whose key sits in both array and
+--- hash -- docs/jit.md, "A pairs loop that never ends").  It lives here rather
+--- than in codegen because compileProto is at Lua's 60-upvalue ceiling there.
+local cmpWpc, cmpRpc = {}, {}      -- register -> the pc that wrote / read it
+local cmpWcnt, cmpRcnt = {}, {}    -- how many pcs did
+local cmpTouched = {}              -- registers this call has used, to reset
+
+local function cmpReset()
+	for i = 1, #cmpTouched do
+		local r = cmpTouched[i]
+		cmpWpc[r] = nil
+		cmpRpc[r] = nil
+		cmpWcnt[r] = nil
+		cmpRcnt[r] = nil
+	end
+	cmpTouched[1] = nil
+end
+
+local function cmpNote(r, pc, write)
+	if write then
+		if cmpWpc[r] == nil then
+			cmpWpc[r] = pc
+			cmpWcnt[r] = 1
+			cmpTouched[#cmpTouched + 1] = r
+		else
+			cmpWcnt[r] = cmpWcnt[r] + 1
+		end
+	else
+		if cmpRpc[r] == nil then
+			cmpRpc[r] = pc
+			cmpRcnt[r] = 1
+			cmpTouched[#cmpTouched + 1] = r
+		else
+			cmpRcnt[r] = cmpRcnt[r] + 1
+		end
+	end
+end
+
+---@param proto lj.jit.Proto
+---@param first number
+---@param last number
+---@return table?  pcs of JF ops that must not be emitted, as a dense array
+local function compareBranches(proto, first, last)
+	if os.getenv("LJ_NOCMPBRANCH") then return nil end
+	local ops, consts = proto.ops, proto.consts
+	local nops = #ops
+	cmpReset()
+	-- Ops whose operands are exactly their reads and whose destination is
+	-- exactly their write.  A constant index counts as a false register, which
+	-- only loses the fusion.
+	local SIMPLE = {
+		[Op.MOVE] = true, [Op.LOADK] = true, [Op.GETTAB] = true,
+		[Op.GETFIELD] = true, [Op.SELF] = true, [Op.SETTAB] = true,
+		[Op.SETFIELD] = true, [Op.NEWTAB] = true, [Op.LEN] = true,
+		[Op.NOT] = true, [Op.UNM] = true, [Op.BNOT] = true,
+		[Op.ADD] = true, [Op.SUB] = true, [Op.MUL] = true, [Op.DIV] = true,
+		[Op.IDIV] = true, [Op.MOD] = true, [Op.POW] = true,
+		[Op.ADDK] = true, [Op.SUBK] = true, [Op.MULK] = true,
+		[Op.MODK] = true, [Op.BAND] = true, [Op.BOR] = true,
+		[Op.BXOR] = true, [Op.SHL] = true, [Op.SHR] = true,
+		[Op.SAR] = true, [Op.CONCAT] = true, [Op.EQ] = true,
+		[Op.LT] = true, [Op.LE] = true, [Op.JMP] = true, [Op.JF] = true,
+		[Op.GETUPV] = true, [Op.SETUPV] = true, [Op.VARARG] = true,
+	}
+	for j = 1, nops do
+		local ins = ops[j]
+		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
+		local dst = DST[op] and a or nil
+		if op == Op.CALL then
+			cmpNote(a, j, false)
+			if b > 0 then for r = a + 1, a + b - 1 do cmpNote(r, j, false) end
+			else return nil end
+			if c > 0 then for r = a, a + c - 2 do cmpNote(r, j, true) end
+			else return nil end
+		elseif op == Op.RET then
+			if b > 0 then for r = a, a + b - 2 do cmpNote(r, j, false) end
+			else return nil end
+		elseif op == Op.SETLIST then
+			cmpNote(a, j, false) cmpNote(b, j, false)
+			if c > 0 then for r = b, b + c - 2 do cmpNote(r, j, false) end
+			else return nil end
+		elseif op == Op.SETLISTK then
+			cmpNote(a, j, false)
+			for r = b, b + c - 1 do cmpNote(r, j, false) end
+		elseif op == Op.VARARG then
+			if b > 0 then for r = a, a + b - 2 do cmpNote(r, j, true) end
+			else return nil end
+		elseif op == Op.FPREP or op == Op.FLOOP or op == Op.FFLOOP then
+			cmpNote(a, j, false) cmpNote(a + 1, j, false) cmpNote(a + 2, j, false)
+			cmpNote(a, j, true) cmpNote(a + 1, j, true) cmpNote(a + 2, j, true)
+		elseif op == Op.CLOSURE then
+			-- A closure captures registers of this frame, and an upvalue reads
+			-- one whenever the closure runs -- which is not bounded by program
+			-- order, so a captured register must never be fused.  The sub-proto
+			-- lists them, and vm/interp.c addresses them as `&slot0[-d]`, so an
+			-- entry d > 0 *is* the enclosing register number.  A sub-proto that
+			-- is not a live object (an ljbc image constant) turns the whole
+			-- analysis off rather than guessing.
+			local bytes = consts[ins[3]]
+			if type(bytes) ~= "string" or #bytes < 8 then return nil end
+			local addr = 0
+			for i = 1, 6 do addr = addr + bytes:byte(i) * 2 ^ (8 * (i - 1)) end
+			if addr == 0 then return nil end
+			local head = peekStr(addr, 40)     -- numUpvals @20, upvals @32
+			if #head < 40 then return nil end
+			local n = head:byte(21) + head:byte(22) * 256
+			if n > 0 then
+				local ups = 0
+				for i = 1, 6 do ups = ups + head:byte(32 + i) * 2 ^ (8 * (i - 1)) end
+				if ups == 0 then return nil end
+				local arr = peekStr(ups, 2 * n)
+				if #arr < 2 * n then return nil end
+				for k = 0, n - 1 do
+					local d = arr:byte(2 * k + 1) + arr:byte(2 * k + 2) * 256
+					-- Marked as "can be read at any time" by giving it a second
+					-- reader, which no sole-reader proof can pass.
+					if d > 0 and d < 32768 then cmpNote(d, 1, false) cmpNote(d, 1, false) end
+				end
+			end
+			if dst then cmpNote(dst, j, true) end
+		elseif op == Op.NEWREC then
+			return nil            -- reads a register run the instruction does not size
+		elseif SIMPLE[op] then
+			for pos = 2, #ins do
+				if pos ~= 2 or not dst then cmpNote(ins[pos], j, false) end
+			end
+			if dst then cmpNote(dst, j, true) end
+		else
+			return nil            -- an op this pass does not know: assume the worst
+		end
+	end
+	-- Jump targets inside the compiled range: a JF something else can jump to
+	-- has to test the register, not the comparison behind it.
+	local targets = {}
+	for j = first, last do
+		local ins = ops[j]
+		local op = ins[1]
+		if op == Op.JMP or op == Op.JF or op == Op.FPREP or op == Op.FLOOP
+			or op == Op.FFLOOP then
+			local t = j + 1 + ins[3]
+			if t >= first and t <= last + 1 then targets[t] = true end
+		end
+	end
+	-- Two sets, and the difference between them is what the codegen is allowed
+	-- to do with the boolean the comparison would have built.
+	--
+	-- `fused` is the proven case: the destination is written and read exactly
+	-- once in the whole proto, so the boolean cannot be observed by anything --
+	-- not by a later op, not by the interpreter after a bail, not by whatever
+	-- runs after the range -- and the codegen drops it entirely.
+	--
+	-- `lax` is everything else that still has the shape: an LE/LT with the JF
+	-- on its destination immediately behind it.  There the codegen folds the
+	-- *branch* into the comparison and keeps the store, so the register file is
+	-- left exactly as the interpreter would have left it and nothing needs
+	-- proving.  This is the set that fires: the strict proof wants the
+	-- destination written once in the whole proto, and the compiler reuses
+	-- temporaries hard -- a scan loop writes the same register from a GETUPV, an
+	-- ADD and the comparison itself -- so the strict form is rare and this one
+	-- covers the loops it was written for.
+	local lax = not os.getenv("LJ_NOLAXBRANCH")
+	local fused, kept = {}, {}
+	for i = first, math.min(last, nops) - 1 do
+		local op = ops[i][1]
+		if op == Op.LT or op == Op.LE then
+			local a = ops[i][2]
+			local jf = ops[i + 1]
+			if jf and jf[1] == Op.JF and jf[2] == a and not targets[i + 1] then
+				if cmpWcnt[a] == 1 and cmpWpc[a] == i
+				   and cmpRcnt[a] == 1 and cmpRpc[a] == i + 1 then
+					fused[#fused + 1] = i + 1
+				elseif lax then
+					kept[#kept + 1] = i + 1
+				end
+			end
+		end
+	end
+	if #fused == 0 and #kept == 0 then return nil, nil end
+	return fused, kept
+end
 
 local M = {}
 
@@ -243,7 +440,7 @@ function M.compile(src)
 	setup()
 	if type(src) ~= "string" then error("jit.compile expects a source string or an ljbc image", 0) end
 	local bc = src
-	if bc:sub(1, 4) ~= "ljbc" then
+	if bc:sub(1, 4) ~= "ljb2" then
 		local err
 		bc, err = loadbc(src, "=(jit)")
 		if not bc then error(err, 0) end
@@ -269,6 +466,7 @@ end
 --- The Closure layout is in vm/value.h; the proto pointer sits at offset 16.
 ---@return cdata?
 function M._hot(closure, fromLoop)
+	if os.getenv("LJ_JITDEBUG") then M.debug = true end
 	if not onLj then return nil end
 	maybeSelfJit()
 	local protoAddr
@@ -288,6 +486,35 @@ function M._hot(closure, fromLoop)
 			end
 			io.stderr:write("\n")
 		end
+		proto.cmpfuse, proto.cmpfuseB = compareBranches(proto, 1, #proto.ops)
+		local code, consts = compileProto(proto, nil, closure)
+		local page, size, coff = exec(code, consts)
+		local f = JitFn()
+		f.code = page
+		f.consts = page + coff
+		ffi.jitbind(f, closure)
+		ffi.gc(f, function() C.munmap(page, size) end)
+		compiledFns[f] = true
+		wireJit(protoAddr, f)
+		return f
+	end)
+	local ok, fn = pcall(function()
+		setup()
+		protoAddr = peekPtr(ffi.addr(closure), 16)
+		local proto = reflectProto(protoAddr)
+		if M.debug then
+			io.stderr:write("jit: hot fromLoop=", tostring(fromLoop), " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")
+			for i = 1, #proto.ops do
+				local o = proto.ops[i]
+				io.stderr:write("  ", i, " ", NAMES[o[1]] or o[1], " ", o[2], " ", o[3], " ", o[4], "\n")
+			end
+			io.stderr:write("  consts: ")
+			for i = 1, #proto.consts do
+				if proto.strs[i] then io.stderr:write(i, "=str[", proto.strs[i], "] ") end
+			end
+			io.stderr:write("\n")
+		end
+		proto.cmpfuse, proto.cmpfuseB = compareBranches(proto, 1, #proto.ops)
 		local code, consts = compileProto(proto, nil, closure)
 		local page, size, coff = exec(code, consts)
 		local f = JitFn()
@@ -312,6 +539,10 @@ end
 --- Returns nil when the loop is outside the supported subset.
 ---@return cdata?
 function M._hotloop(closure, floopPc)
+	if os.getenv("LJ_JITDEBUG") then M.debug = true end
+	-- LJ_NOREGION=1 refuses every region: the bisection knob that tells a
+	-- region-JIT bug from a whole-function one (see docs/jit.md).
+	if os.getenv("LJ_NOREGION") then return nil end
 	if not onLj then return nil end
 	maybeSelfJit()
 	local protoAddr
@@ -368,6 +599,221 @@ function M._hotloop(closure, floopPc)
 				io.stderr:write("  ", i, " ", NAMES[o[1]] or o[1], " ", o[2], " ", o[3], " ", o[4], "\n")
 			end
 		end
+		proto.cmpfuse, proto.cmpfuseB = compareBranches(proto, lo, hi)
+		local code, consts = compileProto(proto, { lo = lo, hi = hi }, closure)
+		local page, size, coff = exec(code, consts)
+		local f = JitFn()
+		f.code = page
+		f.consts = page + coff
+		ffi.jitbind(f, closure)
+		ffi.gc(f, function() C.munmap(page, size) end)
+		compiledFns[f] = true
+		wireJit(protoAddr, f)
+		return f
+	end)
+	local ok, fn = pcall(function()
+		setup()
+		protoAddr = peekPtr(ffi.addr(closure), 16)
+		local proto = reflectProto(protoAddr)
+		local ops = proto.ops
+		local hi = floopPc
+		local lo
+		local ins = ops[hi]
+		if not ins then error("jit: not a loop edge", 0) end
+		if ins[1] == Op.FLOOP or ins[1] == Op.FFLOOP then
+			-- The FLOOP jumps back to the body's first op; the FPREP precedes
+			-- it and skips to hi + 1 when the range is empty.
+			lo = hi + ins[3]
+			if lo < 1 or ops[lo][1] ~= Op.FPREP or ops[lo][3] ~= hi - lo then
+				error("jit: no matching FPREP for the FLOOP", 0)
+			end
+		elseif ins[1] == Op.JMP and ins[3] < 0 then
+			-- A while/repeat back edge: an unconditional backwards jump.  The
+			-- region is the loop body, from the jump's target through the jump
+			-- itself, and the jump target is where a region entry resumes.
+			-- This is the same shape the for-loop region uses, so the loop
+			-- gets the same treatment: no per-op guards, and the body runs to
+			-- completion in machine code.
+			lo = hi + 1 + ins[3]
+			if lo < 1 or lo > hi then error("jit: backwards jump out of range", 0) end
+			-- A jump out of the body must leave the loop, or bailling back to
+			-- `lo` would re-run work instead of resuming after it.
+			for k = lo, hi - 2 do
+				local o = ops[k]
+				if o[1] == Op.JMP then
+					local t = k + 1 + o[3]
+					if t ~= hi + 1 and (t < lo or t > hi) then
+						error("jit: a jump out of the loop body is not supported in a region", 0)
+					end
+				elseif o[1] == Op.JF then
+					local t = k + 1 + o[3]
+					if t ~= hi + 1 and (t < lo or t > hi) then
+						error("jit: a jump out of the loop body is not supported in a region", 0)
+					end
+				elseif o[1] == Op.RET then
+					error("jit: a return inside the loop body is not supported in a region", 0)
+				end
+			end
+		else
+			error("jit: not a loop edge", 0)
+		end
+		if M.debug then
+			io.stderr:write("jit: hotloop lo=", lo, " hi=", hi, " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")
+			for i = lo, hi do
+				local o = proto.ops[i]
+				io.stderr:write("  ", i, " ", NAMES[o[1]] or o[1], " ", o[2], " ", o[3], " ", o[4], "\n")
+			end
+		end
+		proto.cmpfuse, proto.cmpfuseB = compareBranches(proto, lo, hi)
+		local code, consts = compileProto(proto, { lo = lo, hi = hi }, closure)
+		local page, size, coff = exec(code, consts)
+		local f = JitFn()
+		f.code = page
+		f.consts = page + coff
+		ffi.jitbind(f, closure)
+		ffi.gc(f, function() C.munmap(page, size) end)
+		compiledFns[f] = true
+		wireJit(protoAddr, f)
+		return f
+	end)
+	if ok then return fn end
+	if M.debug then io.stderr:write("jit: ", tostring(fn), "\n") end
+	recordFail(protoAddr, " (function)", fn)
+	return nil
+end
+--- numeric for-loop whose FLOOP is at floopPc (1-based) into a machine-code
+--- region and returns it as a jit struct. The VM enters the region on the
+--- loop's back-edge (on-stack replacement); the region runs the loop to
+--- completion and hands control back to the interpreter right after the
+--- loop, so ops outside the loop (calls, prints, ...) need no support.
+--- Returns nil when the loop is outside the supported subset.
+---@return cdata?
+function M._hotloop(closure, floopPc)
+	if os.getenv("LJ_JITDEBUG") then M.debug = true end
+	-- LJ_NOREGION=1 refuses every region: the bisection knob that tells a
+	-- region-JIT bug from a whole-function one (see docs/jit.md).
+	if os.getenv("LJ_NOREGION") then return nil end
+	if not onLj then return nil end
+	maybeSelfJit()
+	local protoAddr
+	local ok, fn = pcall(function()
+		setup()
+		protoAddr = peekPtr(ffi.addr(closure), 16)
+		local proto = reflectProto(protoAddr)
+		local ops = proto.ops
+		local hi = floopPc
+		local lo
+		local ins = ops[hi]
+		if not ins then error("jit: not a loop edge", 0) end
+		if ins[1] == Op.FLOOP or ins[1] == Op.FFLOOP then
+			-- The FLOOP jumps back to the body's first op; the FPREP precedes
+			-- it and skips to hi + 1 when the range is empty.
+			lo = hi + ins[3]
+			if lo < 1 or ops[lo][1] ~= Op.FPREP or ops[lo][3] ~= hi - lo then
+				error("jit: no matching FPREP for the FLOOP", 0)
+			end
+		elseif ins[1] == Op.JMP and ins[3] < 0 then
+			-- A while/repeat back edge: an unconditional backwards jump.  The
+			-- region is the loop body, from the jump's target through the jump
+			-- itself, and the jump target is where a region entry resumes.
+			-- This is the same shape the for-loop region uses, so the loop
+			-- gets the same treatment: no per-op guards, and the body runs to
+			-- completion in machine code.
+			lo = hi + 1 + ins[3]
+			if lo < 1 or lo > hi then error("jit: backwards jump out of range", 0) end
+			-- A jump out of the body must leave the loop, or bailling back to
+			-- `lo` would re-run work instead of resuming after it.
+			for k = lo, hi - 2 do
+				local o = ops[k]
+				if o[1] == Op.JMP then
+					local t = k + 1 + o[3]
+					if t ~= hi + 1 and (t < lo or t > hi) then
+						error("jit: a jump out of the loop body is not supported in a region", 0)
+					end
+				elseif o[1] == Op.JF then
+					local t = k + 1 + o[3]
+					if t ~= hi + 1 and (t < lo or t > hi) then
+						error("jit: a jump out of the loop body is not supported in a region", 0)
+					end
+				elseif o[1] == Op.RET then
+					error("jit: a return inside the loop body is not supported in a region", 0)
+				end
+			end
+		else
+			error("jit: not a loop edge", 0)
+		end
+		if M.debug then
+			io.stderr:write("jit: hotloop lo=", lo, " hi=", hi, " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")
+			for i = lo, hi do
+				local o = proto.ops[i]
+				io.stderr:write("  ", i, " ", NAMES[o[1]] or o[1], " ", o[2], " ", o[3], " ", o[4], "\n")
+			end
+		end
+		proto.cmpfuse, proto.cmpfuseB = compareBranches(proto, lo, hi)
+		local code, consts = compileProto(proto, { lo = lo, hi = hi }, closure)
+		local page, size, coff = exec(code, consts)
+		local f = JitFn()
+		f.code = page
+		f.consts = page + coff
+		ffi.jitbind(f, closure)
+		ffi.gc(f, function() C.munmap(page, size) end)
+		compiledFns[f] = true
+		return f
+	end)
+	local ok, fn = pcall(function()
+		setup()
+		protoAddr = peekPtr(ffi.addr(closure), 16)
+		local proto = reflectProto(protoAddr)
+		local ops = proto.ops
+		local hi = floopPc
+		local lo
+		local ins = ops[hi]
+		if not ins then error("jit: not a loop edge", 0) end
+		if ins[1] == Op.FLOOP or ins[1] == Op.FFLOOP then
+			-- The FLOOP jumps back to the body's first op; the FPREP precedes
+			-- it and skips to hi + 1 when the range is empty.
+			lo = hi + ins[3]
+			if lo < 1 or ops[lo][1] ~= Op.FPREP or ops[lo][3] ~= hi - lo then
+				error("jit: no matching FPREP for the FLOOP", 0)
+			end
+		elseif ins[1] == Op.JMP and ins[3] < 0 then
+			-- A while/repeat back edge: an unconditional backwards jump.  The
+			-- region is the loop body, from the jump's target through the jump
+			-- itself, and the jump target is where a region entry resumes.
+			-- This is the same shape the for-loop region uses, so the loop
+			-- gets the same treatment: no per-op guards, and the body runs to
+			-- completion in machine code.
+			lo = hi + 1 + ins[3]
+			if lo < 1 or lo > hi then error("jit: backwards jump out of range", 0) end
+			-- A jump out of the body must leave the loop, or bailling back to
+			-- `lo` would re-run work instead of resuming after it.
+			for k = lo, hi - 2 do
+				local o = ops[k]
+				if o[1] == Op.JMP then
+					local t = k + 1 + o[3]
+					if t ~= hi + 1 and (t < lo or t > hi) then
+						error("jit: a jump out of the loop body is not supported in a region", 0)
+					end
+				elseif o[1] == Op.JF then
+					local t = k + 1 + o[3]
+					if t ~= hi + 1 and (t < lo or t > hi) then
+						error("jit: a jump out of the loop body is not supported in a region", 0)
+					end
+				elseif o[1] == Op.RET then
+					error("jit: a return inside the loop body is not supported in a region", 0)
+				end
+			end
+		else
+			error("jit: not a loop edge", 0)
+		end
+		if M.debug then
+			io.stderr:write("jit: hotloop lo=", lo, " hi=", hi, " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")
+			for i = lo, hi do
+				local o = proto.ops[i]
+				io.stderr:write("  ", i, " ", NAMES[o[1]] or o[1], " ", o[2], " ", o[3], " ", o[4], "\n")
+			end
+		end
+		proto.cmpfuse, proto.cmpfuseB = compareBranches(proto, lo, hi)
 		local code, consts = compileProto(proto, { lo = lo, hi = hi }, closure)
 		local page, size, coff = exec(code, consts)
 		local f = JitFn()

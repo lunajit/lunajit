@@ -25,6 +25,12 @@
 -- Comparisons produce the boxed booleans QNAN|2 / QNAN|3; jumps are
 -- resolved through one asm label per bytecode pc that is a jump target.
 
+local bit = require("bit")
+-- LJ_NOSELFCALL=1 emits every CALL through the jitRtCall helper instead of
+-- the direct self-call fast path below.  It is the A/B knob for that path:
+-- one binary, one environment variable, so the two measurements differ only
+-- in the sequence a CALL compiles to.
+local noSelfCall = os.getenv("LJ_NOSELFCALL") ~= nil
 local asm = require("lj.asm")
 local opcode = require("lj.jit.opcode")
 local Op, NAMES, DST = opcode.Op, opcode.NAMES, opcode.DST
@@ -82,7 +88,7 @@ local SUPPORTED = {
 -- on the lj VM.
 local RT_OPS = {
 	[Op.GETTAB] = true, [Op.SETTAB] = true,
-	[Op.GETFIELD] = true, [Op.SETFIELD] = true,
+	[Op.GETFIELD] = true, [Op.SETFIELD] = true, [Op.SELF] = true,
 	[Op.NEWTAB] = true, [Op.CONCAT] = true, [Op.LEN] = true,
 }
 
@@ -125,6 +131,20 @@ end
 -- The runtime helper addresses as numbers, resolved lazily (nil on the
 -- host toolchain, where the jit.rt native does not exist). nativeRt is the
 -- VM's `jit.rt` function; init.lua pushes it in via setNativeRt.
+-- FNV-1a over the key text, exactly as newStr computes it (vm/strings.c), so a
+-- string key's hash can be baked into the probe as an immediate.  The product
+-- needs 56 bits, past a double's 53, so it is split into high and low halves
+-- and reduced with products that stay exact.
+local function keyHash(s)
+	local h = 2166136261
+	for i = 1, #s do
+		local x = bit.bxor(h, s:byte(i))
+		local hi, lo = math.floor(x / 65536), x % 65536
+		h = (((hi * 16777619) % 65536) * 65536 + lo * 16777619) % 4294967296
+	end
+	return h
+end
+
 local nativeRt
 local rtCache
 local function runtime()
@@ -136,8 +156,12 @@ local function runtime()
 		newtab = ptrU64(t.newtab), concat = ptrU64(t.concat),
 		len = ptrU64(t.len), pow = ptrU64(t.pow),
 		globals = ptrU64(t.globals), str = ptrU64(t.str),
+		mmname = ptrU64(t.mmname),
+		profenabled = ptrU64(t.profenabled),
 		call = ptrU64(t.call), vararg = ptrU64(t.vararg),
 		vpack = ptrU64(t.vpack), setlist = ptrU64(t.setlist),
+		setlistk = ptrU64(t.setlistk),
+		newrec = ptrU64(t.newrec),
 		closure = ptrU64(t.closure), close = ptrU64(t.close),
 		ptrbox = ptrU64(t.ptrbox), strbox = ptrU64(t.strbox),
 	}
@@ -222,6 +246,13 @@ local function compileProto(proto, region, closure)
 	-- resolve to a marshalable foreign function is not an error: it compiles
 	-- to a generic runtime call (jitRtCall).
 	local canFFI = rt and type(ffi) == "table" and type(ffi.addr) == "function"
+	-- typeEq[pc] and the name set are used by the analysis below, so they have
+	-- to be declared before it runs -- declaring them next to the emit code
+	-- that consumes them (which is where they used to live) leaves the
+	-- analysis reading a nil global and silently producing nothing.
+	local typeEq = {}
+	local TYPE_NAMES = { number = true, ["nil"] = true, boolean = true,
+		string = true, table = true, ["function"] = true, cdata = true }
 	local inlineInfo, typeInfo, chainSkip = {}, {}, {}
 	if canFFI then
 		for i = first, last do
@@ -267,6 +298,22 @@ local function compileProto(proto, region, closure)
 						if ops[i][3] == 2 and ops[i][4] <= 2 then
 							for _, p in ipairs(t.skip) do chainSkip[p] = true end
 							typeInfo[i] = true
+							-- `type(v) == "name"` (the `~=` form is this plus a
+							-- NOT) is a tag test: the call exists only to be
+							-- compared against a name, so building one of the
+							-- seven interned strings and comparing pointers is
+							-- work the comparison immediately undoes.  The shape
+							-- is CALL, LOADK of the name, EQ.
+							local lk, eq = ops[i + 1], ops[i + 2]
+							local dst = ops[i][2]
+							if lk and eq and i + 2 <= last and lk[1] == Op.LOADK
+							   and eq[1] == Op.EQ and strs[lk[3]] and TYPE_NAMES[strs[lk[3]]]
+							   and ((eq[3] == dst and eq[4] == lk[2])
+							        or (eq[4] == dst and eq[3] == lk[2])) then
+								typeEq[i + 2] = { reg = dst, name = strs[lk[3]] }
+								chainSkip[i] = true
+								chainSkip[i + 1] = true
+							end
 						end
 					elseif plan and plan.nargs == ops[i][3] - 1 and ops[i][4] <= 2 and plan.nargs <= 14 then
 						-- The SysV register classes must both fit.
@@ -317,9 +364,41 @@ local function compileProto(proto, region, closure)
 			end
 		end
 	end
+	-- A region whose body makes no call can keep a numeric for-loop's limit and
+	-- step in registers for the whole loop.  Nothing in the body can change
+	-- them and no C call can clobber the registers, so the reload -- and the
+	-- zero constant the step-sign test needs -- happen once at entry instead of
+	-- every iteration.  xmm0..xmm2 are the arithmetic scratch and xmm3 holds
+	-- 0.0, so the state takes xmm6 and xmm7.
+	local loopRegs = false
+	-- See the SETUPV case below: a proto with no CLOSURE op cannot have an
+	-- upvalue pointing at its own registers, so a region may write through an
+	-- upvalue safely.
+	local setupvUnsafe = false
+	for j = 1, nops do
+		if ops[j][1] == Op.CLOSURE then setupvUnsafe = true break end
+	end
+	-- chainStore[pc]: the JF at pc folds into its comparison's flags, but the
+	-- boolean is still stored (see the LT/LE emission).  The strict set in
+	-- proto.cmpfuse drops the boolean as well and must not be marked here.
+	local chainStore = {}
 
 	-- The type() result strings, when compiled type() calls exist: seven
 	-- interned strings at 8*(#consts + k), loaded by the emitted bit test.
+	if region then
+		loopRegs = true
+		for j = first + 1, last - 1 do
+			local o = ops[j][1]
+			if o == Op.CALL or o == Op.CONCAT or o == Op.LEN or o == Op.SETLIST
+			   or o == Op.SETLISTK or o == Op.CLOSURE or o == Op.VARARG
+			   or o == Op.FPREP or o == Op.FLOOP or o == Op.FFLOOP
+			   or RT_OPS[o] or inlineInfo[j] then
+				loopRegs = false
+				break
+			end
+		end
+	end
+
 	local tyVal = next(typeInfo) and typeStrings() or nil
 	-- String constants live in the consts blob after the Values and the type
 	-- strings; strOff[i] is the byte offset of consts i's text.
@@ -347,14 +426,20 @@ local function compileProto(proto, region, closure)
 	local needsCls = proto.numUpvals > 0   -- upvalue ops need the closure (r8)
 	local hasClosure = false        -- CLOSURE ops: an open-upvalue list lives in the frame
 	local needsScratch = false      -- an inlined call marshals integer-class arguments
+	local maxCallArgs = 0           -- widest inlinable JIT-to-JIT call in range
 	local readsGlobals = false      -- slot 0 (the globals table) is read
 	for i = first, last do
+		-- A fused type compare skips the call and the constant load but still
+		-- reads the call's operand, which sits after the call's destination.
+		if typeEq[i] then touch(typeEq[i].reg + 1) end
 		if chainSkip[i] then goto continue end
 		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
 		-- The interpreter's R[0] is the globals table; the only way a chunk
 		-- reads it is as a table operand.
-		if (op == Op.GETTAB or op == Op.GETFIELD) and b == 0 then readsGlobals = true end
+		if (op == Op.GETTAB or op == Op.GETFIELD or op == Op.SELF) and b == 0 then
+			readsGlobals = true
+		end
 		if (op == Op.SETTAB or op == Op.SETFIELD) and a == 0 then readsGlobals = true end
 		if op == Op.CALL then
 			if inlineInfo[i] then
@@ -376,6 +461,12 @@ local function compileProto(proto, region, closure)
 				touch(a)
 				if b > 0 then
 					for r = a + 1, a + b - 1 do touch(r) end
+					-- A static call wanting one result is the shape the inline
+					-- JIT-to-JIT path handles; it needs an ascending argument
+					-- buffer in the frame, so the widest one sizes it.
+					if c == 2 and not region and b - 1 > maxCallArgs then
+						maxCallArgs = b - 1
+					end
 				else
 					needsTop = true   -- arguments run up to the frame top
 				end
@@ -385,12 +476,30 @@ local function compileProto(proto, region, closure)
 					needsTop = true   -- the results become the frame top
 				end
 			end
+		elseif op == Op.SETLISTK then
+			-- Writes the table's array part from R[b..b+c-1].  Supported in
+			-- regions, unlike SETLIST, because the count is a compile-time
+			-- constant and does not need the frame top.
+			if not rt then error("jit: unsupported op SETLISTK", 0) end
+			usesRt = true
+			touch(a)
+			for r = b, b + c - 1 do touch(r) end
+		elseif op == Op.NEWREC then
+			-- R[a+1] = record(R[a], R[a+2..a+1+b], K[c]): reads the callee and
+			-- the field values, writes the single result slot.
+			if not rt then error("jit: unsupported op NEWREC", 0) end
+			usesRt = true
+			touch(a)
+			touch(a + 1)
+			for r = a + 2, a + 1 + b do touch(r) end
 		elseif RT_OPS[op] then
 			if not rt then error("jit: unsupported op " .. NAMES[op], 0) end
 			-- A runtime call may write a table or run a metamethod.  Exact
 			-- bails resume at the failing op, so regions may contain them.
 			usesRt = true
 			touch(a)
+			-- SELF also writes the receiver into the slot after its own.
+			if op == Op.SELF then touch(a + 1) end
 			if op ~= Op.NEWTAB then touch(b) end          -- LEN reads only b
 			if op ~= Op.NEWTAB and op ~= Op.LEN then touch(c) end
 		elseif op == Op.CLOSURE then
@@ -411,9 +520,17 @@ local function compileProto(proto, region, closure)
 			needsCls = true
 			touch(a)
 		elseif op == Op.SETUPV then
-			-- A write through an upvalue escapes the frame; a region bail does
-			-- not roll it back.
-			if region then error("jit: SETUPV inside a hot loop is not supported", 0) end
+			-- A write through an upvalue escapes the frame, which is the same
+			-- thing a table write or a call does, and regions allow those: a
+			-- bail names the op to resume at, so a committed write is never
+			-- re-run.  What a region cannot survive is an upvalue that aliases
+			-- its *own* private slots, because then a nested closure writes
+			-- them behind its back and the region's cached values go stale.
+			-- Only a CLOSURE op can point an upvalue at these slots, so its
+			-- absence anywhere in the proto is the whole test.
+			if region and setupvUnsafe then
+				error("jit: SETUPV inside a hot loop is not supported", 0)
+			end
 			needsCls = true
 			touch(b)
 		elseif op == Op.CLOSE then
@@ -493,6 +610,22 @@ local function compileProto(proto, region, closure)
 		return "pc" .. t
 	end
 
+	-- The JF of a fused comparison compiles to nothing, which is what
+	-- chainSkip already means.  Marked *after* the pass that records jump
+	-- targets, because that pass skips chainSkipped ops too and would then
+	-- never emit the label the fused branch jumps to.  The set comes from the
+	-- Lua side (jit/init.lua) and is a dense array, walked numerically: pairs
+	-- on a table whose keys land in both array and hash can cycle forever.
+	if proto.cmpfuse then
+		for i = 1, #proto.cmpfuse do chainSkip[proto.cmpfuse[i]] = true end
+	end
+	if proto.cmpfuseB then
+		for i = 1, #proto.cmpfuseB do
+			chainSkip[proto.cmpfuseB[i]] = true
+			chainStore[proto.cmpfuseB[i]] = true
+		end
+	end
+
 	-- Extra frame slots, below the register slots: the runtime frame top and
 	-- nres (dynamic ops), the closure pointer (upvalue ops), the open-
 	-- upvalue list head (CLOSURE ops), and the integer-argument marshalling
@@ -517,15 +650,48 @@ local function compileProto(proto, region, closure)
 	local topOff = needsTop and extraSlot() or nil
 	local nresOff = needsTop and extraSlot() or nil
 	local clsOff = needsCls and extraSlot() or nil
+	-- One frame slot per upvalue, immediately below clsOff, holding that
+	-- Upval's `slot` pointer.  The walk to a value is five loads (closure ->
+	-- upvals -> Upval -> slot -> value) and a loop that reads an upvalue every
+	-- iteration pays it every time -- the gmatch scan reads four per byte --
+	-- while only the last load can change, so the rest is resolved once.
+	--
+	-- Reserved only for a function big enough to read its upvalues several
+	-- times per call: the fill is five instructions per upvalue per call, and
+	-- a small hot function reads each one once (`fib` is 14 ops and one
+	-- upvalue, and paying five to save three per call made it 1.9% slower).
+	-- The offsets are `clsOff - 8*k` rather than a table, the condition is
+	-- written out again at each use rather than named, and the knob is read
+	-- with os.getenv() at each site rather than into a local: compileProto is
+	-- at Lua's 60-upvalue ceiling, where one more binding -- a file-level one
+	-- it references, or an inner one a nested emitter captures -- is one too
+	-- many and the whole bundle stops building.
+	if clsOff and nops >= 25 and not os.getenv("LJ_NOUPVCACHE") then
+		extra = extra + proto.numUpvals
+	end
 	local openOff = hasClosure and extraSlot() or nil
 	local scrOff = needsScratch and extraSlot() or nil
 	-- 0.0, for the for-loop step-sign compares (see zero3).
 	local zeroOff = usesFor and extraSlot() or nil
 	if needsScratch then extra = extra + 5 end   -- 6 u64 at scrOff - 8*j
+	-- Arguments for a direct self-call (see emitCall).  The callee reads them
+	-- ascending and the generated frame's register slots descend, so they are
+	-- copied here first -- the same marshalling jitRtCall does, minus the
+	-- call.  This is the one frame area addressed upward, so it is carved out
+	-- of the bottom of the frame rather than hung off extraSlot.
+	local callArgsBase = nil
+	if maxCallArgs > 0 then
+		extra = extra + maxCallArgs
+		callArgsBase = -(SAVED + 8 * (frameReg + 1 + extra))
+	end
 
 	local m = asm.new()
 	local raw = (frameReg + 1) * 8 + extra * 8
 	local frame = ceil((SAVED + raw + 8) / 16) * 16 - 8   -- ≡ 8 (mod 16)
+	-- The function's entry point, for a direct self-call: the call site knows
+	-- it is calling this code but not where the code will be mapped, and a
+	-- label is resolved into a rel32 at emit time.
+	m:label("entry")
 	m:push(rbp)
 	m:mov(rbp, rsp)
 	m:push(rbx)
@@ -555,6 +721,22 @@ local function compileProto(proto, region, closure)
 		m:store(rbp, nresOff, asm.r9) -- for truncating dynamic returns
 	end
 	if clsOff then m:store(rbp, clsOff, asm.r8) end   -- the compiled-from closure
+	-- The upvalue slot pointers, resolved once (see the frame setup for when
+	-- this is worth doing).  `cl->upvals[i]` is fixed for the life of the
+	-- frame, and `u->slot` only moves when the upvalue closes -- which happens
+	-- when the frame that owns it returns, and this frame is inside a call
+	-- from that frame (or the upvalue was already closed, and then the pointer
+	-- is `&u->closed`, equally fixed).  A value written through the pointer is
+	-- still read through the pointer, so only the final load repeats.
+	if clsOff and nops >= 25 and not os.getenv("LJ_NOUPVCACHE") then
+		for k = 1, proto.numUpvals do
+			m:load(rax, rbp, clsOff)
+			m:load(rax, rax, 24)          -- cl->upvals
+			m:load(rax, rax, 8 * (k - 1)) -- the Upval
+			m:load(rax, rax, 16)          -- u->slot
+			m:store(rbp, clsOff - 8 * k, rax)
+		end
+	end
 	if openOff then
 		m:bxor(rax, rax)
 		m:store(rbp, openOff, rax)    -- the open-upvalue list starts empty
@@ -591,6 +773,13 @@ local function compileProto(proto, region, closure)
 			m:load(rax, r13, 8 * r)
 			m:store(rbp, slot(r), rax)
 		end
+		-- LJ_PAD=N pads the region body with N no-op moves (three bytes each).
+		-- A diagnostic, not an optimisation: it changes where the code lands
+		-- and nothing else, which is the only way to tell a placement effect
+		-- from a real one when two instruction sequences that differ by two
+		-- instructions run at speeds four times apart.
+		local pad = tonumber(os.getenv("LJ_PAD") or "") or 0
+		for _ = 1, pad do m:mov(rax, rax) end
 	end
 
 	-- rax = the raw bits of the slot at rbp+off; bails when not a number.
@@ -634,6 +823,22 @@ local function compileProto(proto, region, closure)
 	local function bailTo()
 		if region then bailAt() else m:jmp("bail") end
 	end
+	-- A bail that depends on the flags the caller just set.  bailTo above is
+	-- unconditional, and using it straight after a comparison bails on every
+	-- input -- which is what the two cdata checks in the EQ emitter did, so
+	-- every string comparison in compiled code left the machine code on its
+	-- first instruction and the loop ran one iteration per region entry.
+	local function bailIf(cc)
+		if region then
+			bailSeq = bailSeq + 1
+			local ok = "bok" .. bailSeq
+			m[cc](m, ok)
+			bailAt()
+			m:label(ok)
+		else
+			m[cc](m, "bail")
+		end
+	end
 	-- slot(r) is -(SAVED + 8*(r+1)); recover r when this is a register slot,
 	-- or -1 when it is one of the frame's scratch slots.  Pure integer
 	-- arithmetic: pulling in floor() here would read a global that user code
@@ -643,10 +848,62 @@ local function compileProto(proto, region, closure)
 		if d > 0 and d % 8 == 0 then return d / 8 - 1 end
 		return -1
 	end
+	-- A store of a boxed value leaves that value in the register it came from,
+	-- and the next thing emitted is very often a guard on that same slot: an
+	-- op's result is guarded by the op that consumes it.  Loading it straight
+	-- back out of the frame it was just written to is a wasted load and a
+	-- store-to-load forward, so remember the store and let the guard test the
+	-- register instead.
+	--
+	-- The code length is the whole safety argument: `pendLen` is the length
+	-- right after the store, so `pendLen == m:size()` means nothing has been
+	-- emitted since, and nothing can have overwritten the register in between.
+	-- A label emits no bytes, so a store followed by a branch target still
+	-- counts; any real instruction, including one that reloads rax, does not.
+	--
+	-- LJ_NOPEND=1 disables it (the A/B knob, read inline: a file-level local
+	-- would be one more upvalue for every emitter below).
+	local pendOff, pendReg, pendLen
+	-- The same one-shot cache for the xmm side, where the win is bigger: an
+	-- arithmetic op stores its result to the frame and the next op loads it
+	-- back, and a double stored and reloaded one instruction later is a
+	-- store-to-load forward.  A register-to-register move (or nothing at all,
+	-- when the value is already in the destination) has neither the memory
+	-- access nor the forward.
+	local pendXOff, pendXReg, pendXLen
+	if not os.getenv("LJ_NOPEND") then
+		local store = m.store
+		m.store = function(a, base, disp, rs)
+			store(a, base, disp, rs)
+			if base == rbp then
+				pendOff, pendReg, pendLen = disp or 0, rs, m:size()
+			end
+		end
+		local storesd = m.storesd
+		m.storesd = function(a, base, disp, src)
+			storesd(a, base, disp, src)
+			if base == rbp then
+				pendXOff, pendXReg, pendXLen = disp or 0, src, m:size()
+			end
+		end
+		local loadsd = m.loadsd
+		m.loadsd = function(a, dst, base, disp)
+			if base == rbp and pendXOff == (disp or 0) and pendXLen == m:size() then
+				-- Nothing has been emitted since that store, so the register
+				-- still holds the value the slot does.
+				if pendXReg ~= dst then m:movsd(dst, pendXReg) end
+				return
+			end
+			loadsd(a, dst, base, disp)
+		end
+	end
+
 	local function guardNum(off)
 		local r = regOf(off)
 		if r >= 0 and numericReg[r] then return end
-		m:load(rax, rbp, off)
+		if pendOff ~= off or pendReg ~= rax or pendLen ~= m:size() then
+			m:load(rax, rbp, off)
+		end
 		m:mov(r10, rax)
 		m:band(r10, r15)
 		m:cmp(r10, r15)
@@ -703,10 +960,94 @@ local function compileProto(proto, region, closure)
 		m:call(rax)
 	end
 
+	-- The inline half of a JIT-to-JIT call: recognise a compiled closure and
+	-- enter its machine code directly, with the arguments marshalled into the
+	-- frame's ascending buffer.  Falls to `slow` for anything else -- an
+	-- uncompiled or blacklisted callee, a non-closure, jit.off(), profiling
+	-- on, or a callee that bails -- and `slow` is the runtime helper, which
+	-- decides all of those correctly.
+	--
+	-- Only for a static call wanting exactly one result: that is `fib`'s
+	-- recursion and most calls anywhere, and it is the case where the result
+	-- lands in slot(a) with no copying at all (the helper's `want == 1` path
+	-- passes slotA as the callee's result pointer too).
+	--
+	-- The profiler counts every call into the helper, so while it is on this
+	-- path stays out of the way rather than quietly losing the hot path from
+	-- the report.  It is three instructions.
 	-- Emits a generic CALL through the runtime helper:
 	-- jitRtCall(fn, &slot(a+1), nargs, &slot(a), want, maxout). A dynamic
 	-- argument count reads the frame top; a multiret call stores the new top.
+	--
+	-- A static call wanting one result first tries a direct call to this very
+	-- machine code: when the callee's proto is the proto of the closure this
+	-- frame is running as, the callee *is* this code, with this frame's
+	-- constants, so the call is a `call rel32` to the entry point and crosses
+	-- no C at all.
+	--
+	-- Sound because a proto's compiled code is wired once and never replaced
+	-- (jitCompile only runs while proto->jit is nil), so the same proto means
+	-- the same code page.  Worth it because a compiled-to-compiled call
+	-- otherwise spends more cycles crossing the jitRtCall helper than running:
+	-- this is 41% of `fib`'s instructions, and it takes `fib` from 1.70x
+	-- LuaJIT to parity.  Two limits on where it applies, both structural:
+	-- a whole-function frame only (a region's entry takes the interpreter's
+	-- register array and returns a continuation pc, so this code's own entry
+	-- is not a callable target from one), and a proto with upvalues (the
+	-- closure this frame is running as is what the compare reads, and only
+	-- the prologue's copy of it survives a nested call).
+	--
+	-- The general case -- any other callee -- would first have to recognise
+	-- the callee through its value: object tag, closure kind, proto->jit,
+	-- cdata kind, then the three liveness flags.  That is what the C helper
+	-- already does, and it does it in fewer instructions: the 48-bit mask and
+	-- the flag addresses stay in registers there, while generated code has to
+	-- materialise each with a movabs.  Emitted inline it measured 23% slower
+	-- on fib (docs/jit.md), so only the self-call is inlined.
 	local function emitCall(i, a, b, c, imm)
+		local selfCall = (not noSelfCall) and imm == nil and b > 0 and c == 2
+			and not region and clsOff ~= nil
+		if selfCall then
+			-- The callee's proto, not its closure: the code is shared by every
+			-- closure of the proto, so comparing closures would reject all but
+			-- the one this frame was entered with.  Which is also why the
+			-- callee is handed its own closure in r8 below.
+			m:load(rax, rbp, slot(a))     -- the callee, a boxed Value
+			m:load(r11, rbp, clsOff)      -- the closure this frame runs as: a
+			m:load(r11, r11, 16)          -- raw pointer, as the ABI passes it
+			objTest(rax, r10)             -- never dereference a non-object
+			m:jne("scs" .. i)
+			m:mov(r10, 2 ^ 48 - 1)
+			m:band(rax, r10)              -- ... nor a tagged one
+			m:load(r10, rax, 16)
+			m:cmp(r10, r11)
+			m:jne("scs" .. i)
+			m:mov(asm.r8, rax)            -- r8 is a raw closure, not a Value
+			-- Profiling counts machine-code calls (profJitCall in jitRtCall),
+			-- so a profile run measures the generic path: this one steps
+			-- aside rather than hide its work from the counters.
+			m:mov(r11, rt.profenabled)
+			m:loadl(r11, r11, 0)
+			m:test(r11, r11)
+			m:jne("scs" .. i)
+			for j = 0, b - 2 do
+				m:load(rax, rbp, slot(a + 1 + j))
+				m:store(rbp, callArgsBase + 8 * j, rax)
+			end
+			m:mov(rdi, rbp)
+			m:add(rdi, callArgsBase)
+			m:mov(rsi, b - 1)
+			m:mov(rdx, rbp)
+			m:add(rdx, slot(a))
+			m:mov(rcx, r12)          -- this frame's own constant pool
+			-- r8 is already the callee: it is the closure this frame runs as
+			m:mov(asm.r9, 1)
+			m:call("entry")
+			m:test(rax, rax)
+			m:js("scs" .. i)         -- it bailed: the helper re-runs it
+			m:jmp("scd" .. i)
+			m:label("scs" .. i)
+		end
 		if imm then
 			m:mov(rdi, imm)   -- the known callee, baked as an immediate
 		else
@@ -730,6 +1071,7 @@ local function compileProto(proto, region, closure)
 			m:add(rax, a)
 			m:store(rbp, topOff, rax)
 		end
+		if selfCall then m:label("scd" .. i) end
 	end
 
 	-- type(x) → the boxed interned string, exactly natType's mapping
@@ -804,6 +1146,64 @@ local function compileProto(proto, region, closure)
 	-- re-does the call through the generic runtime helper — exact, because
 	-- the helper applies the full conversions (and produces the proper
 	-- errors) itself.
+	-- `type(v) == "name"`: one test of the operand's own tag, with the name
+	-- resolved at compile time.  The checks are emitType's, reordered so a
+	-- match jumps straight to the boolean instead of loading a string first.
+	-- Kinds: 0 string, 1 table, 2..5 function, 6..7 cdata (vm/value.h).
+	local function emitTypeEq(i, dst, reg, name)
+		-- `reg` is the call's destination; its argument sits after it, which is
+		-- the slot emitType reads.
+		m:load(rax, rbp, slot(reg + 1))
+		local yes, no, done = "tey" .. i, "ten" .. i, "ted" .. i
+		if name == "number" then
+			m:mov(r11, rax)
+			m:band(r11, r15)
+			m:cmp(r11, r15)
+			m:jne(yes)
+		elseif name == "nil" then
+			loadBoxed(r11, 1)
+			m:cmp(rax, r11)
+			m:je(yes)
+		elseif name == "boolean" then
+			loadBoxed(r11, 2)
+			m:cmp(rax, r11)
+			m:je(yes)
+			loadBoxed(r11, 3)
+			m:cmp(rax, r11)
+			m:je(yes)
+		else
+			m:mov(r11, rax)
+			m:sar(r11, 48)
+			m:cmp(r11, -4)
+			m:jne(no)
+			m:mov(r11, 2 ^ 48 - 1)
+			m:band(r11, rax)
+			m:loadb(r11, r11, 0)
+			if name == "string" then
+				m:cmp(r11, 0)
+				m:je(yes)
+			elseif name == "table" then
+				m:cmp(r11, 1)
+				m:je(yes)
+			elseif name == "function" then
+				m:cmp(r11, 2)
+				m:jb(no)
+				m:cmp(r11, 6)
+				m:jb(yes)
+			else
+				m:cmp(r11, 6)
+				m:jae(yes)
+			end
+			m:label(no)
+		end
+		loadBoxed(rax, 2)
+		m:jmp(done)
+		m:label(yes)
+		loadBoxed(rax, 3)
+		m:label(done)
+		m:store(rbp, slot(dst), rax)
+	end
+
 	local function emitInlineCall(i, a, b, c)
 		local info = inlineInfo[i]
 		local plan = info.plan
@@ -1122,17 +1522,25 @@ local function compileProto(proto, region, closure)
 	-- rax and jumps to `done`.  Mirrors tabGet's array fast path exactly.
 	-- rdi/rsi keep the boxed operands for the slow path; r10 is the
 	-- extracted table pointer.
-	local function emitFastGetTab(slow, done, keySlot)
+	-- `proven`: the region's prologue has already checked that rdi is an
+	-- object of kind O_TAB with no flags and no metatable, and nothing in the
+	-- region can have changed that, so the checks here are dead weight (see the
+	-- prologue).  Seven instructions of every array access in a hot loop.
+	local function emitFastGetTab(slow, done, keySlot, proven)
 		-- Table layout (vm/value.h): kind@0, n@16, alen@24, acap@28, arr@32,
 		-- meta@112; O_TAB = 1.  The pointer mask is 2^48-1.
-		objTest(rdi, r11)
-		m:jne(slow)
+		if not proven then
+			objTest(rdi, r11)
+			m:jne(slow)
+		end
 		m:mov(r11, 2 ^ 48 - 1)   -- the object-pointer mask
 		m:mov(r10, rdi)
 		m:band(r10, r11)
-		m:loadb(r11, r10, 0)
-		m:cmp(r11, 1)
-		m:jne(slow)
+		if not proven then
+			m:loadb(r11, r10, 0)
+			m:cmp(r11, 1)
+			m:jne(slow)
+		end
 		m:mov(r11, rsi)
 		m:band(r11, r15)
 		m:cmp(r11, r15)
@@ -1147,9 +1555,9 @@ local function compileProto(proto, region, closure)
 		m:cvtsi2sd(xmm1, rax)
 		m:ucomisd(xmm1, xmm0)
 		m:jne(slow)
-		m:load(r11, r10, 24)   -- alen (zero-extend the low 32 bits)
-		m:shl(r11, 32)
-		m:shr(r11, 32)
+		-- A 32-bit load zero-extends into the whole register, which is what
+		-- the shl/shr pair this replaces was doing by hand.
+		m:loadl(r11, r10, 24)  -- alen
 		m:cmp(rax, r11)
 		m:ja(slow)
 		m:load(r11, r10, 32)   -- t->arr
@@ -1157,9 +1565,241 @@ local function compileProto(proto, region, closure)
 		m:shl(rax, 3)
 		m:add(r11, rax)
 		m:load(rax, r11, 0)
+		-- A nil slot answers itself, unless the table has a metatable: only
+		-- then can __index produce something else.  Bailing on every nil slot
+		-- is what left the `type` benchmark calling the helper for one access
+		-- in seven -- the nil in the middle of its table -- even after every
+		-- element was in the array part.
 		loadBoxed(r11, 1)
 		m:cmp(rax, r11)
+		m:jne(done)
+		m:load(r11, r10, 112)   -- t->meta
+		m:test(r11, r11)
+		m:jne(slow)
+		m:jmp(done)
+	end
+
+	-- Inline hash probe for GETFIELD with a constant string key.  The array
+	-- fast path above cannot answer a string key at all, so every `self.x` and
+	-- every `p:add` in compiled code was a call into jitRtGettab.
+	--
+	-- Two things keep this cheaper than the helper it replaces.  The key is a
+	-- compile-time string, so its hash is baked and there is no key-kind test
+	-- and no runtime hashing; and it probes exactly one slot, because a
+	-- collision or a miss can simply fall through to the helper, which walks
+	-- the rest of the chain correctly.  What is left is the object test, the
+	-- kind byte, a non-zero capacity, and the slot compare.
+	--
+	-- A slot whose value is nil routes to the helper: __index may be what
+	-- answers it, and only the helper knows.
+	local function emitFastGetField(slow, done, hash, dstSlot, tag)
+		local loop, hit = "gfq" .. tag, "gfh" .. tag
+		objTest(rdi, r11)
+		m:jne(slow)
+		m:mov(r11, 2 ^ 48 - 1)
+		m:mov(r10, rdi)
+		m:band(r10, r11)
+		m:loadb(r11, r10, 0)      -- kind
+		m:cmp(r11, 1)             -- O_TAB
+		m:jne(slow)
+		m:load(r11, r10, 20)      -- cap
+		m:test(r11, r11)
 		m:je(slow)
+		-- The walk indexes by byte offset, and the wrap mask is the slot mask
+		-- scaled the same way: cap is a power of two (tabSet doubles it from
+		-- 8), so `(hash << 4) & ((cap-1) << 4)` is `(hash & (cap-1)) * 16`.
+		-- Keeping the offset rather than the address is what leaves the mask
+		-- and the slot base in their own registers.
+		m:dec(r11)                -- (cap - 1) << 4
+		m:shl(r11, 4)
+		m:mov(rax, hash)
+		m:shl(rax, 4)
+		m:band(rax, r11)
+		m:load(asm.r9, r10, 40)   -- slots
+		m:mov(rdx, asm.r9)
+		m:add(rdx, rax)           -- &slots[i]
+		m:load(asm.r8, rdx, 0)    -- slots[i].key
+		m:cmp(asm.r8, rsi)
+		m:je(hit)
+		-- The key is not in the first slot, so keep walking.  This is
+		-- findSlot (vm/tables.h) step for step rather than one probe and a
+		-- call into jitRtGettab; a two-entry table -- what the `methods`
+		-- benchmark builds -- put a field read in C about half the time
+		-- before it.  Nil is built here rather than above so the common
+		-- case, a hit in the first slot, does not pay two instructions for it.
+		m:mov(rcx, r15)
+		m:add(rcx, 1)             -- boxed nil
+		m:label(loop)
+		m:cmp(asm.r8, rcx)
+		m:je(hit)                 -- the first free slot: the same answer
+		m:add(rax, 16)
+		m:band(rax, r11)
+		m:mov(rdx, asm.r9)
+		m:add(rdx, rax)
+		m:load(asm.r8, rdx, 0)
+		m:cmp(asm.r8, rsi)
+		m:jne(loop)
+		m:label(hit)
+		-- Whatever findSlot stopped on, its value is tabGet's answer.  A nil
+		-- value is the one case that is not final: __index may produce
+		-- something, and only the helper knows whether it does.
+		m:load(rax, rdx, 8)       -- slots[i].val
+		loadBoxed(asm.r8, 1)
+		m:cmp(rax, asm.r8)
+		m:je(slow)
+		m:jmp(done)
+	end
+
+	-- A method lookup, with one level of `__index` inlined.  This is SELF's
+	-- lookup only: GETFIELD was changed to use it too and measured worse on
+	-- every benchmark (+3.94% on `strings`, +1.09% on `methods`), because a
+	-- field read usually hits the receiver's own slots and the extra chains
+	-- are then dead code at every site.
+	--
+	-- This is what a method call actually costs.  SELF's own-slot probe
+	-- misses for every method reached through a metatable -- which is every
+	-- method in an ordinary OO program -- and the profile of `methods` shows
+	-- all 999,888 of that benchmark's jitRtGettab calls arriving from SELF,
+	-- each one crossing into C to walk `getmeta` plus two `tabGet`s.
+	--
+	-- The shape it inlines is the common one: the receiver is a table, the
+	-- key is missing from it, `__index` is itself a table, and the key is
+	-- there.  Anything else -- no metatable, a *function* `__index`, a longer
+	-- chain, a non-table receiver -- falls through to the helper, which is
+	-- still the only thing that decides those.  A free slot in the
+	-- receiver with no metatable is nil, and that is answered here.
+	--
+	-- rdi = receiver Value and rsi = key Value on entry.  rdi is spent on the
+	-- `__index` name because the receiver's own register still holds it for
+	-- the slow path, which reloads it.
+	local function emitSelfLookup(slow, done, hash, tag)
+		local p1, h1, m1 = "sq" .. tag, "sh" .. tag, "sm" .. tag
+		local p2, h2 = "sq2" .. tag, "sh2" .. tag
+		local p3, h3 = "sq3" .. tag, "sh3" .. tag
+		local nonil = "sni" .. tag
+
+		objTest(rdi, r11)
+		m:jne(slow)
+		m:mov(r11, 2 ^ 48 - 1)
+		m:mov(r10, rdi)
+		m:band(r10, r11)
+		m:loadb(r11, r10, 0)          -- kind
+		m:cmp(r11, 1)                 -- O_TAB
+		m:jne(slow)
+		m:mov(rdi, rt.mmname)
+		m:load(rdi, rdi, 8 * 0)       -- mmName[MM_INDEX] is "__index"
+		m:mov(rcx, r15)
+		m:add(rcx, 1)                 -- boxed nil
+
+		-- Probe 1: the receiver's own slots for the key.
+		m:load(r11, r10, 20)          -- cap
+		m:test(r11, r11)
+		m:je(m1)
+		m:dec(r11)
+		m:shl(r11, 4)                 -- mask in bytes
+		m:mov(rax, hash)
+		m:shl(rax, 4)
+		m:band(rax, r11)
+		m:load(asm.r9, r10, 40)       -- slots
+		m:mov(rdx, asm.r9)
+		m:add(rdx, rax)
+		m:load(asm.r8, rdx, 0)
+		m:cmp(asm.r8, rsi)
+		m:je(h1)
+		m:label(p1)
+		m:cmp(asm.r8, rcx)
+		m:je(m1)
+		m:add(rax, 16)
+		m:band(rax, r11)
+		m:mov(rdx, asm.r9)
+		m:add(rdx, rax)
+		m:load(asm.r8, rdx, 0)
+		m:cmp(asm.r8, rsi)
+		m:jne(p1)
+		m:label(h1)
+		m:load(rax, rdx, 8)           -- the value
+		m:cmp(rax, rcx)
+		m:je(m1)                      -- nil here is not final: __index
+		m:jmp(done)
+
+		m:label(m1)
+		m:load(asm.r9, r10, 112)      -- t->meta
+		m:test(asm.r9, asm.r9)
+		m:je(nonil)                   -- no metatable: absent is nil
+		m:mov(r11, 2 ^ 48 - 1)
+		m:band(asm.r9, r11)
+		m:loadb(r11, asm.r9, 0)
+		m:cmp(r11, 1)
+		m:jne(slow)                   -- a non-table metatable
+
+		-- Probe 2: meta["__index"].
+		m:load(r11, asm.r9, 20)
+		m:test(r11, r11)
+		m:je(slow)
+		m:dec(r11)
+		m:shl(r11, 4)
+		m:mov(rax, keyHash("__index"))
+		m:shl(rax, 4)
+		m:band(rax, r11)
+		m:load(r10, asm.r9, 40)       -- the receiver is no longer needed
+		m:mov(rdx, r10)
+		m:add(rdx, rax)
+		m:load(asm.r8, rdx, 0)
+		m:cmp(asm.r8, rdi)
+		m:je(h2)
+		m:label(p2)
+		m:cmp(asm.r8, rcx)
+		m:je(slow)
+		m:add(rax, 16)
+		m:band(rax, r11)
+		m:mov(rdx, r10)
+		m:add(rdx, rax)
+		m:load(asm.r8, rdx, 0)
+		m:cmp(asm.r8, rdi)
+		m:jne(p2)
+		m:label(h2)
+		m:load(r10, rdx, 8)           -- the __index value
+		objTest(r10, r11)
+		m:jne(slow)                   -- not an object: a function or absent
+		m:mov(r11, 2 ^ 48 - 1)
+		m:band(r10, r11)
+		m:loadb(r11, r10, 0)
+		m:cmp(r11, 1)
+		m:jne(slow)                   -- not a table
+
+		-- Probe 3: the __index table for the original key.
+		m:load(r11, r10, 20)
+		m:test(r11, r11)
+		m:je(slow)
+		m:dec(r11)
+		m:shl(r11, 4)
+		m:mov(rax, hash)
+		m:shl(rax, 4)
+		m:band(rax, r11)
+		m:load(asm.r9, r10, 40)
+		m:mov(rdx, asm.r9)
+		m:add(rdx, rax)
+		m:load(asm.r8, rdx, 0)
+		m:cmp(asm.r8, rsi)
+		m:je(h3)
+		m:label(p3)
+		m:cmp(asm.r8, rcx)
+		m:je(slow)                    -- absent even there: the helper decides
+		m:add(rax, 16)
+		m:band(rax, r11)
+		m:mov(rdx, asm.r9)
+		m:add(rdx, rax)
+		m:load(asm.r8, rdx, 0)
+		m:cmp(asm.r8, rsi)
+		m:jne(p3)
+		m:label(h3)
+		m:load(rax, rdx, 8)
+		m:cmp(rax, rcx)
+		m:je(slow)                    -- nil: the chain may continue further
+		m:jmp(done)
+
+		m:label(nonil)
+		loadBoxed(rax, 1)
 		m:jmp(done)
 	end
 
@@ -1169,19 +1809,30 @@ local function compileProto(proto, region, closure)
 	-- otherwise; success jumps to `done`.  Mirrors settabFast's array
 	-- writes exactly (a metatable routes stores through __newindex, so it
 	-- always takes the slow path).
-	local function emitFastSetTab(slow, done, keySlot)
-		objTest(rdi, r11)
-		m:jne(slow)
+	-- `proven`: as for emitFastGetTab -- the prologue checked the object tag
+	-- and the kind, so the store drops those two and keeps the flags and the
+	-- metatable, which Lua can change while the loop runs and which a store
+	-- must consult.  The key and growth checks stay for the same reason.
+	local function emitFastSetTab(slow, done, keySlot, proven)
+		if not proven then
+			objTest(rdi, r11)
+			m:jne(slow)
+		end
 		m:mov(r11, 2 ^ 48 - 1)   -- the object-pointer mask
 		m:mov(r10, rdi)
 		m:band(r10, r11)
-		m:loadb(r11, r10, 0)
-		m:cmp(r11, 1)
-		m:jne(slow)
 		-- Table layout (vm/value.h): kind@0, gcMark@1, flags@2, n@16, alen@24,
 		-- acap@28, arr@32, meta@112.  Sealed/frozen tables take the slow path:
 		-- the runtime helper routes through tabSet, which enforces the flags
 		-- (existing keys stay writable on a sealed table).
+		if not proven then
+			m:loadb(r11, r10, 0)
+			m:cmp(r11, 1)
+			m:jne(slow)
+		end
+		-- The flags stay: Lua can freeze or seal a table between one iteration
+		-- and the next, so no region entry can promise they are clear.  The
+		-- metatable check below stays for the same reason.
 		m:loadb(r11, r10, 2)   -- flags
 		m:test(r11, r11)
 		m:jne(slow)
@@ -1202,9 +1853,7 @@ local function compileProto(proto, region, closure)
 		m:load(r11, r10, 112)  -- t->meta
 		m:test(r11, r11)
 		m:jne(slow)
-		m:load(r11, r10, 24)   -- alen
-		m:shl(r11, 32)
-		m:shr(r11, 32)
+		m:loadl(r11, r10, 24)  -- alen
 		m:cmp(rax, r11)
 		m:jbe(done .. "w")    -- occupied slot: raw write
 		m:inc(r11)             -- alen + 1
@@ -1212,17 +1861,13 @@ local function compileProto(proto, region, closure)
 		m:jne(slow)            -- sparse key
 		-- Append: no hash entries (a sparse write could have parked this
 		-- key there), a non-nil value, and room in the array.
-		m:load(r11, r10, 16)   -- t->n
-		m:shl(r11, 32)
-		m:shr(r11, 32)
+		m:loadl(r11, r10, 16)  -- t->n
 		m:test(r11, r11)
 		m:jne(slow)
 		loadBoxed(r11, 1)
 		m:cmp(rdx, r11)
 		m:je(slow)
-		m:load(r11, r10, 28)   -- t->acap
-		m:shl(r11, 32)
-		m:shr(r11, 32)
+		m:loadl(r11, r10, 28)  -- t->acap
 		m:cmp(rax, r11)
 		m:ja(slow)             -- needs growth: the helper reallocs
 		m:storel(r10, 24, rax) -- alen = ai
@@ -1301,6 +1946,13 @@ local function compileProto(proto, region, closure)
 	-- re-checks the current counter rather than restarting the loop, which is
 	-- exactly right — the region has not run yet.
 	local hoisted = {}
+	-- Registers proven to hold a plain table -- an object of kind O_TAB with no
+	-- flags and no metatable -- for the whole region.  The inline table paths
+	-- drop those checks when they are handed one; the prologue below is what
+	-- checks it, once per region entry instead of once per iteration.  Read
+	-- only by code in this function's body (the emitters take it as an
+	-- argument), so it costs no upvalue.
+	local shape = {}
 	if region then
 		local unsafe = {}
 		for i = first, last do
@@ -1319,6 +1971,38 @@ local function compileProto(proto, region, closure)
 				end
 			end
 		end
+		-- Candidate tables: a register an inline GETTAB/SETTAB reads as its
+		-- table, which the region never writes.  The prologue then checks the
+		-- object tag and the kind once, and every access inside the loop is
+		-- seven instructions shorter.
+		--
+		-- What the prologue may hoist is only what cannot change while the
+		-- region runs, and that is a much shorter list than it looks.  A
+		-- table's kind is fixed for its whole life, so it is safe to check
+		-- once.  Its flags and its metatable are not: only Lua can change
+		-- them, and a region may run Lua (a static CALL is allowed in one),
+		-- so those checks stay in the access where they are made.  The
+		-- difference matters in both directions -- a hoisted `meta == NULL`
+		-- guard would also fail on every entry for an object-oriented `self`
+		-- and blacklist, to the interpreter, a loop that used to compile.
+		--
+		-- LJ_NOSHAPE=1 refuses the proof: every table access then re-checks
+		-- the tag and the kind inline, once per access instead of once per
+		-- region entry.  The A/B knob for it, read inline: a file-level local
+		-- here would be one more upvalue for the emitters, and the enclosing
+		-- function is at Lua's ceiling of 60.
+		if not os.getenv("LJ_NOSHAPE") then
+			for i = first, last do
+				local ins = ops[i]
+				local op, a, b = ins[1], ins[2], ins[3]
+				if op == Op.SETTAB then
+					if a >= 1 and not unsafe[a] then shape[a] = true end
+				elseif op == Op.GETTAB then
+					if b >= 1 and not unsafe[b] then shape[b] = true end
+				end
+			end
+		end
+
 		-- Only registers an arithmetic op — or an inlined call's argument —
 		-- would guard are worth a prologue check.  R[0] is the globals table
 		-- and never an arithmetic operand; leaving it out keeps the check set
@@ -1342,10 +2026,40 @@ local function compileProto(proto, region, closure)
 		end
 		local rs = {}
 		for r in pairs(hoisted) do rs[#rs + 1] = r end
-		if #rs > 0 then
-			table.sort(rs)
-			curOp = first   -- a failing check resumes at the FPREP
-			for _, r in ipairs(rs) do guardNum(slot(r)) end
+		for r in pairs(shape) do rs[#rs + 1] = r end
+		table.sort(rs)
+		curOp = first   -- a failing check resumes at the FPREP
+		-- Numeric guards and shape checks both bail to the FPREP, which is
+		-- exact: nothing has run yet.
+		local guardSeq = 0
+		-- Each check jumps to `bad` when it fails and falls through when it
+		-- passes, the opposite way round from guardNum above -- which jumps to
+		-- its `ok` label on *success*, so a body written the same way bails on
+		-- exactly the tables it is meant to accept.  Both end up in the same
+		-- place: the fall-through of a failing check is the bail.
+		local function prologueGuard(body)
+			guardSeq = guardSeq + 1
+			local ok, bad = "pgok" .. guardSeq, "pgbad" .. guardSeq
+			body(bad)
+			m:jmp(ok)
+			m:label(bad)
+			bailAt()
+			m:label(ok)
+		end
+		for _, r in ipairs(rs) do
+			if hoisted[r] then guardNum(slot(r)) end
+			if shape[r] then
+				m:load(rax, rbp, slot(r))
+				prologueGuard(function(bad)
+					objTest(rax, r11)
+					m:jne(bad)
+					m:mov(r11, 2 ^ 48 - 1)
+					m:band(rax, r11)
+					m:loadb(r11, rax, 0)
+					m:cmp(r11, 1)            -- O_TAB
+					m:jne(bad)
+				end)
+			end
 		end
 
 		-- The foreign callee, when the whole body is sealed.
@@ -1374,8 +2088,23 @@ local function compileProto(proto, region, closure)
 		if sealed then
 			for i = first, last do
 				local ins = ops[i]
-				if not chainSkip[i] and OPAQUE[ins[1]] then sealed = false break end
 				local inf = inlineInfo[i]
+				-- The inlined call is itself a CALL, and it is the one op that
+				-- may be here while running non-Lua code; the pointer and
+				-- string argument checks below are exactly what makes its C
+				-- callee unable to call back into Lua.  Three ops that can run
+				-- Lua disqualify on top of OPAQUE, which asks only whether an
+				-- op can *reach* a metamethod: a static CALL (the CALL op the
+				-- OPAQUE table does not list at all), and a method lookup
+				-- (Op.SELF reaches __index for a table that has one).  Any of
+				-- them can call Lua, and Lua can reassign the very upvalue the
+				-- prologue has hoisted.
+				local exempt = inf ~= nil and ins[1] == Op.CALL
+				if not chainSkip[i] and not exempt
+				   and (OPAQUE[ins[1]] or ins[1] == Op.SELF
+				        or (ins[1] == Op.CALL and not inf)) then
+					sealed = false break
+				end
 				if inf then
 					if not inf.guardv or calleeSite then sealed = false break end
 					for _, ty in ipairs(inf.plan.args) do
@@ -1443,6 +2172,13 @@ local function compileProto(proto, region, closure)
 		-- Dispatch by opcode group: a few branches instead of one per opcode,
 		-- so the hot ops (moves, constants, arithmetic, tables) are reached
 		-- after at most two range checks.
+		--
+		-- Each group is a range over Op and is reachable only for the ops in
+		-- it.  A case written into the wrong group is not slow, it is dead,
+		-- and its opcode is emitted as nothing at all: SELF was first written
+		-- into the MOVE..SAR group, which cannot see Op.SELF == 45, and every
+		-- method call compiled to a call on a stale register.  A new opcode
+		-- goes in the group its number falls in.
 		if op <= Op.SAR then
 			-- MOVE..SAR: moves, constants, table ops, arithmetic, bitwise.
 			if op == Op.MOVE then
@@ -1466,14 +2202,17 @@ local function compileProto(proto, region, closure)
 			elseif BINARY[op] then
 				guardNum(slot(b))
 				guardNum(slot(c))
+				-- One operand stays in memory: the operation reads it
+				-- directly, which is one instruction fewer and one fewer live
+				-- register than loading both.
 				m:loadsd(xmm0, rbp, slot(b))
-				m:loadsd(xmm1, rbp, slot(c))
-				m[BINARY[op]](m, xmm0, xmm1)
+				m[BINARY[op] .. "m"](m, xmm0, rbp, slot(c))
 				m:storesd(rbp, slot(a), xmm0)
 			elseif op == Op.GETTAB then
 				m:load(rdi, rbp, slot(b))
 				m:load(rsi, rbp, slot(c))
-				emitFastGetTab("gts" .. i, "gtd" .. i, slot(c))
+				emitFastGetTab("gts" .. i, "gtd" .. i, slot(c),
+					shape[regOf(slot(b))] == true)
 				m:label("gts" .. i)
 				-- A byte-pointer cdata index (the pattern engine's zero-copy
 				-- scan) inlines to a raw byte load; the byte path stores its
@@ -1489,7 +2228,8 @@ local function compileProto(proto, region, closure)
 				m:load(rdi, rbp, slot(a))
 				m:load(rsi, rbp, slot(b))
 				m:load(rdx, rbp, slot(c))
-				emitFastSetTab("sts" .. i, "std" .. i, slot(b))
+				emitFastSetTab("sts" .. i, "std" .. i, slot(b),
+					shape[regOf(slot(a))] == true)
 				m:label("sts" .. i)
 				m:mov(rax, rt.settab)
 				m:call(rax)
@@ -1500,16 +2240,30 @@ local function compileProto(proto, region, closure)
 				-- intern call clobbers rdi, so it runs before the table loads.
 				loadKeyConst(rsi, c)
 				m:load(rdi, rbp, slot(b))
+				if strs[c] then
+					emitFastGetField("gfs" .. i, "gfd" .. i, keyHash(strs[c]), slot(a), i)
+					m:label("gfs" .. i)
+				end
 				m:mov(rax, rt.gettab)
 				m:call(rax)
+				if strs[c] then m:label("gfd" .. i) end
 				m:store(rbp, slot(a), rax)
 			elseif op == Op.SETFIELD then
 				loadKeyConst(rsi, c)
 				m:load(rdi, rbp, slot(a))
 				m:load(rdx, rbp, slot(b))
+				-- An inline store was written and measured: it mirrored
+				-- tabSet's order (grow check first, so the capacity a program
+				-- ends up with is unchanged) and passed every shape, and it
+				-- was +2.15% on `methods`.  settabFast is already the cheap
+				-- case; the emitted probe was more work than the call.
 				m:mov(rax, rt.settab)
 				m:call(rax)
+				if strs[c] then m:label("sfd" .. i) end
 			elseif op == Op.NEWTAB then
+				-- b/c are the constructor's array and hash size hints.
+				m:mov(rdi, b)
+				m:mov(rsi, c)
 				m:mov(rax, rt.newtab)
 				m:call(rax)
 				m:store(rbp, slot(a), rax)
@@ -1619,20 +2373,61 @@ local function compileProto(proto, region, closure)
 				falsy(a)
 				m:jbe(targetLabel(i + 1 + b))
 			elseif op == Op.LT or op == Op.LE then
+				-- chainSkip[i + 1] means the JF behind this comparison is
+				-- not emitted: this op emits its branch instead.  The JF jumps
+				-- when the comparison is falsy, and a NaN comparison is falsy,
+				-- so `jp` comes first and then the negated condition.
+				--
+				-- There are two ways to fold it and they differ in what happens
+				-- to the boolean.  The proven one (`fused`) drops it: nothing
+				-- can observe the register, so the store goes too.  The other
+				-- (`kept`) still stores it, on both paths, and only replaces the
+				-- JF's load-and-test with the flags the comparison already set
+				-- -- which needs no proof at all, because the register file ends
+				-- up exactly as the interpreter would have left it.  Both are
+				-- worth it; only the second one fires in a loop whose
+				-- temporaries are reused.
+				local jf = ops[i + 1]
+				local pair = chainSkip[i + 1] and jf and jf[1] == Op.JF
+					and jf[2] == a
+				local fused = pair and not chainStore[i + 1]
+				local kept = pair and chainStore[i + 1]
+				local toFalse = pair and targetLabel(i + 2 + jf[3]) or ("ltf" .. i)
 				guardNum(slot(b))
 				guardNum(slot(c))
 				m:loadsd(xmm0, rbp, slot(b))
 				m:loadsd(xmm1, rbp, slot(c))
 				m:ucomisd(xmm0, xmm1)
-				m:jp("ltf" .. i)   -- NaN: the compare is false
-				if op == Op.LT then m:jb("ltt" .. i) else m:jbe("ltt" .. i) end
-				m:label("ltf" .. i)
-				loadBoxed(rax, 2)
-				m:jmp("ltd" .. i)
-				m:label("ltt" .. i)
-				loadBoxed(rax, 3)
-				m:label("ltd" .. i)
-				m:store(rbp, slot(a), rax)
+				if fused then
+					m:jp(toFalse)
+					if op == Op.LT then m:jae(toFalse) else m:ja(toFalse) end
+				elseif kept then
+					-- Falsy branches to the JF's target, true falls through to
+					-- the op behind it, and each path stores its own boolean
+					-- before it goes anywhere.
+					m:jp("ltf" .. i)                -- NaN: false
+					if op == Op.LT then m:jb("ltt" .. i) else m:jbe("ltt" .. i) end
+					m:label("ltf" .. i)
+					loadBoxed(rax, 2)
+					m:store(rbp, slot(a), rax)
+					m:jmp(toFalse)
+					m:label("ltt" .. i)
+					loadBoxed(rax, 3)
+					m:store(rbp, slot(a), rax)
+				else
+					m:jp("ltf" .. i)   -- NaN: the compare is false
+					if op == Op.LT then m:jb("ltt" .. i) else m:jbe("ltt" .. i) end
+					m:label("ltf" .. i)
+					loadBoxed(rax, 2)
+					m:jmp("ltd" .. i)
+					m:label("ltt" .. i)
+					loadBoxed(rax, 3)
+					m:label("ltd" .. i)
+					m:store(rbp, slot(a), rax)
+				end
+			elseif op == Op.EQ and typeEq[i] then
+				-- type(v) == "name": the tag test the call would have fed.
+				emitTypeEq(i, a, typeEq[i].reg, typeEq[i].name)
 			elseif op == Op.EQ then
 				-- Bit equality, exactly the interpreter's first check (interned
 				-- strings are bit-equal iff equal).  Raw-unequal values are FALSE
@@ -1658,9 +2453,16 @@ local function compileProto(proto, region, closure)
 				m:band(r11, rax)
 				m:loadb(r11, r11, 0)
 				m:cmp(r11, 7)
-				bailTo()                  -- cdata: compare by value in the interpreter
+				-- cdata compares by value, and the interpreter is what knows
+				-- how: bail for that kind, not for every kind that is not it.
+				-- `jne` here bailed on strings, closures and tables alike --
+				-- every `x == nil` and `s == "literal"` on a non-cdata value --
+				-- which left the `m:cmp(r11, 1)` below unreachable and, in
+				-- `table.concat`, bailed the whole function on every call until
+				-- it was blacklisted.  See docs/jit.md.
+				bailIf("je")
 				m:cmp(r11, 1)
-				m:jne("eqf" .. i)         -- strings and other objects: unequal
+				m:jne("eqf" .. i)         -- strings and closures: unequal
 				-- b is a table: the interpreter decides when c is a table too.
 				objTest(r10, r11)
 				m:jne("eqf" .. i)         -- c is not an object: unequal
@@ -1669,9 +2471,16 @@ local function compileProto(proto, region, closure)
 				m:band(r11, r10)
 				m:loadb(r11, r11, 0)
 				m:cmp(r11, 7)
-				bailTo()                  -- cdata: compare by value in the interpreter
+				-- cdata compares by value, and the interpreter is what knows
+				-- how: bail for that kind, not for every kind that is not it.
+				-- `jne` here bailed on strings, closures and tables alike --
+				-- every `x == nil` and `s == "literal"` on a non-cdata value --
+				-- which left the `m:cmp(r11, 1)` below unreachable and, in
+				-- `table.concat`, bailed the whole function on every call until
+				-- it was blacklisted.  See docs/jit.md.
+				bailIf("je")
 				m:cmp(r11, 1)
-				m:jne("eqf" .. i)         -- strings and other objects: unequal
+				m:jne("eqf" .. i)         -- strings and closures: unequal
 				bailTo()                  -- both tables: the interpreter checks __eq
 				m:label("eqf" .. i)
 				loadBoxed(rax, 2)
@@ -1739,7 +2548,51 @@ local function compileProto(proto, region, closure)
 			-- The constant-operand arithmetic ops (ADDK/SUBK/MULK) sit above
 			-- FLOOP; they are the fast path of the arithmetic group, so handle
 			-- them here with the other tail ops.
-			if op == Op.ADDK or op == Op.SUBK or op == Op.MULK or op == Op.MODK then
+			if op == Op.NEWREC then
+				-- jitRtNewrec(callee, &slot(a+2), b, &K[c]).  The values sit
+				-- above the record slot and descend, which is why the helper is
+				-- handed a pointer and a negative stride (see newRecord).
+				m:load(rdi, rbp, slot(a))
+				m:mov(rsi, rbp)
+				m:add(rsi, slot(a + 2))
+				m:mov(rdx, b)
+				m:mov(rcx, r12)
+				m:add(rcx, 8 * (c - 1))
+				m:mov(rax, rt.newrec)
+				m:call(rax)
+				m:store(rbp, slot(a + 1), rax)
+			elseif op == Op.SETLISTK then
+				-- The helper takes the table and a pointer to the first value.
+				-- Frame slots descend as the register number rises, which is
+				-- why it is given a pointer and not an index.
+				m:load(rdi, rbp, slot(a))
+				m:mov(rsi, rbp)
+				m:add(rsi, slot(b))
+				m:mov(rdx, c)
+				m:mov(rax, rt.setlistk)
+				m:call(rax)
+			elseif op == Op.SELF then
+				-- Both halves of a method lookup: the receiver is the table
+				-- itself, not the result of the lookup, so it goes to the slot
+				-- after the destination before the lookup -- the interpreter's
+				-- order, which also keeps it reachable if the helper collects.
+				-- The lookup half is the whole cost of a method call, so it
+				-- gets the inline probe (see emitSelfLookup).  The receiver's
+				-- own register still holds it, which is why the slow path can
+				-- reload rdi after the fast path spent it.
+				loadKeyConst(rsi, c)
+				m:load(rdi, rbp, slot(b))
+				if slot(a + 1) ~= slot(b) then m:store(rbp, slot(a + 1), rdi) end
+				if strs[c] then
+					emitSelfLookup("sfs" .. i, "sfd" .. i, keyHash(strs[c]), i)
+					m:label("sfs" .. i)
+					m:load(rdi, rbp, slot(b))
+				end
+				m:mov(rax, rt.gettab)
+				m:call(rax)
+				if strs[c] then m:label("sfd" .. i) end
+				m:store(rbp, slot(a), rax)
+			elseif op == Op.ADDK or op == Op.SUBK or op == Op.MULK or op == Op.MODK then
 				local bin
 				if op == Op.ADDK then bin = "addsd"
 				elseif op == Op.SUBK then bin = "subsd"
@@ -1766,18 +2619,21 @@ local function compileProto(proto, region, closure)
 						m:je("bail")
 					end
 				end
-				m:loadsd(xmm1, r12, 8 * (c - 1))
+				-- The constant never leaves memory (the consts blob), so the
+				-- operation reads it directly instead of loading it into a
+				-- register first.
+				local kOff = 8 * (c - 1)
 				m:loadsd(xmm0, rbp, slot(b))
 				if op == Op.MODK then
 					-- x - floor(x/y)*y, exactly the interpreter's formula.
-					m:divsd(xmm0, xmm1)
+					m:divsdm(xmm0, r12, kOff)
 					m:roundsd(xmm0, xmm0, 1)   -- toward -inf
-					m:mulsd(xmm0, xmm1)
+					m:mulsdm(xmm0, r12, kOff)
 					m:loadsd(xmm2, rbp, slot(b))
 					m:subsd(xmm2, xmm0)
 					m:storesd(rbp, slot(a), xmm2)
 				else
-					m[bin](m, xmm0, xmm1)
+					m[bin .. "m"](m, xmm0, r12, kOff)
 					m:storesd(rbp, slot(a), xmm0)
 				end
 			elseif op == Op.FLOOP or op == Op.FFLOOP then
@@ -1802,22 +2658,38 @@ local function compileProto(proto, region, closure)
 					guardNum(slot(a + 1))
 					guardNum(slot(a + 2))
 				end
+				local stepReg, limitReg = xmm1, xmm2
+				if loopRegs and region and stateSafe then
+					stepReg, limitReg = XMM[6], XMM[7]
+				else
+					m:loadsd(xmm2, rbp, slot(a + 1))
+					m:loadsd(xmm1, rbp, slot(a + 2))
+				end
 				m:loadsd(xmm0, rbp, slot(a))
-				m:loadsd(xmm2, rbp, slot(a + 1))
-				m:loadsd(xmm1, rbp, slot(a + 2))
-				m:addsd(xmm0, xmm1)
+				m:addsd(xmm0, stepReg)
 				m:storesd(rbp, slot(a), xmm0)
-				zero3()
-				m:ucomisd(xmm1, xmm3)
-				m:jp("flp" .. i)
+				if not (loopRegs and region and stateSafe) then zero3() end
+				-- Two of these branches are dead when `stateSafe` holds, which
+				-- is the same fact that let the per-iteration number guards go:
+				-- the FPREP validated and coerced the state, the body never
+				-- writes it, so the counter, the limit and the step are numbers
+				-- for the whole loop -- and the VM's number test is
+				-- `(v & QNAN) != QNAN`, which a NaN double fails, so "a number"
+				-- here means a non-NaN double and `ucomisd` cannot set PF.
+				-- Without the branches the step's sign falls straight through to
+				-- the negative path, which is exactly where a NaN went before.
+				-- LJ_NONAAN=1 keeps the branches (the A/B knob).
+				local noNaN = stateSafe and not os.getenv("LJ_NONAAN")
+				m:ucomisd(stepReg, xmm3)
+				if not noNaN then m:jp("flp" .. i) end
 				m:jb("fln" .. i)
 				m:label("flp" .. i)
-				m:ucomisd(xmm0, xmm2)
-				m:jp("fld" .. i)            -- NaN: stop looping
+				m:ucomisd(xmm0, limitReg)
+				if not noNaN then m:jp("fld" .. i) end   -- NaN: stop looping
 				m:jbe(targetLabel(i + 1 + b))  -- it <= fin: loop
 				m:jmp("fld" .. i)
 				m:label("fln" .. i)
-				m:ucomisd(xmm0, xmm2)
+				m:ucomisd(xmm0, limitReg)
 				m:jae(targetLabel(i + 1 + b))  -- it >= fin: loop
 				m:label("fld" .. i)
 				if region and i == last then m:jmp("rexit") end
@@ -1843,6 +2715,12 @@ local function compileProto(proto, region, closure)
 				m:jp("fpd" .. i)            -- NaN: the compare is false, run the body
 				m:jb(targetLabel(i + 1 + b))   -- it < fin: empty range
 				m:label("fpd" .. i)
+				if loopRegs and region then
+					-- The body cannot change these, so they load once.
+					m:loadsd(XMM[7], rbp, slot(a + 1))   -- limit (alias rdi)
+					m:loadsd(XMM[6], rbp, slot(a + 2))   -- step (alias rsi)
+					zero3()                            -- 0.0, for the sign test
+				end
 			elseif op == Op.CLOSURE then
 				-- jitRtClosure(proto, parent, &slot(0), &open): the sub-proto's
 				-- Value sits in the consts blob; the captured registers are
@@ -1857,12 +2735,18 @@ local function compileProto(proto, region, closure)
 				m:call(rax)
 				m:store(rbp, slot(a), rax)
 			elseif op == Op.GETUPV then
-				-- R[a] = *cl->upvals[b - 1]->slot (offsets: vm/value.h).
-				m:load(rax, rbp, clsOff)
-				m:load(rax, rax, 24)            -- cl->upvals
-				m:load(rax, rax, 8 * (b - 1))   -- the Upval
-				m:load(rax, rax, 16)            -- u->slot
-				m:load(rax, rax, 0)
+				if clsOff and nops >= 25 and not os.getenv("LJ_NOUPVCACHE") then
+					-- The prologue cached this upvalue's slot pointer.
+					m:load(rax, rbp, clsOff - 8 * b)
+					m:load(rax, rax, 0)
+				else
+					-- R[a] = *cl->upvals[b - 1]->slot (offsets: vm/value.h).
+					m:load(rax, rbp, clsOff)
+					m:load(rax, rax, 24)            -- cl->upvals
+					m:load(rax, rax, 8 * (b - 1))   -- the Upval
+					m:load(rax, rax, 16)            -- u->slot
+					m:load(rax, rax, 0)
+				end
 				m:store(rbp, slot(a), rax)
 			elseif op == Op.SETUPV then
 				-- *cl->upvals[a - 1]->slot = R[b].

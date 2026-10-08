@@ -472,6 +472,23 @@ local function plainLocalReg(ctx, node)
 	return nil
 end
 
+--- Evaluate `node` for an instruction that reads the value immediately and
+--- nothing else, returning the register to read.  A plain local is already in
+--- one, so it is used where it lives: the instruction that consumes it runs
+--- next, with no operand evaluation in between that could change it, so the
+--- copy to a scratch register bought nothing.  Everything else is compiled
+--- into a fresh register as usual.
+---@param ctx lj.Codegen.Context
+---@param node Node
+---@return number
+local function operandValue(ctx, node)
+	local reg = plainLocalReg(ctx, node)
+	if reg then return reg end
+	reg = allocReg(ctx)
+	compileExpr(ctx, node, reg)
+	return reg
+end
+
 ---@param ctx lj.Codegen.Context
 ---@param node Node
 ---@param dst number
@@ -538,6 +555,37 @@ end
 --- Emit the argument list of a call and the CALL itself. `base` holds the
 --- callee and `argBase` the first argument slot (base+1, or base+2 for a
 --- method call whose receiver is already in place).
+--- The field names of a table constructor a call can build in place, as a run
+--- of `n` consecutive string constants starting at one index, or nil when the
+--- shape does not qualify.  Every field must be named, and both the field count
+--- and the constant index are one byte wide.
+---
+--- The constants are appended directly instead of going through constIdx: the
+--- opcode carries one index and the runtime reads the names from that index up,
+--- so the run has to be contiguous, and reusing an entry constIdx interned
+--- earlier is not worth a second encoding.  Duplicating a name costs one
+--- constant slot; the strings themselves are interned by value either way.
+---@param ctx lj.Codegen.Context
+---@param node Node
+---@return number? index
+---@return number? count
+local function recordNames(ctx, node)
+	if node.type ~= "table" then return nil end
+	local fields = node.fields
+	local n = #fields
+	if n == 0 or n > 255 then return nil end
+	for i = 1, n do
+		if not fields[i].name then return nil end
+	end
+	if ctx.constCount + n > 255 then return nil end
+	local first = ctx.constCount + 1
+	for i = 1, n do
+		ctx.constCount = ctx.constCount + 1
+		ctx.chunk.constants[ctx.constCount] = fields[i].name
+	end
+	return first, n
+end
+
 ---@param ctx lj.Codegen.Context
 ---@param args Node[]
 ---@param base number
@@ -545,6 +593,29 @@ end
 ---@param nres number  wanted result count, or MULTI
 local function emitCall(ctx, args, base, argBase, nres)
 	local n = #args
+	-- `X { foo = 5 }` -- a constructor called with a literal record.  Building
+	-- the table first only for the ctype's __call to read it back is an
+	-- allocation the compiler can delete outright: NEWREC hands the field
+	-- values to the callee, which fills a struct in place when that is what it
+	-- is (see Proto:newRecord).  A callee that is not a struct ctype gets the
+	-- same table as before, so this is not a bet on the callee's identity.
+	if n == 1 and argBase == base + 1 then
+		local k, nf = recordNames(ctx, args[1])
+		if k then
+			local fields = args[1].fields
+			for i = 1, nf do
+				local reg = base + 1 + i
+				ctx.regCount = reg + 1
+				markReg(ctx)
+				compileExpr(ctx, fields[i].value, reg, 1)
+			end
+			ctx.chunk:newRecord(base, nf, k)
+			ctx.regCount = math.max(ctx.regCount, base + 2)
+			markReg(ctx)
+			ctx.chunk:call(base, 1, nres)
+			return
+		end
+	end
 	local nargs = (argBase - base - 1) + n
 	for i, a in ipairs(args) do
 		local reg = argBase + i - 1
@@ -567,18 +638,26 @@ end
 ---@param ctx lj.Codegen.Context
 local function emitCallOn(ctx, node, base, recv, nres)
 	local argBase = base + 1
-	if recv then
-		if node.method then
-			getField(ctx, base, recv, node.method)
-		else
-			ctx.chunk:move(base, recv)
-		end
-	end
 	if node.method then
-		ctx.regCount = math.max(ctx.regCount, argBase + 1)
+		-- SELF is both halves of a method lookup: the method into the call's
+		-- base register and the receiver into the argument slot after it.
+		-- Without it the same work is a GETFIELD plus a MOVE, which every
+		-- method call in the program pays for -- 642 instructions across this
+		-- project's own sources.
+		local k = constIdx(ctx, node.method)
+		ctx.regCount = math.max(ctx.regCount, base + 2)
 		markReg(ctx)
-		ctx.chunk:move(argBase, recv)
-		argBase = argBase + 1
+		if k <= 255 then
+			ctx.chunk:selfGet(base, recv, k)
+		else
+			-- The key field is one byte; a constant past it keeps the
+			-- two-instruction form.
+			getField(ctx, base, recv, node.method)
+			ctx.chunk:move(base + 1, recv)
+		end
+		argBase = base + 2
+	elseif recv then
+		ctx.chunk:move(base, recv)
 	end
 	emitCall(ctx, node.args, base, argBase, nres)
 end
@@ -593,8 +672,15 @@ local function compileCallAt(ctx, node, base, nres)
 	markReg(ctx)
 	if node.method then
 		-- t:m(...) evaluates t once, then passes it as the first argument.
-		local recv = allocReg(ctx)
-		compileExpr(ctx, node.prefix, recv)
+		-- A local stays in its own register: SELF reads it and writes base
+		-- and base+1, so copying it to a scratch first would just add back
+		-- the MOVE that SELF exists to remove.
+		local recv = plainLocalReg(ctx, node.prefix)
+		if recv and recv >= base then recv = nil end
+		if not recv then
+			recv = allocReg(ctx)
+			compileExpr(ctx, node.prefix, recv)
+		end
 		emitCallOn(ctx, node, base, recv, nres)
 	else
 		compileExpr(ctx, node.prefix, base)
@@ -733,9 +819,14 @@ compileExpr = function(ctx, node, dst, nresults)
 		compileBinaryOp(ctx, node, dst, BINOPS[t])
 	elseif t == "not" or t == "unm" or t == "len" or t == "bnot" then
 		local save = ctx.regCount
-		local src = dst
-		if dst < save - 1 then src = allocReg(ctx) end
-		compileExpr(ctx, node.rhs, src)
+		-- One instruction reads the operand and writes dst, so a local
+		-- operand can stay where it is; only a computed one needs a register.
+		local src = plainLocalReg(ctx, node.rhs)
+		if not src then
+			src = dst
+			if dst < save - 1 then src = allocReg(ctx) end
+			compileExpr(ctx, node.rhs, src)
+		end
 		local fn = t == "not" and "logicalNot" or t == "unm" and "unm" or t == "len" and "length" or "bnot"
 		ctx.chunk[fn](ctx.chunk, dst, src)
 		ctx.regCount = save
@@ -805,10 +896,45 @@ compileExpr = function(ctx, node, dst, nresults)
 		local save = ctx.regCount
 		local tReg = dst
 		if dst < save - 1 then tReg = allocReg(ctx) end
-		ctx.chunk:newTable(tReg)
-		local arrIdx = 1
-		local last = node.fields[#node.fields]
-		for _, f in ipairs(node.fields) do
+		local fields = node.fields
+		local last = fields[#fields]
+
+		-- Size the table for what the literal actually holds: positional
+		-- fields in the array part, named and keyed ones in the hash.  Without
+		-- the hint every field is a separate SETTAB that grows the table, and
+		-- growth only appends a non-nil value -- so one nil among the fields
+		-- pushes that field and every field after it into the hash part, where
+		-- the JIT's inline array path can never reach them.  That is why
+		-- `{ 1, "s", nil, true, 2.5, {}, false }` reported two array slots.
+		local arrHint, hashHint = 0, 0
+		for _, f in ipairs(fields) do
+			if f.name or f.key then hashHint = hashHint + 1 else arrHint = arrHint + 1 end
+		end
+		ctx.chunk:newTableSized(tReg, arrHint, hashHint)
+
+		-- The leading run of positional fields is a count the compiler knows,
+		-- so it goes in with one instruction.  A trailing call or `...` has no
+		-- known count and stays on the SETLIST path below; a field after a
+		-- named or keyed one is not a 1-based prefix and stays per-field.
+		local prefix = 0
+		while prefix < #fields do
+			local f = fields[prefix + 1]
+			if f.name or f.key then break end
+			if prefix + 1 == #fields and isMulti(f.value) then break end
+			prefix = prefix + 1
+		end
+		if prefix >= 1 then
+			local vBase = allocRegs(ctx, prefix)
+			for j = 1, prefix do
+				compileExpr(ctx, fields[j].value, vBase + j - 1)
+			end
+			ctx.chunk:setListK(tReg, vBase, prefix)
+			ctx.regCount = vBase
+		end
+
+		local arrIdx = 1 + prefix
+		for i, f in ipairs(fields) do
+			if i <= prefix then goto nextField end
 			local mark = ctx.regCount
 			if f == last and not f.name and not f.key and isMulti(f.value) then
 				-- A trailing call or `...` contributes all of its values.
@@ -818,9 +944,7 @@ compileExpr = function(ctx, node, dst, nresults)
 				compileExpr(ctx, f.value, vBase, MULTI)
 				ctx.chunk:setList(tReg, vBase, iReg)
 			elseif f.name then
-				local vReg = allocReg(ctx)
-				compileExpr(ctx, f.value, vReg)
-				setField(ctx, tReg, f.name, vReg)
+				setField(ctx, tReg, f.name, operandValue(ctx, f.value))
 			else
 				local kReg = allocReg(ctx)
 				if f.key then
@@ -834,6 +958,7 @@ compileExpr = function(ctx, node, dst, nresults)
 				ctx.chunk:setTable(tReg, kReg, vReg)
 			end
 			ctx.regCount = mark
+			::nextField::
 		end
 		if tReg ~= dst then ctx.chunk:move(dst, tReg) end
 		ctx.regCount = save
@@ -1082,7 +1207,7 @@ end
 --- state alone, so the loop can use FFLOOP (no per-iteration type checks).
 local WRITES_A = {}
 for _, op in ipairs({
-	Op.MOVE, Op.LOADK, Op.GETTAB, Op.GETFIELD, Op.NEWTAB, Op.LEN,
+	Op.MOVE, Op.LOADK, Op.GETTAB, Op.GETFIELD, Op.SELF, Op.NEWTAB, Op.LEN,
 	Op.NOT, Op.UNM, Op.BNOT,
 	Op.ADD, Op.SUB, Op.MUL, Op.DIV, Op.IDIV, Op.MOD, Op.POW,
 	Op.ADDK, Op.SUBK, Op.MULK, Op.MODK,
@@ -1097,6 +1222,9 @@ local function opWritesReg(ins, r)
 	local op, a = ins[1], ins[2]
 	if op == Op.CALL or op == Op.VARARG then return true end
 	if op == Op.FPREP then return r >= a and r <= a + 2 end
+	-- SELF writes the slot after its destination too, so the FFLOOP proof
+	-- below cannot treat it as writing `a` alone.
+	if op == Op.SELF then return r == a or r == a + 1 end
 	return WRITES_A[op] and a == r
 end
 
@@ -1280,9 +1408,9 @@ compileStmt = function(ctx, stmt)
 		local labelEnd = newLabel(ctx, "if_end")
 		local labelNext = newLabel(ctx, "if_next")
 
-		local condReg = allocReg(ctx)
-		compileExpr(ctx, stmt.cond, condReg)
-		ctx.regCount = condReg
+		local save = ctx.regCount
+		local condReg = operandValue(ctx, stmt.cond)
+		ctx.regCount = save
 		jumpIfFalseTo(ctx, condReg, labelNext)
 		compileStmt(ctx, stmt.body)
 		-- A branch whose last statement is a return never falls through
@@ -1298,9 +1426,9 @@ compileStmt = function(ctx, stmt)
 			defineLabel(ctx, labelNext)
 			labelNext = newLabel(ctx, "if_next")
 			if eif.cond then
-				local cReg = allocReg(ctx)
-				compileExpr(ctx, eif.cond, cReg)
-				ctx.regCount = cReg
+				local save = ctx.regCount
+				local cReg = operandValue(ctx, eif.cond)
+				ctx.regCount = save
 				jumpIfFalseTo(ctx, cReg, labelNext)
 			end
 			compileStmt(ctx, eif.body)
@@ -1316,9 +1444,9 @@ compileStmt = function(ctx, stmt)
 
 		ctx.loopStack[#ctx.loopStack + 1] = { cont = labelStart, end_ = labelEnd, base = ctx.regCount }
 		defineLabel(ctx, labelStart)
-		local condReg = allocReg(ctx)
-		compileExpr(ctx, stmt.cond, condReg)
-		ctx.regCount = condReg
+		local save = ctx.regCount
+		local condReg = operandValue(ctx, stmt.cond)
+		ctx.regCount = save
 		jumpIfFalseTo(ctx, condReg, labelEnd)
 		compileStmt(ctx, stmt.body)
 		jumpTo(ctx, labelStart)
@@ -1337,9 +1465,9 @@ compileStmt = function(ctx, stmt)
 		defineLabel(ctx, labelStart)
 		compileStmts(ctx, stmt.body)
 		defineLabel(ctx, labelCont)
-		local condReg = allocReg(ctx)
-		compileExpr(ctx, stmt.cond, condReg)
-		ctx.regCount = condReg
+		local save = ctx.regCount
+		local condReg = operandValue(ctx, stmt.cond)
+		ctx.regCount = save
 		closeFrom(ctx, base)
 		jumpIfFalseTo(ctx, condReg, labelStart)
 		defineLabel(ctx, labelEnd)

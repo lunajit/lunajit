@@ -525,3 +525,69 @@ test.it("ffi.addr returns the address of an object as a pointer cdata", function
 		"local t = {}"), "cdata\tcdata\ttrue")
 	test.equal(p("select(2, pcall(ffi.addr, 5))"), "ffi.addr expects an object")
 end)
+
+-- ============================================================================
+-- Record literals (NEWREC)
+--
+-- `X { a = 1 }` builds the record in place: a struct ctype is filled by the
+-- opcode itself, so the table the call used to build never exists.  Anything
+-- else still receives that table, which is what keeps the optimisation
+-- invisible from Lua.
+-- ============================================================================
+
+test.it("a struct constructor takes a record literal", function()
+	test.equal(out([[
+		local ffi = require('ffi')
+		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
+		local p = P { x = 7, y = 2.5 }
+		print(type(p), p.x, p.y)
+	]]), "cdata\t7\t2.5")
+end)
+
+test.it("a record literal needs no parentheses", function()
+	test.equal(out([[
+		local ffi = require('ffi')
+		local P = ffi.struct({ { 'x', ffi.i32 } })
+		print(P{ x = 3 }.x)
+	]]), "3")
+end)
+
+test.it("a record literal reaches a callee that is not a ctype as a table", function()
+	test.equal(out([[
+		local function want(t) return type(t), t.x + t.y end
+		print(want { x = 4, y = 5 })
+		local proxy = setmetatable({}, { __call = function(_, t) return t.x * 2 end })
+		print(proxy { x = 21 })
+	]]), "table\t9\n42")
+end)
+
+test.it("a record literal keeps field evaluation order and duplicate fields", function()
+	test.equal(out([[
+		local ffi = require('ffi')
+		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local log = {}
+		local function e(v) log[#log + 1] = v return v end
+		local p = P { x = e(1), y = e(2) }
+		local q = P { x = e(3), x = e(4) }
+		print(p.x, p.y, q.x, table.concat(log, ","))
+	]]), "1\t2\t4\t1,2,3,4")
+end)
+
+test.it("an unknown field in a record literal is rejected like a table initializer", function()
+	test.equal(out([[
+		local ffi = require('ffi')
+		local P = ffi.struct({ { 'x', ffi.i32 } })
+		print(pcall(function() return P { nope = 1 } end))
+		print(pcall(function() return P({ nope = 1 }) end))
+	]]), "false\tffi: unknown struct field in constructor\nfalse\tffi: unknown struct field in constructor")
+end)
+
+test.it("a record literal still copies from a cdata", function()
+	test.equal(out([[
+		local ffi = require('ffi')
+		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local a = P { x = 1, y = 2 }
+		local b = P(a)
+		print(a.x, b.x, a == b)
+	]]), "1\t1\tfalse")
+end)

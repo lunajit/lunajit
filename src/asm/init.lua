@@ -439,8 +439,27 @@ local function sse(a, prefix, op, dst, src)
 	u8(a, 192 + (rnD % 8) * 8 + (rnS % 8))
 end
 
+-- Scalar-double op with a memory source: same prefix and opcode, but the
+-- ModRM takes the [base + disp] form.  Two of the operands the emitters reach
+-- for are already in memory -- a double in the consts blob (r12) and a value
+-- in the frame (rbp) -- so folding the load into the operation removes an
+-- instruction and, more to the point, a live register.
+local function sseMem(a, prefix, op, dst, base, disp)
+	disp = disp or 0
+	u8(a, prefix)
+	rx(a, false, rn(dst), base and rn(base) or 0)
+	u8(a, 0x0F) u8(a, op)
+	mform(a, rn(dst), base, disp)
+end
+
 --- movsd dst, src (xmm).
 function M.movsd(a, dst, src) sse(a, 0xF2, 0x10, dst, src) end
+--- The memory-source forms: op xmmDst, [base + disp].
+function M.movsdm(a, dst, base, disp) sseMem(a, 0xF2, 0x10, dst, base, disp) end
+function M.addsdm(a, dst, base, disp) sseMem(a, 0xF2, 0x58, dst, base, disp) end
+function M.subsdm(a, dst, base, disp) sseMem(a, 0xF2, 0x5C, dst, base, disp) end
+function M.mulsdm(a, dst, base, disp) sseMem(a, 0xF2, 0x59, dst, base, disp) end
+function M.divsdm(a, dst, base, disp) sseMem(a, 0xF2, 0x5E, dst, base, disp) end
 function M.addsd(a, dst, src) sse(a, 0xF2, 0x58, dst, src) end
 function M.subsd(a, dst, src) sse(a, 0xF2, 0x5C, dst, src) end
 function M.mulsd(a, dst, src) sse(a, 0xF2, 0x59, dst, src) end

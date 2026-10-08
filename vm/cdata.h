@@ -39,6 +39,16 @@ void *valueToPtr(Value v);
 bool cdataGet(CData *c, Value k, Value *out);
 bool cdataSet(CData *c, Value k, Value v);
 
+// The record literal of a constructor call, `X { a = 1, b = 2 }` (NEWREC).
+// `names[i]` is the interned field name of the i'th entry and `vals[i * stride]`
+// its value -- the stride is +1 for the interpreter's ascending register file
+// and -1 for generated code, whose frame slots descend as the register number
+// rises.  The names are compile-time constants that are already interned, so
+// building a record never hashes or interns anything.
+// A struct ctype gets its fields filled in place, so no Lua table exists at any
+// point; anything else gets the table the call would have built anyway.
+Value newRecord(Value fn, const Value *vals, int stride, int n, const Value *names);
+
 // Arithmetic/bitwise results: plain numbers, or cdata of the result type
 // when an operand was cdata (so u32 math wraps like C).  op is the ARITH
 // group index (the opcode minus ADD) or ARITH_UNM for unary minus; the

@@ -32,7 +32,7 @@
 
 int profEnabled;
 
-uint64_t profOps[MODK + 1];
+uint64_t profOps[OP_COUNT];
 uint64_t profExecCount;
 
 // ------------------------------------------------------------- hot-pc map
@@ -111,7 +111,7 @@ void profSlow(int kind) { if (kind >= 0 && kind < 4) slowCount[kind]++; }
 static const char *RT_NAMES[RT_COUNT] = {
     "gettab", "settab", "newtab", "concat", "len", "pow", "globals",
     "str", "call", "vararg", "vpack", "setlist", "closure", "close",
-    "ptrbox", "strbox"
+    "ptrbox", "strbox", "newrec"
 };
 static uint64_t rtCount[RT_COUNT];
 
@@ -130,7 +130,7 @@ void profBail(void) { bails++; }
 
 // -------------------------------------------------------------- report
 
-static const char *OP_NAMES[MODK + 1] = {
+static const char *OP_NAMES[OP_COUNT] = {
     "MOVE", "LOADK", "GETTAB", "SETTAB", "GETFIELD", "SETFIELD",
     "NEWTAB", "LEN", "NOT", "UNM", "BNOT",
     "ADD", "SUB", "MUL", "DIV", "IDIV", "MOD", "POW",
@@ -138,7 +138,7 @@ static const char *OP_NAMES[MODK + 1] = {
     "CONCAT", "EQ", "LT", "LE", "JMP", "JF", "CALL", "RET",
     "CLOSURE", "GETUPV", "SETUPV", "CLOSE", "VARARG", "SETLIST",
     "FPREP", "FLOOP",
-    "ADDK", "SUBK", "MULK", "FFLOOP", "MODK"
+    "ADDK", "SUBK", "MULK", "FFLOOP", "MODK", "SELF", "SETLISTK", "NEWREC"
 };
 
 static const char *SLOW_NAMES[4] = {
@@ -189,15 +189,15 @@ void profPrint(void) {
     }
 
     uint64_t total = 0;
-    for (int i = 0; i <= MODK; i++) total += profOps[i];
+    for (int i = 0; i < OP_COUNT; i++) total += profOps[i];
     fputs("=== lj profile ===\n", stderr);
     fprintf(stderr, "  ops executed: %llu (interpreted + jit-region attribution)\n",
             (unsigned long long)total);
 
     // The ops that ran, most-executed first.
-    uint64_t ok[MODK + 1], ov[MODK + 1];
+    uint64_t ok[OP_COUNT], ov[OP_COUNT];
     size_t n = 0;
-    for (int i = 0; i <= MODK; i++)
+    for (int i = 0; i < OP_COUNT; i++)
         if (profOps[i]) { ok[n] = (uint64_t)i; ov[n] = profOps[i]; n++; }
     sortByCount(ok, ov, n);
     if (n) {
@@ -223,7 +223,7 @@ void profPrint(void) {
         for (size_t i = 0; i < show; i++) {
             Hot *h = &sorted[i];
             const char *name = h->p->srcName ? h->p->srcName : "?";
-            uint8_t op = h->p->code[(size_t)h->pc * 4] <= MODK
+            uint8_t op = h->p->code[(size_t)h->pc * 4] < OP_COUNT
                              ? h->p->code[(size_t)h->pc * 4] : 0;
             uint32_t line = h->p->lines && h->pc < h->p->numOps ? h->p->lines[h->pc] : 0;
             if (line)

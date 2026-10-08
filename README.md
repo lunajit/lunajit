@@ -77,3 +77,86 @@ local Point = ffi.struct({ { "x", ffi.f64 }, { "y", ffi.f64 } })
 local p = Point({ x = 1, y = 2 })
 print(p.x + p.y)  --> 3
 ```
+
+## Syntax lj adds
+
+lj is Lua, plus a few things. Each one is either a compile-time rewrite or a
+new opcode; no existing program changes meaning.
+
+**Type annotations** are documentation. `local x: number = 5`, `local f:
+number[]`, `local t: table<number, foo[]>` and `local function f(a: number)`
+all parse, and the compiler records the text of the type on the declaration
+without a single line of code reading it. Nothing is checked and nothing is
+enforced — write whatever reads well. An annotation ends at the `=` or `,`
+that follows it, at a line break, or at a statement keyword, so a type with
+commas in it (`class<number, string, bool>`, `map<string, list<number>>`) stays
+one annotation.
+
+**A call can take a table constructor or a string directly**, as in Lua:
+
+```lua
+print { 1, 2 }          -- print({ 1, 2 })
+obj:method { v = 42 }   -- obj:method({ v = 42 })
+require "foo"           -- require("foo")
+```
+
+**Decorators** wrap a function declaration:
+
+```lua
+@memoize
+local function fib(n) ... end
+```
+
+is exactly `local fib = memoize(function(n) ... end)`, and the decorated name
+is *not* in scope inside its own body. Decorators stack, innermost first, and
+work on `local function`, `function name`, `function a.b` and `function a:m`
+(where `self` comes first, as always).
+
+**A struct constructor takes its record in place.** `Point { x = 1, y = 2 }`
+compiles to one `NEWREC` instead of building a table for the ctype's `__call`
+to read back, so no table is allocated at all — the fields are written straight
+into the struct. A callee that is not a struct ctype still gets exactly the
+table it always did, so this is not a bet on what the name resolves to:
+
+```lua
+local Point = ffi.struct({ { "x", ffi.f64 }, { "y", ffi.f64 } })
+local p = Point { x = 1, y = 2 }   -- one cdata, zero tables
+```
+
+It also compiles: the whole form is one opcode the JIT emits directly. On a
+twelve-field struct a loop building records ran 1.5x faster than the same loop
+building the table by hand and passing it in.
+
+## Startup
+
+A program that embeds lj and runs its own bytecode starts in **665 us** on this
+machine, against 584 us for LuaJIT and a 396 us `fork`/`exec` floor — 1.14x
+LuaJIT, with lj's own work at 269 us against LuaJIT's 188 us.
+
+`LJ_STARTUP=1 lj program.ljbc` prints every phase to stderr:
+
+```
+startup openLibs           44.5 us
+startup   src/stdlib/init.lua    233.5 us inflate (14725 -> 31814 bytes)
+startup   src/stdlib/init.lua    162.3 us run
+startup stdlib            408.8 us
+startup chunk               3.6 us
+startup TOTAL             457.4 us
+```
+
+The standard library is the only bundle a run always pays for. The compiler is
+inflated and run the first time something is handed *source*, and the JIT the
+first time something gets hot, so a program that loads `.ljbc` never touches
+either.
+
+`LJ_EMBED_RAW` chooses how much of each bundle is compressed at build time:
+
+| `LJ_EMBED_RAW` | binary | bytecode input | source input |
+|---|---|---|---|
+| *(unset)* | 200 KB | 863 us | 1571 us |
+| `stdlib` | 221 KB | 665 us | 1394 us |
+| `all` | 307 KB | 673 us | 1029 us |
+
+A raw bundle skips inflate and is read straight out of `.rodata`, so there is no
+decoded buffer, no copy into it, and none of the page faults filling it costs.
+It is a size-for-latency trade and the default keeps the size.

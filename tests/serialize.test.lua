@@ -37,13 +37,139 @@ end
 -- ljbc images
 -- ============================================================================
 
+-- An independent decoder for the debug table, written against the format
+-- documentation in Proto:serialize rather than against its encoder.  The
+-- debug table is run-length encoded and every consumer (vm/bytecode.c,
+-- src/jit/bytecode.lua) decodes it separately, so a round-trip through a
+-- second implementation is the only check that all three agree.
+---
+--- Decodes every proto's (line, col) table from a serialized proto body,
+--- returning them in read order.
+---@param body string  a proto without the 4-byte magic
+---@return { lines: integer[], cols: integer[] }[]
+local function decodeDebug(body)
+	local p = 1
+	local out = {}
+	local function u8()
+		local v = body:byte(p)
+		p = p + 1
+		return v
+	end
+	local function u16()
+		local lo, hi = body:byte(p, p + 1)
+		p = p + 2
+		return lo + hi * 256
+	end
+	--- Unsigned LEB128.
+	local function varint()
+		local v, shift = 0, 1
+		while true do
+			local b = u8()
+			v = v + (b % 0x80) * shift
+			if b < 0x80 then return v end
+			shift = shift * 128
+		end
+	end
+	local function unzig(v) return v % 2 == 0 and v / 2 or -(v + 1) / 2 end
+	local function readProto()
+		u8() u8() u8()                       -- numParams, hasVararg, numRegs
+		local nupv, nconsts, nops = u16(), u16(), u16()
+		-- Recorded before the nested protos are read, so `out` is in the same
+		-- order as allProtos below; serialize writes them the other way round.
+		local entry = { lines = {}, cols = {}, nops = nops }
+		out[#out + 1] = entry
+		p = p + nupv * 2
+		for _ = 1, nconsts do
+			local tag = u8()
+			if tag == 3 then p = p + 8
+			elseif tag == 4 then
+				local len = u16()
+				p = p + len
+			elseif tag == 5 then readProto() end
+		end
+		p = p + nops * 4
+		local line, col, at = 0, 0, 0
+		while at < nops do
+			local count = varint()
+			line = line + unzig(varint())
+			col = col + unzig(varint())
+			for _ = 1, count do
+				at = at + 1
+				entry.lines[at], entry.cols[at] = line, col
+			end
+		end
+	end
+	readProto()
+	return out
+end
+
+--- Every proto in a chunk, depth first in the order serialize writes them.
+---@param proto lj.Proto
+---@return lj.Proto[]
+local function allProtos(proto)
+	local out = { proto }
+	for _, k in ipairs(proto.constants or {}) do
+		if type(k) == "table" and k.ops then
+			for _, sub in ipairs(allProtos(k)) do out[#out + 1] = sub end
+		end
+	end
+	return out
+end
+
+test.it("the debug table round-trips through an independent decoder", function()
+	local proto = compile([[
+local a = 1
+local b = 2
+
+local function f(x)
+	local t = {}
+	for i = 1, x do
+		t[i] = i * a + b
+	end
+	return t
+end
+
+if a then
+	return f(b)
+end
+return a
+]])
+	local decoded = decodeDebug(proto:serialize())
+	local expected = allProtos(proto)
+	test.equal(#decoded, #expected, "one debug table per proto")
+	for i, want in ipairs(expected) do
+		local got = decoded[i]
+		test.equal(got.nops, want.opCount, "op count of proto " .. i)
+		for op = 1, want.opCount do
+			test.equal(got.lines[op], want.lines[op], "line of proto " .. i .. " op " .. op)
+			test.equal(got.cols[op], want.cols[op], "col of proto " .. i .. " op " .. op)
+		end
+	end
+end)
+
+test.it("the debug table handles single ops, long runs and jumps", function()
+	-- One op: the run is length 1 and both deltas are from zero.
+	local one = decodeDebug(compile("return 1"):serialize())
+	test.equal(#one[1].lines, one[1].nops)
+
+	-- A loop body: many ops sharing one position, then a backward jump to a
+	-- position further up, so the line delta goes negative.
+	local loop = compile("for i = 1, 10 do\n\tlocal x = i\n\tprint(x)\nend\n")
+	local p = loop
+	local got = decodeDebug(p:serialize())[1]
+	for op = 1, p.opCount do
+		test.equal(got.lines[op], p.lines[op], "loop line at op " .. op)
+		test.equal(got.cols[op], p.cols[op], "loop col at op " .. op)
+	end
+end)
+
 test.it("bytecode starts with the ljbc magic", function()
-	test.equal(compile("return 1"):bytecode():sub(1, 4), "ljbc")
+	test.equal(compile("return 1"):bytecode():sub(1, 4), "ljb2")
 end)
 
 test.it("serialize omits the magic so nested protos can embed", function()
 	local proto = compile("return 1")
-	test.equal(proto:bytecode(), "ljbc" .. proto:serialize())
+	test.equal(proto:bytecode(), "ljb2" .. proto:serialize())
 end)
 
 test.it("the header records the parameter count and vararg flag", function()

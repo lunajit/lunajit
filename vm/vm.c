@@ -18,6 +18,9 @@
 // This file keeps only process setup: read the input, start the runtime,
 // run the stdlib, the embedded compiler, and the user's chunk.
 
+// clock_gettime: the startup trace below needs a monotonic clock.
+#define _POSIX_C_SOURCE 199309L
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +29,7 @@
 #include "convert.h"
 #include "error.h"
 #include "gc.h"
+#include "inflate.h"
 #include "interp.h"
 #include "natives.h"
 #include "prof.h"
@@ -36,6 +40,11 @@
 // The embedded images: bytecode for the stdlib, compiler, and JIT bundles,
 // linked in by `just build` from vm/target/*.s (see src/init.lua writeImage).
 // Each is a byte range; the length is END - START.
+//
+// They are stored compressed — raw DEFLATE, which is 40% of the size and
+// therefore worth having when they are most of the binary — so each is
+// inflated before it is read.  The images are the only compressed input: a
+// .ljbc on disk or in a string is read as it stands.
 extern const unsigned char STDLIB[], STDLIB_END[];
 extern const unsigned char COMPILER[], COMPILER_END[];
 extern const unsigned char JIT[], JIT_END[];
@@ -54,12 +63,65 @@ static uint8_t *readAll(FILE *f, size_t *outLen) {
     return buf;
 }
 
+// Startup phases, for LJ_STARTUP=1.  Process startup is the one thing an
+// embedding program cannot amortise, so it is worth being able to see.
+static double nowUs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+}
+
+static int startupTrace(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("LJ_STARTUP") != NULL;
+    return on;
+}
+
 // Loads an ljbc image — or source, compiled through the embedded compiler —
 // and runs its chunk; returns how many values it returned.
+// The embedded bundles below are loaded on demand rather than at startup.
+// Between them they are most of what a short program spends its life on: the
+// jit bundle is ~830us of inflate and run and is not needed until something
+// first gets hot, and the compiler is ~670us and is not needed at all when the
+// input is already bytecode -- which is what an embedding program has.  Each
+// loader is idempotent and re-entrant-safe, because running a bundle can
+// itself trip the trigger that asks for another one.
+static int loadingBundle;
+static int jitLoaded;
+// >0 while an embedded bundle is being executed.  They publish globals in
+// order -- stdlib, then compiler, then jit -- and one that ran early would
+// read a global the previous bundle has not defined yet (with a low
+// LJ_JIT_HOT the standard library's own loops ask for the jit bundle before
+// it has finished assigning `io`).  While this is set the request is refused
+// and the caller resets its counter, so it simply asks again later.
+static int bundleDepth;
+
+static int runEmbedded(const uint8_t *data, size_t size, const char *name,
+                       Value *args, int nargs, Value *ret);
+
+void loadJitBundle(void) {
+    if (jitLoaded || loadingBundle || bundleDepth > 0) return;
+    jitLoaded = 1;
+    loadingBundle = 1;
+    Value ret = NIL;
+    runEmbedded(JIT, (size_t)(JIT_END - JIT), "<jit>", NULL, 0, &ret);
+    loadingBundle = 0;
+}
+
+void loadCompilerBundle(void) {
+    if (!isNil(compilerFn) || loadingBundle) return;
+    loadingBundle = 1;
+    Value ret = NIL;
+    if (runEmbedded(COMPILER, (size_t)(COMPILER_END - COMPILER), "<compiler>", NULL, 0, &ret) > 0)
+        compilerFn = ret;
+    loadingBundle = 0;
+}
+
 static int runImage(const uint8_t *data, size_t size, const char *name, Value *args, int nargs, Value *ret) {
     Value bc = NIL;
-    if (size < 4 || memcmp(data, "ljbc", 4)) {
+    if (size < 4 || memcmp(data, "ljb2", 4)) {
         Value err = NIL;
+        loadCompilerBundle();
         bc = toBytecode(newStr((const char *)data, (uint32_t)size), str("=(command line)"), &err);
         if (isNil(bc)) throwValue(err);
         Str *b = asObj(bc);
@@ -73,7 +135,50 @@ static int runImage(const uint8_t *data, size_t size, const char *name, Value *a
     return run(cl, args, nargs, ret, 1);
 }
 
+// Runs one of the embedded images.  They are compressed (see the externs
+// above), so this decodes the image first.  Nothing keeps a pointer into the
+// decoded bytes — readProto copies the code, the upvalue list, and every
+// string constant — so the buffer goes as soon as the proto exists.
+static int runEmbedded(const uint8_t *data, size_t size, const char *name,
+                       Value *args, int nargs, Value *ret) {
+    double t = nowUs();
+    // The first byte says how the rest is stored (see writeImage): 0 is a bare
+    // DEFLATE stream, 1 is the image itself.
+    int raw = *data != 0;
+    data++;
+    size--;
+    if (raw) {
+        if (startupTrace()) fprintf(stderr, "startup   %-12s %8.1f us raw (%zu bytes)\n", name, nowUs() - t, size);
+        bundleDepth++;
+        int rn = runImage(data, size, name, args, nargs, ret);
+        bundleDepth--;
+        return rn;
+    }
+    size_t len = 0;
+    uint8_t *image = inflate(data, size, &len);
+    if (startupTrace()) fprintf(stderr, "startup   %-12s %8.1f us inflate (%zu -> %zu bytes)\n", name, nowUs() - t, size, len);
+    if (!image) {
+        fputs("lj: corrupt embedded image\n", stderr);
+        exit(1);
+    }
+    t = nowUs();
+    bundleDepth++;
+    int n = runImage(image, len, name, args, nargs, ret);
+    bundleDepth--;
+    if (startupTrace()) fprintf(stderr, "startup   %-12s %8.1f us run\n", name, nowUs() - t);
+    free(image);
+    return n;
+}
+
+static void mark(const char *what, double *last) {
+    if (!startupTrace()) return;
+    double t = nowUs();
+    fprintf(stderr, "startup %-14s %8.1f us\n", what, t - *last);
+    *last = t;
+}
+
 int main(int argc, char **argv) {
+    double t0 = nowUs(), tPhase = t0;
     const char *path = argc > 1 ? argv[1] : "-";
     size_t size;
     uint8_t *data;
@@ -92,22 +197,22 @@ int main(int argc, char **argv) {
     gcRoot(&globals);
     gcRoot(&errValue);
     Value prims = openLibs();
+    mark("openLibs", &tPhase);
 
     Value ret = NIL;
     gcRoot(&compilerFn);
-    runImage(STDLIB, (size_t)(STDLIB_END - STDLIB), "src/stdlib/init.lua", &prims, 1, &ret);
-    if (runImage(COMPILER, (size_t)(COMPILER_END - COMPILER), "<compiler>", NULL, 0, &ret) > 0)
-        compilerFn = ret;
+    runEmbedded(STDLIB, (size_t)(STDLIB_END - STDLIB), "src/stdlib/init.lua", &prims, 1, &ret);
+    mark("stdlib", &tPhase);
     // Whether profiling is on, for the Lua-side jit bundle (it records
     // compile failures for the profiler's report; see src/jit/init.lua).
     // The stdlib has published the native jit table into globals by now.
     tabSet(asObj(tabGet(asObj(globals), str("jit"))), str("_prof"), boo(profEnabled));
-    runImage(JIT, (size_t)(JIT_END - JIT), "<jit>", NULL, 0, &ret);   // publishes the `jit` global
-
     if (runImage(data, size, path, NULL, 0, &ret) > 0) {
         writeValue(stdout, ret);
         putchar('\n');
     }
+    mark("chunk", &tPhase);
+    mark("TOTAL", &t0);
     free(data);
     profPrint();
     gcShutdown();

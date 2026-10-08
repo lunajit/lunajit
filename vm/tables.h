@@ -18,6 +18,17 @@ Table *newTable(void);
 // so a loop that fills them never reallocates.
 Table *newTableSized(uint32_t n, uint32_t h);
 
+// Writes n values into t's array part from index 1, straight into the slots.
+// The compiler sized that part for exactly these fields (see the table
+// constructor in src/compiler/codegen.lua), so they are in bounds.  tabSet is
+// not usable here: it refuses to append a nil, so one nil among a literal's
+// fields would push that field and every field after it into the hash part,
+// where the JIT's inline array path cannot reach them.
+// `src` points at R[1]'s value and `stride` is how to reach R[2], R[3], ...:
+// +1 for the interpreter's ascending register array, -1 for the JIT's frame,
+// whose slots descend.  One core, so the two cannot drift.
+void tabSetListPrefix(Table *t, const Value *src, int n, int stride);
+
 void tabSet(Table *t, Value key, Value v);
 
 // Lua's `#` on a table: the length of the sequence starting at 1.

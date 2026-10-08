@@ -29,6 +29,23 @@ static uint8_t r8(Reader *r) {
 }
 static uint16_t r16(Reader *r) { uint16_t a = r8(r); return a | ((uint16_t)r8(r) << 8); }
 
+// Unsigned LEB128, by way of readFail so a truncated or overlong encoding
+// unwinds the temporary roots readProto pushed.  Five bytes is the most a
+// 32-bit value can need; a sixth continuation byte is a malformed image.
+static uint32_t rvar(Reader *r, size_t base) {
+    uint32_t v = 0;
+    for (int shift = 0; shift <= 28; shift += 7) {
+        if (r->p >= r->end) readFail(base, "truncated bytecode");
+        uint8_t b = *r->p++;
+        v |= (uint32_t)(b & 0x7F) << shift;
+        if (!(b & 0x80)) return v;
+    }
+    readFail(base, "bad debug info");
+}
+
+// Zigzag: even n is n/2, odd n is -(n+1)/2, so a delta either way stays small.
+static int32_t unzig(uint32_t v) { return (int32_t)(v >> 1) ^ -(int32_t)(v & 1); }
+
 Proto *readProto(Reader *r) {
     // The heap is left exactly as it was found, even though a malformed image
     // makes this function throw part-way through: the temporary roots below
@@ -129,26 +146,50 @@ Proto *readProto(Reader *r) {
                 readFail(rootBase, "closure constant out of range");
             break;
         }
-        case GETFIELD: case SETFIELD: case ADDK: case SUBK: case MULK: case MODK: {
+        case GETFIELD: case SETFIELD: case SELF:
+        case ADDK: case SUBK: case MULK: case MODK: {
             if (op[3] > p->numConsts) readFail(rootBase, "constant index out of range");
+            break;
+        }
+        // NEWREC's constant is the field-name list, so it has to be a string:
+        // the handler splits it on NUL and has no length of its own to check.
+        case NEWREC: {
+            // The field names are `op[2]` consecutive string constants
+            // starting at op[3]; the handler indexes them without bounds.
+            uint32_t first = op[3], nf = op[2];
+            if (first < 1 || nf < 1 || first + nf - 1 > p->numConsts)
+                readFail(rootBase, "record field list out of range");
+            for (uint32_t i = 0; i < nf; i++)
+                if (!isKind(p->consts[first + i], O_STR))
+                    readFail(rootBase, "record field name is not a string");
             break;
         }
         default: break;
         }
     }
 
-    // Debug info: the source position of each op, for error tracebacks.
-    size_t dlen = (size_t)p->numOps * 8;
-    if (r->p + dlen > r->end) readFail(rootBase, "truncated bytecode");
+    // Debug info: the source position of each op, for error tracebacks (see
+    // Proto:serialize).  Run-length encoded -- one run per stretch of ops
+    // sharing a position, each a count and the position as a delta from the
+    // previous run's, both zigzag LEB128.  The runs are expanded here into the
+    // per-op arrays the traceback and profiler paths index directly, so those
+    // stay a plain array read and the encoding is confined to this function.
     p->lines = malloc(p->numOps * sizeof(uint32_t) + 1);
     p->cols = malloc(p->numOps * sizeof(uint32_t) + 1);
     if (!p->lines || !p->cols) readFail(rootBase, "out of memory");
-    for (int i = 0; i < p->numOps; i++) {
-        uint32_t ln = 0, cl = 0;
-        for (int j = 0; j < 4; j++) ln |= (uint32_t)r8(r) << (j * 8);
-        for (int j = 0; j < 4; j++) cl |= (uint32_t)r8(r) << (j * 8);
-        p->lines[i] = ln;
-        p->cols[i] = cl;
+    uint32_t line = 0, col = 0, at = 0;
+    while (at < p->numOps) {
+        uint32_t count = rvar(r, rootBase);
+        // A run cannot be empty and cannot run past the op count; either means
+        // the image is malformed, so stop rather than write out of bounds.
+        if (count == 0 || count > p->numOps - at) readFail(rootBase, "bad debug info");
+        line = (uint32_t)((int32_t)line + unzig(rvar(r, rootBase)));
+        col = (uint32_t)((int32_t)col + unzig(rvar(r, rootBase)));
+        for (uint32_t i = 0; i < count; i++) {
+            p->lines[at] = line;
+            p->cols[at] = col;
+            at++;
+        }
     }
     gcPopRoot();
     return p;

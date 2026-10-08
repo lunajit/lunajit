@@ -55,6 +55,8 @@ typedef int (*JitFn)(Value *args, int nargs, Value *ret, const void *consts,
                      void *cl, long nres);
 
 #define JIT_MAX_BAILS 16
+// Its address is published to generated code (jit.rt), which makes the same
+// check inline; a macro cannot be taken the address of.
 
 // Registered once, from run()'s first entry: the collector must mark
 // openLists (see its definition) on every collection.
@@ -126,7 +128,16 @@ static void jitHot(Closure *cl, int fromLoop) {
     // failure would turn the jit off for the whole process.
     Value m = tabGet(asObj(globals), str("jit"));
     Value h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hot")) : NIL;
-    if (!isKind(h, O_CLO)) { p->calls = 0; return; }   // not loaded yet: retry later
+    if (!isKind(h, O_CLO)) {
+        // Not loaded yet.  Pulling the bundle in here is the whole reason it
+        // can stay out of startup: this is the first moment anything has asked
+        // for it.  The counter is reset so the burst that triggered it does not
+        // also count towards a whole-function compile.
+        loadJitBundle();
+        m = tabGet(asObj(globals), str("jit"));
+        h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hot")) : NIL;
+        if (!isKind(h, O_CLO)) { p->calls = 0; return; }
+    }
     p->jit = FALSE;   // blacklist first: a failing compile never retries
     // The Lua-side compiler lowers declared parameters into its generated
     // frame, so ordinary hot calls and whole-function fallbacks may compile
@@ -172,7 +183,14 @@ static void jitHotLoop(Closure *cl, int floopPc) {
     }
     Value m = tabGet(asObj(globals), str("jit"));
     Value h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hotloop")) : NIL;
-    if (!isKind(h, O_CLO)) { p->calls = 0; return; }   // not loaded yet: retry later
+    if (!isKind(h, O_CLO)) {
+        // See jitHot: this is the first moment anything has asked for the
+        // bundle, and it is why the bundle can stay out of startup.
+        loadJitBundle();
+        m = tabGet(asObj(globals), str("jit"));
+        h = isKind(m, O_TAB) ? tabGet(asObj(m), str("_hotloop")) : NIL;
+        if (!isKind(h, O_CLO)) { p->calls = 0; return; }
+    }
     *slot = FALSE;   // blacklist first: a failing compile never retries
     Value args[2] = { obj(cl), num(floopPc + 1) }, ret[1];
     jitCompiling++;
@@ -352,7 +370,10 @@ void jitRtSettab(Value t, Value k, Value v) {
     if (!settabFast(t, k, v)) newindex(t, k, v);
 }
 
-Value jitRtNewtab(void) { PROF_RT(RT_NEWTAB); return obj(newTable()); }
+Value jitRtNewtab(int asize, int hsize) {
+    PROF_RT(RT_NEWTAB);
+    return obj(newTableSized((uint32_t)asize, (uint32_t)hsize));
+}
 
 Value jitRtConcat(Value x, Value y) {
     PROF_RT(RT_CONCAT);
@@ -484,7 +505,42 @@ static int jitRtCallBig(Value fn, const Value *argA, int nargs, Value *slotA,
     Scratch *sc = scratchEnter();
     Value *restrict args = sc->args, *restrict out = sc->out;
     for (int j = 0; j < nargs; j++) args[j] = argA[-j];
-    int got = callDispatch(fn, args, nargs, out, want);
+    // The same direct entry the small path takes, and it is the common case
+    // here: want < 0 ("keep every result") is what a call written as an
+    // operand compiles to -- `s + f(i)`, `f():g()`, `return f()` -- and every
+    // one of those used to leave for callDispatch, which re-recognises the
+    // callee and crosses callJit and jitRunCode to reach one indirect jump.
+    // Measured on `f(i)` in a hot loop: 168 instructions a call against 48 for
+    // the loop body that has no call in it.
+    //
+    // `want` goes through unchanged, which is the whole trick and the reason
+    // this is not the small path: the pool buffer is REGS-sized, so asking a
+    // compiled callee for however many results it has is as safe here as it has
+    // always been for the interpreter path below.  The small path cannot do
+    // that -- its buffer holds four -- and clamping its request to maxout
+    // measured 1.8% slower on `methods`, because a positive want makes the
+    // callee pad the result slots with nils.
+    int got;
+    if (isKind(fn, O_CLO)) {
+        Value jv = ((Closure *)asObj(fn))->proto->jit;
+        if (isKind(jv, O_CD)) {
+            Jit *jit = (Jit *)((CData *)asObj(jv))->data;
+            if (jitEnabled && jit->bails <= JIT_MAX_BAILS) {
+                jit->calls++;
+                got = ((JitFn)jit->code)(args, nargs, out, jit->consts, asObj(fn), want);
+                if (got >= 0) {
+                    if (profEnabled) profJitCall();
+                    int n = want >= 0 ? want : got;
+                    if (n > maxout) fail("too many results");
+                    for (int j = 0; j < n; j++) slotA[-j] = j < got ? out[j] : NIL;
+                    scratchLeave(sc);
+                    return n;
+                }
+                jit->bails++;
+            }
+        }
+    }
+    got = callDispatch(fn, args, nargs, out, want);
     int n = want >= 0 ? want : got;
     if (n > maxout) fail("too many results");
     for (int j = 0; j < n; j++) slotA[-j] = j < got ? out[j] : NIL;
@@ -514,14 +570,62 @@ int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, in
         Value args[SMALL_ARGS];
         for (int j = 0; j < nargs; j++) args[j] = argA[-j];
         if (want > maxout) fail("too many results");
-        // Hand the callee the caller's own result slots instead of a buffer to
-        // be copied out of.  They descend in memory, so the range the caller
-        // reserved is [&slotA[1-want], &slotA[0]]; writing ascending from that
-        // base lands result j in slotA[-j], which is where the copy put it.  A
-        // callee returning fewer results than asked leaves nils behind, which
-        // is the padding rule this path has always had.
-        int got = callDispatch(fn, args, nargs, slotA + 1 - want, want);
-        for (int j = got; j < want; j++) slotA[-j] = NIL;
+        // A callee writes result j to out[j], *ascending*.  The generated
+        // frame stores register r at a lower address the higher r is, so the
+        // caller's own slots run backwards: slotA[-j] is register a+j, and no
+        // ascending pointer walks that.  Handing the callee the caller's slot
+        // range therefore reverses the results -- `local a, b = f()` gave
+        // b, a, and a three-result call was a rotation that left the first
+        // result in the last slot.  With one result there is nothing to
+        // reverse, so that case still avoids the copy; anything more lands in
+        // a small local buffer and is copied into place below.
+        Value results[SMALL_OUT];
+        Value *out = want == 1 ? slotA : results;
+        int got;
+        // A call to compiled code is the common case by a very wide margin,
+        // and it used to cross three C frames to reach one indirect jump:
+        // callDispatch to recognise the callee, callJit to wrap jitRunCode,
+        // and jitRunCode to load `code` and `consts`.  Recognising and
+        // entering here keeps one frame, and this is the only caller that can
+        // afford to: callDispatch is the generic path's front door and cannot
+        // be moved.  Measured on `fib(30)`: 52% of cycles were in those three
+        // functions, against 10% in the generated code they exist to reach.
+        if (isKind(fn, O_CLO)) {
+            Value jv = ((Closure *)asObj(fn))->proto->jit;
+            if (isKind(jv, O_CD)) {
+                Jit *jit = (Jit *)((CData *)asObj(jv))->data;
+                if (jitEnabled && jit->bails <= JIT_MAX_BAILS) {
+                    jit->calls++;
+                    got = ((JitFn)jit->code)(args, nargs, out, jit->consts, asObj(fn), want);
+                    if (got >= 0) {
+                        if (got > want) got = want;
+                        if (profEnabled) profJitCall();
+                    } else {
+                        jit->bails++;
+                        got = run(asObj(fn), args, nargs, out, want);
+                    }
+                    // want == 1 needs no copy -- out *is* slotA -- but a callee
+                    // returning no values must still be padded with nil.  That
+                    // padding is what the old unconditional loop did; dropping
+                    // it left the previous value in the slot, so a generic-for
+                    // iterator that returned nothing appeared to return its own
+                    // function (`#w` then read a closure) and the loop never
+                    // terminated.
+                    if (want == 1) {
+                        if (got < 1) slotA[0] = NIL;
+                        return want;
+                    }
+                    for (int j = 0; j < want; j++) slotA[-j] = j < got ? results[j] : NIL;
+                    return want;
+                }
+            }
+        }
+        got = callDispatch(fn, args, nargs, out, want);
+        if (want == 1) {
+            if (got < 1) slotA[0] = NIL;
+            return want;
+        }
+        for (int j = 0; j < want; j++) slotA[-j] = j < got ? results[j] : NIL;
         return want;
     }
     return jitRtCallBig(fn, argA, nargs, slotA, want, maxout);
@@ -550,6 +654,21 @@ Value jitRtVarargPack(const Value *va, int nva) {
 
 // SETLIST: t[idx + j] = slotB[-j] for j in 0..count-1, like the
 // interpreter's case but reading the generated code's descending slots.
+// R[a][1..c] = R[b..b+c-1] for generated code: the same write the SETLISTK
+// handler makes, on the generated code's descending slots.
+// NEWREC for compiled code.  The field values sit above the record slot and
+// descend, so the helper walks them with stride -1 (see newRecord).
+Value jitRtNewrec(Value fn, const Value *vals, int n, const Value *names) {
+    PROF_RT(RT_NEWREC);
+    return newRecord(fn, vals, -1, n, names);
+}
+
+Value jitRtSetlistK(Value t, const Value *src, int count) {
+    PROF_RT(RT_SETLIST);
+    tabSetListPrefix(asObj(t), src, count, -1);
+    return NIL;
+}
+
 void jitRtSetlist(Value t, Value idx, const Value *slotB, int count) {
     PROF_RT(RT_SETLIST);
     if (!isKind(t, O_TAB)) fail("attempt to index a non-table value");
@@ -739,6 +858,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         [MOVE] = &&L_MOVE, [LOADK] = &&L_LOADK,
         [GETTAB] = &&L_GETTAB, [SETTAB] = &&L_SETTAB,
         [GETFIELD] = &&L_GETFIELD, [SETFIELD] = &&L_SETFIELD,
+        [SELF] = &&L_SELF, [SETLISTK] = &&L_SETLISTK, [NEWREC] = &&L_NEWREC,
         [NEWTAB] = &&L_NEWTAB, [LEN] = &&L_LEN,
         [NOT] = &&L_NOT, [UNM] = &&L_UNM, [BNOT] = &&L_BNOT,
         [ADD] = &&L_ADD, [SUB] = &&L_SUB, [MUL] = &&L_MUL,
@@ -791,6 +911,19 @@ L_GETFIELD: {
             if (!gettabFast(t, k, &R[a])) R[a] = index(t, k);
             NEXT();
         }
+L_SELF: {
+            curEf->ip = i;
+            // The receiver is the table itself, not the result of the lookup:
+            // a method reached through __index still gets the original object
+            // as self.  It is stored before the lookup, because that can run a
+            // metamethod that allocates, and R[b] may be the slot being
+            // overwritten when the table already sits in the call's base.
+            Value t = R[b];
+            R[a + 1] = t;
+            Value k = constKey(p, c);
+            if (!gettabFast(t, k, &R[a])) R[a] = index(t, k);
+            NEXT();
+        }
 L_SETTAB: {
             curEf->ip = i;
             Value t = R[a], k = R[b], v = R[c];
@@ -803,7 +936,13 @@ L_SETFIELD: {
             if (!settabFast(t, k, v)) newindex(t, k, v);
             NEXT();
         }
-L_NEWTAB: curEf->ip = i; R[a] = obj(newTable()); NEXT();
+L_NEWTAB: {
+            curEf->ip = i;
+            // b/c are the compiler's size hints; both zero is the plain form
+            // and newTableSized reduces to it.
+            R[a] = obj(newTableSized(b, c));
+            NEXT();
+        }
 L_LEN: curEf->ip = i; R[a] = isKind(R[b], O_STR) ? num(((Str *)asObj(R[b]))->len) : jitRtLen(R[b]); NEXT();
 L_NOT: R[a] = boo(isFalsy(R[b])); NEXT();
 L_UNM: {
@@ -1193,7 +1332,21 @@ L_FPREP: {
                             profRegion(pp, thisPc, iters);              \
                         }                                               \
                         int cont = jitRunCode(j, cl, R, 0, R, 0);      \
-                        if (cont > 0) { ip = code + (size_t)(cont - 1) * 4; NEXT(); } \
+                        if (cont > 0) {                                 \
+                            /* Completing the loop and bailing both return a */ \
+                            /* positive pc: completion is the one after the  */ \
+                            /* FLOOP, which is thisPc + 2.  A bail has to be */ \
+                            /* counted here or a region that fails every     */ \
+                            /* iteration is never blacklisted and silently   */ \
+                            /* runs one iteration per entry forever -- which */ \
+                            /* is exactly how a comparison that bailed on    */ \
+                            /* every input stayed invisible.                 */ \
+                            if (cont != thisPc + 2) {                   \
+                                if (profEnabled) profBail();            \
+                                j->bails++;                             \
+                            }                                           \
+                            ip = code + (size_t)(cont - 1) * 4; NEXT();  \
+                        }                                               \
                         if (profEnabled) profBail();                    \
                         j->bails++;                                     \
                         /* Fallback: resume at the FPREP (the back-edge */ \
@@ -1245,6 +1398,21 @@ L_SETLIST: {
             Table *t = asObj(R[a]);
             double idx = asNum(R[c]);
             for (int j = b; j < top; j++) tabSet(t, num(idx + (j - b)), R[j]);
+            NEXT();
+        }
+L_SETLISTK: {
+            curEf->ip = i;
+            if (!isKind(R[a], O_TAB)) fail("attempt to index a non-table value");
+            tabSetListPrefix(asObj(R[a]), &R[b], c, 1);
+            NEXT();
+        }
+L_NEWREC: {
+            curEf->ip = i;
+            // A struct ctype fills its fields in place, so `X { a = 1 }` never
+            // allocates the table the call used to build; anything else gets
+            // that table.  The values live in the frame, which is a GC root,
+            // so no extra rooting is needed across the allocations inside.
+            R[a + 1] = newRecord(R[a], &R[a + 2], 1, b, &p->consts[c]);
             NEXT();
         }
 L_BADOP: fail("bad opcode");

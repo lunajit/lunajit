@@ -25,11 +25,11 @@ void profHotAdd(Proto *p, uint32_t pc, uint64_t n);
 
 // One interpreted op executed. The per-op count is exact; the per-pc hot
 // map is sampled (every 64th op) to keep profiling overhead reasonable.
-// One slot per opcode; MODK is the last op in the enum (bytecode.h), so
-// the array covers every op the interpreter and the JIT can execute.  Keep
-// this in sync with bytecode.h — an OOB write here would land on the
-// other profiler statics (bails/fnCompiled/regionCompiled).
-extern uint64_t profOps[MODK + 1];
+// One slot per opcode, sized by the enum's OP_COUNT sentinel so a new opcode
+// cannot fall off the end: an OOB write here lands on the other profiler
+// statics (bails/fnCompiled/regionCompiled) and reports nonsense rather than
+// crashing.
+extern uint64_t profOps[OP_COUNT];
 // The per-op gate.  `if (profEnabled)` here is a load of a mutable global plus
 // a test-and-branch at EVERY dispatch in the interpreter, inlined at all 46
 // handlers -- measured at 2.1 instructions per executed op, about 11% of
@@ -78,7 +78,7 @@ void profSlow(int kind);
 enum {
     RT_GETTAB, RT_SETTAB, RT_NEWTAB, RT_CONCAT, RT_LEN, RT_POW, RT_GLOBALS,
     RT_STR, RT_CALL, RT_VARARG, RT_VPACK, RT_SETLIST, RT_CLOSURE, RT_CLOSE,
-    RT_PTRBOX, RT_STRBOX, RT_COUNT
+    RT_PTRBOX, RT_STRBOX, RT_NEWREC, RT_COUNT
 };
 
 // A call into a jitRt* runtime helper from generated code (RT_* above).

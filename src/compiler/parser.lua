@@ -294,6 +294,8 @@ local validate = require("lj.compiler.validate")
 
 local span = require("lj.compiler.span")
 
+local sub, find = string.sub, string.find
+
 ---@format disable-next
 local operators = {
 	["or"]  = { prec = 1     }, ["and"]  = { prec = 2     }, ["||"]   = { prec = 1     }, ["&&"]  = { prec = 2      },
@@ -411,6 +413,78 @@ function Parser:parseUnary()
 	if self:consume("#") then return { type = "len", rhs = self:consumePrefix() } end
 	if self:consume("~") then return { type = "bnot", rhs = self:consumePrefix() } end
 	return self:consumeAtom()
+end
+
+--- Tokens that end a type annotation written at nesting depth zero.
+--- The keywords are what bounds the damage from an odd annotation: they can
+--- never continue a type, so it stops instead of eating a statement.
+local typeStops = {
+	["="] = true, [","] = true, [")"] = true, ["}"] = true, [";"] = true,
+	["in"] = true, ["do"] = true, ["then"] = true, ["end"] = true,
+	["local"] = true, ["return"] = true, ["if"] = true, ["while"] = true,
+	["for"] = true, ["repeat"] = true, ["until"] = true, ["break"] = true,
+	["goto"] = true, ["else"] = true, ["elseif"] = true,
+}
+
+--- How a token moves the type-nesting depth.  `>>` is a single token (a
+--- shift), so `map<string, list<number>>` closes two levels at once; without
+--- that the annotation never returns to depth zero and swallows the line.
+local typeDepth = {
+	["<"] = 1, ["("] = 1, ["["] = 1, ["{"] = 1, ["<<"] = 2,
+	[">"] = -1, [")"] = -1, ["]"] = -1, ["}"] = -1, [">>"] = -2,
+}
+
+--- Consumes a `: type` annotation and returns its source text.
+---
+--- Types are documentation: the parser records the text and nothing reads it,
+--- so the grammar only has to be forgiving enough to find where the type ends.
+--- `<`, `(`, `[` and `{` open a nested type, so commas inside `table<a, b>`
+--- or a function type do not terminate it; at depth zero the annotation ends
+--- at whatever follows a type in a declaration (`=`, `,`, `)`), at a statement
+--- keyword, or at a line break -- the last one is what lets `local x: T` with
+--- no initializer stop before the next statement.
+---@return string?
+function Parser:consumeTypeAnnotation()
+	if not self:consume(":") then return nil end
+	local first, last, depth = nil, nil, 0
+	while true do
+		local tok = self.tokens[self.i]
+		if not tok then break end
+		if depth == 0 and typeStops[tok.type] then break end
+		-- A line break at depth zero ends the annotation, which is what lets
+		-- `local x: T` with no initializer stop before the next statement.
+		if depth == 0 and last and find(sub(self.src, last.e, tok.s - 1), "\n", 1, true) then break end
+		local d = typeDepth[tok.type]
+		if d then
+			if depth + d < 0 then break end   -- the annotation's container closes here
+			depth = depth + d
+		end
+		self.i = self.i + 1
+		first = first or tok
+		last = tok
+	end
+	if not first then return "" end
+	return sub(self.src, first.s, last.e - 1)
+end
+
+--- One annotated name: `x` or `x: table<number, foo[]>`.
+---@return Node
+function Parser:parseAnnotatedName()
+	local n = self:assert(self:ident(), "expected identifier")
+	local node = { type = "ident", value = n.value }
+	local ty = self:consumeTypeAnnotation()
+	if ty then node.annotation = ty end
+	return node
+end
+
+--- Identifiers separated by commas, each optionally annotated with a type.
+---@return Node[]
+function Parser:parseAnnotatedNames()
+	local names = { self:parseAnnotatedName() }
+	while self:consume(",") do
+		names[#names + 1] = self:parseAnnotatedName()
+	end
+	return names
 end
 
 function Parser:consumeAtom()
@@ -536,11 +610,20 @@ function Parser:consumePrefix(noColon)
 		elseif self:consume("(") then
 			local args = self:delimited(self.exprParser)
 			node = { type = "call", prefix = node, args = args }
+		elseif self:peek("{") or self:peek("string") then
+			-- Lua's argument shorthand: `f{...}` and `f"..."` are `f({...})`
+			-- and `f("...")`.  `X { foo = 5 }` is the ffi case that needs it.
+			node = { type = "call", prefix = node, args = { self:consumeAtom() } }
 		elseif not noColon and (self.ternary or 0) == 0 and self:consume(":") then
 			local method = self:assert(self:ident(), "expected method name")
-			self:assert(self:consume("("), "expected '('")
-			local args = self:delimited(self.exprParser)
-			node = { type = "call", prefix = node, method = method.value, args = args }
+			if self:consume("(") then
+				local args = self:delimited(self.exprParser)
+				node = { type = "call", prefix = node, method = method.value, args = args }
+			elseif self:peek("{") or self:peek("string") then
+				node = { type = "call", prefix = node, method = method.value, args = { self:consumeAtom() } }
+			else
+				self:_error("expected '(' after method name")
+			end
 		else
 			break
 		end
@@ -598,6 +681,7 @@ end
 function Parser:parseFuncBody()
 	self:assert(self:consume("("), "expected '('")
 	local params = {}
+	local paramTypes
 	local vararg = false
 	local varargName = nil
 	while not self:consume(")") do
@@ -612,13 +696,16 @@ function Parser:parseFuncBody()
 		end
 		local p = self:assert(self:ident(), "expected parameter name")
 		params[#params + 1] = p.value
+		local ty = self:consumeTypeAnnotation()
+		if ty then paramTypes = paramTypes or {}; paramTypes[#params] = ty end
 		if not self:consume(",") then
 			self:assert(self:consume(")"), "expected ')'")
 			break
 		end
 	end
 	local body = self:assert(self:consumeBlock(nil, "end"), "expected function body")
-	return { type = "func", params = params, vararg = vararg, varargName = varargName, body = body }
+	return { type = "func", params = params, vararg = vararg, varargName = varargName,
+		paramTypes = paramTypes, body = body }
 end
 
 function Parser:consumeBlock(start, finish)
@@ -648,8 +735,58 @@ function Parser:consumeIfBody()
 	end
 end
 
+--- `@dec` ... `@dec` before a function declaration wraps the function value,
+--- so `@dec local function f() end` is `local f = dec(function() end)` and
+--- `@dec function t.f() end` is `t.f = dec(function() end)`.  The innermost
+--- decorator (the one nearest the declaration) is applied first.
+---@param decs Node[]
+---@param isLocal boolean
+---@return Node
+function Parser:parseDecoratedFunction(decs, isLocal)
+	local name = self:assert(self:ident(), "expected function name")
+	local vars = { { type = "ident", value = name.value } }
+	local selfParam = false
+	if not isLocal then
+		while true do
+			if self:consume(".") then
+				local field = self:assert(self:ident(), "expected field name")
+				vars[#vars] = { type = "dot", prefix = vars[#vars], field = field.value }
+			elseif self:consume(":") then
+				local method = self:assert(self:ident(), "expected method name")
+				vars[#vars] = { type = "dot", prefix = vars[#vars], field = method.value }
+				selfParam = true
+				break
+			else
+				break
+			end
+		end
+	end
+	local funcNode = self:parseFuncBody()
+	if selfParam then table.insert(funcNode.params, 1, "self") end
+	local expr = funcNode
+	for i = #decs, 1, -1 do
+		expr = { type = "call", prefix = decs[i], args = { expr } }
+	end
+	if isLocal then
+		-- No `recursive`: the decorated name is not in scope inside the body,
+		-- exactly as `local f = dec(function() end)` would leave it.
+		return { type = "local", vars = { { type = "ident", value = name.value } }, exprs = { expr } }
+	end
+	return { type = "assign", vars = vars, exprs = { expr } }
+end
+
 function Parser:consumeStmtImpl()
 	while self:consume(";") do end
+	if self:consume("@") then
+		local decs = {}
+		while true do
+			decs[#decs + 1] = self:assert(self:consumePrefix(), "expected decorator expression")
+			if not self:consume("@") then break end
+		end
+		local isLocal = self:consume("local")
+		self:assert(self:consume("function"), "a decorator must precede a function declaration")
+		return self:parseDecoratedFunction(decs, isLocal)
+	end
 	if self:consume("if") then
 		local cond = self:assert(self:consumeExpr(), "expected expression")
 		self:assert(self:consume("then"), "expected 'then'")
@@ -682,7 +819,7 @@ function Parser:consumeStmtImpl()
 			-- `recursive`: the name is in scope inside its own body.
 			return { type = "local", recursive = true, vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
 		end
-		local vars = self:separated(self.identParser)
+		local vars = self:parseAnnotatedNames()
 		if self:consume("=") then
 			local exprs = self:separated(self.exprParser)
 			return { type = "local", vars = vars, exprs = exprs }
@@ -697,7 +834,7 @@ function Parser:consumeStmtImpl()
 			local funcNode = self:parseFuncBody()
 			return { type = "local", isConst = true, recursive = true, vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
 		end
-		local vars = self:separated(self.identParser)
+		local vars = self:parseAnnotatedNames()
 		if self:consume("=") then
 			local exprs = self:separated(self.exprParser)
 			return { type = "local", isConst = true, vars = vars, exprs = exprs }
@@ -790,7 +927,7 @@ function Parser:consumeStmtImpl()
 	end
 
 	if self:consume("for") then
-		local first = self:assert(self:ident(), "expected identifier")
+		local first = self:parseAnnotatedName()
 		if self:consume("=") then
 			local start = self:assert(self:consumeExpr(), "expected expression")
 			self:assert(self:consume(","), "expected ','")
@@ -802,7 +939,7 @@ function Parser:consumeStmtImpl()
 		else
 			local idents = { first.value }
 			while self:consume(",") do
-				idents[#idents + 1] = self:assert(self:ident(), "expected identifier").value
+				idents[#idents + 1] = self:parseAnnotatedName().value
 			end
 			self:assert(self:consume("in"), "expected 'in'")
 			local exprs = self:separated(self.exprParser)

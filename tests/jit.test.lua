@@ -898,6 +898,96 @@ test.it("compiled runtime calls survive garbage collections", function()
 	]]), "ab")
 end)
 
+test.it("a folded comparison still leaves its boolean in the register", function()
+	-- The JF behind a comparison folds into the comparison's flags, and the
+	-- proof that licenses dropping the boolean outright (the strict one) wants
+	-- the destination written and read once in the whole proto -- which
+	-- register reuse defeats, so in a real loop the fold keeps the store
+	-- instead.  This is what that has to get right: `small` is compared once
+	-- and read by *two* ifs, so the second one sees the register the fold
+	-- wrote.  Drop the store and f(5) comes back 52 rather than 22.
+	test.equal(out([[
+		local function f(n)
+			local count = 0
+			for i = 1, n do
+				local small = i < 3
+				if small then count = count + 1 end
+				if small then count = count + 10 end
+			end
+			return count
+		end
+		print(f(200), f(1), f(5))
+	]]), "22\t11\t22")
+end)
+
+test.it("a folded comparison keeps the NaN rule", function()
+	-- A NaN comparison is false, and the fold branches on the flags, so `jp`
+	-- has to come before the negated condition -- the same order the unfolded
+	-- form gets by building the boolean first.
+	test.equal(out([[
+		local nan = 0 / 0
+		local function g(n)
+			local t, fl = 0, 0
+			for i = 1, n do
+				if nan < i then t = t + 1 else fl = fl + 1 end
+			end
+			return t, fl
+		end
+		-- Both results, one call each: a call that is not the last argument is
+		-- truncated to one value, which would hide the count this checks.
+		local t1, f1 = g(200)
+		local t2, f2 = g(3)
+		print(t1, f1, t2, f2)
+	]]), "0\t200\t0\t3")
+end)
+
+test.it("a table that gains a metatable keeps the region honest", function()
+	-- The region's prologue checks the object tag and the kind once, because
+	-- those cannot change while the loop runs.  The flags and the metatable
+	-- stay in each access, because Lua can change those -- and here the test
+	-- installs one *between* two runs of an already-compiled loop, so the
+	-- prologue's assumptions are a loop-entry old.  `t` is a parameter and
+	-- not an upvalue on purpose: a table that arrives through an upvalue is
+	-- re-loaded inside the region, so it is never a candidate and the proof
+	-- would not be exercised at all.  The new keys must go
+	-- through __newindex (each value lands ten times its own), the first run
+	-- must be unaffected, and the loop must still be compiled afterwards: a
+	-- guard that also demanded `meta == NULL` would bail on every entry from
+	-- here on and blacklist a loop that used to run in machine code.
+	test.equal(out([[
+		local function loop(t, n)
+			local s = 0
+			for i = 9, n do
+				t[i] = i
+				s = s + t[i]
+			end
+			return s
+		end
+		local t = {}
+		for i = 1, 8 do t[i] = i end
+		local first = loop(t, 300)
+		local compiled = jit.iscompiled(loop)
+		setmetatable(t, { __newindex = function(tt, k, v) rawset(tt, k, v * 10) end })
+		local second = loop(t, 400)
+		print(first, compiled, second, t[301], t[400], jit.iscompiled(loop))
+	]]), "45114\ttrue\t395614\t3010\t4000\ttrue")
+end)
+
+test.it("a table with a metatable from the start still compiles", function()
+	-- The guard proves the tag and the kind, which every table has, metatable
+	-- or not, so a loop that reads an object-oriented table stays in machine
+	-- code.  __index answers every key, so the sum is the triangle number.
+	test.equal(out([[
+		local function sum(t, n)
+			local s = 0
+			for i = 1, n do s = s + t[i] end
+			return s
+		end
+		local t = setmetatable({}, { __index = function(_, k) return k end })
+		print(sum(t, 300), jit.iscompiled(sum), sum(t, 3))
+	]]), "45150\ttrue\t6")
+end)
+
 test.it("a hot function with a table loop compiles itself", function()
 	test.equal(out([[
 		local function sum(t)
@@ -995,4 +1085,354 @@ test.it("a guard failure inside a hot loop falls back exactly", function()
 		print(f(2))
 		print(pcall(f, "nope"))
 	]]), "200\nfalse\tattempt to perform arithmetic on a non-number")
+end)
+
+-- ============================================================================
+-- Call results: order and padding
+--
+-- A callee writes result j to ret[j], ascending, but a generated frame stores
+-- register r at a *lower* address the higher r is, so the caller's own slots
+-- run backwards.  Handing a callee the caller's slot range as its result
+-- buffer therefore reverses the results, and a caller that forgot to pad a
+-- short result list left the previous value in the slot instead of nil.  Both
+-- bugs only show once the caller is compiled, which is why they survived the
+-- rest of this file: every one of these functions crossed the hot threshold.
+-- ============================================================================
+
+test.it("a hot function sees multi-result calls in order", function()
+	test.equal(out([[
+		local function three() return 10, 20, 30 end
+		local function f()
+			local a, b, c = three()
+			return a * 10000 + b * 100 + c
+		end
+		local s = 0
+		for _ = 1, 200 do s = s + f() end
+		print(jit.iscompiled(f), s / 200)
+	]]), "true\t102030")
+end)
+
+test.it("a hot function pads a short result list with nil, in order", function()
+	test.equal(out([[
+		local function one() return "X" end
+		local function two() return "A", "B" end
+		local function f()
+			local a, b, c = one()
+			local d, e, g = two()
+			return tostring(a) .. "," .. tostring(b) .. "," .. tostring(c)
+				.. "|" .. tostring(d) .. "," .. tostring(e) .. "," .. tostring(g)
+		end
+		local r
+		for _ = 1, 200 do r = f() end
+		print(jit.iscompiled(f), r)
+	]]), "true\tX,nil,nil|A,B,nil")
+end)
+
+test.it("a multi-result call inside a hot loop keeps its order", function()
+	test.equal(out([[
+		local function three() return 10, 20, 30 end
+		local acc = 0
+		local function f()
+			for _ = 1, 200 do
+				local a, b, c = three()
+				acc = acc + a * 10000 + b * 100 + c
+			end
+		end
+		f()
+		print(acc == 200 * 102030)
+	]]), "true")
+end)
+
+test.it("a generic-for whose iterator returns no values stops", function()
+	-- The iterator returns nothing once the list is exhausted.  A caller that
+	-- does not pad the wanted result with nil sees the previous match -- or,
+	-- here, the iterator's own closure -- and loops forever.
+	test.equal(out([[
+		local s = string.rep("ab,", 100)
+		local n = 0
+		for w in string.gmatch(s, "[^,]+") do n = n + #w end
+		print(n)
+	]]), "200")
+end)
+
+-- ============================================================================
+-- Syntax the compiler takes and the JIT has to agree with the interpreter on
+-- ============================================================================
+
+test.it("type annotations are ignored by compiled and interpreted code", function()
+	test.equal(out([[
+		local x: number = 5
+		local t: table<number, foo[]> = { 1, 2 }
+		local bare: string
+		bare = "s"
+		local function f(n: number, m: map<string, list<number>>) return n + #m end
+		print(x, t[1], bare, f(1, { 1, 2, 3 }))
+		local function hot(n: number)
+			local acc: number = 0
+			for i: number = 1, n do acc = acc + i end
+			return acc
+		end
+		print(hot(100), jit.iscompiled(hot))
+	]]), "5\t1\ts\t4\n5050\ttrue")
+end)
+
+test.it("a table-argument call compiles like the parenthesised form", function()
+	test.equal(out([[
+		local function want(t) return t.x + t.y end
+		local function hot(n)
+			local acc = 0
+			for i = 1, n do acc = acc + want { x = i, y = 1 } end
+			return acc
+		end
+		print(hot(100), jit.iscompiled(hot))
+		print(want{ x = 1, y = 2 })
+	]]), "5150\ttrue\n3")
+end)
+
+test.it("a decorator wraps the function value", function()
+	test.equal(out([[
+		local function tag(fn) return function(...) return "[" .. tostring(fn(...)) .. "]" end end
+		@tag
+		local function f(v) return v end
+		@tag
+		@tag
+		local function g(v) return v end
+		local M = {}
+		@tag
+		function M.f(v) return v end
+		@tag
+		function M:m(v) return v end
+		@tag
+		function plain(v) return v end
+		print(f(1), g(2), M.f(3), M:m(4), plain(5))
+	]]), "[1]\t[[2]]\t[3]\t[4]\t[5]")
+end)
+
+test.it("a decorated function is compiled like any other", function()
+	test.equal(out([[
+		local function tag(fn) return fn end
+		@tag
+		local function hot(n)
+			local acc = 0
+			for i = 1, n do acc = acc + i end
+			return acc
+		end
+		print(hot(100), jit.iscompiled(hot))
+	]]), "5050\ttrue")
+end)
+
+test.it("a record literal and the table form produce identical values", function()
+	test.equal(out([[
+		local ffi = require("ffi")
+		local P = ffi.struct({ { "x", ffi.f64 }, { "y", ffi.f64 } })
+		local function viaRecord(n)
+			local acc = 0.0
+			for i = 1, n do
+				local p = P { x = i, y = i * 0.5 }
+				acc = acc + p.x + p.y
+			end
+			return acc
+		end
+		local function viaTable(n)
+			local acc = 0.0
+			for i = 1, n do
+				local t = { x = i, y = i * 0.5 }
+				local p = P(t)
+				acc = acc + p.x + p.y
+			end
+			return acc
+		end
+		print(viaRecord(2000) == viaTable(2000), viaRecord(2000))
+		print(jit.iscompiled(viaRecord), jit.iscompiled(viaTable))
+	]]), "true\t3001500\ntrue\ttrue")
+end)
+
+test.it("a record literal for a non-ctype callee compiles correctly", function()
+	test.equal(out([[
+		local function want(t) return t.x * 10 + t.y end
+		local function hot(n)
+			local acc = 0
+			for i = 1, n do acc = acc + want { x = 1, y = 2 } end
+			return acc
+		end
+		print(hot(100), jit.iscompiled(hot))
+	]]), "1200\ttrue")
+end)
+
+-- ============================================================================
+-- Method lookup through __index
+--
+-- SELF inlines one level of `__index` when it is a table and the key is in
+-- it.  Everything else -- no metatable, a *function* `__index`, a longer
+-- chain, a non-table receiver -- has to reach the helper, and the only way to
+-- know it does is to compare the whole shape space against the interpreter.
+-- ============================================================================
+
+test.it("a method reached through __index agrees with the interpreter", function()
+	test.equal(out([[
+		local T = {}
+		T.__index = T
+		function T.new(x) return setmetatable({ x = x }, T) end
+		function T:get() return self.x end
+		function T:twice() return self.x * 2 end
+		local a = T.new(5)
+		local acc = 0
+		for _ = 1, 200 do acc = acc + a:get() + a:twice() end
+		print(acc)
+	]]), "3000")
+end)
+
+test.it("the shapes __index inlining must hand back to the helper", function()
+	test.equal(out([[
+		local function t(x) return type(x) end
+		local T = {}
+		T.__index = T
+		T.get = function(self) return self.x end
+
+		-- method stored in the receiver itself
+		local own = setmetatable({ x = 9, get = T.get }, T)
+		print("own", own:get())
+		-- no metatable at all
+		print("bare", ({ f = function() return 1 end }):f())
+		-- __index is a function
+		local fn = setmetatable({}, { __index = function(_, k)
+			return function() return "fn:" .. k end
+		end })
+		print("fn", fn:name())
+		-- two levels of __index
+		local mid = { deep = function() return "deep" end }
+		local two = setmetatable({}, { __index = setmetatable({}, { __index = mid }) })
+		print("two", two:deep())
+		-- a string receiver
+		print("str", ("ab"):rep(2))
+		-- a nil-valued key in the receiver
+		local nilk = setmetatable({ m = nil }, T)
+		nilk.x = 3
+		print("nilk", nilk:get())
+		-- an array-only receiver
+		local arr = setmetatable({ x = 7 }, T)
+		arr[1] = "a"
+		print("arr", arr:get())
+		-- a non-table __index
+		print("bad", pcall(function()
+			return setmetatable({}, { __index = 42 }):missing()
+		end))
+		-- enough methods to push the probe past one slot
+		local Big, s = { __index = false }, 0
+		Big.__index = Big
+		for k = 1, 30 do Big["m" .. k] = function() return k end end
+		local bg = setmetatable({}, Big)
+		for k = 1, 30 do s = s + bg["m" .. k]() end
+		print("big", s)
+	]]), table.concat({
+		"own\t9",
+		"bare\t1",
+		"fn\tfn:name",
+		"two\tdeep",
+		"str\tabab",
+		"nilk\t3",
+		"arr\t7",
+		"bad\tfalse\tattempt to index a non-table value",
+		"big\t465",
+	}, "\n"))
+end)
+
+test.it("a method lookup in a hot loop keeps its identity", function()
+	-- The inlined lookup reads the receiver's metatable; a receiver whose
+	-- metatable changes between calls must not answer from a stale one.
+	test.equal(out([[
+		local A = { __index = { who = function() return "A" end } }
+		local B = { __index = { who = function() return "B" end } }
+		local o = setmetatable({}, A)
+		local r = {}
+		for i = 1, 200 do
+			r[#r + 1] = o:who()
+			if i == 100 then setmetatable(o, B) end
+		end
+		print(r[1], r[100], r[200])
+	]]), "A\tA\tB")
+end)
+
+-- ============================================================================
+-- The direct self-call
+--
+-- A static call wanting one result first compares the callee's proto with the
+-- proto of the closure the frame is running as, and when they match it calls
+-- its own entry point with `call rel32` instead of crossing the jitRtCall
+-- helper (see the emitCall comment in src/jit/codegen.lua).
+--
+-- Two things have to hold for that to be right, and neither is visible from
+-- the fast path alone: the compare must be true exactly when the callee is
+-- this very machine code, and the callee must be given its *own* closure --
+-- its upvalues, not the caller's.  The cases below are the shapes where a
+-- wrong answer would still look like a working program.
+-- ============================================================================
+
+test.it("a self-call follows the closure when the upvalue is reassigned", function()
+	-- The callee register holds whatever the upvalue holds now.  After the
+	-- reassignment that is a different function, and the call has to reach it.
+	test.equal(out([[
+		local f
+		f = function(n)
+			if n < 2 then return n end
+			local r = f(n - 1)
+			f = function(k) return 100 + k end
+			return r + f(n - 2)
+		end
+		print(f(6))
+	]]), "511")
+end)
+
+test.it("a self-call through a global reaches the same code", function()
+	-- Here the callee comes from the globals table rather than an upvalue, so
+	-- the fast path is entered from a GETTAB, not a GETUPV.
+	test.equal(out([[
+		function grec(n)
+			if n < 2 then return n end
+			return grec(n - 1) + grec(n - 2)
+		end
+		local g = 0
+		for i = 1, 60 do g = g + grec(12) end
+		print(g, grec(12))
+	]]), "8640\t144")
+end)
+
+test.it("a bailed self-call falls back with the interpreter's error", function()
+	-- The callee's machine code can bail on an argument the fast path cannot
+	-- know about.  It has to come back through the helper, which re-runs the
+	-- frame in the interpreter -- and the error has to be the same one.
+	test.equal(out([[
+		local function acc(n, a)
+			if n < 2 then return a end
+			return acc(n - 1, a + n)
+		end
+		local t = 0
+		for i = 1, 200 do t = t + acc(20, 0) end
+		local ok, err = pcall(acc, 20, "s")
+		print(t, ok, err)
+	]]), "41800\tfalse\tattempt to perform arithmetic on a non-number")
+end)
+
+test.it("a self-call passes the callee its own upvalues", function()
+	-- A and B are closures of one proto, so both match the proto compare and
+	-- both take the fast path -- and while B is running, the call it makes is
+	-- to A.  A is called with *its* k (10), not the running closure's (2),
+	-- which is what B(5) = 42 against A(5) = 50 says: those two differ only if
+	-- the callee was given the caller's closure.
+	test.equal(out([[
+		local holder = {}
+		local mk = function(k)
+			local function rec(n)
+				if n < 2 then return k * n end
+				return holder[1](n - 1) + rec(n - 2)
+			end
+			return rec
+		end
+		local A = mk(10)
+		local B = mk(2)
+		holder[1] = A
+		local s = 0
+		for _ = 1, 100 do s = s + B(5) end
+		print(s, B(5), A(5))
+	]]), "4200\t42\t50")
 end)

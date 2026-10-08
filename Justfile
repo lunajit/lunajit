@@ -24,9 +24,28 @@ images := "vm/target/stdlib.s vm/target/compiler.s vm/target/jit.s"
 # and unrolling bloat the dispatch loop's I-cache and usually lose (the same
 # reason LuaJIT builds at -O2). -fomit-frame-pointer is already the x86-64
 # default at -O1+; it is written out to document the intent.
+#
+# -O2, not -Os, and this is measured rather than assumed.  -Os saves about
+# 40 KB of .text, and it costs 14-26% on the benchmarks where the JIT's C
+# helpers dominate -- because it stops gcc inlining the call chain
+# (jitRtCall -> callDispatch -> callJit -> jitRunCode) that every compiled
+# Lua call goes through.  Instructions executed, perf stat -e instructions:u,
+# -Os -> -O2: methods -26.4%, strings -23.3%, fib -15.9%, closures -13.2%,
+# tables -5.2%, type -2.6%, loops -0.9%.  Wall clock agrees: methods -25.8%,
+# strings -21.9%, closures -19.7%, fib -14.4%.
+#
+# An earlier, shorter run read these as noise.  It was wrong, and the reason
+# is worth keeping: the C helper path is a larger share of runtime once the
+# JIT inlines more, so the cost of a slower helper grows as the JIT improves.
+#
+# -fno-asynchronous-unwind-tables: nothing unwinds through the C frames --
+# errors are longjmp -- so the tables are dead weight, and dropping them
+# takes .eh_frame from 8 KB to 140 bytes.  This one costs nothing.
 build: stdlib
     mkdir -p vm/target
-    gcc -Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -o {{vm}} vm/*.c {{images}} -lm {{dl}}
+    gcc -Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer \
+        -fno-asynchronous-unwind-tables -fno-unwind-tables \
+        -o {{vm}} vm/*.c {{images}} -lm {{dl}}
 
 # Compile with sanitizers, for debugging the interpreter.
 debug: stdlib
