@@ -311,17 +311,19 @@ local JitFn, C, MAP_FAILED
 -- jit.iscompiled.
 local compiledFns = {}
 
--- Writes the boxed JitFn cdata into the proto's jit slot (offset 80,
--- vm/value.h) so every closure of the proto dispatches to the machine
--- code.  The VM's hot trigger (jitHot in vm/interp.c) does exactly this
--- with _hot's return value, so the write is redundant on that path; doing
--- it here makes direct jit._hot calls — the self-compiler below — work
--- too.  The GC traces Proto.jit, so the cdata stays alive.
-local function wireJit(protoAddr, f)
+-- The Proto slots the VM reads to decide whether a proto or one of its loops
+-- is compiled (vm/value.h): jit@80 for a whole function, region@88 and
+-- region2@104 for the two hot loops. The VM sets them itself from _hot's and
+-- _hotloop's return value, so these writes are redundant on that path; they
+-- make a direct jit._hot / jit._hotloop call work too, and the GC traces all
+-- three slots, so the cdata stays alive.
+local JIT_SLOT, REGION_SLOT, REGION2_SLOT = 80, 88, 104
+
+local function publish(protoAddr, offset, f)
 	local boxed = objectValueU64(f)
-	local slot = ffi.cast(ffi.ptr(ffi.u8), protoAddr) + 80
-	local bp = ffi.cast(ffi.ptr(ffi.u8), ffi.addr(boxed) + 32)
-	for i = 0, 7 do slot[i] = bp[i] end
+	local slot = ffi.cast(ffi.ptr(ffi.u8), protoAddr) + offset
+	local payload = ffi.cast(ffi.ptr(ffi.u8), ffi.addr(boxed) + 32)
+	for i = 0, 7 do slot[i] = payload[i] end
 end
 
 -- ============================================================================
@@ -495,7 +497,7 @@ function M._hot(closure, fromLoop)
 		ffi.jitbind(f, closure)
 		ffi.gc(f, function() C.munmap(page, size) end)
 		compiledFns[f] = true
-		wireJit(protoAddr, f)
+		publish(protoAddr, JIT_SLOT, f)
 		return f
 	end)
 	if ok then return fn end
@@ -518,10 +520,18 @@ function M._hotloop(closure, floopPc)
 	if not onLj then return nil end
 	maybeSelfJit()
 	local protoAddr
+	-- The VM's region slots are filled in first-fit order: an empty slot 1, then
+	-- slot 2, then no compile at all (jitHotLoop in vm/interp.c). So the first
+	-- region this proto compiles belongs in region@88 and the second in
+	-- region2@104, and re-compiling the same loop must land back in the slot it
+	-- already owns or the VM would stop recognising it.
+	local insideFirstRegion
 	local ok, fn = pcall(function()
 		setup()
 		protoAddr = peekPtr(ffi.addr(closure), 16)
 		local proto = reflectProto(protoAddr)
+		local raw = ffi.cast(ffi.ptr(ffi.u8), protoAddr)
+		insideFirstRegion = raw[REGION2_SLOT + 7] ~= 0xFF
 		local ops = proto.ops
 		local hi = floopPc
 		local lo
@@ -580,6 +590,7 @@ function M._hotloop(closure, floopPc)
 		ffi.jitbind(f, closure)
 		ffi.gc(f, function() C.munmap(page, size) end)
 		compiledFns[f] = true
+		publish(protoAddr, insideFirstRegion and REGION_SLOT or REGION2_SLOT, f)
 		return f
 	end)
 	if ok then return fn end
