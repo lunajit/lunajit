@@ -1,14 +1,4 @@
--- ljbc image decoding: turns the bytecode images src/compiler emits (and
--- vm/interp.c feeds the embedded jit) into the decoded Proto shape the code
--- generator compiles.
---
--- A decoded proto keeps every number constant as its raw 8 bytes: a number's
--- Value bits are the double itself, so the bytes go into the consts buffer
--- verbatim. Nil and booleans keep their boxed Value bytes; string constants
--- are false in consts, with their text in strs (the call-chain tracer needs
--- the names); proto constants are false.
 
--- The NaN-boxed nil/false/true as little-endian bytes (see vm/value.h).
 local NIL_BYTES   = "\1\0\0\0\0\0\xFC\x7F"
 local FALSE_BYTES = "\2\0\0\0\0\0\xFC\x7F"
 local TRUE_BYTES  = "\3\0\0\0\0\0\xFC\x7F"
@@ -16,16 +6,6 @@ local TRUE_BYTES  = "\3\0\0\0\0\0\xFC\x7F"
 local opcode = require("lj.jit.opcode")
 local WIDE, SIGNED = opcode.WIDE, opcode.SIGNED
 
----@class lj.jit.Proto
----@field numParams number
----@field hasVararg boolean
----@field numUpvals number
----@field consts (string|false)[]
----@field strs (string|nil)[]
----@field ops lj.Instruction[]
-
---- Decodes nops instructions from s starting at the byte offset off
---- (1-based). Shared by the ljbc image reader and the proto reflection.
 local function decodeOps(s, off, nops)
 	local ops = {}
 	for i = 1, nops do
@@ -42,9 +22,6 @@ local function decodeOps(s, off, nops)
 	return ops
 end
 
---- Decodes nops instructions from a raw byte pointer (the lj VM's live proto
---- image), with a 0-based byte offset.  Same shape as decodeOps, but skips
---- the intermediate string and the s:byte() call per instruction.
 local function decodeOpsRaw(raw, off, nops)
 	local ops = {}
 	for i = 1, nops do
@@ -64,8 +41,6 @@ local function decodeOpsRaw(raw, off, nops)
 	return ops
 end
 
----@param img string  a complete ljbc image
----@return lj.jit.Proto
 local function readChunk(img)
 	if img:sub(1, 4) ~= "ljb2" then error("jit: not an ljbc image", 0) end
 	local p = 5
@@ -79,7 +54,6 @@ local function readChunk(img)
 		p = p + 2
 		return lo + hi * 256
 	end
-	--- Unsigned LEB128, as Proto:serialize writes it.
 	local function varint()
 		local v, shift = 0, 1
 		while true do
@@ -117,8 +91,6 @@ local function readChunk(img)
 		end
 		local ops = decodeOps(img, p, nops)
 		p = p + nops * 4
-		-- Debug info: run-length encoded (line, col) runs (see Proto:serialize).
-		-- The jit does not use it, so skip the runs without decoding positions.
 		local covered = 0
 		while covered < nops do
 			local count = varint()

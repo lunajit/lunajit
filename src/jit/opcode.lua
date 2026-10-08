@@ -1,6 +1,3 @@
--- Opcode data shared across the jit modules: the op numbers (a mirror of
--- src/compiler/opcode.lua — keep in the same order), the reverse name map,
--- and the tables the ljbc decoder and the call-chain tracer use.
 
 local Op = {
 	MOVE = 0, LOADK = 1, GETTAB = 2, SETTAB = 3, GETFIELD = 4, SETFIELD = 5,
@@ -22,14 +19,11 @@ local Op = {
 local NAMES = {}
 for name, code in pairs(Op) do NAMES[code] = name end
 
--- Ops with a 16-bit b operand, for decoding; the jump ops are signed.
 local WIDE = { [Op.LOADK] = true, [Op.JMP] = true, [Op.JF] = true, [Op.CLOSURE] = true,
                [Op.FPREP] = true, [Op.FLOOP] = true, [Op.FFLOOP] = true }
 local SIGNED = { [Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] = true,
                  [Op.FFLOOP] = true }
 
--- Ops whose a register is a destination (used when tracing a call chain
--- backwards to the op that produced the callee).
 local DST = {
 	[Op.MOVE] = true, [Op.LOADK] = true, [Op.GETTAB] = true, [Op.GETFIELD] = true,
 	[Op.SELF] = true, [Op.SETLISTK] = true, [Op.NEWREC] = true, [Op.NEWTAB] = true,
