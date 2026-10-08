@@ -88,12 +88,12 @@ local function keyHash(s)
 end
 
 local nativeRt
-local rtCache
+local runtimeHelpers
 local function runtime()
-	if rtCache ~= nil then return rtCache or nil end
-	if not onLj or type(nativeRt) ~= "function" then rtCache = false return nil end
+	if runtimeHelpers ~= nil then return runtimeHelpers or nil end
+	if not onLj or type(nativeRt) ~= "function" then runtimeHelpers = false return nil end
 	local t = nativeRt()
-	rtCache = {
+	runtimeHelpers = {
 		gettab = ptrU64(t.gettab), settab = ptrU64(t.settab),
 		newtab = ptrU64(t.newtab), concat = ptrU64(t.concat),
 		len = ptrU64(t.len), pow = ptrU64(t.pow),
@@ -107,7 +107,7 @@ local function runtime()
 		closure = ptrU64(t.closure), close = ptrU64(t.close),
 		ptrbox = ptrU64(t.ptrbox), strbox = ptrU64(t.strbox),
 	}
-	return rtCache
+	return runtimeHelpers
 end
 
 local BINARY = { [Op.ADD] = "addsd", [Op.SUB] = "subsd", [Op.MUL] = "mulsd", [Op.DIV] = "divsd" }
@@ -146,6 +146,13 @@ local function compileProto(proto, region, closure)
 
 	local rt = runtime()
 	local usesRt = false
+
+	-- Reading an upvalue walks closure -> upvals -> Upval -> slot -> value, and
+	-- only the last load can change, so the chain is worth caching for a
+	-- function big enough to read its upvalues several times per call. The fill
+	-- costs five instructions per upvalue per call, so a small hot function
+	-- (fib is 14 ops) is faster without it.
+	local cacheUpvalueSlots = not os.getenv("LJ_NOUPVCACHE") and nops >= 25
 
 	local canFFI = rt and type(ffi) == "table" and type(ffi.addr) == "function"
 	local typeEq = {}
@@ -431,9 +438,7 @@ local function compileProto(proto, region, closure)
 	local topOff = needsTop and extraSlot() or nil
 	local nresOff = needsTop and extraSlot() or nil
 	local clsOff = needsCls and extraSlot() or nil
-	if clsOff and nops >= 25 and not os.getenv("LJ_NOUPVCACHE") then
-		extra = extra + proto.numUpvals
-	end
+	if clsOff and cacheUpvalueSlots then extra = extra + proto.numUpvals end
 	local openOff = hasClosure and extraSlot() or nil
 	local scrOff = needsScratch and extraSlot() or nil
 	local zeroOff = usesFor and extraSlot() or nil
@@ -472,7 +477,7 @@ local function compileProto(proto, region, closure)
 		m:store(rbp, nresOff, asm.r9) -- for truncating dynamic returns
 	end
 	if clsOff then m:store(rbp, clsOff, asm.r8) end   -- the compiled-from closure
-	if clsOff and nops >= 25 and not os.getenv("LJ_NOUPVCACHE") then
+	if clsOff and cacheUpvalueSlots then
 		for k = 1, proto.numUpvals do
 			m:load(rax, rbp, clsOff)
 			m:load(rax, rax, 24)          -- cl->upvals
@@ -1924,7 +1929,7 @@ local function compileProto(proto, region, closure)
 				m:call(rax)
 				m:store(rbp, slot(a), rax)
 			elseif op == Op.GETUPV then
-				if clsOff and nops >= 25 and not os.getenv("LJ_NOUPVCACHE") then
+				if clsOff and cacheUpvalueSlots then
 					m:load(rax, rbp, clsOff - 8 * b)
 					m:load(rax, rax, 0)
 				else
