@@ -1,23 +1,9 @@
 // lj — profiler mode (see prof.h).
 //
-// The report prints five sections to stderr:
-//
-//   ops          every op that executed, with its total count — exact for
-//                interpreted code, and for JIT regions the body ops are
-//                attributed per loop iteration (recovered from the loop
-//                registers at region entry, so hot loops stay visible after
-//                they compile).
-//   hot paths    the most-executed pcs, with the chunk name and source line
-//                (sampled every 64th op; region pcs are attributed exactly).
-//   jit          region/whole-function compile and run totals, bails, and
-//                per-helper runtime-call counts (the generated code's slow
-//                path out of machine code).
-//   slow paths   the interpreter's own fallbacks: full tabSet writes,
-//                index()/newindex() (metamethod chains, non-tables), and
-//                arithmetic metamethods.
-//   nyi          compile failures recorded by the Lua-side jit bundle in
-//                jit._failures — the ops the JIT could not compile (see
-//                "jit: unsupported op ..." / "... inside a hot loop ...").
+// The report prints up to five sections to stderr: ops executed, the hottest
+// pcs, the JIT's compile/run/bail totals with per-helper runtime-call counts,
+// the interpreter's own slow paths, and the compile failures the Lua-side jit
+// bundle recorded in jit._failures.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,10 +18,13 @@
 
 int profEnabled;
 
+#ifdef LJ_PROFILE_BUILD
 uint64_t profOps[OP_COUNT];
 uint64_t profExecCount;
-
-// ------------------------------------------------------------- hot-pc map
+#define PROF_ADD(op, n) (profOps[(op)] += (n))
+#else
+#define PROF_ADD(op, n) ((void)0)
+#endif
 
 typedef struct { Proto *p; uint32_t pc; uint64_t n; } Hot;
 
@@ -48,8 +37,8 @@ static uint64_t hotHash(Proto *p, uint32_t pc) {
     return x;
 }
 
-// Keeps every proto in the map alive until the report prints: the GC has no
-// other way to see these raw pointers.
+// Keeps every proto in the map alive until the report prints: these are raw
+// pointers the collector cannot see.
 static void profMark(void) {
     for (size_t i = 0; i < hotCap; i++)
         if (hot[i].n) gcMarkObj(hot[i].p);
@@ -58,17 +47,17 @@ static void profMark(void) {
 void profHotAdd(Proto *p, uint32_t pc, uint64_t n) {
     if (hotLen * 4 >= hotCap * 3) {
         size_t cap = hotCap ? hotCap * 2 : 1024;
-        Hot *nw = calloc(cap, sizeof *nw);
-        if (!nw) return;
+        Hot *grown = calloc(cap, sizeof *grown);
+        if (!grown) return;
         for (size_t i = 0; i < hotCap; i++) {
-            Hot *h = &hot[i];
-            if (!h->n) continue;
-            size_t j = hotHash(h->p, h->pc) & (cap - 1);
-            while (nw[j].n) j = (j + 1) & (cap - 1);
-            nw[j] = *h;
+            Hot *entry = &hot[i];
+            if (!entry->n) continue;
+            size_t j = hotHash(entry->p, entry->pc) & (cap - 1);
+            while (grown[j].n) j = (j + 1) & (cap - 1);
+            grown[j] = *entry;
         }
         free(hot);
-        hot = nw;
+        hot = grown;
         hotCap = cap;
     }
     size_t i = hotHash(p, pc) & (hotCap - 1);
@@ -77,37 +66,34 @@ void profHotAdd(Proto *p, uint32_t pc, uint64_t n) {
     else { hot[i].p = p; hot[i].pc = pc; hot[i].n = n; hotLen++; }
 }
 
-// ------------------------------------------------------- region attribution
-
-// The jit totals live up here: profRegion below writes them.
 static uint64_t regionRuns, regionIters;
 
 void profRegion(Proto *p, int hiPc, uint64_t iters) {
     if (!iters) return;
-    const uint8_t *f = p->code + (size_t)hiPc * 4;
-    if (f[0] != FLOOP && f[0] != FFLOOP) return;
-    uint16_t bc = (uint16_t)f[2] | ((uint16_t)f[3] << 8);   // the offset bytes
-    int lo = hiPc + (int16_t)bc;   // the FLOOP's back-edge target
+    const uint8_t *floop = p->code + (size_t)hiPc * 4;
+    if (floop[0] != FLOOP && floop[0] != FFLOOP) return;
+    // The FLOOP's own offset bytes give the back edge's target.
+    uint16_t bc = (uint16_t)floop[2] | ((uint16_t)floop[3] << 8);
+    int lo = hiPc + (int16_t)bc;
     if (lo < 0 || p->code[(size_t)lo * 4] != FPREP) return;
     regionRuns++;
     regionIters += iters;
-    profOps[FPREP]++;
+    PROF_ADD(FPREP, 1);
     profHotAdd(p, (uint32_t)lo, 1);
     for (int pc = lo + 1; pc <= hiPc; pc++) {
-        uint8_t op = p->code[(size_t)pc * 4];
-        profOps[op] += iters;
+        PROF_ADD(p->code[(size_t)pc * 4], iters);
         profHotAdd(p, (uint32_t)pc, iters);
     }
 }
 
-// ------------------------------------------------------------ slow paths
-
+static const char *SLOW_NAMES[4] = {
+    "tabSet (hash write / growth / delete)", "index (metamethod / non-table)",
+    "newindex (metamethod / non-table)", "metaBin (arithmetic metamethod)"
+};
 static uint64_t slowCount[4];
 
 void profSlow(int kind) { if (kind >= 0 && kind < 4) slowCount[kind]++; }
 
-// The jitRt* helpers, in the order they are instrumented in interp.c (the
-// enum itself is in prof.h).
 static const char *RT_NAMES[RT_COUNT] = {
     "gettab", "settab", "newtab", "concat", "len", "pow", "globals",
     "str", "call", "vararg", "vpack", "setlist", "closure", "close",
@@ -117,18 +103,12 @@ static uint64_t rtCount[RT_COUNT];
 
 void profRt(int kind) { if (kind >= 0 && kind < RT_COUNT) rtCount[kind]++; }
 
-// ---------------------------------------------------------- jit totals
-
 static uint64_t jitCalls, regionCompiled, fnCompiled, bails;
 
 void profJitCall(void) { jitCalls++; }
-void profCompiledRegion(void) {
-    regionCompiled++;
-}
+void profCompiledRegion(void) { regionCompiled++; }
 void profCompiledFn(void) { fnCompiled++; }
 void profBail(void) { bails++; }
-
-// -------------------------------------------------------------- report
 
 static const char *OP_NAMES[OP_COUNT] = {
     "MOVE", "LOADK", "GETTAB", "SETTAB", "GETFIELD", "SETFIELD",
@@ -141,33 +121,61 @@ static const char *OP_NAMES[OP_COUNT] = {
     "ADDK", "SUBK", "MULK", "FFLOOP", "MODK", "SELF", "SETLISTK", "NEWREC"
 };
 
-static const char *SLOW_NAMES[4] = {
-    "tabSet (hash write / growth / delete)", "index (metamethod / non-table)",
-    "newindex (metamethod / non-table)", "metaBin (arithmetic metamethod)"
-};
-
-// Simple insertion sort: the lists are short.
-static void sortByCount(uint64_t *keys, uint64_t *vals, size_t n) {
+#ifdef LJ_PROFILE_BUILD
+// Insertion sort: the lists are short.
+static void sortCounted(uint64_t *keys, uint64_t *vals, size_t n) {
     for (size_t i = 1; i < n; i++)
         for (size_t j = i; j > 0 && vals[j] > vals[j - 1]; j--) {
-            uint64_t t = keys[j]; keys[j] = keys[j - 1]; keys[j - 1] = t;
-            t = vals[j]; vals[j] = vals[j - 1]; vals[j - 1] = t;
+            uint64_t swap = keys[j]; keys[j] = keys[j - 1]; keys[j - 1] = swap;
+            swap = vals[j]; vals[j] = vals[j - 1]; vals[j - 1] = swap;
         }
 }
+#endif
 
-// The failures the Lua-side jit bundle recorded into jit._failures: a
+static void printHotPaths(void) {
+    size_t count = 0;
+    for (size_t i = 0; i < hotCap; i++) if (hot[i].n) count++;
+    if (!count) return;
+    Hot *sorted = malloc(count * sizeof *sorted);
+    size_t at = 0;
+    for (size_t i = 0; i < hotCap; i++)
+        if (hot[i].n) sorted[at++] = hot[i];
+    for (size_t i = 1; i < count; i++)
+        for (size_t j = i; j > 0 && sorted[j].n > sorted[j - 1].n; j--) {
+            Hot swap = sorted[j]; sorted[j] = sorted[j - 1]; sorted[j - 1] = swap;
+        }
+    fputs("  hot paths\n", stderr);
+    size_t show = count < 15 ? count : 15;
+    for (size_t i = 0; i < show; i++) {
+        Hot *entry = &sorted[i];
+        const char *name = entry->p->srcName ? entry->p->srcName : "?";
+        uint8_t op = entry->p->code[(size_t)entry->pc * 4] < OP_COUNT
+                         ? entry->p->code[(size_t)entry->pc * 4] : 0;
+        uint32_t line = entry->p->lines && entry->pc < entry->p->numOps
+                            ? entry->p->lines[entry->pc] : 0;
+        if (line)
+            fprintf(stderr, "    %s:%u %-8s %llu\n", name, line, OP_NAMES[op],
+                    (unsigned long long)entry->n);
+        else
+            fprintf(stderr, "    %s (pc %u) %-8s %llu\n", name, entry->pc, OP_NAMES[op],
+                    (unsigned long long)entry->n);
+    }
+    free(sorted);
+}
+
+// The compile failures the Lua-side jit bundle recorded into jit._failures: a
 // sequence of "chunk: reason" strings.
 static void printFailures(void) {
     if (!isKind(globals, O_TAB)) return;
-    Value m = tabGet(asObj(globals), str("jit"));
-    if (!isKind(m, O_TAB)) return;
-    Value f = tabGet(asObj(m), str("_failures"));
-    if (!isKind(f, O_TAB)) return;
-    Table *t = asObj(f);
-    if (!t->alen) return;
+    Value jitLib = tabGet(asObj(globals), str("jit"));
+    if (!isKind(jitLib, O_TAB)) return;
+    Value failures = tabGet(asObj(jitLib), str("_failures"));
+    if (!isKind(failures, O_TAB)) return;
+    Table *table = asObj(failures);
+    if (!table->alen) return;
     fputs("  nyi / compile failures\n", stderr);
-    for (uint32_t i = 0; i < t->alen; i++) {
-        Value v = t->arr[i];
+    for (uint32_t i = 0; i < table->alen; i++) {
+        Value v = table->arr[i];
         if (!isKind(v, O_STR)) continue;
         Str *s = asObj(v);
         fwrite(s->data, 1, s->len, stderr);
@@ -178,65 +186,30 @@ static void printFailures(void) {
 void profPrint(void) {
     if (!profEnabled) return;
 
-    // Temporary debug: map the static layout to confirm the OOB writes.
-    if (getenv("LJ_PROFLAYOUT")) {
-        fprintf(stderr, "LAYOUT profOps=%p profExecCount=%p hot=%p hotCap=%p hotLen=%p\n",
-                (void *)profOps, (void *)&profExecCount, (void *)&hot, (void *)&hotCap, (void *)&hotLen);
-        fprintf(stderr, "LAYOUT regionRuns=%p regionIters=%p slowCount=%p rtCount=%p\n",
-                (void *)&regionRuns, (void *)&regionIters, (void *)slowCount, (void *)rtCount);
-        fprintf(stderr, "LAYOUT jitCalls=%p regionCompiled=%p fnCompiled=%p bails=%p\n",
-                (void *)&jitCalls, (void *)&regionCompiled, (void *)&fnCompiled, (void *)&bails);
-    }
-
     uint64_t total = 0;
+#ifdef LJ_PROFILE_BUILD
     for (int i = 0; i < OP_COUNT; i++) total += profOps[i];
+#endif
     fputs("=== lj profile ===\n", stderr);
     fprintf(stderr, "  ops executed: %llu (interpreted + jit-region attribution)\n",
             (unsigned long long)total);
 
-    // The ops that ran, most-executed first.
-    uint64_t ok[OP_COUNT], ov[OP_COUNT];
-    size_t n = 0;
+#ifdef LJ_PROFILE_BUILD
+    uint64_t opKeys[OP_COUNT], opCounts[OP_COUNT];
+    size_t opCount = 0;
     for (int i = 0; i < OP_COUNT; i++)
-        if (profOps[i]) { ok[n] = (uint64_t)i; ov[n] = profOps[i]; n++; }
-    sortByCount(ok, ov, n);
-    if (n) {
+        if (profOps[i]) { opKeys[opCount] = (uint64_t)i; opCounts[opCount] = profOps[i]; opCount++; }
+    sortCounted(opKeys, opCounts, opCount);
+    if (opCount) {
         fputs("  ops\n", stderr);
-        for (size_t i = 0; i < n; i++)
-            fprintf(stderr, "    %-8s %llu\n", OP_NAMES[ok[i]], (unsigned long long)ov[i]);
+        for (size_t i = 0; i < opCount; i++)
+            fprintf(stderr, "    %-8s %llu\n", OP_NAMES[opKeys[i]],
+                    (unsigned long long)opCounts[i]);
     }
+#endif
 
-    // The hot pcs (sampled), most-executed first.
-    size_t nh = 0;
-    for (size_t i = 0; i < hotCap; i++) if (hot[i].n) nh++;
-    if (nh) {
-        Hot *sorted = malloc(nh * sizeof *sorted);
-        size_t s = 0;
-        for (size_t i = 0; i < hotCap; i++)
-            if (hot[i].n) sorted[s++] = hot[i];
-        for (size_t i = 1; i < nh; i++)
-            for (size_t j = i; j > 0 && sorted[j].n > sorted[j - 1].n; j--) {
-                Hot t = sorted[j]; sorted[j] = sorted[j - 1]; sorted[j - 1] = t;
-            }
-        fputs("  hot paths\n", stderr);
-        size_t show = nh < 15 ? nh : 15;
-        for (size_t i = 0; i < show; i++) {
-            Hot *h = &sorted[i];
-            const char *name = h->p->srcName ? h->p->srcName : "?";
-            uint8_t op = h->p->code[(size_t)h->pc * 4] < OP_COUNT
-                             ? h->p->code[(size_t)h->pc * 4] : 0;
-            uint32_t line = h->p->lines && h->pc < h->p->numOps ? h->p->lines[h->pc] : 0;
-            if (line)
-                fprintf(stderr, "    %s:%u %-8s %llu\n", name, line, OP_NAMES[op],
-                        (unsigned long long)h->n);
-            else
-                fprintf(stderr, "    %s (pc %u) %-8s %llu\n", name, h->pc, OP_NAMES[op],
-                        (unsigned long long)h->n);
-        }
-        free(sorted);
-    }
+    printHotPaths();
 
-    // JIT totals and runtime-helper slow paths.
     if (regionCompiled || fnCompiled || jitCalls || bails) {
         fputs("  jit\n", stderr);
         fprintf(stderr, "    regions compiled: %llu, runs: %llu, iterations attributed: %llu\n",
@@ -253,11 +226,10 @@ void profPrint(void) {
             }
     }
 
-    // Interpreter slow paths.
-    int any2 = 0;
+    int anySlow = 0;
     for (int i = 0; i < 4; i++)
         if (slowCount[i]) {
-            if (!any2) { fputs("  slow paths\n", stderr); any2 = 1; }
+            if (!anySlow) { fputs("  slow paths\n", stderr); anySlow = 1; }
             fprintf(stderr, "    %-40s %llu\n", SLOW_NAMES[i], (unsigned long long)slowCount[i]);
         }
 
@@ -265,11 +237,8 @@ void profPrint(void) {
     fputs("=== end profile ===\n", stderr);
 }
 
-// ------------------------------------------------------------ init
-
 void profInit(void) {
     if (!getenv("LJ_PROFILE")) return;
     profEnabled = 1;
-    // The hot-pc map holds raw Proto pointers the GC cannot see.
     gcAtMark(profMark);
 }

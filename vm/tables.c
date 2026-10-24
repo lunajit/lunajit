@@ -23,11 +23,11 @@ Table *newTable(void) {
     return t;
 }
 
-Table *newTableSized(uint32_t n, uint32_t h) {
+Table *newTablePrealloc(uint32_t arraySize, uint32_t hashSize) {
     Table *t = newTable();
-    if (n) {
+    if (arraySize) {
         uint32_t cap = 1;
-        while (cap < n) {
+        while (cap < arraySize) {
             if (cap > UINT32_MAX / 2) fail("table too large");
             cap *= 2;
         }
@@ -38,10 +38,10 @@ Table *newTableSized(uint32_t n, uint32_t h) {
         t->arr = arr;
         t->acap = cap;
     }
-    if (h) {
+    if (hashSize) {
         // The hash part rehashes at a 1/2 load factor, so it needs 2*h slots.
         uint32_t cap = t->cap;   // the inline array, when it suffices
-        while (cap < h * 2) {
+        while (cap < hashSize * 2) {
             if (cap > UINT32_MAX / 2) fail("table too large");
             cap *= 2;
         }

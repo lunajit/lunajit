@@ -1,4 +1,4 @@
-// lj — bytecode image reader.
+// lj — bytecode image reader and opcode numbering.
 
 #pragma once
 
@@ -15,32 +15,22 @@ enum {
     CONCAT, EQ, LT, LE, JMP, JF, CALL, RET,
     CLOSURE, GETUPV, SETUPV, CLOSE, VARARG, SETLIST,
     FPREP, FLOOP,
-    // Constant-operand arithmetic: R[a] = R[b] <op> K[c].  The compiler
-    // emits these instead of LOADK + <op> when the constant index fits the
-    // byte field, so hot loops skip the per-iteration constant load.  K[0]
-    // is nil, like LOADK; the handler falls back to the coerce/metamethod
-    // path for non-number constants.
+    // R[a] = R[b] <op> K[c].  K[0] is nil, like LOADK.
     ADDK, SUBK, MULK,
-    // Numeric-safe loop back-edge: like FLOOP, but the compiler proved the
-    // body never writes the loop state (R[a..a+2]), so the FPREP's coerced
-    // numbers survive — the handler skips FLOOP's per-iteration type checks.
+    // Like FLOOP, but the compiler proved the body never writes the loop state
+    // R[a..a+2], so the handler skips FLOOP's per-iteration type checks.
     FFLOOP,
     MODK,
-    // A method call's two halves in one instruction: R[a] = R[b][K[c]] and
-    // R[a+1] = R[b].  See Proto:selfGet in src/compiler/opcode.lua.
+    // R[a] = R[b][K[c]] and R[a+1] = R[b]: a method call's two halves.
     SELF,
-    // R[a][1..c] = R[b..b+c-1]: a table literal's positional prefix.  The count
-    // is a compile-time constant, unlike SETLIST whose count is the frame top.
+    // R[a][1..c] = R[b..b+c-1]: a table literal's positional prefix, with a
+    // compile-time count.
     SETLISTK,
-    // The record literal of a constructor call, `R[a] { name = v, ... }`:
-    // R[a+1] = record(R[a], R[a+2..a+1+b], K[c]), where K[c] holds the b field
-    // names NUL-separated.  A struct ctype is filled in place, so the table the
-    // call would otherwise build never exists -- see newRecord in cdata.c.
+    // `R[a] { name = v, ... }`: R[a+1] = record(R[a], R[a+2..a+1+b], K[c]), with
+    // the b field names NUL-separated in K[c].
     NEWREC,
-    // Not an opcode: the number of them.  Size every per-opcode array and
-    // every scan over opcodes by this, never by the last member's name --
-    // adding SELF past a `[MODK + 1]` array made profRegion write one slot
-    // out of bounds, onto the profiler's own totals.
+    // Not an opcode: the number of them.  Size every per-opcode array by this,
+    // never by the last member's name.
     OP_COUNT
 };
 

@@ -14,27 +14,24 @@
 #include "ffi.h"
 #include "gc.h"
 #include "interp.h"
+#include "jitruntime.h"
 #include "meta.h"
 #include "natives.h"
 #include "prof.h"
 #include "strings.h"
 #include "tables.h"
 
-#define NAT(name) static int name(Value *a, int n, Value *r)
-#define ARG(i) ((i) < n ? a[i] : NIL)
-#define RET(i, v) r[i] = (v)
+#define NAT(name) static int name(Value *args, int nargs, Value *ret)
+#define ARG(i) ((i) < nargs ? args[i] : NIL)
+#define RET(i, v) ret[i] = (v)
 
-// type(): the seven result strings are interned and immortal (the GC marks
-// the intern table), so cache them once and return the same value every
-// call — the interpreter's type(x) is the hot path the JIT compiles to a
-// bit test over the tag, and re-interning "number"/"string"/... per call
-// costs a hash + probe + memcmp each time.
+// The seven result strings are interned and immortal, so cache them once.
 static Value typeStrs[7];
-static bool typeStrsInit;
+static bool typeStrsReady;
 
-NAT(natType) {
-    if (!typeStrsInit) {
-        typeStrsInit = true;
+NAT(nativeType) {
+    if (!typeStrsReady) {
+        typeStrsReady = true;
         typeStrs[0] = newStr("nil", 3);
         typeStrs[1] = newStr("number", 6);
         typeStrs[2] = newStr("boolean", 7);
@@ -43,36 +40,40 @@ NAT(natType) {
         typeStrs[5] = newStr("cdata", 5);
         typeStrs[6] = newStr("function", 8);
     }
-    int k;
+    int typeIndex;
     Value v = ARG(0);
-    if (isNum(v)) k = 1;
-    else if (v == TRUE || v == FALSE) k = 2;
-    else if (isKind(v, O_STR)) k = 3;
-    else if (isKind(v, O_TAB)) k = 4;
-    else if (isKind(v, O_CD) || isKind(v, O_CT)) k = 5;
-    else if (!isNil(v)) k = 6;
-    else k = 0;
-    RET(0, typeStrs[k]);
+    if (isNum(v)) typeIndex = 1;
+    else if (v == TRUE || v == FALSE) typeIndex = 2;
+    else if (isKind(v, O_STR)) typeIndex = 3;
+    else if (isKind(v, O_TAB)) typeIndex = 4;
+    else if (isKind(v, O_CD) || isKind(v, O_CT)) typeIndex = 5;
+    else if (!isNil(v)) typeIndex = 6;
+    else typeIndex = 0;
+    RET(0, typeStrs[typeIndex]);
     return 1;
 }
 
-NAT(natRawget) { Table *t = checkTab(ARG(0), "rawget expects a table"); RET(0, tabGet(t, ARG(1))); return 1; }
-NAT(natRawset) { Table *t = checkTab(ARG(0), "rawset expects a table"); tabSet(t, ARG(1), ARG(2)); RET(0, obj(t)); return 1; }
-NAT(natRawlen) { Value v = ARG(0); RET(0, num(isKind(v, O_STR) ? ((Str *)asObj(v))->len : tabLen(checkTab(v, "rawlen expects a table or string")))); return 1; }
-NAT(natRawequal) { RET(0, boo(ARG(0) == ARG(1))); return 1; }
+NAT(nativeRawget) { Table *t = checkTab(ARG(0), "rawget expects a table"); RET(0, tabGet(t, ARG(1))); return 1; }
+NAT(nativeRawset) { Table *t = checkTab(ARG(0), "rawset expects a table"); tabSet(t, ARG(1), ARG(2)); RET(0, obj(t)); return 1; }
+NAT(nativeRawlen) {
+    Value v = ARG(0);
+    RET(0, num(isKind(v, O_STR) ? ((Str *)asObj(v))->len
+                               : tabLen(checkTab(v, "rawlen expects a table or string"))));
+    return 1;
+}
+NAT(nativeRawequal) { RET(0, boo(ARG(0) == ARG(1))); return 1; }
 
-NAT(natTostring) {
+NAT(nativeTostring) {
     char buf[32];
     uint32_t len;
     const char *s = toStr(ARG(0), buf, &len);
-    // A string argument is already its own string: returning it directly
-    // skips the intern lookup (hash + probe + memcmp) per call.
+    // A string argument is already its own string.
     if (isKind(ARG(0), O_STR)) { RET(0, ARG(0)); return 1; }
     RET(0, newStr(s, len));
     return 1;
 }
 
-NAT(natTonumber) {
+NAT(nativeTonumber) {
     Value v = ARG(0);
     double base = isNil(ARG(1)) ? 10 : toNum(ARG(1), "tonumber base must be a number");
     if (base != 10) {
@@ -87,72 +88,71 @@ NAT(natTonumber) {
     return 1;
 }
 
-// next(t, k): walks the array part, then the hash slots, skipping keys
-// whose value is nil.
-NAT(natNext) {
+// next(t, k): walks the array part, then the hash slots, skipping keys whose
+// value is nil.
+NAT(nativeNext) {
     Table *t = checkTab(ARG(0), "next expects a table");
     Value k = ARG(1);
-    uint32_t i = 0;
+    uint32_t at = 0;
     if (!isNil(k)) {
         double d = isNum(k) ? asNum(k) : 0;
-        uint32_t ik = (uint32_t)d;
-        if (ik >= 1 && (double)ik == d && ik <= t->alen) {
-            i = ik;   // resume after this array slot
+        uint32_t arrayIndex = (uint32_t)d;
+        if (arrayIndex >= 1 && (double)arrayIndex == d && arrayIndex <= t->alen) {
+            at = arrayIndex;   // resume after this array slot
         } else {
             if (!t->cap) { RET(0, NIL); return 1; }
-            uint32_t h = (uint32_t)(findSlot(t->slots, t->cap, normKey(k)) - t->slots) + 1;
-            for (; h < t->cap; h++) {
-                if (isNil(t->slots[h].key) || isNil(t->slots[h].val)) continue;
-                RET(0, t->slots[h].key);
-                RET(1, t->slots[h].val);
+            uint32_t slot = (uint32_t)(findSlot(t->slots, t->cap, normKey(k)) - t->slots) + 1;
+            for (; slot < t->cap; slot++) {
+                if (isNil(t->slots[slot].key) || isNil(t->slots[slot].val)) continue;
+                RET(0, t->slots[slot].key);
+                RET(1, t->slots[slot].val);
                 return 2;
             }
             RET(0, NIL);
             return 1;
         }
     }
-    for (; i < t->alen; i++) {
-        if (isNil(t->arr[i])) continue;
-        RET(0, num(i + 1));
-        RET(1, t->arr[i]);
+    for (; at < t->alen; at++) {
+        if (isNil(t->arr[at])) continue;
+        RET(0, num(at + 1));
+        RET(1, t->arr[at]);
         return 2;
     }
-    for (uint32_t h = 0; h < t->cap; h++) {
-        if (isNil(t->slots[h].key) || isNil(t->slots[h].val)) continue;
-        RET(0, t->slots[h].key);
-        RET(1, t->slots[h].val);
+    for (uint32_t slot = 0; slot < t->cap; slot++) {
+        if (isNil(t->slots[slot].key) || isNil(t->slots[slot].val)) continue;
+        RET(0, t->slots[slot].key);
+        RET(1, t->slots[slot].val);
         return 2;
     }
     RET(0, NIL);
     return 1;
 }
 
-NAT(natSetmetatable) {
+NAT(nativeSetmetatable) {
     Table *t = checkTab(ARG(0), "setmetatable expects a table");
     if (t->flags & TB_FROZEN) fail("attempt to set a metatable on a frozen table");
-    Value mt = ARG(1);
-    Table *m = isNil(mt) ? NULL : checkTab(mt, "metatable must be a table or nil");
-    t->meta = m;
+    Value meta = ARG(1);
+    t->meta = isNil(meta) ? NULL : checkTab(meta, "metatable must be a table or nil");
     RET(0, obj(t));
     return 1;
 }
 
-NAT(natGetmetatable) {
+NAT(nativeGetmetatable) {
     Value v = ARG(0);
-    Table *t = isKind(v, O_TAB) ? ((Table *)asObj(v))->meta : NULL;
-    RET(0, t ? obj(t) : NIL);
+    Table *meta = isKind(v, O_TAB) ? ((Table *)asObj(v))->meta : NULL;
+    RET(0, meta ? obj(meta) : NIL);
     return 1;
 }
 
-NAT(natError) { (void)n; (void)r; throwValue(ARG(0)); return 0; }
+NAT(nativeError) { (void)nargs; (void)ret; throwValue(ARG(0)); return 0; }
 
-NAT(natPcall) {
-    if (n < 1) fail("pcall expects a function");
-    Value fn = a[0];
-    Value args[REGS];
-    int nargs = n - 1;
-    if (nargs > REGS) fail("too many arguments");
-    for (int i = 0; i < nargs; i++) args[i] = a[i + 1];
+NAT(nativePcall) {
+    if (nargs < 1) fail("pcall expects a function");
+    Value fn = args[0];
+    Value callArgs[REGS];
+    int callNargs = nargs - 1;
+    if (callNargs > REGS) fail("too many arguments");
+    for (int i = 0; i < callNargs; i++) callArgs[i] = args[i + 1];
 
     jmp_buf jb, *prev = errJmp;
     size_t savedStack = stackTop;
@@ -162,22 +162,21 @@ NAT(natPcall) {
         errJmp = prev;
         // The traceback frames the unwound frames pushed are dead too.
         errTop = savedFrames;
-        // Frames above savedStack are dead.  Their register references are
-        // abandoned rather than released: open upvalues may still point into
-        // those slots, and a leak beats a dangling pointer until the
-        // collector can trace them.
+        // Frames above savedStack are abandoned rather than released: open
+        // upvalues may still point into those slots, and a leak beats a
+        // dangling pointer.
         stackTop = savedStack;
         RET(0, FALSE);
         RET(1, errValue);
         return 2;
     }
-    int got = call(fn, args, nargs, r + 1, NRET - 1);
+    int got = call(fn, callArgs, callNargs, ret + 1, NRET - 1);
     errJmp = prev;
     RET(0, TRUE);
     return got + 1;
 }
 
-NAT(natUnpack) {
+NAT(nativeUnpack) {
     Table *t = checkTab(ARG(0), "unpack expects a table");
     double i = isNil(ARG(1)) ? 1 : toNum(ARG(1), "unpack index must be a number");
     double j = isNil(ARG(2)) ? tabLen(t) : toNum(ARG(2), "unpack index must be a number");
@@ -186,7 +185,7 @@ NAT(natUnpack) {
     return got;
 }
 
-NAT(natSub) {
+NAT(nativeStringSub) {
     Str *s = checkStr(ARG(0), "string.sub expects a string");
     double len = s->len;
     double i = isNil(ARG(1)) ? 1 : toNum(ARG(1), "string.sub expects a number");
@@ -199,7 +198,7 @@ NAT(natSub) {
     return 1;
 }
 
-NAT(natByte) {
+NAT(nativeStringByte) {
     Str *s = checkStr(ARG(0), "string.byte expects a string");
     double i = isNil(ARG(1)) ? 1 : toNum(ARG(1), "string.byte expects a number");
     double j = isNil(ARG(2)) ? i : toNum(ARG(2), "string.byte expects a number");
@@ -212,33 +211,28 @@ NAT(natByte) {
     return got;
 }
 
-NAT(natChar) {
+NAT(nativeStringChar) {
     char buf[NRET];
-    int len = n > NRET ? NRET : n;
-    for (int i = 0; i < len; i++) buf[i] = (char)(int)toNum(a[i], "string.char expects numbers");
+    int len = nargs > NRET ? NRET : nargs;
+    for (int i = 0; i < len; i++) buf[i] = (char)(int)toNum(args[i], "string.char expects numbers");
     RET(0, newStr(buf, (uint32_t)len));
     return 1;
 }
 
-// table.new(n, h?): preallocates a table's array and hash parts, so a loop
-// that fills n entries never reallocates (LuaJIT-compatible hint).
-NAT(natTableNew) {
-    double dn = isNil(ARG(0)) ? 0 : toNum(ARG(0), "table.new expects a number");
-    double dh = isNil(ARG(1)) ? 0 : toNum(ARG(1), "table.new expects a number");
-    uint32_t an = dn > 0 ? (uint32_t)dn : 0;
-    uint32_t ah = dh > 0 ? (uint32_t)dh : 0;
-    RET(0, obj(newTableSized(an, ah)));
+// table.new(n, h?): preallocates the array and hash parts.
+NAT(nativeTableNew) {
+    double arrayHint = isNil(ARG(0)) ? 0 : toNum(ARG(0), "table.new expects a number");
+    double hashHint = isNil(ARG(1)) ? 0 : toNum(ARG(1), "table.new expects a number");
+    RET(0, obj(newTablePrealloc(arrayHint > 0 ? (uint32_t)arrayHint : 0,
+                                hashHint > 0 ? (uint32_t)hashHint : 0)));
     return 1;
 }
 
-// table.clone(t): a shallow copy — the same keys and values, and the same
-// metatable.  The copy is fresh and mutable (flags are not carried over), so
-// cloning is also the way to thaw a sealed or frozen table.  One native call
-// from compiled code; the JIT can later specialize it — copy into a
-// preallocated shape, or elide the allocation when the clone is dead.
-NAT(natTableClone) {
+// table.clone(t): a shallow copy, with the metatable.  Flags are not carried
+// over, so cloning also thaws a sealed or frozen table.
+NAT(nativeTableClone) {
     Table *t = checkTab(ARG(0), "table.clone expects a table");
-    Table *c = newTable();
+    Table *copy = newTable();
     if (t->alen) {
         uint32_t cap = 1;
         while (cap < t->alen) cap *= 2;
@@ -247,31 +241,29 @@ NAT(natTableClone) {
         gcSideAlloc((size_t)cap * sizeof(Value));
         memcpy(arr, t->arr, t->alen * sizeof(Value));
         for (uint32_t i = t->alen; i < cap; i++) arr[i] = NIL;
-        c->arr = arr;
-        c->acap = cap;
-        c->alen = t->alen;
+        copy->arr = arr;
+        copy->acap = cap;
+        copy->alen = t->alen;
     }
     for (uint32_t i = 0; i < t->cap; i++) {
         if (isNil(t->slots[i].key) || isNil(t->slots[i].val)) continue;
-        tabSet(c, t->slots[i].key, t->slots[i].val);
+        tabSet(copy, t->slots[i].key, t->slots[i].val);
     }
-    c->meta = t->meta;
-    RET(0, obj(c));
+    copy->meta = t->meta;
+    RET(0, obj(copy));
     return 1;
 }
 
-// table.seal(t): fixes the table's shape — existing keys stay writable (and
-// deletable back to a nil value), but no new key can be added.  Returns t.
-NAT(natTableSeal) {
+// table.seal(t): existing keys stay writable, no new key can be added.
+NAT(nativeTableSeal) {
     Table *t = checkTab(ARG(0), "table.seal expects a table");
     t->flags |= TB_SEALED;
     RET(0, obj(t));
     return 1;
 }
 
-// table.freeze(t): fully immutable — every store fails, and setmetatable is
-// refused.  Returns t.
-NAT(natTableFreeze) {
+// table.freeze(t): every store fails, and setmetatable is refused.
+NAT(nativeTableFreeze) {
     Table *t = checkTab(ARG(0), "table.freeze expects a table");
     t->flags |= TB_FROZEN;
     RET(0, obj(t));
@@ -281,16 +273,13 @@ NAT(natTableFreeze) {
 Value toBytecode(Value src, Value name, Value *err) {
     Str *s = asObj(src);
     if (s->len >= 4 && !memcmp(s->data, "ljb2", 4)) return src;
-    // Source needs the compiler bundle; bytecode never does.  Loading it here
-    // instead of at startup is what lets a program that only ever loads .ljbc
-    // skip inflating it altogether.
+    // Loading the compiler here, rather than at startup, is what lets a program
+    // that only ever loads .ljbc skip it.
     loadCompilerBundle();
     if (isNil(compilerFn)) { *err = str("not an lj bytecode chunk"); return NIL; }
     Value args[2] = { src, name }, out[2] = { NIL, NIL };
-    // The compiler runs Lua helpers (lexer/parser/codegen) that call the
-    // stdlib; those helpers must not recursively become hot and compile
-    // themselves while they compile this chunk — the same guard the JIT
-    // uses for its own compiles.
+    // The compiler's helpers must not recursively become hot while they compile
+    // this chunk.
     jitCompiling++;
     call(compilerFn, args, 2, out, 2);
     jitCompiling--;
@@ -301,24 +290,20 @@ Value toBytecode(Value src, Value name, Value *err) {
     return out[0];
 }
 
-// load(str, name?): turns an ljbc chunk or source into a callable function.
-NAT(natLoad) {
+NAT(nativeLoad) {
     checkStr(ARG(0), "load expects a string");
     Value err = NIL;
     Value bc = toBytecode(ARG(0), ARG(1), &err);
     if (isNil(bc)) { RET(0, NIL); RET(1, err); return 2; }
-    // Rooted for the whole load: readProto allocates (and can collect) while
-    // reading the image out of this string, and the string is reachable only
-    // through a C local until the closure below is returned.
+    // Rooted for the whole load: readProto allocates while reading the image out
+    // of this string, which is reachable only through a C local until the
+    // closure is returned.
     gcPushRoot(asObj(bc));
-    Str *b = asObj(bc);
-    Reader rd = { (const uint8_t *)b->data + 4, (const uint8_t *)b->data + b->len };
+    Str *bytes = asObj(bc);
+    Reader rd = { (const uint8_t *)bytes->data + 4, (const uint8_t *)bytes->data + bytes->len };
     Proto *proto = readProto(&rd);
-    // readProto roots the proto only until it returns, and newClosure allocates:
-    // the closure that would own the proto does not exist yet, so without this
-    // a collection here frees the proto (and its code array) that the caller is
-    // about to run.  tagProto then walks the constants, so it stays rooted
-    // across that too.
+    // readProto roots the proto only until it returns, and neither newClosure
+    // nor tagProto's walk of the constants may collect it before it is owned.
     gcPushRoot(proto);
     Closure *cl = newClosure(proto);
     tagProto(proto, "=(load)");
@@ -328,202 +313,190 @@ NAT(natLoad) {
     return 1;
 }
 
-static int natFfiBind(Value *a, int n, Value *r);
+static int nativeFfiBind(Value *args, int nargs, Value *ret);
 
-// ffi.lib(name?, defs?): opens a library and returns a table of bound
-// functions. `name` is nil/"c" for the process, or a library name ("m"
-// resolves to libm.so/libm.dylib). defs maps names to { args, ret }.
-NAT(natFfiLib) {
-    Value nv = ARG(0);
-    int hi = ffiOpen(isNil(nv) ? NULL : checkStr(nv, "ffi.lib expects a library name")->data);
+// ffi.lib(name?, defs?): opens a library and returns a table of bound functions.
+NAT(nativeFfiLib) {
+    Value name = ARG(0);
+    int handle = ffiOpen(isNil(name) ? NULL : checkStr(name, "ffi.lib expects a library name")->data);
 
     Table *lib = newTable();
-    Value k = str("__h");
-    tabSet(lib, k, num(hi));
+    Value key = str("__h");
+    tabSet(lib, key, num(handle));
     Native *bind = gcAlloc(sizeof(Native), O_NAT);
-    bind->fn = natFfiBind;
-    k = str("bind");
-    tabSet(lib, k, obj(bind));
+    bind->fn = nativeFfiBind;
+    key = str("bind");
+    tabSet(lib, key, obj(bind));
 
     Value defs = ARG(1);
     if (!isNil(defs)) {
-        Table *d = checkTab(defs, "ffi.lib defs must be a table");
-        for (uint32_t i = 0; i < d->cap; i++) {
-            Slot s = d->slots[i];
-            if (isKind(s.key, O_STR) && (isKind(s.val, O_TAB) || isKind(s.val, O_CT)))
-                ffiDefInto(ffiHandles[hi], lib, s.key, s.val);
+        Table *defsTable = checkTab(defs, "ffi.lib defs must be a table");
+        for (uint32_t i = 0; i < defsTable->cap; i++) {
+            Slot slot = defsTable->slots[i];
+            if (isKind(slot.key, O_STR) && (isKind(slot.val, O_TAB) || isKind(slot.val, O_CT)))
+                ffiDefInto(ffiHandles[handle], lib, slot.key, slot.val);
         }
     }
     RET(0, obj(lib));
     return 1;
 }
 
-// lib:bind(name, args, ret): binds a single function into the table and
-// returns it. All type parsing happens here, never at call time.
-NAT(natFfiBind) {
+NAT(nativeFfiBind) {
+    (void)nargs;
     Table *lib = checkTab(ARG(0), "bind must be called as lib:bind(name, args, ret)");
-    Value hk = str("__h");
-    Value hv = tabGet(lib, hk);
-    if (!isNum(hv)) fail("ffi: bind on something that is not an ffi library");
+    Value handleValue = tabGet(lib, str("__h"));
+    if (!isNum(handleValue)) fail("ffi: bind on something that is not an ffi library");
     Str *name = checkStr(ARG(1), "ffi: bind expects a function name");
-    Table *argsT = isNil(ARG(2)) ? NULL : checkTab(ARG(2), "ffi: bind args must be a table");
-    Value f = ffiBind(ffiHandles[(int)asNum(hv)], name->data, argsT, ARG(3));
-    tabSet(lib, ARG(1), f);
-    r[0] = f;
+    Table *argTypes = isNil(ARG(2)) ? NULL : checkTab(ARG(2), "ffi: bind args must be a table");
+    Value fn = ffiBind(ffiHandles[(int)asNum(handleValue)], name->data, argTypes, ARG(3));
+    tabSet(lib, ARG(1), fn);
+    RET(0, fn);
     return 1;
 }
 
-// ffi.fn(args, ret?): a function-pointer type. args is an array of type
-// specs (names or ctypes), ret a type spec (nil is void). Calling the type
-// with a code pointer (a ptr cdata or a raw address) returns a callable
-// function — this is how JIT-compiled code becomes callable.
-NAT(natFfiFn) {
-    Table *argsT = isNil(ARG(0)) ? NULL : checkTab(ARG(0), "ffi.fn args must be a table");
-    int nargs = argsT ? (int)tabLen(argsT) : 0;
-    if (nargs > 255) fail("ffi.fn: too many arguments");
-    CType *ct = gcAllocZeroed(sizeof(CType), O_CT);
-    ct->ct = CT_FN;
-    ct->nfields = (uint16_t)nargs;
-    ct->size = 8;
-    ct->align = 8;
-    ct->fields = NULL;
-    ct->base = NULL;
-    ct->sig = malloc((size_t)nargs + 1);
-    if (!ct->sig) fail("out of memory");
-    ct->sig[0] = (uint8_t)ffiTypeSpec(ARG(1));
-    for (int i = 0; i < nargs; i++)
-        ct->sig[i + 1] = (uint8_t)ffiTypeSpec(tabGet(argsT, num(i + 1)));
-    RET(0, obj(ct));
+// ffi.fn(args, ret?): a function-pointer type.  Calling it with a code pointer
+// returns a callable function, which is how JIT-compiled code becomes callable.
+NAT(nativeFfiFn) {
+    Table *argTypes = isNil(ARG(0)) ? NULL : checkTab(ARG(0), "ffi.fn args must be a table");
+    int nparams = argTypes ? (int)tabLen(argTypes) : 0;
+    if (nparams > 255) fail("ffi.fn: too many arguments");
+    CType *ctype = gcAllocZeroed(sizeof(CType), O_CT);
+    ctype->ct = CT_FN;
+    ctype->nfields = (uint16_t)nparams;
+    ctype->size = 8;
+    ctype->align = 8;
+    ctype->fields = NULL;
+    ctype->base = NULL;
+    ctype->sig = malloc((size_t)nparams + 1);
+    if (!ctype->sig) fail("out of memory");
+    ctype->sig[0] = (uint8_t)ffiTypeSpec(ARG(1));
+    for (int i = 0; i < nparams; i++)
+        ctype->sig[i + 1] = (uint8_t)ffiTypeSpec(tabGet(argTypes, num(i + 1)));
+    RET(0, obj(ctype));
     return 1;
 }
 
-static void ffiAddField(CField *fields, int *nf, Str *name, Value ty) {
-    if (*nf == 64) fail("ffi.struct: too many fields");
-    fields[*nf].name = name;
-    fields[*nf].type = ctypeOf(ty);
-    fields[*nf].offset = 0;
-    (*nf)++;
+static void ffiAddField(CField *fields, int *count, Str *name, Value typeSpec) {
+    if (*count == 64) fail("ffi.struct: too many fields");
+    fields[*count].name = name;
+    fields[*count].type = ctypeOf(typeSpec);
+    fields[*count].offset = 0;
+    (*count)++;
 }
 
-// ffi.struct(spec): a new struct ctype. spec is a list of {name, type}
-// tables; type is a ctype value.
-NAT(natFfiStruct) {
+// ffi.struct(spec): a new struct ctype, from a list of {name, type} tables.
+NAT(nativeFfiStruct) {
     ctInitBuiltins();
     CField fields[64];
-    int nf = 0;
-    Table *t = checkTab(ARG(0), "ffi.struct expects a list of {name, type} tables");
-    int len = (int)tabLen(t);
+    int nfields = 0;
+    Table *spec = checkTab(ARG(0), "ffi.struct expects a list of {name, type} tables");
+    int len = (int)tabLen(spec);
     for (int i = 1; i <= len; i++) {
-        Table *et = checkTab(tabGet(t, num(i)), "ffi.struct: entries must be {name, type} tables");
-        Str *nm = checkStr(tabGet(et, num(1)), "ffi.struct: a field name must be a string");
-        ffiAddField(fields, &nf, nm, tabGet(et, num(2)));
+        Table *entry = checkTab(tabGet(spec, num(i)), "ffi.struct: entries must be {name, type} tables");
+        Str *name = checkStr(tabGet(entry, num(1)), "ffi.struct: a field name must be a string");
+        ffiAddField(fields, &nfields, name, tabGet(entry, num(2)));
     }
 
     // C layout rules: each field aligned to its type, the struct to the max.
-    uint32_t off = 0, align = 1;
-    for (int i = 0; i < nf; i++) {
-        uint32_t fa = fields[i].type->align;
-        off = (off + fa - 1) & ~(fa - 1);
-        fields[i].offset = off;
-        off += fields[i].type->size;
-        if (fa > align) align = fa;
+    uint32_t offset = 0, align = 1;
+    for (int i = 0; i < nfields; i++) {
+        uint32_t fieldAlign = fields[i].type->align;
+        offset = (offset + fieldAlign - 1) & ~(fieldAlign - 1);
+        fields[i].offset = offset;
+        offset += fields[i].type->size;
+        if (fieldAlign > align) align = fieldAlign;
     }
 
-    CType *st = gcAllocZeroed(sizeof(CType), O_CT);
-    st->ct = CT_STRUCT;
-    st->nfields = (uint16_t)nf;
-    st->align = align;
-    st->size = (off + align - 1) & ~(align - 1);
-    st->base = NULL;
-    st->sig = NULL;
-    st->fields = malloc((size_t)(nf ? nf : 1) * sizeof(CField));
-    if (!st->fields) fail("out of memory");
-    memcpy(st->fields, fields, (size_t)nf * sizeof(CField));
-    RET(0, obj(st));
+    CType *structType = gcAllocZeroed(sizeof(CType), O_CT);
+    structType->ct = CT_STRUCT;
+    structType->nfields = (uint16_t)nfields;
+    structType->align = align;
+    structType->size = (offset + align - 1) & ~(align - 1);
+    structType->base = NULL;
+    structType->sig = NULL;
+    structType->fields = malloc((size_t)(nfields ? nfields : 1) * sizeof(CField));
+    if (!structType->fields) fail("out of memory");
+    memcpy(structType->fields, fields, (size_t)nfields * sizeof(CField));
+    RET(0, obj(structType));
     return 1;
 }
 
-// The __call behind every ctype. Scalars take a value; structs an optional
-// initializer table (or a cdata of the same type, copied). Three special
-// cases: void cannot be constructed, a function type called with a code
-// pointer returns a callable function, and a ptr type called with a type
-// returns a refined ptr type (or itself when called with no arguments).
-NAT(natCdataNew) {
+// The __call behind every ctype.
+NAT(nativeNewCdata) {
     if (!isKind(ARG(0), O_CT)) fail("attempt to call a non-ctype value");
-    const CType *ct = asObj(ARG(0));
+    const CType *ctype = asObj(ARG(0));
     Value init = ARG(1);
-    if (ct->ct == CT_VOID || ct->ct == CT_STR || ct->ct == CT_BOOL)
+    if (ctype->ct == CT_VOID || ctype->ct == CT_STR || ctype->ct == CT_BOOL)
         fail("ffi: this type is only valid in function signatures");
-    if (ct->ct == CT_FN) {
-        void *p = valueToPtr(init);
-        if (!p) fail("ffi: a function type expects a code pointer");
-        FFun *f = gcAllocZeroed(sizeof(FFun) + ct->nfields, O_FFN);
-        f->fn = p;
-        f->ret = ct->sig[0];
-        f->nargs = ct->nfields;
-        memcpy(f->args, ct->sig + 1, ct->nfields);
-        r[0] = obj(f);
+    if (ctype->ct == CT_FN) {
+        void *code = valueToPtr(init);
+        if (!code) fail("ffi: a function type expects a code pointer");
+        FFun *fn = gcAllocZeroed(sizeof(FFun) + ctype->nfields, O_FFN);
+        fn->fn = code;
+        fn->ret = ctype->sig[0];
+        fn->nargs = ctype->nfields;
+        memcpy(fn->args, ctype->sig + 1, ctype->nfields);
+        RET(0, obj(fn));
         return 1;
     }
-    if (ct->ct == CT_PTR) {
-        if (n == 1) { r[0] = ARG(0); return 1; }   // ffi.ptr() is ffi.ptr
+    if (ctype->ct == CT_PTR) {
+        if (nargs == 1) { RET(0, ARG(0)); return 1; }   // ffi.ptr() is ffi.ptr
         if (isKind(init, O_CT)) {
-            // Refined pointer type: ffi.ptr(ffi.u8) is a pointer to u8.
-            CType *p = gcAllocZeroed(sizeof(CType), O_CT);
-            p->ct = CT_PTR;
-            p->size = 8;
-            p->align = 8;
-            p->fields = NULL;
-            p->sig = NULL;
-            p->base = ctypeOf(init);
-            r[0] = obj(p);
+            // ffi.ptr(ffi.u8) is a pointer to u8.
+            CType *refined = gcAllocZeroed(sizeof(CType), O_CT);
+            refined->ct = CT_PTR;
+            refined->size = 8;
+            refined->align = 8;
+            refined->fields = NULL;
+            refined->sig = NULL;
+            refined->base = ctypeOf(init);
+            RET(0, obj(refined));
             return 1;
         }
     }
-    Value v = newCdata(ct);
-    CData *c = asObj(v);
-    if (ct->ct == CT_STRUCT) {
-        if (isNil(init)) { r[0] = v; return 1; }
-        if (isKind(init, O_CD) && ((CData *)asObj(init))->ct == ct) {
-            memcpy(c->data, ((CData *)asObj(init))->data, ct->size);
-            r[0] = v;
+    Value cdataValue = newCdata(ctype);
+    CData *cdata = asObj(cdataValue);
+    if (ctype->ct == CT_STRUCT) {
+        if (isNil(init)) { RET(0, cdataValue); return 1; }
+        if (isKind(init, O_CD) && ((CData *)asObj(init))->ct == ctype) {
+            memcpy(cdata->data, ((CData *)asObj(init))->data, ctype->size);
+            RET(0, cdataValue);
             return 1;
         }
-        Table *t = checkTab(init, "a struct constructor expects a table or cdata");
-        for (uint32_t i = 0; i < t->alen; i++) {
-            if (isNil(t->arr[i])) continue;
-            if (!cdataSet(c, num(i + 1), t->arr[i])) fail("ffi: unknown struct field in constructor");
+        Table *fields = checkTab(init, "a struct constructor expects a table or cdata");
+        for (uint32_t i = 0; i < fields->alen; i++) {
+            if (isNil(fields->arr[i])) continue;
+            if (!cdataSet(cdata, num(i + 1), fields->arr[i]))
+                fail("ffi: unknown struct field in constructor");
         }
-        for (uint32_t i = 0; i < t->cap; i++) {
-            if (isNil(t->slots[i].key) || isNil(t->slots[i].val)) continue;
-            if (!cdataSet(c, t->slots[i].key, t->slots[i].val)) fail("ffi: unknown struct field in constructor");
+        for (uint32_t i = 0; i < fields->cap; i++) {
+            if (isNil(fields->slots[i].key) || isNil(fields->slots[i].val)) continue;
+            if (!cdataSet(cdata, fields->slots[i].key, fields->slots[i].val))
+                fail("ffi: unknown struct field in constructor");
         }
-        r[0] = v;
+        RET(0, cdataValue);
         return 1;
     }
-    if (!isNil(init)) cdataInit(c, init);
-    r[0] = v;
+    if (!isNil(init)) cdataInit(cdata, init);
+    RET(0, cdataValue);
     return 1;
 }
 
-// ffi.gc(cdata, finalizer or nil): arms or disarms a finalizer.  The
-// finalizer is any callable — typically an ffi function such as libc.free,
-// but a Lua function works too.  It runs deferred, at a safe point after
-// the cdata becomes unreachable, and receives the cdata.
-NAT(natFfiGc) {
+// ffi.gc(cdata, finalizer or nil): arms or disarms a finalizer, which runs
+// deferred and receives the cdata.
+NAT(nativeFfiGc) {
     if (!isKind(ARG(0), O_CD)) fail("ffi.gc expects a cdata");
-    CData *c = asObj(ARG(0));
+    CData *cdata = asObj(ARG(0));
     Value fin = ARG(1);
     if (!isNil(fin) && !isKind(fin, O_CLO) && !isKind(fin, O_NAT) && !isKind(fin, O_FFN))
         fail("ffi.gc: the finalizer must be a function or nil");
-    gcSet(&c->fin, fin);
+    gcSet(&cdata->fin, fin);
     RET(0, ARG(0));
     return 1;
 }
 
-// ffi.copy(dst, src, len): raw memcpy through pointers. dst is any writable
-// pointer (a cdata's payload counts); src may also be a string.
-NAT(natFfiCopy) {
+// ffi.copy(dst, src, len): a raw memcpy through pointers.
+NAT(nativeFfiCopy) {
     void *dst = valueToPtr(ARG(0));
     void *src = valueToPtr(ARG(1));
     size_t len = (size_t)toNum(ARG(2), "ffi.copy expects a length");
@@ -533,8 +506,8 @@ NAT(natFfiCopy) {
     return 1;
 }
 
-// ffi.fill(dst, len, byte?): raw memset through a pointer; byte defaults to 0.
-NAT(natFfiFill) {
+// ffi.fill(dst, len, byte?): a raw memset through a pointer.
+NAT(nativeFfiFill) {
     void *dst = valueToPtr(ARG(0));
     size_t len = (size_t)toNum(ARG(1), "ffi.fill expects a length");
     int byte = isNil(ARG(2)) ? 0 : (int)toNum(ARG(2), "ffi.fill expects a byte");
@@ -544,102 +517,88 @@ NAT(natFfiFill) {
     return 1;
 }
 
-// ffi.addr(x): the address of a heap object as a pointer cdata. The JIT
-// reads bound foreign functions through it when compiling calls.
-NAT(natFfiAddr) {
+// ffi.addr(x): the address of a heap object as a pointer cdata.  The JIT reads
+// bound foreign functions through it.
+NAT(nativeFfiAddr) {
     if (!isObj(ARG(0))) fail("ffi.addr expects an object");
     RET(0, newPtrCdata(asObj(ARG(0))));
     return 1;
 }
 
-// ffi.jitbind(fn, fallback): marks a struct cdata as a JIT-compiled function
-// and stores the interpreted closure it falls back to. The first cdata bound
-// registers its struct type: from then on the VM's call() runs fn.code
-// directly and the GC traces fn.fallback.
-NAT(natJitBind) {
+// ffi.jitbind(fn, fallback): marks a struct cdata as a JIT-compiled function and
+// stores the interpreted closure it falls back to.  The first cdata bound
+// registers its struct type.
+NAT(nativeJitBind) {
     if (!isKind(ARG(0), O_CD)) fail("ffi.jitbind expects a struct cdata");
-    CData *c = asObj(ARG(0));
-    if (c->ct->ct != CT_STRUCT || c->ct->size < sizeof(Jit))
+    CData *cdata = asObj(ARG(0));
+    if (cdata->ct->ct != CT_STRUCT || cdata->ct->size < sizeof(Jit))
         fail("ffi.jitbind expects the jit function struct (code, fallback, consts, calls, bails)");
     if (!isKind(ARG(1), O_CLO)) fail("ffi.jitbind expects a closure as the fallback");
-    if (!jitType) jitType = c->ct;
-    else if (c->ct != jitType)
+    if (!jitType) jitType = cdata->ct;
+    else if (cdata->ct != jitType)
         fail("ffi.jitbind: a different struct type is already registered as the jit type");
-    ((Jit *)c->data)->fallback = ARG(1);
+    ((Jit *)cdata->data)->fallback = ARG(1);
     RET(0, ARG(0));
     return 1;
 }
 
-// jit.rt(): the addresses of the VM helpers generated code calls (the
-// jitRt* functions in interp.c), as pointer cdata in a table. The Lua-side
-// jit reads them once and bakes them into the machine code it emits.
-NAT(natJitRt) {
-    (void)a; (void)n;
-    Table *t = newTable();
-    tabSet(t, str("gettab"), newPtrCdata((void *)jitRtGettab));
-    tabSet(t, str("settab"), newPtrCdata((void *)jitRtSettab));
-    tabSet(t, str("newtab"), newPtrCdata((void *)jitRtNewtab));
-    tabSet(t, str("concat"), newPtrCdata((void *)jitRtConcat));
-    tabSet(t, str("len"), newPtrCdata((void *)jitRtLen));
-    tabSet(t, str("pow"), newPtrCdata((void *)jitRtPow));
-    tabSet(t, str("globals"), newPtrCdata((void *)jitRtGlobals));
-    // The interned metamethod names (vm/meta.c).  Generated code needs
-    // mmName[MM_INDEX] to look up `__index` itself, and the name of the
-    // symbol is the only thing that ties the two sides together.
-    tabSet(t, str("mmname"), newPtrCdata((void *)mmName));
-    // The direct self-call in generated code checks the profiler flag, so
-    // that a profile run measures the generic call path instead.  It is a
-    // live flag, so the address is what is published, not a copy.
-    tabSet(t, str("profenabled"), newPtrCdata((void *)&profEnabled));
-    tabSet(t, str("str"), newPtrCdata((void *)newStr));
-    tabSet(t, str("call"), newPtrCdata((void *)jitRtCall));
-    tabSet(t, str("vararg"), newPtrCdata((void *)jitRtVararg));
-    tabSet(t, str("vpack"), newPtrCdata((void *)jitRtVarargPack));
-    tabSet(t, str("setlist"), newPtrCdata((void *)jitRtSetlist));
-    tabSet(t, str("setlistk"), newPtrCdata((void *)jitRtSetlistK));
-    tabSet(t, str("newrec"), newPtrCdata((void *)jitRtNewrec));
-    tabSet(t, str("closure"), newPtrCdata((void *)jitRtClosure));
-    tabSet(t, str("close"), newPtrCdata((void *)jitRtClose));
-    tabSet(t, str("ptrbox"), newPtrCdata((void *)jitRtPtrbox));
-    tabSet(t, str("strbox"), newPtrCdata((void *)jitRtStrbox));
-    RET(0, obj(t));
+// jit.rt(): the VM helper addresses generated code calls, baked into the machine
+// code it emits.
+NAT(nativeJitRt) {
+    (void)args; (void)nargs;
+    Table *rt = newTable();
+    tabSet(rt, str("gettab"), newPtrCdata((void *)jitRtGettab));
+    tabSet(rt, str("settab"), newPtrCdata((void *)jitRtSettab));
+    tabSet(rt, str("newtab"), newPtrCdata((void *)jitRtNewtab));
+    tabSet(rt, str("concat"), newPtrCdata((void *)jitRtConcat));
+    tabSet(rt, str("len"), newPtrCdata((void *)jitRtLen));
+    tabSet(rt, str("pow"), newPtrCdata((void *)jitRtPow));
+    tabSet(rt, str("globals"), newPtrCdata((void *)jitRtGlobals));
+    // The interned metamethod names: generated code looks up __index itself.
+    tabSet(rt, str("mmname"), newPtrCdata((void *)mmName));
+    // A live flag, not a copy: generated code's direct self-call checks it.
+    tabSet(rt, str("profenabled"), newPtrCdata((void *)&profEnabled));
+    tabSet(rt, str("str"), newPtrCdata((void *)newStr));
+    tabSet(rt, str("call"), newPtrCdata((void *)jitRtCall));
+    tabSet(rt, str("vararg"), newPtrCdata((void *)jitRtVararg));
+    tabSet(rt, str("vpack"), newPtrCdata((void *)jitRtVarargPack));
+    tabSet(rt, str("setlist"), newPtrCdata((void *)jitRtSetlist));
+    tabSet(rt, str("setlistk"), newPtrCdata((void *)jitRtSetlistK));
+    tabSet(rt, str("newrec"), newPtrCdata((void *)jitRtNewrec));
+    tabSet(rt, str("closure"), newPtrCdata((void *)jitRtClosure));
+    tabSet(rt, str("close"), newPtrCdata((void *)jitRtClose));
+    tabSet(rt, str("ptrbox"), newPtrCdata((void *)jitRtPtrbox));
+    tabSet(rt, str("strbox"), newPtrCdata((void *)jitRtStrbox));
+    RET(0, obj(rt));
     return 1;
 }
 
-// jit.on()/jit.off(): without an argument, turn the JIT's hot counters and
-// machine-code dispatch on and off for before/after benchmark comparisons.
-// jit.off(fn) permanently blacklists one Lua closure from automatic JIT
-// compilation; this is used by implementation code that must stay interpreted.
-// The jit bundle republishes these on the Lua-side jit table.
-// `jit.missing` -- see openLibs.  Loads the bundle (once) and looks the key up
-// again; a key the bundle never defines still comes back nil, which is the
-// same answer the caller would have got before.
-NAT(natJitIndex) {
+// jit.missing: __index of the jit table, which the bundle fills in on demand.
+NAT(nativeJitIndex) {
     loadJitBundle();
-    Value m = tabGet(asObj(globals), str("jit"));
-    r[0] = isKind(m, O_TAB) ? tabGet(asObj(m), ARG(1)) : NIL;
+    Value jitLib = tabGet(asObj(globals), str("jit"));
+    RET(0, isKind(jitLib, O_TAB) ? tabGet(asObj(jitLib), ARG(1)) : NIL);
     return 1;
 }
 
-NAT(natJitOn) { (void)a; (void)n; (void)r; jitSetEnabled(1); return 0; }
-NAT(natJitOff) {
-    (void)r;
-    if (n > 0 && isKind(ARG(0), O_CLO)) {
-        // Blacklist this one function's proto: the compiled code and the
-        // hot counter are shared by every closure of it.
-        Proto *p = ((Closure *)asObj(ARG(0)))->proto;
-        p->jit = FALSE;
-        p->region = FALSE;
-        p->region2 = FALSE;
+NAT(nativeJitOn) { (void)args; (void)nargs; (void)ret; jitSetEnabled(1); return 0; }
+NAT(nativeJitOff) {
+    (void)ret;
+    if (nargs > 0 && isKind(ARG(0), O_CLO)) {
+        // Blacklists one function: the compiled code and the hot counter are
+        // shared by every closure of its proto.
+        Proto *proto = ((Closure *)asObj(ARG(0)))->proto;
+        proto->jit = FALSE;
+        proto->region = FALSE;
+        proto->region2 = FALSE;
         return 0;
     }
     jitSetEnabled(0);
     return 0;
 }
 
-// loadbc(src, name?): like load, but returns the ljbc image instead of a
-// callable chunk. The JIT compiles machine code from these bytes.
-NAT(natLoadBc) {
+// loadbc(src, name?): like load, but returns the ljbc image.
+NAT(nativeLoadBc) {
     checkStr(ARG(0), "loadbc expects a string");
     Value err = NIL;
     Value bc = toBytecode(ARG(0), ARG(1), &err);
@@ -648,9 +607,8 @@ NAT(natLoadBc) {
     return 1;
 }
 
-// ffi.sizeof(ctype or cdata): the byte size.
-NAT(natFfiSizeof) {
-    (void)n;
+NAT(nativeFfiSizeof) {
+    (void)nargs;
     Value v = ARG(0);
     if (isKind(v, O_CT)) { RET(0, num(((CType *)asObj(v))->size)); return 1; }
     if (isKind(v, O_CD)) { RET(0, num(((CData *)asObj(v))->ct->size)); return 1; }
@@ -658,9 +616,9 @@ NAT(natFfiSizeof) {
     return 0;
 }
 
-// ffi.string(ptr, len?): turns raw memory into an lj string. Without len the
-// bytes up to the first NUL are used.
-NAT(natFfiString) {
+// ffi.string(ptr, len?): raw memory as an lj string; without len, up to the
+// first NUL.
+NAT(nativeFfiString) {
     Value v = ARG(0);
     if (isKind(v, O_STR)) { RET(0, v); return 1; }
     const char *p = valueToPtr(v);
@@ -673,95 +631,86 @@ NAT(natFfiString) {
 }
 
 static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
-    { NULL, "type", natType },
-    { NULL, "rawget", natRawget },
-    { NULL, "rawset", natRawset },
-    { NULL, "rawlen", natRawlen },
-    { NULL, "rawequal", natRawequal },
-    { NULL, "rawtostring", natTostring },
-    { NULL, "tonumber", natTonumber },
-    { NULL, "next", natNext },
-    { NULL, "setmetatable", natSetmetatable },
-    { NULL, "getmetatable", natGetmetatable },
-    { NULL, "error", natError },
-    { NULL, "pcall", natPcall },
-    { NULL, "unpack", natUnpack },
-    { "string", "sub", natSub },
-    { "string", "byte", natByte },
-    { "string", "char", natChar },
-    { "table", "new", natTableNew },
-    { "table", "clone", natTableClone },
-    { "table", "seal", natTableSeal },
-    { "table", "freeze", natTableFreeze },
-    { NULL, "load", natLoad },
-    { NULL, "loadbc", natLoadBc },
-    { "ffi", "lib", natFfiLib },
-    { "ffi", "copy", natFfiCopy },
-    { "ffi", "fill", natFfiFill },
-    { "jit", "on", natJitOn },
-    { "jit", "off", natJitOff },
-    { "jit", "rt", natJitRt },
-    { "ffi", "jitbind", natJitBind },
-    { "ffi", "fn", natFfiFn },
-    { "ffi", "struct", natFfiStruct },
-    { "ffi", "gc", natFfiGc },
-    { "ffi", "sizeof", natFfiSizeof },
-    { "ffi", "string", natFfiString },
-    { "ffi", "addr", natFfiAddr },
+    { NULL, "type", nativeType },
+    { NULL, "rawget", nativeRawget },
+    { NULL, "rawset", nativeRawset },
+    { NULL, "rawlen", nativeRawlen },
+    { NULL, "rawequal", nativeRawequal },
+    { NULL, "rawtostring", nativeTostring },
+    { NULL, "tonumber", nativeTonumber },
+    { NULL, "next", nativeNext },
+    { NULL, "setmetatable", nativeSetmetatable },
+    { NULL, "getmetatable", nativeGetmetatable },
+    { NULL, "error", nativeError },
+    { NULL, "pcall", nativePcall },
+    { NULL, "unpack", nativeUnpack },
+    { "string", "sub", nativeStringSub },
+    { "string", "byte", nativeStringByte },
+    { "string", "char", nativeStringChar },
+    { "table", "new", nativeTableNew },
+    { "table", "clone", nativeTableClone },
+    { "table", "seal", nativeTableSeal },
+    { "table", "freeze", nativeTableFreeze },
+    { NULL, "load", nativeLoad },
+    { NULL, "loadbc", nativeLoadBc },
+    { "ffi", "lib", nativeFfiLib },
+    { "ffi", "copy", nativeFfiCopy },
+    { "ffi", "fill", nativeFfiFill },
+    { "jit", "on", nativeJitOn },
+    { "jit", "off", nativeJitOff },
+    { "jit", "rt", nativeJitRt },
+    { "ffi", "jitbind", nativeJitBind },
+    { "ffi", "fn", nativeFfiFn },
+    { "ffi", "struct", nativeFfiStruct },
+    { "ffi", "gc", nativeFfiGc },
+    { "ffi", "sizeof", nativeFfiSizeof },
+    { "ffi", "string", nativeFfiString },
+    { "ffi", "addr", nativeFfiAddr },
 };
 
 Value openLibs(void) {
     initMeta();
 
-    // Ctypes share a metatable whose only entry is the constructor __call.
-    Table *cm = newTable();
-    Native *ctor = gcAlloc(sizeof(Native), O_NAT);
-    ctor->fn = natCdataNew;
-    Value k = str("__call");
-    tabSet(cm, k, obj(ctor));
-    ctypeMetaTab = obj(cm);
+    Table *ctypeMeta = newTable();
+    Native *constructor = gcAlloc(sizeof(Native), O_NAT);
+    constructor->fn = nativeNewCdata;
+    tabSet(ctypeMeta, str("__call"), obj(constructor));
+    ctypeMetaTab = obj(ctypeMeta);
     gcRoot(&ctypeMetaTab);
     ctInitBuiltins();
 
-    Table *g = newTable();
+    Table *prims = newTable();
     for (size_t i = 0; i < sizeof NATIVES / sizeof *NATIVES; i++) {
         Native *fn = gcAlloc(sizeof(Native), O_NAT);
         fn->fn = NATIVES[i].fn;
-        Table *dst = g;
+        Table *dst = prims;
+        Value key;
         if (NATIVES[i].lib) {
-            k = str(NATIVES[i].lib);
-            Value lib = tabGet(g, k);
-            if (!isKind(lib, O_TAB)) { lib = obj(newTable()); tabSet(g, k, lib); }
+            key = str(NATIVES[i].lib);
+            Value lib = tabGet(prims, key);
+            if (!isKind(lib, O_TAB)) { lib = obj(newTable()); tabSet(prims, key, lib); }
             dst = asObj(lib);
         }
-        k = str(NATIVES[i].name);
-        tabSet(dst, k, obj(fn));
+        key = str(NATIVES[i].name);
+        tabSet(dst, key, obj(fn));
     }
 
-    // `jit` is a native table (on/off/rt) that the embedded jit bundle adds to
-    // when it loads.  The bundle is loaded on demand, so the parts that only
-    // exist once it has run -- jit.iscompiled, jit.watch, ... -- have to be
-    // reachable on a program that has not got anything hot yet.  __index pulls
-    // it in, so `jit.iscompiled(f)` works whether or not f ever compiled.
-    k = str("jit");
-    Value jitLib = tabGet(g, k);
+    // The jit table is a native table (on/off/rt) that the bundle adds to when
+    // it loads; __index pulls it in, so `jit.iscompiled(f)` works whether or not
+    // f ever compiled.
+    Value jitLib = tabGet(prims, str("jit"));
     if (isKind(jitLib, O_TAB)) {
-        Table *jm = newTable();
-        Native *idx = gcAlloc(sizeof(Native), O_NAT);
-        idx->fn = natJitIndex;
-        tabSet(jm, str("__index"), obj(idx));
-        ((Table *)asObj(jitLib))->meta = jm;   // a metatable, not a `__metatable` field
+        Table *jitMeta = newTable();
+        Native *index = gcAlloc(sizeof(Native), O_NAT);
+        index->fn = nativeJitIndex;
+        tabSet(jitMeta, str("__index"), obj(index));
+        ((Table *)asObj(jitLib))->meta = jitMeta;   // a metatable, not a `__metatable` field
     }
 
-    // The built-in types live in the ffi table: ffi.u64, ffi.ptr, ...
-    k = str("ffi");
-    Value ffiLib = tabGet(g, k);
-    for (int i = 0; i < ctBuiltinCount(); i++) {
-        k = str(ctBuiltinName(i));
-        tabSet(asObj(ffiLib), k, obj((void *)ctBuiltin(i)));
-    }
+    Value ffiLib = tabGet(prims, str("ffi"));
+    for (int i = 0; i < ctBuiltinCount(); i++)
+        tabSet(asObj(ffiLib), str(ctBuiltinName(i)), obj((void *)ctBuiltin(i)));
 
-    // ffi.os names the host operating system.
 #if defined(_WIN32)
     Value os = str("windows");
 #elif defined(__APPLE__)
@@ -769,7 +718,6 @@ Value openLibs(void) {
 #else
     Value os = str("linux");
 #endif
-    k = str("os");
-    tabSet(asObj(ffiLib), k, os);
-    return obj(g);
+    tabSet(asObj(ffiLib), str("os"), os);
+    return obj(prims);
 }

@@ -1,12 +1,9 @@
 // lj — hash tables.
 //
-// Tables have an array part for dense integer keys 1..alen and an open-
-// addressing hash part for everything else.  Keys are compared bitwise, so
-// -0.0 folds into 0.0 before lookup.  Deleted keys (values set back to nil)
-// are reclaimed on rehash, the only time the table shrinks its key set.
-//
-// The lookup pieces are static inline: the interpreter's GETTAB fast path
-// and next() share them with tables.c.
+// An array part for dense integer keys 1..alen and an open-addressing hash part
+// for everything else.  Keys are compared bitwise, so -0.0 folds into 0.0
+// before lookup.  The lookup pieces are static inline: the interpreter's GETTAB
+// fast path and next() share them with tables.c.
 
 #pragma once
 
@@ -14,19 +11,15 @@
 
 Table *newTable(void);
 
-// table.new(n, h): a table with room for n array entries and h hash entries,
-// so a loop that fills them never reallocates.
-Table *newTableSized(uint32_t n, uint32_t h);
+// A table with room for arraySize array entries and hashSize hash entries, so a
+// loop that fills them never reallocates.
+Table *newTablePrealloc(uint32_t arraySize, uint32_t hashSize);
 
-// Writes n values into t's array part from index 1, straight into the slots.
-// The compiler sized that part for exactly these fields (see the table
-// constructor in src/compiler/codegen.lua), so they are in bounds.  tabSet is
-// not usable here: it refuses to append a nil, so one nil among a literal's
-// fields would push that field and every field after it into the hash part,
-// where the JIT's inline array path cannot reach them.
-// `src` points at R[1]'s value and `stride` is how to reach R[2], R[3], ...:
-// +1 for the interpreter's ascending register array, -1 for the JIT's frame,
-// whose slots descend.  One core, so the two cannot drift.
+// Writes n values into t's array part from index 1.  tabSet is not usable here:
+// it refuses to append a nil, so one nil among a literal's fields would push
+// that field and every field after it into the hash part.  `src` points at
+// R[1]'s value and `stride` reaches R[2], R[3], ...: +1 for the interpreter's
+// ascending registers, -1 for the JIT's descending frame slots.
 void tabSetListPrefix(Table *t, const Value *src, int n, int stride);
 
 void tabSet(Table *t, Value key, Value v);
@@ -41,9 +34,7 @@ static inline Value normKey(Value k) { return isNum(k) && asNum(k) == 0 ? num(0)
 static inline bool arrayKey(Value k, uint32_t *out) {
     if (!isNum(k)) return false;
     double d = asNum(k);
-    // A floating-to-unsigned conversion outside the destination range is
-    // undefined behavior. Check before converting so arbitrary numeric keys
-    // remain hash keys rather than tripping UBSan.
+    // Outside the destination range the conversion to uint32_t is undefined.
     if (d < 1 || d > UINT32_MAX) return false;
     uint32_t i = (uint32_t)d;
     if ((double)i != d) return false;

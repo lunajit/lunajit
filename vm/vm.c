@@ -31,6 +31,7 @@
 #include "gc.h"
 #include "inflate.h"
 #include "interp.h"
+#include "jitruntime.h"
 #include "natives.h"
 #include "prof.h"
 #include "strings.h"

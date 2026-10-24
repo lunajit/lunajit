@@ -14,8 +14,8 @@ bool coerce(Value v, double *out);
 double toNum(Value v, const char *what);
 int64_t toInt(Value v, const char *what);
 
-// Renders `v` into `buf` (must hold 32 bytes) and returns the text; for
-// strings it returns the string's own storage and ignores the buffer.
+// Renders `v` into `buf` (must hold 32 bytes) and returns the text; for strings
+// it returns the string's own storage and ignores the buffer.
 const char *toStr(Value v, char *buf, uint32_t *len);
 
 void writeValue(FILE *f, Value v);

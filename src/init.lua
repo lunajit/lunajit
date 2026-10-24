@@ -178,10 +178,33 @@ local function writeImage(name, image, out)
 		raw and " (raw)" or ""))
 end
 
---- Compile src/stdlib/init.lua into a binary image the VM embeds.
+--- The modules that make up the standard library, in dependency order.
+local STDLIB_MODULES = {
+	"ffi", "base", "buffer", "table", "math", "os",
+	"pattern", "matcher", "string", "format", "bit", "io", "package",
+}
+
+--- Bundles the standard library into a single chunk that, when run on the lj
+--- VM, installs every global: each module goes into package.preload, and
+--- src/stdlib/init.lua comes last as the driver that loads them.
+---@return string source of the bundle
+local function stdlibBundle()
+	local parts = { "-- The lj standard library, bundled into one chunk; generated, do not edit.\n" }
+	parts[#parts + 1] = "package = { preload = {} }\n"
+	for _, mod in ipairs(STDLIB_MODULES) do
+		parts[#parts + 1] = "package.preload['lj.stdlib." .. mod .. "'] = function(...)\n"
+		parts[#parts + 1] = readFile("src/stdlib/" .. mod .. ".lua")
+		parts[#parts + 1] = "\nend\n"
+	end
+	parts[#parts + 1] = readFile("src/stdlib/init.lua")
+	return table.concat(parts)
+end
+
+--- Compiles the standard library bundle into a binary image the VM embeds and
+--- runs before the user's chunk.
 ---@param out string
 local function embedStdlib(out)
-	writeImage("STDLIB", protoOf("src/stdlib/init.lua"):bytecode(), out)
+	writeImage("STDLIB", compileSource(stdlibBundle(), "<stdlib>"):bytecode(), out)
 end
 
 --- The modules that make up the compiler, in dependency order.

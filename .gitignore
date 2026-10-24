@@ -3,3 +3,4 @@ Cargo.lock
 /lde.lock
 *.o
 .s*/
+.lye

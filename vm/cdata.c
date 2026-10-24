@@ -311,7 +311,7 @@ Value newRecord(Value fn, const Value *vals, int stride, int n, const Value *nam
         }
         return v;
     }
-    Table *t = newTableSized(0, (uint32_t)(n > 0 ? n : 1));
+    Table *t = newTablePrealloc(0, (uint32_t)(n > 0 ? n : 1));
     for (int i = 0; i < n; i++) tabSet(t, names[i], vals[i * stride]);
     return obj(t);
 }
