@@ -327,8 +327,8 @@ function Lexer:scanOperator(start)
 				-- token, exactly as addToken records them.  Both must move past
 				-- the operator: leaving ptr on it re-lexes it forever, and
 				-- stopping e a byte short breaks every span the parser resolves.
-				self.ptr = start + length - 1
-				self.tokens[#self.tokens + 1] = { type = text, s = start, e = self.ptr + 1 }
+				self.ptr = start + length
+				self.tokens[#self.tokens + 1] = { type = text, s = start, e = self.ptr }
 				return true
 			end
 		end
