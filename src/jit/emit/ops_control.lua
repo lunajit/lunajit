@@ -137,6 +137,17 @@ function M.install(e)
 	e.emitControl = function(i, op, a, b, c)
 		if op == Op.JMP then
 			m:jmp(targetLabel(i + 1 + b))
+		elseif op == Op.JT then
+			-- Preserve NOT's write, then branch on the *old* value: the
+			-- interpreter's JT does R[a] = not old; if old then pc += b.
+			falsy(a)
+			m:jbe("jtfalse" .. i)
+			loadBoxed(rax, 2)       -- old value was truthy -> not = false
+			m:store(rbp, slot(a), rax)
+			m:jmp(targetLabel(i + 1 + b))
+			m:label("jtfalse" .. i)
+			loadBoxed(rax, 3)       -- old value was falsy -> not = true
+			m:store(rbp, slot(a), rax)
 		elseif op == Op.JF then
 			falsy(a)
 			m:jbe(targetLabel(i + 1 + b))

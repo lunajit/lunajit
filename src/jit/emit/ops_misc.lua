@@ -30,8 +30,32 @@ function M.install(e)
 	local targetLabel = e.targetLabel
 	local numDest = e.numDest
 
+	local function emitSelfAt(i, a, b, c)
+		loadKeyConst(rsi, c)
+		m:load(rdi, rbp, slot(b))
+		if slot(a + 1) ~= slot(b) then m:store(rbp, slot(a + 1), rdi) end
+		if strs[c] then
+			emitSelfLookup("sfs" .. i, "sfd" .. i, keyHash(strs[c]), i)
+			m:label("sfs" .. i)
+			m:load(rdi, rbp, slot(b))
+		end
+		m:mov(rax, rt.gettab)
+		m:call(rax)
+		if strs[c] then m:label("sfd" .. i) end
+		m:store(rbp, slot(a), rax)
+	end
+
 	e.emitMisc = function(i, op, a, b, c)
-		if op == Op.NEWREC then
+		if op == Op.MOVE2 then
+			e.emitCore(i, Op.MOVE, a, b, 0)
+			e.emitCore(i, Op.MOVE, a + 1, c, 0)
+		elseif op == Op.GETUPV2 then
+			emitGetUpv(a, b)
+			emitGetUpv(a + 1, c)
+		elseif op == Op.GETUPVSELF then
+			emitGetUpv(a + 1, b)
+			emitSelfAt(i, a, a + 1, c)
+		elseif op == Op.NEWREC then
 			m:load(rdi, rbp, slot(a))
 			m:mov(rsi, rbp)
 			m:add(rsi, slot(a + 2))
@@ -49,18 +73,7 @@ function M.install(e)
 			m:mov(rax, rt.setlistk)
 			m:call(rax)
 		elseif op == Op.SELF then
-			loadKeyConst(rsi, c)
-			m:load(rdi, rbp, slot(b))
-			if slot(a + 1) ~= slot(b) then m:store(rbp, slot(a + 1), rdi) end
-			if strs[c] then
-				emitSelfLookup("sfs" .. i, "sfd" .. i, keyHash(strs[c]), i)
-				m:label("sfs" .. i)
-				m:load(rdi, rbp, slot(b))
-			end
-			m:mov(rax, rt.gettab)
-			m:call(rax)
-			if strs[c] then m:label("sfd" .. i) end
-			m:store(rbp, slot(a), rax)
+			emitSelfAt(i, a, b, c)
 		elseif op == Op.ADDK or op == Op.SUBK or op == Op.MULK or op == Op.MODK then
 			local bin
 			if op == Op.ADDK then bin = "addsd"

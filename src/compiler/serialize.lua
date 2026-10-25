@@ -101,13 +101,19 @@ end
 ---   proto := u8 numParams, u8 hasVararg, u8 numRegs,
 ---            u16 nupvals, u16 nconsts, u16 nops,
 ---            nupvals * i16, nconsts * const, nops * 4 bytes, runs(debug)
----   const := u8 tag  -- 0 nil, 1 false, 2 true, 3 f64, 4 string (u16 len), 5 proto
----   debug := run*       -- until nops ops are covered
+---   const := u8 tag  -- 0 nil, 1 false, 2 true, 3 f64, 4 string, 5 proto
+---   debug := run*       -- until nops ops are covered, omitted when stripped
 ---   run   := leb128 count, zigzag-leb128 dline, zigzag-leb128 dcol
 ---
 --- A debug run covers a maximal stretch of ops sharing a source position; 0,0
 --- means no information.
-local function writeProto(out, proto)
+---
+--- The `ljb2` body keeps string constants inline (tag 4 followed by a u16
+--- length and the bytes).  An `ljb3` image (see Proto:bytecode) carries one
+--- image-wide string table and tag 4 is then a u16 index into it, so repeated
+--- field names and module names are stored once.  `opts` is nil for the
+--- legacy body, else { pool = string->index, debug = boolean }.
+local function writeProto(out, proto, opts)
 	writeByte(out, proto.numParams or 0)
 	writeByte(out, proto.hasVararg and 1 or 0)
 	writeByte(out, proto.numRegs or 0)
@@ -128,11 +134,17 @@ local function writeProto(out, proto)
 			writeF64(out, constant)
 		elseif constantType == "string" then
 			writeByte(out, 4)
-			writeU16(out, #constant)
-			out[#out + 1] = constant
+			if opts then
+				local index = opts.pool[constant]
+				if not index then error("serialize: string missing from pool", 0) end
+				writeU16(out, index)
+			else
+				writeU16(out, #constant)
+				out[#out + 1] = constant
+			end
 		elseif constantType == "table" and constant.ops then
 			writeByte(out, 5)
-			writeProto(out, constant)
+			writeProto(out, constant, opts)
 		else
 			writeByte(out, 0)
 		end
@@ -150,6 +162,11 @@ local function writeProto(out, proto)
 			out[#out + 1] = string.char(op % 256, a % 256, ins[3] % 256, ins[4] % 256)
 		end
 	end
+
+	-- Embedded images have no user-visible source positions: a stripped image
+	-- omits the table entirely (the reader fills zeros).  User bytecode keeps
+	-- it so tracebacks point at the source line.
+	if opts and opts.debug == false then return end
 
 	-- One run per stretch of ops sharing a position, each a count and the
 	-- position as a delta from the previous run's.
@@ -172,6 +189,21 @@ local function writeProto(out, proto)
 	end
 end
 
+--- Collect every string constant in this proto tree, in serialization order.
+--- The map doubles as the constant index for the image-wide table.
+local function collectStrings(proto, seen, list)
+	for _, constant in ipairs(proto.constants or {}) do
+		if type(constant) == "string" then
+			if not seen[constant] then
+				seen[constant] = #list + 1
+				list[#list + 1] = constant
+			end
+		elseif type(constant) == "table" and constant.ops then
+			collectStrings(constant, seen, list)
+		end
+	end
+end
+
 --- Attach the image methods to the Proto class.
 ---@param ProtoClass table
 local function attach(ProtoClass)
@@ -185,9 +217,32 @@ local function attach(ProtoClass)
 	--- Serialize to a complete, loadable ljbc image.  The magic carries a
 	--- format version, so an image from an older build fails loudly instead of
 	--- being misread.
+	---
+	--- Without options this is the legacy `ljb2` image: inline string constants
+	--- and source-position runs after every proto.  Passing options produces
+	--- `ljb3`, with one deduplicated string table for the whole image and an
+	--- optional debug table:
+	---   { debug = false }  strip source positions (embedded bundles)
+	---   { debug = true }   keep them
+	---@param opts? { debug?: boolean }
 	---@return string
-	function ProtoClass:bytecode()
-		return "ljb2" .. self:serialize()
+	function ProtoClass:bytecode(opts)
+		if not opts then return "ljb2" .. self:serialize() end
+		local seen, list = {}, {}
+		collectStrings(self, seen, list)
+		if #list > 0xFFFF then error("serialize: too many distinct strings", 0) end
+		local debug = opts.debug ~= false
+		local out = {
+			"ljb3",
+			string.char(debug and 1 or 0),
+			string.char(#list % 256, floor(#list / 256) % 256),
+		}
+		for _, s in ipairs(list) do
+			writeU16(out, #s)
+			out[#out + 1] = s
+		end
+		writeProto(out, self, { pool = seen, debug = debug })
+		return table.concat(out)
 	end
 
 	---@param str string

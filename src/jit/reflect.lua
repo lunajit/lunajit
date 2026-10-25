@@ -124,6 +124,8 @@ local function traceCall(ops, strs, consts, i)
 	local j, guard = i - 1, 0
 	while j >= 1 do
 		local o = ops[j]
+		local fusedWrite = o[1] == Op.MOVE2 or o[1] == Op.GETUPV2 or o[1] == Op.GETUPVSELF
+		if fusedWrite and (r == o[2] or r == o[2] + 1) then return nil end
 		if DST[o[1]] and o[2] == r then
 			if o[1] ~= Op.MOVE then break end
 			guard = guard + 1

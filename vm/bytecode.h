@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "value.h"
@@ -41,6 +42,8 @@ enum {
     // ten-op generic-for iteration, preserving call/closure/native/__call
     // semantics because TFORCALL runs the same call paths CALL does.
     TFORCALL, JNIL,
+    // Fusion opcodes emitted by optimize.lua for the embedded bundles.
+    GETUPVSELF, GETUPV2, JT, MOVE2,
     // Not an opcode: the number of them.  Size every per-opcode array by this,
     // never by the last member's name.
     OP_COUNT
@@ -51,7 +54,7 @@ enum {
 // assume so a renumbering fails the build instead of silently changing the
 // bytecode format.  tests/opcode_numbers.test.lua checks the Lua copies and
 // the profiler names against this enum.
-_Static_assert(OP_COUNT == 53,
+_Static_assert(OP_COUNT == 57,
                "opcode count changed: update src/compiler/opcodes.lua, "
                "src/jit/opcode.lua and vm/prof.c");
 _Static_assert(MOVE == 0, "MOVE must stay opcode 0");
@@ -64,11 +67,25 @@ _Static_assert(EQK == 48 && LTK == 49 && LEK == 50,
                "EQK/LTK/LEK must stay opcodes 48/49/50");
 _Static_assert(TFORCALL == 51 && JNIL == 52,
                "TFORCALL/JNIL must stay opcodes 51/52");
-_Static_assert(OP_COUNT == JNIL + 1, "OP_COUNT must directly follow JNIL");
+_Static_assert(GETUPVSELF == 53 && GETUPV2 == 54 && JT == 55 && MOVE2 == 56,
+               "fusion opcode numbering changed");
+_Static_assert(OP_COUNT == MOVE2 + 1, "OP_COUNT must directly follow MOVE2");
 
-typedef struct { const uint8_t *p, *end; } Reader;
+typedef struct {
+    const uint8_t *p, *end;
+    // ljb3 shared string table: `pool` points at the first u16 length and
+    // `poolEnd` just past the last string.  NULL for legacy ljb2 images.
+    const uint8_t *pool, *poolEnd;
+    uint16_t poolCount;
+    int hasDebug;
+} Reader;
 
-// Reads one proto (and its nested protos) from the stream.
+// Reads a complete image: parses the ljb2/ljb3 header and string table, then
+// reads the root proto and all of its nested protos.
+Proto *readImage(const uint8_t *data, size_t size);
+
+// Reads one proto (and its nested protos) from the stream.  Used by readImage;
+// kept public for the existing image readers.
 Proto *readProto(Reader *r);
 
 // Sets the chunk name (tracebacks) on a proto and every nested proto.

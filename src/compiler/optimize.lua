@@ -36,6 +36,7 @@ local JUMP = {
 	[Op.FLOOP] = true,
 	[Op.FFLOOP] = true,
 	[Op.JNIL] = true,
+	[Op.JT] = true,
 }
 
 --- Ops that write no register and cannot call or raise: dropping one is
@@ -232,10 +233,73 @@ local function compact(proto, ops, count, removed, removedCount)
 end
 
 -- ============================================================================
+-- Semantic fusions
+-- ============================================================================
+
+--- Replace two adjacent instructions with one fused opcode.  Only exact
+--- equivalences are used here, so this pass needs no liveness fixpoint:
+---   GETUPV t,up; SELF d,t,k  (t == d+1) -> GETUPVSELF d,up,k
+---   GETUPV a,up1; GETUPV a+1,up2       -> GETUPV2 a,up1,up2
+---   MOVE a,b; MOVE a+1,c               -> MOVE2 a,b,c
+---   NOT a,a; JF a,off                  -> JT a,off+1
+--- The second op may not be a jump target: a jump entering it would skip the
+--- first op, while the fused instruction executes both.  compact() remaps the
+--- surviving jumps, including the new JT.
+---
+---@param ops table
+---@param count integer
+---@param targets table<integer, boolean>
+---@return table<integer, boolean> removed
+---@return integer removedCount
+local function fuseSet(ops, count, targets)
+	local removed, removedCount = {}, 0
+	local function drop(path)
+		removed[path] = true
+		removedCount = removedCount + 1
+	end
+
+	local i = 1
+	while i < count do
+		if not removed[i] and not removed[i + 1] and not targets[i + 1] then
+			local first, second = ops[i], ops[i + 1]
+			local op1, a1, b1, c1 = first[1], first[2], first[3], first[4]
+			local op2, a2, b2, c2 = second[1], second[2], second[3], second[4]
+			if op1 == Op.GETUPV and op2 == Op.SELF
+			   and b2 == a1 and a2 + 1 == a1 then
+				ops[i] = { Op.GETUPVSELF, a2, b1, c2 }
+				drop(i + 1)
+			elseif op1 == Op.GETUPV and op2 == Op.GETUPV and a2 == a1 + 1 then
+				ops[i] = { Op.GETUPV2, a1, b1, b2 }
+				drop(i + 1)
+			elseif op1 == Op.MOVE and op2 == Op.MOVE and a2 == a1 + 1 then
+				ops[i] = { Op.MOVE2, a1, b1, b2 }
+				drop(i + 1)
+			elseif op1 == Op.NOT and op2 == Op.JF and b1 == a1 and a2 == a1 then
+				local target = i + 2 + b2
+				local offset = target - i - 1
+				if offset >= -32768 and offset <= 32767 then
+					ops[i] = { Op.JT, a1, offset, 0 }
+					drop(i + 1)
+				end
+			end
+		end
+		i = i + 1
+	end
+	return removed, removedCount
+end
+
+-- ============================================================================
 -- Driver
 -- ============================================================================
 
 local M = {}
+
+-- Embedded bundles opt in from src/init.lua.  User bytecode keeps the
+-- historical instruction stream, so the golden bytecode tests and the JIT's
+-- existing op patterns are unchanged.
+M.fuseEnabled = false
+
+function M.enableFusion() M.fuseEnabled = true end
 
 ---@param proto lj.Proto
 ---@return integer removed  instructions dropped from this proto
@@ -251,6 +315,20 @@ local function optimizeProto(proto)
 	end
 	local removed, removedCount = deadSet(ops, count, proto.captured, targets)
 	if removedCount > 0 then compact(proto, ops, count, removed, removedCount) end
+
+	if M.fuseEnabled then
+		count = proto.opCount or 0
+		local liveTargets = {}
+		for path = 1, count do
+			local ins = ops[path]
+			if JUMP[ins[1]] then liveTargets[targetOf(ins, path)] = true end
+		end
+		local fused, fusedCount = fuseSet(ops, count, liveTargets)
+		if fusedCount > 0 then
+			compact(proto, ops, count, fused, fusedCount)
+			removedCount = removedCount + fusedCount
+		end
+	end
 	return removedCount
 end
 

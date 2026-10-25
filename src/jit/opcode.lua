@@ -16,6 +16,7 @@ local Op = {
 	NEWREC = 47,
 	EQK = 48, LTK = 49, LEK = 50,
 	TFORCALL = 51, JNIL = 52,
+	GETUPVSELF = 53, GETUPV2 = 54, JT = 55, MOVE2 = 56,
 }
 
 local NAMES = {}
@@ -23,9 +24,9 @@ for name, code in pairs(Op) do NAMES[code] = name end
 
 local WIDE = { [Op.LOADK] = true, [Op.JMP] = true, [Op.JF] = true, [Op.CLOSURE] = true,
                [Op.FPREP] = true, [Op.FLOOP] = true, [Op.FFLOOP] = true,
-               [Op.JNIL] = true }
+               [Op.JNIL] = true, [Op.JT] = true }
 local SIGNED = { [Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] = true,
-                 [Op.FFLOOP] = true, [Op.JNIL] = true }
+                 [Op.FFLOOP] = true, [Op.JNIL] = true, [Op.JT] = true }
 
 local DST = {
 	[Op.MOVE] = true, [Op.LOADK] = true, [Op.GETTAB] = true, [Op.GETFIELD] = true,
@@ -40,6 +41,7 @@ local DST = {
 	[Op.EQK] = true, [Op.LTK] = true, [Op.LEK] = true,
 	[Op.CALL] = true, [Op.CLOSURE] = true, [Op.GETUPV] = true, [Op.VARARG] = true,
 	[Op.FPREP] = true, [Op.FLOOP] = true, [Op.FFLOOP] = true,
+	[Op.GETUPVSELF] = true, [Op.GETUPV2] = true, [Op.JT] = true, [Op.MOVE2] = true,
 }
 
 return { Op = Op, NAMES = NAMES, WIDE = WIDE, SIGNED = SIGNED, DST = DST }

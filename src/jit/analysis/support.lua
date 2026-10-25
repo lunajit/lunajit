@@ -28,6 +28,7 @@ M.SUPPORTED = {
 	[Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] = true,
 	[Op.FFLOOP] = true,
 	[Op.VARARG] = true, [Op.RET] = true,
+	[Op.GETUPV2] = true, [Op.JT] = true, [Op.MOVE2] = true,
 }
 
 M.RT_OPS = {
@@ -57,7 +58,7 @@ M.NUMERIC_RET = { [F_DOUBLE] = true, [F_F32] = true, [F_INT] = true,
 
 M.OPAQUE = {}
 for _, op in ipairs({ Op.GETTAB, Op.SETTAB, Op.GETFIELD, Op.SETFIELD,
-                      Op.LEN, Op.CONCAT, Op.SETLIST, Op.VARARG,
+                      Op.GETUPVSELF, Op.LEN, Op.CONCAT, Op.SETLIST, Op.VARARG,
                       Op.CLOSURE, Op.SETUPV, Op.CLOSE }) do
 	M.OPAQUE[op] = true
 end
@@ -121,6 +122,12 @@ function M.writeSpan(ins)
 		return a + 2, c + 1                  -- control slot then the loop vars
 	elseif op == Op.JNIL then
 		return 0, 0                          -- only reads a; the loop exits
+	elseif op == Op.GETUPVSELF then
+		return a, 2                          -- method at a, receiver at a+1
+	elseif op == Op.GETUPV2 or op == Op.MOVE2 then
+		return a, 2
+	elseif op == Op.JT then
+		return a, 1                          -- stores the NOT result, then branches
 	elseif op == Op.SETLISTK or op == Op.SETLIST or op == Op.SETTAB
 	    or op == Op.SETFIELD or op == Op.SETUPV or op == Op.CLOSE
 	    or op == Op.RET or op == Op.JMP or op == Op.JF then

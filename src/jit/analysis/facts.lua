@@ -113,6 +113,19 @@ function M.analyze(plan)
 			hasClosure = true
 			needsCls = true
 			touch(a)
+		elseif op == Op.GETUPVSELF then
+			if not rt then error("jit: unsupported op GETUPVSELF", 0) end
+			usesRt = true
+			needsCls = true
+			touch(a) touch(a + 1)
+		elseif op == Op.GETUPV2 then
+			needsCls = true
+			touch(a) touch(a + 1)
+		elseif op == Op.MOVE2 then
+			touch(a) touch(a + 1) touch(b) touch(c)
+		elseif op == Op.JT then
+			touch(a)
+			targets[i + 1 + b] = true
 		elseif op == Op.GETUPV then
 			needsCls = true
 			touch(a)

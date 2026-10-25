@@ -394,3 +394,26 @@ test.it("disassembles nested protos", function()
 	test.includes(text, "CLOSURE")
 	test.includes(text, "main/")
 end)
+
+test.it("ljb3 deduplicates string constants across nested protos", function()
+	local proto = compile([[
+local function f() return "fusion-marker" end
+local function g() return "fusion-marker" end
+return f() .. g()]])
+	local image = proto:bytecode({ debug = false })
+	test.equal(image:sub(1, 4), "ljb3")
+	test.equal(image:byte(5), 0, "debug flag is clear")
+	local _, count = image:gsub("fusion%-marker", "")
+	test.equal(count, 1, "the repeated string is stored once")
+end)
+
+test.it("ljb3 stripped images still run and keep debug runs optional", function()
+	local proto = compile("local function f() return 'x' end return f()")
+	local stripped = proto:bytecode({ debug = false })
+	local kept = proto:bytecode({ debug = true })
+	test.equal(stripped:byte(5), 0)
+	test.equal(kept:byte(5), 1)
+	test.truthy(#stripped < #kept, "stripping removes debug data")
+	local code = exec(stripped)
+	test.equal(code, 0)
+end)

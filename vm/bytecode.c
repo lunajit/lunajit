@@ -46,6 +46,52 @@ static uint32_t rvar(Reader *r, size_t base) {
 // Zigzag: even n is n/2, odd n is -(n+1)/2, so a delta either way stays small.
 static int32_t unzig(uint32_t v) { return (int32_t)(v >> 1) ^ -(int32_t)(v & 1); }
 
+// ljb3 string table lookup.  The table is kept as length-prefixed bytes; a
+// linear scan is cheap here (a few thousand references, one image load) and
+// avoids an allocation that could leak if the image is malformed and
+// readProto unwinds a caught error.
+static const uint8_t *poolStr(Reader *r, uint16_t index, uint16_t *outLen, size_t base) {
+    if (!r->pool || index == 0 || index > r->poolCount)
+        readFail(base, "bad string index");
+    const uint8_t *p = r->pool;
+    for (uint16_t i = 1; i <= r->poolCount; i++) {
+        if (p + 2 > r->poolEnd) readFail(base, "truncated string table");
+        uint16_t len = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+        p += 2;
+        if (p + len > r->poolEnd) readFail(base, "truncated string table");
+        if (i == index) { *outLen = len; return p; }
+        p += len;
+    }
+    readFail(base, "bad string index");
+}
+
+Proto *readImage(const uint8_t *data, size_t size) {
+    Reader r = {0};
+    r.end = data + size;
+    if (size < 4) fail("truncated bytecode");
+    if (!memcmp(data, "ljb3", 4)) {
+        r.p = data + 4;
+        uint8_t flags = r8(&r);
+        r.hasDebug = (flags & 1) != 0;
+        r.poolCount = r16(&r);
+        r.pool = r.p;
+        for (uint16_t i = 0; i < r.poolCount; i++) {
+            if (r.p + 2 > r.end) fail("truncated string table");
+            uint16_t len = (uint16_t)r.p[0] | ((uint16_t)r.p[1] << 8);
+            r.p += 2;
+            if (r.p + len > r.end) fail("truncated string table");
+            r.p += len;
+        }
+        r.poolEnd = r.p;
+    } else if (!memcmp(data, "ljb2", 4)) {
+        r.p = data + 4;
+        r.hasDebug = 1;
+    } else {
+        fail("not an ljbc image");
+    }
+    return readProto(&r);
+}
+
 Proto *readProto(Reader *r) {
     // The heap is left exactly as it was found, even though a malformed image
     // makes this function throw part-way through: the temporary roots below
@@ -104,10 +150,17 @@ Proto *readProto(Reader *r) {
             break;
         }
         case 4: {
-            uint16_t len = r16(r);
-            if (r->p + len > r->end) readFail(rootBase, "truncated bytecode");
-            p->consts[i] = newStr((const char *)r->p, len);
-            r->p += len;
+            if (r->pool) {
+                uint16_t index = r16(r);
+                uint16_t len = 0;
+                const uint8_t *s = poolStr(r, index, &len, rootBase);
+                p->consts[i] = newStr((const char *)s, len);
+            } else {
+                uint16_t len = r16(r);
+                if (r->p + len > r->end) readFail(rootBase, "truncated bytecode");
+                p->consts[i] = newStr((const char *)r->p, len);
+                r->p += len;
+            }
             break;
         }
         case 5: p->consts[i] = obj(readProto(r)); break;
@@ -128,7 +181,7 @@ Proto *readProto(Reader *r) {
     for (uint32_t i = 0; i < p->numOps; i++) {
         const uint8_t *op = p->code + (size_t)i * 4;
         switch (op[0]) {
-        case JMP: case JF: case FPREP: case FLOOP: case FFLOOP: case JNIL: {
+        case JMP: case JF: case FPREP: case FLOOP: case FFLOOP: case JNIL: case JT: {
             uint16_t bc = (uint16_t)op[2] | ((uint16_t)op[3] << 8);
             int32_t t = (int32_t)i + 1 + (int16_t)bc;
             if (t < 0 || t >= (int32_t)p->numOps) readFail(rootBase, "pc out of range");
@@ -146,7 +199,7 @@ Proto *readProto(Reader *r) {
                 readFail(rootBase, "closure constant out of range");
             break;
         }
-        case GETFIELD: case SETFIELD: case SELF:
+        case GETFIELD: case SETFIELD: case SELF: case GETUPVSELF:
         case ADDK: case SUBK: case MULK: case MODK:
         case EQK: case LTK: case LEK: {
             if (op[3] > p->numConsts) readFail(rootBase, "constant index out of range");
@@ -185,21 +238,28 @@ Proto *readProto(Reader *r) {
     // previous run's, both zigzag LEB128.  The runs are expanded here into the
     // per-op arrays the traceback and profiler paths index directly, so those
     // stay a plain array read and the encoding is confined to this function.
-    p->lines = malloc(p->numOps * sizeof(uint32_t) + 1);
-    p->cols = malloc(p->numOps * sizeof(uint32_t) + 1);
+    size_t debugBytes = (size_t)p->numOps * sizeof(uint32_t);
+    p->lines = malloc(debugBytes + 1);
+    p->cols = malloc(debugBytes + 1);
     if (!p->lines || !p->cols) readFail(rootBase, "out of memory");
-    uint32_t line = 0, col = 0, at = 0;
-    while (at < p->numOps) {
-        uint32_t count = rvar(r, rootBase);
-        // A run cannot be empty and cannot run past the op count; either means
-        // the image is malformed, so stop rather than write out of bounds.
-        if (count == 0 || count > p->numOps - at) readFail(rootBase, "bad debug info");
-        line = (uint32_t)((int32_t)line + unzig(rvar(r, rootBase)));
-        col = (uint32_t)((int32_t)col + unzig(rvar(r, rootBase)));
-        for (uint32_t i = 0; i < count; i++) {
-            p->lines[at] = line;
-            p->cols[at] = col;
-            at++;
+    if (!r->hasDebug) {
+        memset(p->lines, 0, debugBytes);
+        memset(p->cols, 0, debugBytes);
+    } else {
+        uint32_t line = 0, col = 0, at = 0;
+        while (at < p->numOps) {
+            uint32_t count = rvar(r, rootBase);
+            // A run cannot be empty and cannot run past the op count; either
+            // means the image is malformed, so stop rather than write out of
+            // bounds.
+            if (count == 0 || count > p->numOps - at) readFail(rootBase, "bad debug info");
+            line = (uint32_t)((int32_t)line + unzig(rvar(r, rootBase)));
+            col = (uint32_t)((int32_t)col + unzig(rvar(r, rootBase)));
+            for (uint32_t i = 0; i < count; i++) {
+                p->lines[at] = line;
+                p->cols[at] = col;
+                at++;
+            }
         }
     }
     gcPopRoot();

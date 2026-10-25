@@ -53,7 +53,9 @@ function M.emit(e)
 		if chainSkip[i] then goto next end
 		local ins = ops[i]
 		local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
-		if op == Op.EQK or op == Op.LTK or op == Op.LEK then
+		if op == Op.JT then
+			emitControl(i, op, a, b, c)
+		elseif op == Op.EQK or op == Op.LTK or op == Op.LEK then
 			-- Appended after RET to keep the existing opcode numbers, so the
 			-- numeric dispatch range picks them up here (ops_control owns the
 			-- comparison emitters).

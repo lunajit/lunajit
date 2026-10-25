@@ -25,13 +25,15 @@ local function disasmLine(proto, path)
 	local line = string.format("  %4d  %-8s %3d %5d %3d", path, OP_NAMES[op] or "?", ins[2], ins[3], ins[4])
 	if op == Op.LOADK or op == Op.CLOSURE then
 		return line .. "  ; " .. constantText(proto.constants[ins[3]])
+	elseif op == Op.GETUPVSELF then
+		return line .. "  ; " .. constantText(proto.constants[ins[4]])
 	elseif op == Op.NEWREC then
 		local names = {}
 		for i = 0, ins[3] - 1 do names[#names + 1] = tostring(proto.constants[ins[4] + i]) end
 		return line .. "  ; " .. table.concat(names, ", ")
 	elseif op == Op.GETFIELD or op == Op.SETFIELD or op == Op.SELF then
 		return line .. "  ; " .. constantText(proto.constants[ins[4]])
-	elseif op == Op.JMP or op == Op.JF or op == Op.JNIL then
+	elseif op == Op.JMP or op == Op.JF or op == Op.JNIL or op == Op.JT then
 		return line .. "  ; -> " .. (path + 1 + ins[3])
 	end
 	return line

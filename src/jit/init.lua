@@ -226,7 +226,7 @@ function M.compile(src)
 	exec.setup()
 	if type(src) ~= "string" then error("jit.compile expects a source string or an ljbc image", 0) end
 	local bc = src
-	if bc:sub(1, 4) ~= "ljb2" then
+	if bc:sub(1, 4) ~= "ljb2" and bc:sub(1, 4) ~= "ljb3" then
 		local err
 		bc, err = loadbc(src, "=(jit)")
 		if not bc then error(err, 0) end

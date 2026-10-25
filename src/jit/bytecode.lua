@@ -23,7 +23,10 @@ local function decodeOps(s, off, nops)
 end
 
 local function readChunk(img)
-	if img:sub(1, 4) ~= "ljb2" then error("jit: not an ljbc image", 0) end
+	local magic = img:sub(1, 4)
+	if magic ~= "ljb2" and magic ~= "ljb3" then
+		error("jit: not an ljbc image", 0)
+	end
 	local p = 5
 	local function u8()
 		local v = img:byte(p)
@@ -46,6 +49,18 @@ local function readChunk(img)
 			shift = shift * 128
 		end
 	end
+	local hasDebug, pool = true, nil
+	if magic == "ljb3" then
+		local flags = u8()
+		hasDebug = flags % 2 == 1
+		local count = u16()
+		pool = {}
+		for i = 1, count do
+			local len = u16()
+			pool[i] = img:sub(p, p + len - 1)
+			p = p + len
+		end
+	end
 	local function readProto()
 		local numParams = u8()
 		local hasVararg = u8() ~= 0
@@ -59,9 +74,15 @@ local function readChunk(img)
 				consts[i] = img:sub(p, p + 7)
 				p = p + 8
 			elseif tag == 4 then      -- string
-				local len = u16()
-				strs[i] = img:sub(p, p + len - 1)
-				p = p + len
+				if pool then
+					local index = u16()
+					strs[i] = pool[index]
+					if not strs[i] then error("jit: bad string index", 0) end
+				else
+					local len = u16()
+					strs[i] = img:sub(p, p + len - 1)
+					p = p + len
+				end
 				consts[i] = false
 			elseif tag == 5 then      -- nested proto: skip; CLOSURE is unsupported anyway
 				readProto()
@@ -72,13 +93,15 @@ local function readChunk(img)
 		end
 		local ops = decodeOps(img, p, nops)
 		p = p + nops * 4
-		local covered = 0
-		while covered < nops do
-			local count = varint()
-			if count == 0 then error("jit: bad debug info", 0) end
-			varint()       -- dline
-			varint()       -- dcol
-			covered = covered + count
+		if hasDebug then
+			local covered = 0
+			while covered < nops do
+				local count = varint()
+				if count == 0 then error("jit: bad debug info", 0) end
+				varint()       -- dline
+				varint()       -- dcol
+				covered = covered + count
+			end
 		end
 		return {
 			numParams = numParams, hasVararg = hasVararg, numUpvals = nupv,

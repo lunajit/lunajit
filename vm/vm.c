@@ -120,7 +120,7 @@ void loadCompilerBundle(void) {
 
 static int runImage(const uint8_t *data, size_t size, const char *name, Value *args, int nargs, Value *ret) {
     Value bc = NIL;
-    if (size < 4 || memcmp(data, "ljb2", 4)) {
+    if (size < 4 || (memcmp(data, "ljb2", 4) && memcmp(data, "ljb3", 4))) {
         Value err = NIL;
         loadCompilerBundle();
         bc = toBytecode(newStr((const char *)data, (uint32_t)size), str("=(command line)"), &err);
@@ -129,8 +129,7 @@ static int runImage(const uint8_t *data, size_t size, const char *name, Value *a
         data = (const uint8_t *)b->data;
         size = b->len;
     }
-    Reader r = { data + 4, data + size };
-    Proto *proto = readProto(&r);
+    Proto *proto = readImage(data, size);
     Closure *cl = newClosure(proto);
     tagProto(proto, name);
     return run(cl, args, nargs, ret, 1);

@@ -59,7 +59,7 @@ for i, name in ipairs(names) do byName[name] = i - 1 end
 test.it("vm/bytecode.h is the non-empty canonical opcode list", function()
 	test.truthy(#names > 0, "no opcodes parsed from vm/bytecode.h")
 	test.equal(names[1], "MOVE", "first opcode")
-	test.equal(names[#names], "JNIL", "last opcode")
+	test.equal(names[#names], "MOVE2", "last opcode")
 end)
 
 --- Every key of `op` must name an opcode in the canonical list with the same

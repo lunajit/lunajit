@@ -198,6 +198,8 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         [SETLIST] = &&L_SETLIST, [FPREP] = &&L_FPREP,
         [FLOOP] = &&L_FLOOP, [FFLOOP] = &&L_FFLOOP,
         [TFORCALL] = &&L_TFORCALL, [JNIL] = &&L_JNIL,
+        [GETUPVSELF] = &&L_GETUPVSELF, [GETUPV2] = &&L_GETUPV2,
+        [JT] = &&L_JT, [MOVE2] = &&L_MOVE2,
     };
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
@@ -214,6 +216,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
 
     NEXT();
 L_MOVE: R[a] = R[b]; NEXT();
+L_MOVE2: R[a] = R[b]; R[a + 1] = R[c]; NEXT();
 L_LOADK: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             R[a] = p->consts[bc];
@@ -402,6 +405,13 @@ L_JF: {
             if (isFalsy(R[a])) {
                 ip += (int16_t)bc * 4;
             }
+            NEXT();
+        }
+L_JT: {
+            uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
+            int truthy = !isFalsy(R[a]);
+            R[a] = boo(!truthy);
+            if (truthy) ip += (int16_t)bc * 4;
             NEXT();
         }
 L_CALL: {
@@ -618,6 +628,11 @@ L_CLOSURE: {
             NEXT();
         }
 L_GETUPV: R[a] = *cl->upvals[b - 1]->slot; NEXT();
+L_GETUPV2: {
+            R[a] = *cl->upvals[b - 1]->slot;
+            R[a + 1] = *cl->upvals[c - 1]->slot;
+            NEXT();
+        }
 L_SETUPV: *cl->upvals[a - 1]->slot = R[b]; NEXT();
 L_CLOSE: {
             Upval **link = &open;
@@ -776,6 +791,15 @@ L_GETFIELD: {
             }
             if (!getTabFast(t, k, &R[a])) R[a] = index(t, k);
             NEXT();
+        }
+L_GETUPVSELF: {
+            // Load the receiver table straight into the SELF receiver slot and
+            // reuse the SELF lookup below.  The original GETUPV/SELF pair wrote
+            // this same slot twice; sharing the handler keeps both the field IC
+            // and metatable behavior identical.
+            R[a + 1] = *cl->upvals[b - 1]->slot;
+            b = a + 1;
+            goto L_SELF;
         }
 L_SELF: {
             curEf->ip = i;

@@ -3,6 +3,7 @@
 local lex     = require("lj.compiler.lexer")
 local parse   = require("lj.compiler.parser")
 local compile = require("lj.compiler.codegen")
+local optimize = require("lj.compiler.optimize")
 local process = require("process")
 
 --- Path to the C interpreter.
@@ -205,7 +206,8 @@ end
 --- runs before the user's chunk.
 ---@param out string
 local function embedStdlib(out)
-	writeImage("STDLIB", compileSource(stdlibBundle(), "<stdlib>"):bytecode(), out)
+	optimize.enableFusion()
+	writeImage("STDLIB", compileSource(stdlibBundle(), "<stdlib>"):bytecode({ debug = false }), out)
 end
 
 --- The modules that make up the compiler, in dependency order.
@@ -252,7 +254,8 @@ end
 --- the VM runs it and keeps the returned compile function for load()/loadstring().
 ---@param out string
 local function embedCompiler(out)
-	writeImage("COMPILER", compileSource(compilerBundle(), "<compiler>"):bytecode(), out)
+	optimize.enableFusion()
+	writeImage("COMPILER", compileSource(compilerBundle(), "<compiler>"):bytecode({ debug = false }), out)
 end
 
 --- The modules that make up the JIT, in dependency order.
@@ -308,7 +311,8 @@ end
 --- Compiles the JIT bundle into a binary image the VM embeds and runs at startup.
 ---@param out string
 local function embedJit(out)
-	writeImage("JIT", compileSource(jitBundle(), "<jit>"):bytecode(), out)
+	optimize.enableFusion()
+	writeImage("JIT", compileSource(jitBundle(), "<jit>"):bytecode({ debug = false }), out)
 end
 
 local args = { ... }

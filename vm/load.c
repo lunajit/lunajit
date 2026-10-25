@@ -14,7 +14,7 @@
 
 Value toBytecode(Value src, Value name, Value *err) {
     Str *s = asObj(src);
-    if (s->len >= 4 && !memcmp(s->data, "ljb2", 4)) return src;
+    if (s->len >= 4 && (!memcmp(s->data, "ljb2", 4) || !memcmp(s->data, "ljb3", 4))) return src;
     // Loading the compiler here, rather than at startup, is what lets a program
     // that only ever loads .ljbc skip it.
     loadCompilerBundle();
@@ -42,8 +42,7 @@ NAT_PUB(nativeLoad) {
     // closure is returned.
     gcPushRoot(asObj(bc));
     Str *bytes = asObj(bc);
-    Reader rd = { (const uint8_t *)bytes->data + 4, (const uint8_t *)bytes->data + bytes->len };
-    Proto *proto = readProto(&rd);
+    Proto *proto = readImage((const uint8_t *)bytes->data, bytes->len);
     // readProto roots the proto only until it returns, and neither newClosure
     // nor tagProto's walk of the constants may collect it before it is owned.
     gcPushRoot(proto);

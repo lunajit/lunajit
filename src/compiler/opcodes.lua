@@ -70,6 +70,11 @@ local Op = {
 	TFORCALL = 51, -- generic-for iteration: R[a+2] = R[b] (control), then
 	               -- R[b..b+c-1] = R[a](R[a+1], R[a+2])
 	JNIL    = 52, -- if R[a] is nil then pc += b; else fall through  (WIDE, signed)
+	-- Fusion opcodes below are emitted by optimize.lua for embedded bundles.
+	GETUPVSELF = 53, -- R[a] = upvalue[b][K[c]]; R[a+1] = upvalue[b]
+	GETUPV2    = 54, -- R[a] = upvalue[b]; R[a+1] = upvalue[c]
+	JT         = 55, -- R[a] = not R[a]; if the old R[a] was truthy then pc += b (WIDE, signed)
+	MOVE2      = 56, -- R[a] = R[b]; R[a+1] = R[c]
 }
 
 --- Ops whose b operand is a 16-bit field spanning encoded bytes 3-4.
@@ -82,6 +87,7 @@ local WIDE = {
 	[Op.FFLOOP] = true,
 	[Op.CLOSURE] = true,
 	[Op.JNIL] = true,
+	[Op.JT] = true,
 }
 
 ---@class lj.Proto  compiled bytecode for a function or top-level chunk
@@ -289,5 +295,19 @@ function Proto:tforCall(base, vars, n) return self:emit(Op.TFORCALL, base, vars,
 
 --- if R[src] is nil then pc += offset end: the generic-for loop's exit test.
 function Proto:jnil(src, offset) return self:emit(Op.JNIL, src, offset, 0) end
+
+--- R[dst] = upvalue[up][K[k]]; R[dst+1] = upvalue[up].  The upvalue table is
+--- loaded straight into the SELF receiver slot, so the separate GETUPV
+--- dispatch disappears.
+function Proto:getUpvalSelf(dst, up, k) return self:emit(Op.GETUPVSELF, dst, up, k) end
+
+--- R[dst] = upvalue[up1]; R[dst+1] = upvalue[up2].
+function Proto:getUpval2(dst, up1, up2) return self:emit(Op.GETUPV2, dst, up1, up2) end
+
+--- R[a] = not R[a]; branch when the old R[a] was truthy.
+function Proto:jmpIfTrue(a, offset) return self:emit(Op.JT, a, offset, 0) end
+
+--- R[dst] = R[src1]; R[dst+1] = R[src2].
+function Proto:move2(dst, src1, src2) return self:emit(Op.MOVE2, dst, src1, src2) end
 
 return Proto
