@@ -69,7 +69,7 @@ jobs:
           version: nightly
 
       - name: Sync lde dependencies
-        run: lde sync --locked
+        run: lde sync
 
       - name: Cache LuaJIT
         if: inputs.bootstrap
