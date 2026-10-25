@@ -64,7 +64,7 @@ jobs:
 
       # lde supplies the package runner and, for bootstrap mode, resolves the
       # lde.lock dependency tree (including process) into target/.
-      - uses: lde-org/setup-lde@v1
+      - uses: lde-org/setup-lde@v2
         with:
           version: nightly
 
