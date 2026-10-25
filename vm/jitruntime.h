@@ -50,7 +50,7 @@ static inline int jitTryRun(Value fn, Value *args, int nargs, Value *ret,
 }
 
 // GETTAB/GETFIELD fast path: a plain table, or the common one-level __index
-// chain (instance -> class table).  Returns false to send the caller to index().
+// chain (instance -> class table).  Returns false to send the caller to tableIndex().
 static inline bool getTabFast(Value t, Value k, Value *out) {
     if (!isKind(t, O_TAB)) return false;
     Table *table = asObj(t);

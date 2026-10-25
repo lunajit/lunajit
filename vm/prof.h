@@ -47,7 +47,7 @@ void profRegion(Proto *p, int hiPc, uint64_t iters);
 // Slow-path events, one counter each.
 void profSlow(int kind);
 #define SLOW_TABSET 0    // a table write that needed the full tabSet path
-#define SLOW_INDEX 1     // index(): metamethod chains, non-tables
+#define SLOW_INDEX 1     // tableIndex(): metamethod chains, non-tables
 #define SLOW_NEWINDEX 2  // newindex(): __newindex chains, non-tables
 #define SLOW_METABIN 3   // metaBin(): arithmetic/concat metamethods
 

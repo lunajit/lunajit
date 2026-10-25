@@ -225,7 +225,7 @@ L_LOADK: {
 L_GETTAB: {
             curEf->ip = i;
             Value t = R[b], k = R[c];
-            if (!getTabFast(t, k, &R[a]) && !getByteCdata(t, k, &R[a])) R[a] = index(t, k);
+            if (!getTabFast(t, k, &R[a]) && !getByteCdata(t, k, &R[a])) R[a] = tableIndex(t, k);
             NEXT();
         }
 L_SETTAB: {
@@ -789,7 +789,7 @@ L_GETFIELD: {
                 R[a] = tabGet(tab, k);   // numeric or nil key, or no hash part
                 NEXT();
             }
-            if (!getTabFast(t, k, &R[a])) R[a] = index(t, k);
+            if (!getTabFast(t, k, &R[a])) R[a] = tableIndex(t, k);
             NEXT();
         }
 L_GETUPVSELF: {
@@ -827,7 +827,7 @@ L_SELF: {
                 R[a] = tabGet(tab, k);
                 NEXT();
             }
-            if (!getTabFast(t, k, &R[a])) R[a] = index(t, k);
+            if (!getTabFast(t, k, &R[a])) R[a] = tableIndex(t, k);
             NEXT();
         }
 L_BADOP: fail("bad opcode");

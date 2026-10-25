@@ -119,7 +119,7 @@ local function writeImage(name, image, out)
 	-- "none" must be used alone.  Tokens are case-insensitive and unknown
 	-- tokens are rejected.  An unset value defaults to "stdlib,compiler"; an
 	-- empty value means none.  A raw bundle skips decode entirely and
-	-- readProto reads the image straight out of .rodata, so there is no
+	-- readProto reads the image straight out of the embedded section, so there is no
 	-- decoded buffer, no copy into it, and none of the page faults that
 	-- filling it costs.
 	--
@@ -207,14 +207,22 @@ local function writeImage(name, image, out)
 		io.stderr:write("lj: " .. out .. ".s: " .. tostring(err) .. "\n")
 		os.exit(1)
 	end
+	-- ELF needs .rodata; Mach-O has no .rodata section, so use __TEXT,__const.
+	-- Builds run on LuaJIT, whose jit.os identifies Darwin.  LJ_ASM_SECTION is
+	-- an escape hatch for unusual hosts.
+	local section = os.getenv("LJ_ASM_SECTION")
+	if not section then
+		local macho = type(jit) == "table" and jit.os == "OSX"
+		section = macho and ".section __TEXT,__const" or ".section .rodata"
+	end
 	f:write(string.format([[
-.section .rodata
+%s
 .globl %s
 %s:
 .incbin "%s"
 .globl %s_END
 %s_END:
-]], name, name, out .. ".deflate", name, name))
+]], section, name, name, out .. ".deflate", name, name))
 	f:close()
 
 	print(string.format("%s: %d bytes of bytecode -> %d embedded%s", out, size, #deflate,

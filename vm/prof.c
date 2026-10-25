@@ -97,7 +97,7 @@ void profRegion(Proto *p, int hiPc, uint64_t iters) {
 }
 
 static const char *SLOW_NAMES[4] = {
-    "tabSet (hash write / growth / delete)", "index (metamethod / non-table)",
+    "tabSet (hash write / growth / delete)", "tableIndex (metamethod / non-table)",
     "newindex (metamethod / non-table)", "metaBin (arithmetic metamethod)"
 };
 static uint64_t slowCount[4];

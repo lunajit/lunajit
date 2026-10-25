@@ -36,7 +36,7 @@ Value jitRtGettab(Value t, Value k) {
     PROF_RT(RT_GETTAB);
     Value v;
     if (getTabFast(t, k, &v)) return v;
-    return index(t, k);
+    return tableIndex(t, k);
 }
 
 void jitRtSettab(Value t, Value k, Value v) {

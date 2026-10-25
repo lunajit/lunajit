@@ -39,7 +39,7 @@ Value call1(Value fn, Value a, Value b) {
     return r;
 }
 
-Value index(Value t, Value k) {
+Value tableIndex(Value t, Value k) {
     if (profEnabled) profSlow(SLOW_INDEX);
     for (int depth = 0; depth < 64; depth++) {
         if (isKind(t, O_TAB)) {
