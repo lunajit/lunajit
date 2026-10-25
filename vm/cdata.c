@@ -1,4 +1,7 @@
-#include <stdio.h>
+// lj — cdata payload access and cdata arithmetic.
+//
+// The type registry and cdata allocation live in ctype.c.
+
 #include <string.h>
 
 #include "cdata.h"
@@ -7,56 +10,6 @@
 #include "gc.h"
 #include "strings.h"
 #include "tables.h"
-
-static const struct { const char *name; uint8_t ct; uint32_t size, align; } CT_DEFS[] = {
-    { "f32", CT_F32, 4, 4 }, { "f64", CT_F64, 8, 8 },
-    { "i8",  CT_I8,  1, 1 }, { "u8",  CT_U8,  1, 1 },
-    { "i16", CT_I16, 2, 2 }, { "u16", CT_U16, 2, 2 },
-    { "i32", CT_I32, 4, 4 }, { "u32", CT_U32, 4, 4 },
-    { "i64", CT_I64, 8, 8 }, { "u64", CT_U64, 8, 8 },
-    { "ptr", CT_PTR, 8, 8 }, { "void", CT_VOID, 0, 1 },
-    // Signature-only types: valid in ffi.fn, not constructible.
-    { "str", CT_STR, 8, 8 }, { "bool", CT_BOOL, 1, 1 },
-};
-#define NCT ((int)(sizeof CT_DEFS / sizeof *CT_DEFS))
-
-static CType ctBuiltins[NCT];
-static bool ctInit;
-Value ctypeMetaTab = NIL;
-
-void ctInitBuiltins(void) {
-    if (ctInit) return;
-    ctInit = true;
-    for (int i = 0; i < NCT; i++) {
-        ctBuiltins[i].kind = O_CT;
-        ctBuiltins[i].ct = CT_DEFS[i].ct;
-        ctBuiltins[i].nfields = 0;
-        ctBuiltins[i].size = CT_DEFS[i].size;
-        ctBuiltins[i].align = CT_DEFS[i].align;
-        ctBuiltins[i].fields = NULL;
-    }
-}
-
-int ctBuiltinCount(void) { return NCT; }
-
-const CType *ctBuiltin(int i) { ctInitBuiltins(); return &ctBuiltins[i]; }
-
-const char *ctBuiltinName(int i) { return CT_DEFS[i].name; }
-
-// A short label for tostring; not part of the type's identity.
-const char *ctKindName(int ct) {
-    for (int i = 0; i < NCT; i++)
-        if (CT_DEFS[i].ct == ct) return CT_DEFS[i].name;
-    if (ct == CT_STRUCT) return "struct";
-    if (ct == CT_FN) return "function";
-    return "?";
-}
-
-const CType *ctypeOf(Value v) {
-    if (isKind(v, O_CT)) return asObj(v);
-    fail("ffi: a type must be a ctype (ffi.u64, ffi.ptr, ...)");
-    return NULL;
-}
 
 double scalarLoad(const uint8_t *p, int ct) {
     switch (ct) {
@@ -104,25 +57,6 @@ void scalarStore(uint8_t *p, int ct, double d) {
     }
 }
 
-Value newCdata(const CType *ct) {
-    size_t sz = ct->size < 8 ? 8 : ct->size;
-    // Zeroed twice over: the payload because ffi.new/ffi.array must return
-    // initialized memory even when the constructor leaves fields untouched,
-    // and the header because `fin` is a Value the collector follows — a
-    // recycled slot would otherwise hand it the previous cdata's finalizer.
-    CData *c = gcAllocZeroed(sizeof(CData) + sz, O_CD);
-    c->ct = ct;
-    c->fin = NIL;
-    return obj(c);
-}
-
-Value newPtrCdata(void *p) {
-    ctInitBuiltins();
-    Value v = newCdata(&ctBuiltins[CT_PTR]);
-    memcpy(((CData *)asObj(v))->data, &p, 8);
-    return v;
-}
-
 void *valueToPtr(Value v) {
     if (isNil(v)) return NULL;
     if (isKind(v, O_STR)) return ((Str *)asObj(v))->data;
@@ -150,25 +84,35 @@ static Value elemLoad(const CType *t, const uint8_t *p) {
     return num(scalarLoad(p, t->ct));
 }
 
-bool cdataGet(CData *c, Value k, Value *out) {
-    // p[i] on a refined pointer: the i-th element of the pointed-to type,
-    // with C's pointer arithmetic and C's (lack of) bounds checking.
+// Resolves a cdata access to the payload address and type it names, or NULL
+// when the key is not one.  p[i] on a refined pointer is the i-th element of
+// the pointed-to type, with C's pointer arithmetic and C's (lack of) bounds
+// checking; a struct takes an interned field name.
+static inline const CType *cdataTarget(CData *c, Value k, uint8_t **out) {
     if (c->ct->ct == CT_PTR && c->ct->base && isNum(k)) {
         const CType *t = c->ct->base;
         void *ptr;
         memcpy(&ptr, c->data, 8);
-        *out = elemLoad(t, (const uint8_t *)ptr + (int64_t)asNum(k) * (int64_t)t->size);
-        return true;
+        *out = (uint8_t *)ptr + (int64_t)asNum(k) * (int64_t)t->size;
+        return t;
     }
-    if (c->ct->ct != CT_STRUCT || !isKind(k, O_STR)) return false;
+    if (c->ct->ct != CT_STRUCT || !isKind(k, O_STR)) return NULL;
     Str *name = asObj(k);
     for (int i = 0; i < c->ct->nfields; i++) {
         CField *f = &c->ct->fields[i];
         if (f->name != name) continue;   // interned strings: pointer compare
-        *out = elemLoad(f->type, c->data + f->offset);
-        return true;
+        *out = (uint8_t *)c->data + f->offset;
+        return f->type;
     }
-    return false;
+    return NULL;
+}
+
+bool cdataGet(CData *c, Value k, Value *out) {
+    uint8_t *p;
+    const CType *t = cdataTarget(c, k, &p);
+    if (!t) return false;
+    *out = elemLoad(t, p);
+    return true;
 }
 
 // Stores v into the payload at p, with the same shape rules as elemLoad.
@@ -186,22 +130,11 @@ static void elemStore(const CType *t, uint8_t *p, Value v) {
 }
 
 bool cdataSet(CData *c, Value k, Value v) {
-    if (c->ct->ct == CT_PTR && c->ct->base && isNum(k)) {
-        const CType *t = c->ct->base;
-        void *ptr;
-        memcpy(&ptr, c->data, 8);
-        elemStore(t, (uint8_t *)ptr + (int64_t)asNum(k) * (int64_t)t->size, v);
-        return true;
-    }
-    if (c->ct->ct != CT_STRUCT || !isKind(k, O_STR)) return false;
-    Str *name = asObj(k);
-    for (int i = 0; i < c->ct->nfields; i++) {
-        CField *f = &c->ct->fields[i];
-        if (f->name != name) continue;
-        elemStore(f->type, c->data + f->offset, v);
-        return true;
-    }
-    return false;
+    uint8_t *p;
+    const CType *t = cdataTarget(c, k, &p);
+    if (!t) return false;
+    elemStore(t, p, v);
+    return true;
 }
 
 // The type of an arithmetic result: the cdata operand's type; with two cdata

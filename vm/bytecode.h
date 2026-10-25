@@ -6,7 +6,7 @@
 
 #include "value.h"
 
-// Must stay in the same order as Op in src/compiler/opcode.lua.
+// Must stay in the same order as Op in src/compiler/opcodes.lua.
 enum {
     MOVE, LOADK, GETTAB, SETTAB, GETFIELD, SETFIELD,
     NEWTAB, LEN, NOT, UNM, BNOT,
@@ -29,10 +29,42 @@ enum {
     // `R[a] { name = v, ... }`: R[a+1] = record(R[a], R[a+2..a+1+b], K[c]), with
     // the b field names NUL-separated in K[c].
     NEWREC,
+    // R[a] = R[b] <cmp> K[c]: the comparison forms with the right operand in
+    // the constant pool, so `x == nil` or `i < 100` needs no LOADK.  Index 0
+    // is nil, like LOADK.
+    EQK, LTK, LEK,
+    // Generic-for fusion (B3).  TFORCALL collapses `MOVE;MOVE;MOVE;CALL;
+    // MOVE;MOVE(;...)` into one op: R[a+2] = R[b] (the control value is the
+    // previous call's first result, seeded with a MOVE before the loop), then
+    // R[b..b+c-1] = R[a](R[a+1], R[a+2]).  JNIL ends the loop when that first
+    // result is nil: pc += b (WIDE, signed).  Together they replace the
+    // ten-op generic-for iteration, preserving call/closure/native/__call
+    // semantics because TFORCALL runs the same call paths CALL does.
+    TFORCALL, JNIL,
     // Not an opcode: the number of them.  Size every per-opcode array by this,
     // never by the last member's name.
     OP_COUNT
 };
+
+// The numbering is mirrored by hand in src/compiler/opcodes.lua,
+// src/jit/opcode.lua and vm/prof.c's OP_NAMES.  Pin the values those copies
+// assume so a renumbering fails the build instead of silently changing the
+// bytecode format.  tests/opcode_numbers.test.lua checks the Lua copies and
+// the profiler names against this enum.
+_Static_assert(OP_COUNT == 53,
+               "opcode count changed: update src/compiler/opcodes.lua, "
+               "src/jit/opcode.lua and vm/prof.c");
+_Static_assert(MOVE == 0, "MOVE must stay opcode 0");
+_Static_assert(RET == 31, "RET must stay opcode 31");
+_Static_assert(FPREP == 38 && FLOOP == 39, "FPREP/FLOOP must stay opcodes 38/39");
+_Static_assert(FFLOOP == 43, "FFLOOP must stay opcode 43");
+_Static_assert(SELF == 45 && SETLISTK == 46 && NEWREC == 47,
+               "SELF/SETLISTK/NEWREC must stay opcodes 45/46/47");
+_Static_assert(EQK == 48 && LTK == 49 && LEK == 50,
+               "EQK/LTK/LEK must stay opcodes 48/49/50");
+_Static_assert(TFORCALL == 51 && JNIL == 52,
+               "TFORCALL/JNIL must stay opcodes 51/52");
+_Static_assert(OP_COUNT == JNIL + 1, "OP_COUNT must directly follow JNIL");
 
 typedef struct { const uint8_t *p, *end; } Reader;
 

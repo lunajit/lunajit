@@ -37,6 +37,51 @@ static void freeInternTable(void) {
 
 static void rehashInterned(void);
 
+// The slot an entry with this hash occupies or would occupy.
+static inline uint32_t probeEmpty(Str **tbl, uint32_t cap, uint32_t h) {
+    uint32_t mask = cap - 1;
+    uint32_t j = h & mask;
+    while (tbl[j]) j = (j + 1) & mask;
+    return j;
+}
+
+// The slot `e` occupies.  Entries never move without a rebuild.
+static inline uint32_t probeEntry(Str **tbl, uint32_t cap, Str *e) {
+    uint32_t mask = cap - 1;
+    uint32_t j = e->hash & mask;
+    while (tbl[j] != e) j = (j + 1) & mask;
+    return j;
+}
+
+// The interned string equal to s[0..len), or NULL.
+static Str *findInterned(Str **tbl, uint32_t cap, uint32_t h, const char *s, uint32_t len) {
+    uint32_t mask = cap - 1;
+    uint32_t i = h & mask;
+    while (tbl[i]) {
+        Str *e = tbl[i];
+        if (e->hash == h && e->len == len && !memcmp(e->data, s, len)) return e;
+        i = (i + 1) & mask;
+    }
+    return NULL;
+}
+
+// Clears the entries of dead strings in place, compacting the dense list and
+// leaving tombstones in the probe chains.  Used when the table keeps its
+// capacity, and when a rebuild allocation fails during a collection.
+static void dropDeadInPlace(void) {
+    uint32_t w = 0;
+    for (uint32_t k = 0; k < internListLen; k++) {
+        Str *e = internList[k];
+        if (e && !e->gcMark) {
+            interned[probeEntry(interned, internCap, e)] = NULL;
+            internCount--;
+            continue;            // drop it from the list
+        }
+        internList[w++] = e;     // keep, compacting away the holes
+    }
+    internListLen = w;
+}
+
 // The intern table does NOT keep every string alive.  It is a weak table: a
 // string is reachable only from the values that hold it, and an entry whose
 // string nothing reached is dropped before the sweep frees it.  Without this,
@@ -66,19 +111,7 @@ static void rehashInterned(void) {
     // nowhere else.  gcMarkObj sets it for anything marking reached.
     if (live * 2 >= internCap) {
         // Keep the capacity, just clear the garbage.
-        uint32_t w = 0;
-        for (uint32_t k = 0; k < internListLen; k++) {
-            Str *e = internList[k];
-            if (e && !e->gcMark) {
-                uint32_t j = e->hash & (internCap - 1);
-                while (interned[j] != e) j = (j + 1) & (internCap - 1);
-                interned[j] = NULL;
-                internCount--;
-                continue;            // drop it from the list
-            }
-            internList[w++] = e;     // keep, compacting away the holes
-        }
-        internListLen = w;
+        dropDeadInPlace();
         return;
     }
 
@@ -92,19 +125,7 @@ static void rehashInterned(void) {
         // Out of memory during a collection.  The dead entries must still go,
         // or the next allocation would hand out a pointer into a string the
         // sweep is about to free: clear them in place and accept the tombstones.
-        uint32_t w = 0;
-        for (uint32_t k = 0; k < internListLen; k++) {
-            Str *e = internList[k];
-            if (e && !e->gcMark) {
-                uint32_t j = e->hash & (internCap - 1);
-                while (interned[j] != e) j = (j + 1) & (internCap - 1);
-                interned[j] = NULL;
-                internCount--;
-                continue;
-            }
-            internList[w++] = e;
-        }
-        internListLen = w;
+        dropDeadInPlace();
         return;
     }
     uint32_t n = 0, w = 0;
@@ -112,9 +133,7 @@ static void rehashInterned(void) {
         Str *e = internList[k];
         if (!e) continue;
         if (!e->gcMark) { internCount--; continue; }
-        uint32_t j = e->hash & (cap - 1);
-        while (tbl[j]) j = (j + 1) & (cap - 1);
-        tbl[j] = e;
+        tbl[probeEmpty(tbl, cap, e->hash)] = e;
         internList[w++] = e;
         n++;
     }
@@ -201,21 +220,15 @@ Value newStr(const char *s, uint32_t len) {
         if (!tbl) fail("out of memory");
         for (uint32_t i = 0; i < internCap; i++) {
             if (!interned[i]) continue;
-            uint32_t j = interned[i]->hash & (cap - 1);
-            while (tbl[j]) j = (j + 1) & (cap - 1);
-            tbl[j] = interned[i];
+            tbl[probeEmpty(tbl, cap, interned[i]->hash)] = interned[i];
         }
         free(interned);
         interned = tbl;
         internCap = cap;
     }
 
-    uint32_t i = h & (internCap - 1);
-    while (interned[i]) {
-        Str *e = interned[i];
-        if (e->hash == h && e->len == len && !memcmp(e->data, s, len)) return obj(e);
-        i = (i + 1) & (internCap - 1);
-    }
+    Str *found = findInterned(interned, internCap, h, s, len);
+    if (found) return obj(found);
 
     // gcAlloc, not gcAllocZeroed: every field below is written before the next
     // allocation can collect, and the only field the collector follows is
@@ -227,15 +240,12 @@ Value newStr(const char *s, uint32_t len) {
     // Re-derive the probe slot: the allocation above can collect, and the
     // sweep hook rebuilds the table when it does, so `i` from the search above
     // may no longer be an empty slot (or may be past a table that shrank).
-    i = h & (internCap - 1);
-    while (interned[i]) i = (i + 1) & (internCap - 1);
+    uint32_t i = probeEmpty(interned, internCap, h);
 
     s2->len = len;
     s2->hash = h;
-    if (len < sizeof(s2->small)) {
-        // Short strings keep their bytes in the object; long strings malloc.
-        s2->data = s2->small;
-    } else {
+    if (len >= sizeof(s2->small)) {
+        // Long strings malloc; short ones already point at `small`.
         s2->data = malloc(len + 1);
         if (!s2->data) fail("out of memory");
         gcSideAlloc(len + 1);

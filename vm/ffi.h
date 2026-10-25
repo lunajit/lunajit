@@ -17,6 +17,19 @@ enum {
 // Resolves a type spec (a ctype value) to an F_* signature type; nil is F_VOID.
 int ffiTypeSpec(Value v);
 
+// F_PTR and F_STR return kinds.  A null pointer becomes nil, so a foreign
+// function's null result is not a dangling cdata or string.
+Value boxPtr(void *p);
+Value boxStr(const char *p);
+
+// Allocates a bound function from a packed signature: sig[0] is the return
+// type, sig[1..nargs] the parameters.  The caller bounds nargs (max 255).
+FFun *newFFun(void *fn, const uint8_t *sig, int nargs);
+
+// Fills sig[0..nargs] from a return spec and an argument-type table, and
+// returns nargs.  The caller owns the argument-count check and its message.
+int sigFromTable(Value retSpec, Table *argsT, uint8_t *sig);
+
 // Binds `name` in library `h` to a parsed signature (sig[0] = return,
 // sig[1..nargs] = args) and returns the function object.
 Value ffiBindSig(void *h, const char *name, const uint8_t *sig, int nargs);

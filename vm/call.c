@@ -6,15 +6,13 @@
 #include "interp.h"
 #include "jitruntime.h"
 #include "meta.h"
+#include "prof.h"
 #include "scratch.h"
 #include "value.h"
 
 int callDispatch(Value fn, Value *args, int nargs, Value *out, int want) {
-    if (isKind(fn, O_CLO)) {
-        Value jitValue = ((Closure *)asObj(fn))->proto->jit;
-        if (isKind(jitValue, O_CD))
-            return callJit(asObj(jitValue), asObj(fn), args, nargs, out, want);
-    }
+    // call() already dispatches a compiled closure to its machine code, with
+    // the same fallback; keeping a second copy here only duplicated the test.
     return call(fn, args, nargs, out, want);
 }
 
@@ -23,8 +21,20 @@ int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
         Closure *cl = asObj(fn);
         Proto *proto = cl->proto;
         Value jitValue = proto->jit;
-        if (isKind(jitValue, O_CD)) return callJit(asObj(jitValue), cl, args, nargs, ret, nres);
-        if (isNil(jitValue) && jitTick(cl)) jitHot(cl, 0);
+        if (isKind(jitValue, O_CD)) {
+            Jit *jit = NULL;
+            int got = jitTryRun(fn, args, nargs, ret, nres, &jit);
+            if (got >= 0) {
+                if (nres >= 0 && got > nres) got = nres;
+                if (profEnabled) profJitCall();
+                return got;
+            }
+            // The bail is charged exactly as callJit charges it.  The code
+            // already ran, so interpret instead of asking for it again.
+            if (got == JIT_BAIL && jitEnabled && jit->bails <= JIT_MAX_BAILS) jit->bails++;
+            return run(cl, args, nargs, ret, nres);
+        }
+        if (isNil(jitValue) && jitTick(cl)) jitHot(cl, 0, args, nargs);
         return run(cl, args, nargs, ret, nres);
     }
     if (isKind(fn, O_FFN)) return callForeign(asObj(fn), args, nargs, ret, nres);

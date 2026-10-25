@@ -28,6 +28,16 @@ uint64_t profExecCount;
 
 typedef struct { Proto *p; uint32_t pc; uint64_t n; } Hot;
 
+// A count with the index of what produced it, for the ranked reports.  One
+// descending-by-count comparator serves both the op totals and the hot pcs;
+// ties are unspecified.
+typedef struct { uint64_t n; size_t key; } Ranked;
+
+static int cmpRanked(const void *pa, const void *pb) {
+    const Ranked *a = pa, *b = pb;
+    return a->n < b->n ? 1 : a->n > b->n ? -1 : 0;
+}
+
 static Hot *hot;
 static size_t hotCap, hotLen;
 
@@ -110,44 +120,54 @@ void profCompiledRegion(void) { regionCompiled++; }
 void profCompiledFn(void) { fnCompiled++; }
 void profBail(void) { bails++; }
 
-static const char *OP_NAMES[OP_COUNT] = {
-    "MOVE", "LOADK", "GETTAB", "SETTAB", "GETFIELD", "SETFIELD",
-    "NEWTAB", "LEN", "NOT", "UNM", "BNOT",
-    "ADD", "SUB", "MUL", "DIV", "IDIV", "MOD", "POW",
-    "BAND", "BOR", "BXOR", "SHL", "SHR", "SAR",
-    "CONCAT", "EQ", "LT", "LE", "JMP", "JF", "CALL", "RET",
-    "CLOSURE", "GETUPV", "SETUPV", "CLOSE", "VARARG", "SETLIST",
-    "FPREP", "FLOOP",
-    "ADDK", "SUBK", "MULK", "FFLOOP", "MODK", "SELF", "SETLISTK", "NEWREC"
+// Each entry is designated by its opcode constant, not by position, so the
+// string table cannot silently shift if bytecode.h is renumbered.  The tally
+// makes a missing entry a compile error.  tests/opcode_numbers.test.lua checks
+// this list and both Lua opcode tables against the enum in bytecode.h.
+#define OP_NAME_LIST(X) \
+    X(MOVE) X(LOADK) X(GETTAB) X(SETTAB) X(GETFIELD) X(SETFIELD) \
+    X(NEWTAB) X(LEN) X(NOT) X(UNM) X(BNOT) \
+    X(ADD) X(SUB) X(MUL) X(DIV) X(IDIV) X(MOD) X(POW) \
+    X(BAND) X(BOR) X(BXOR) X(SHL) X(SHR) X(SAR) \
+    X(CONCAT) X(EQ) X(LT) X(LE) X(JMP) X(JF) X(CALL) X(RET) \
+    X(CLOSURE) X(GETUPV) X(SETUPV) X(CLOSE) X(VARARG) X(SETLIST) \
+    X(FPREP) X(FLOOP) \
+    X(ADDK) X(SUBK) X(MULK) X(FFLOOP) X(MODK) X(SELF) X(SETLISTK) X(NEWREC) \
+    X(EQK) X(LTK) X(LEK) X(TFORCALL) X(JNIL)
+
+enum {
+    OP_NAME_COUNT = 0
+#define OP_NAME_TALLY(name) + 1
+        OP_NAME_LIST(OP_NAME_TALLY)
+#undef OP_NAME_TALLY
 };
 
-#ifdef LJ_PROFILE_BUILD
-// Insertion sort: the lists are short.
-static void sortCounted(uint64_t *keys, uint64_t *vals, size_t n) {
-    for (size_t i = 1; i < n; i++)
-        for (size_t j = i; j > 0 && vals[j] > vals[j - 1]; j--) {
-            uint64_t swap = keys[j]; keys[j] = keys[j - 1]; keys[j - 1] = swap;
-            swap = vals[j]; vals[j] = vals[j - 1]; vals[j - 1] = swap;
-        }
-}
-#endif
+static const char *OP_NAMES[OP_COUNT] = {
+#define OP_NAME_ENTRY(name) [name] = #name,
+    OP_NAME_LIST(OP_NAME_ENTRY)
+#undef OP_NAME_ENTRY
+};
+
+_Static_assert((int)OP_NAME_COUNT == OP_COUNT,
+               "OP_NAMES lacks an entry for an opcode in bytecode.h");
 
 static void printHotPaths(void) {
     size_t count = 0;
     for (size_t i = 0; i < hotCap; i++) if (hot[i].n) count++;
     if (!count) return;
-    Hot *sorted = malloc(count * sizeof *sorted);
+    Ranked *ranked = malloc(count * sizeof *ranked);
     size_t at = 0;
     for (size_t i = 0; i < hotCap; i++)
-        if (hot[i].n) sorted[at++] = hot[i];
-    for (size_t i = 1; i < count; i++)
-        for (size_t j = i; j > 0 && sorted[j].n > sorted[j - 1].n; j--) {
-            Hot swap = sorted[j]; sorted[j] = sorted[j - 1]; sorted[j - 1] = swap;
+        if (hot[i].n) {
+            ranked[at].n = hot[i].n;
+            ranked[at].key = i;
+            at++;
         }
+    qsort(ranked, count, sizeof *ranked, cmpRanked);
     fputs("  hot paths\n", stderr);
     size_t show = count < 15 ? count : 15;
     for (size_t i = 0; i < show; i++) {
-        Hot *entry = &sorted[i];
+        Hot *entry = &hot[ranked[i].key];
         const char *name = entry->p->srcName ? entry->p->srcName : "?";
         uint8_t op = entry->p->code[(size_t)entry->pc * 4] < OP_COUNT
                          ? entry->p->code[(size_t)entry->pc * 4] : 0;
@@ -160,7 +180,7 @@ static void printHotPaths(void) {
             fprintf(stderr, "    %s (pc %u) %-8s %llu\n", name, entry->pc, OP_NAMES[op],
                     (unsigned long long)entry->n);
     }
-    free(sorted);
+    free(ranked);
 }
 
 // The compile failures the Lua-side jit bundle recorded into jit._failures: a
@@ -195,16 +215,16 @@ void profPrint(void) {
             (unsigned long long)total);
 
 #ifdef LJ_PROFILE_BUILD
-    uint64_t opKeys[OP_COUNT], opCounts[OP_COUNT];
+    Ranked ops[OP_COUNT];
     size_t opCount = 0;
     for (int i = 0; i < OP_COUNT; i++)
-        if (profOps[i]) { opKeys[opCount] = (uint64_t)i; opCounts[opCount] = profOps[i]; opCount++; }
-    sortCounted(opKeys, opCounts, opCount);
+        if (profOps[i]) { ops[opCount].n = profOps[i]; ops[opCount].key = (size_t)i; opCount++; }
+    qsort(ops, opCount, sizeof *ops, cmpRanked);
     if (opCount) {
         fputs("  ops\n", stderr);
         for (size_t i = 0; i < opCount; i++)
-            fprintf(stderr, "    %-8s %llu\n", OP_NAMES[opKeys[i]],
-                    (unsigned long long)opCounts[i]);
+            fprintf(stderr, "    %-8s %llu\n", OP_NAMES[ops[i].key],
+                    (unsigned long long)ops[i].n);
     }
 #endif
 

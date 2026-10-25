@@ -23,9 +23,10 @@ API: C libraries bind through the FFI.
   clever belongs in the JIT.
 - **Self-hosted.** The standard library, the compiler, and the JIT are Lua.
 - **Modular.** GC is the one part allowed to be intricate, because
-  performance depends on it; it lives in `vm/gc.c` and nothing else does its
-  job. Likewise the JIT runtime helpers, the calling convention, and the
-  compiler back end each sit in their own file.
+  performance depends on it; the allocator and the mark/sweep pass live in
+  `vm/gc.c`/`vm/gc_mark.c` and nothing else does its job. Likewise the JIT
+  runtime helpers, the calling convention, and the compiler back end each sit
+  in their own file.
 - **No debug library.** Keeping the VM internals simple is worth more.
 
 ## Build and test
@@ -106,8 +107,9 @@ parsing.
 runs the machine code, falling back to the interpreter whenever a guard fails.
 Ordinary hot functions compile themselves once their call counter crosses a
 threshold, and hot loops compile on their back edge as a *region* — the loop
-body runs to completion in machine code with no per-op guards, and a guard
-failure resumes the interpreter at the exact op that failed.
+body runs to completion in machine code with no per-op guards, a numeric for's
+hottest registers live in SSE registers instead of round-tripping through the
+frame, and a guard failure resumes the interpreter at the exact op that failed.
 
 Supported: all arithmetic and bitwise ops, comparisons and branches, numeric
 `for`, upvalues, varargs, returns, and every form of call — foreign calls with

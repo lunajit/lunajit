@@ -32,8 +32,16 @@ loadModule("math", libc)
 loadModule("os", libc)
 local pattern = loadModule("pattern")
 local matcher = loadModule("matcher")
-loadModule("string", libc, bufferNew, pattern, matcher)
+loadModule("string", libc, bufferNew)
+loadModule("match", libc, bufferNew, pattern, matcher, raw._scan)
 loadModule("format")
 loadModule("bit")
-loadModule("io", libc)
+local stream = loadModule("stream", libc)
+loadModule("io", libc, stream)
 loadModule("package")
+
+-- The compiler and JIT bundles are loaded lazily, possibly after user code has
+-- shadowed math.floor/math.ceil, so stash the unshadowed libc functions where
+-- those modules can capture them.  This must come after loadModule("package"):
+-- src/stdlib/package.lua replaces the global package and its loaded table.
+package.loaded["lj.rawmath"] = { floor = libc.floor, ceil = libc.ceil }

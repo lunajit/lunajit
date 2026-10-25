@@ -7,6 +7,9 @@ local libc = ffi.lib("c", {
 	cos   = ffi.fn({ ffi.f64 }, ffi.f64), tan  = ffi.fn({ ffi.f64 }, ffi.f64),
 	exp   = ffi.fn({ ffi.f64 }, ffi.f64), log  = ffi.fn({ ffi.f64 }, ffi.f64),
 	atan  = ffi.fn({ ffi.f64 }, ffi.f64), rand = ffi.fn({}, ffi.i32),
+	-- double fmod(double, double); unsigned int srand(unsigned int)
+	fmod  = ffi.fn({ ffi.f64, ffi.f64 }, ffi.f64),
+	srand = ffi.fn({ ffi.u32 }, ffi.void),
 	-- os
 	clock = ffi.fn({}, ffi.i64), time = ffi.fn({ ffi.ptr }, ffi.i64),
 	exit  = ffi.fn({ ffi.i32 }, ffi.void),
@@ -23,6 +26,9 @@ local libc = ffi.lib("c", {
 	ftell   = ffi.fn({ ffi.ptr }, ffi.i64),
 	fflush  = ffi.fn({ ffi.ptr }, ffi.i32),
 	fgetc   = ffi.fn({ ffi.ptr }, ffi.i32),
+	ungetc  = ffi.fn({ ffi.i32, ffi.ptr }, ffi.i32),
+	-- ssize_t getline(char **lineptr, size_t *n, FILE *stream)
+	getline = ffi.fn({ ffi.ptr, ffi.ptr, ffi.ptr }, ffi.i64),
 	setvbuf = ffi.fn({ ffi.ptr, ffi.ptr, ffi.i32, ffi.u64 }, ffi.i32),
 	malloc  = ffi.fn({ ffi.u64 }, ffi.ptr),
 	realloc = ffi.fn({ ffi.ptr, ffi.u64 }, ffi.ptr),

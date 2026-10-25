@@ -13,7 +13,15 @@
 -- (LJ_NOJIT=1, the interpreter alone) and once with it on, where the chunk
 -- is called past the hot threshold so the compiled path — its prologue,
 -- its argument marshalling and its runtime-helper calls — is what runs.
--- The two must print the same thing.
+-- The two must print the same thing, except for the `jit.iscompiled` lines
+-- that the representative cases below use to pin a specific compile.
+--
+-- "JIT on" means the LJ_NOJIT key is absent, not empty: the VM treats any
+-- value, even "", as "interpreter only".  The profile report on stderr is
+-- asserted to show that machine code really ran, because an LJ_NOJIT that
+-- leaks into the JIT run otherwise makes every case below pass against the
+-- interpreter.  Cases that print `jit.iscompiled(f)` expect false in the
+-- interpreter run and true in the JIT run.
 
 local test    = require("lde-test")
 local lex     = require("lj.compiler.lexer")
@@ -31,38 +39,64 @@ local function bytecode(src)
 	return proto:bytecode()
 end
 
---- Runs a chunk on the lj VM and returns its stdout, minus the trailing
---- newline.  By default the JIT is off, so the result is the interpreter's.
+--- A VM invocation: stdout with the trailing newline removed, plus the raw
+--- stderr (the profiler writes its report there).
+---@class RunResult
+---@field stdout string
+---@field stderr string
+
+--- Runs a chunk on the lj VM.  With `jitOn` unset the interpreter is pinned
+--- by LJ_NOJIT=1; with it set the LJ_NOJIT key is omitted entirely, because
+--- the VM treats even an empty value as "interpreter only".
 ---@param src string
----@param env? table<string, string>  extra environment (LJ_JIT_HOT, ...)
----@return string
-local function run(src, env)
-	local e = { LJ_NOJIT = "1" }
+---@param env? table<string, string>  extra environment (LJ_JIT_HOT, LJ_PROFILE, ...)
+---@param jitOn? boolean
+---@return RunResult
+local function run(src, env, jitOn)
+	local e = {}
+	if not jitOn then e.LJ_NOJIT = "1" end
 	for k, v in pairs(env or {}) do e[k] = v end
 	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = bytecode(src), env = e })
 	if code ~= 0 then error("vm failed: " .. tostring(stderr)) end
-	return ((stdout or ""):gsub("\n$", ""))
+	return {
+		stdout = ((stdout or ""):gsub("\n$", "")),
+		stderr = stderr or "",
+	}
 end
 
 --- The same chunk with the JIT ON and the hot threshold low enough that the
 --- compiled path is what produced the output.
 ---@param src string
----@return string
-local function runJit(src)
-	return run(src, { LJ_NOJIT = nil, LJ_JIT_HOT = "1" })
+---@param env? table<string, string>
+---@return RunResult
+local function runJit(src, env)
+	local e = { LJ_JIT_HOT = "1" }
+	for k, v in pairs(env or {}) do e[k] = v end
+	return run(src, e, true)
 end
 
 --- Checks a chunk under the interpreter and under the JIT, and checks that
 --- the two agree.  A chunk that prints nothing is a bug in the test, not a
 --- passing case, so an empty result is rejected too.
+---
+--- The JIT run also sets LJ_PROFILE=1 and requires the report on stderr to
+--- show that machine code ran or that a region was compiled.  Without that,
+--- a leaked LJ_NOJIT makes the "JIT" side a second interpreter run and every
+--- case passes vacuously.
 ---@param src string
----@param want? string  the expected output; defaults to the interpreter's
-local function both(src, want)
+---@param want? string  expected interpreter stdout; defaults to what it prints
+---@param jitWant? string  expected JIT stdout; defaults to `want` (or the
+---   interpreter's output).  Cases that print `jit.iscompiled(f)` use it.
+local function both(src, want, jitWant)
 	local interpreted = run(src)
-	test.truthy(interpreted ~= "", "the chunk printed nothing")
-	local compiled = runJit(src)
-	if want then test.equal(interpreted, want) end
-	test.equal(compiled, interpreted)
+	test.truthy(interpreted.stdout ~= "", "the chunk printed nothing")
+	local compiled = runJit(src, { LJ_PROFILE = "1" })
+	test.truthy(
+		compiled.stderr:match("machine%-code calls: [1-9]")
+			or compiled.stderr:match("regions compiled: [1-9]"),
+		"the JIT did not compile or run any machine code; stderr:\n" .. compiled.stderr)
+	if want then test.equal(interpreted.stdout, want) end
+	test.equal(compiled.stdout, jitWant or want or interpreted.stdout)
 end
 
 -- ============================================================================
@@ -85,18 +119,23 @@ test.it("a hot while loop keeps its count and its early exits", function()
 			return i
 		end
 		print(count(), hits)
+		print(jit.iscompiled(count))
 		local function brk()
 			local i, s = 1, 0
 			while i <= 100 do if i > 10 then break end s = s + i i = i + 1 end
 			return i, s
 		end
 		print(brk())
+		print(jit.iscompiled(brk))
 		local function ret()
 			local i = 1
 			while true do if i > 7 then return i end i = i + 1 end
 		end
 		print(ret())
-	]])
+		print(jit.iscompiled(ret))
+	]],
+		"301\t300\nfalse\n11\t55\nfalse\n8\nfalse",
+		"301\t300\ntrue\n11\t55\ntrue\n8\ntrue")
 end)
 
 test.it("a hot repeat loop matches the while form", function()
@@ -113,7 +152,10 @@ test.it("a hot repeat loop matches the while form", function()
 			return s
 		end
 		print(rep(), whi(), rep() == whi())
-	]])
+		print(jit.iscompiled(rep), jit.iscompiled(whi))
+	]],
+		"45150\t45150\ttrue\nfalse\tfalse",
+		"45150\t45150\ttrue\ntrue\ttrue")
 end)
 
 test.it("nested while loops run their inner region correctly", function()
@@ -130,6 +172,64 @@ test.it("nested while loops run their inner region correctly", function()
 		print(nest(20))
 		print(nest(50))
 	]])
+end)
+
+-- ============================================================================
+-- Live-register feedback (J1)
+--
+-- The VM's hot-loop trigger hands _hotloop the interpreter's live register
+-- base and count (register -> reflect.liveRegister reads one read-only).
+-- A region compile therefore sees the receiver and the current registers,
+-- without changing what the compiled loop computes.  LJ_NOREGFEEDBACK=1 is
+-- the bisection knob: the same chunk still compiles and prints the same
+-- result, with no frame fed.
+-- ============================================================================
+
+local LIVE_REG_SRC = [[
+	local ffi = require("ffi")
+	local ok, jm = pcall(require, "lj.jit")
+	local target
+	local bump
+	local seen, recvOk, argOk, regsOk = 0, false, false, false
+	if ok then
+		local reflect = require("lj.jit.reflect")
+		local function protoRegs(fn)
+			local p = reflect.peekPtr(ffi.addr(fn), 16)
+			local n = math.floor(reflect.peek4(p, 16) / 65536) % 256
+			return n == 0 and 256 or n
+		end
+		jm._regionProbe = function(closure, pc, regs, nregs)
+			if closure ~= bump then return end
+			seen = seen + 1
+			local r1 = reflect.liveRegister(regs, 1, nregs)
+			local r2 = reflect.liveRegister(regs, 2, nregs)
+			if r1 and r1.kind == "table" then
+				recvOk = (ffi.addr(target) - ffi.cast(ffi.ptr, r1.addr)) == 0
+			end
+			argOk = r2 ~= nil and r2.kind == "number" and r2.value == 300
+			regsOk = nregs == protoRegs(bump)
+		end
+	end
+	function bump(t, n)
+		local s = 0
+		for i = 1, n do s = s + i end
+		return s + t.v
+	end
+	target = { v = 0 }
+	print(bump(target, 300), seen, recvOk, argOk, regsOk)
+]]
+
+test.it("a region compile observes the live receiver and registers", function()
+	both(LIVE_REG_SRC, "45150\t0\tfalse\tfalse\tfalse", "45150\t1\ttrue\ttrue\ttrue")
+end)
+
+test.it("LJ_NOREGFEEDBACK compiles the same region without a live frame", function()
+	local r = runJit(LIVE_REG_SRC, { LJ_NOREGFEEDBACK = "1", LJ_PROFILE = "1" })
+	test.equal(r.stdout, "45150\t1\tfalse\tfalse\tfalse")
+	test.truthy(
+		r.stderr:match("machine%-code calls: [1-9]")
+			or r.stderr:match("regions compiled: [1-9]"),
+		"no machine code ran under LJ_NOREGFEEDBACK; stderr:\n" .. r.stderr)
 end)
 
 -- ============================================================================
@@ -350,7 +450,10 @@ test.it("a call inside a hot for-loop keeps its arguments (OSR region)", functio
 		end
 		print(loop(10))
 		print(loop(100))
-	]])
+		print(jit.iscompiled(loop), jit.iscompiled(step))
+	]],
+		"110\n10100\nfalse\tfalse",
+		"110\n10100\ntrue\ttrue")
 end)
 
 test.it("a hot loop whose body calls a foreign function (OSR region)", function()
@@ -363,5 +466,8 @@ test.it("a hot loop whose body calls a foreign function (OSR region)", function(
 			return s2
 		end
 		print(measure("hello"), measure("ab"))
-	]])
+		print(jit.iscompiled(measure))
+	]],
+		"1500\t600\nfalse",
+		"1500\t600\ntrue")
 end)

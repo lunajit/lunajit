@@ -218,21 +218,30 @@ static int decodeBlock(Bits *b, uint8_t *out, size_t want, size_t *at, const Huf
     }
 }
 
-static int fixedBlock(Bits *b, uint8_t *out, size_t want, size_t *at) {
+// The fixed alphabets never change, so their decode tables are built once for
+// the life of the process rather than once per fixed block.
+static Huff fixedLit, fixedDist;
+static int fixedReady;
+
+static int buildFixed(void) {
+    if (fixedReady) return 0;
     int16_t lengths[288];
     for (int i = 0; i < 144; i++) lengths[i] = 8;
     for (int i = 144; i < 256; i++) lengths[i] = 9;
     for (int i = 256; i < 280; i++) lengths[i] = 7;
     for (int i = 280; i < 288; i++) lengths[i] = 8;
-    Huff lit;
-    if (huffBuild(&lit, lengths, 288) != 0) return -1;
+    if (huffBuild(&fixedLit, lengths, 288) != 0) return -1;
 
     int16_t dlengths[30];
     for (int i = 0; i < 30; i++) dlengths[i] = 5;
-    Huff dist;
-    if (huffBuild(&dist, dlengths, 30) != 0) return -1;
+    if (huffBuild(&fixedDist, dlengths, 30) != 0) return -1;
+    fixedReady = 1;
+    return 0;
+}
 
-    return decodeBlock(b, out, want, at, &lit, &dist);
+static int fixedBlock(Bits *b, uint8_t *out, size_t want, size_t *at) {
+    if (buildFixed() != 0) return -1;
+    return decodeBlock(b, out, want, at, &fixedLit, &fixedDist);
 }
 
 static int dynamicBlock(Bits *b, uint8_t *out, size_t want, size_t *at) {
@@ -305,11 +314,19 @@ static int storedBlock(Bits *b, uint8_t *out, size_t want, size_t *at) {
     if (len < 0 || nlen < 0) return -1;
     if ((len ^ 0xFFFF) != nlen) return -1;
     if ((size_t)len > want - *at) return -1;
-    for (int i = 0; i < len; i++) {
-        int v = bits(b, 8);
-        if (v < 0) return -1;
-        out[(*at)++] = (uint8_t)v;
+    // Any whole bytes left in the bit buffer precede the stored data; at most
+    // three can remain after the length pair.  The rest is a straight copy.
+    size_t left = (size_t)len;
+    while (left && b->have >= 8) {
+        out[(*at)++] = (uint8_t)b->buf;
+        b->buf >>= 8;
+        b->have -= 8;
+        left--;
     }
+    if (left > (size_t)(b->inEnd - b->in)) return -1;
+    memcpy(out + *at, b->in, left);
+    b->in += left;
+    *at += left;
     return 0;
 }
 

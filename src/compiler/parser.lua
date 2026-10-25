@@ -582,16 +582,10 @@ function Parser:consumePrefix(noColon)
 		elseif self:consume("?.") then
 			if self:consume(":") then
 				local method = self:assert(self:ident(), "expected method name")
-				if self:peek("?.") then
-					self:consume("?.")
-					self:assert(self:consume("("), "expected '('")
-					local args = self:delimited(self.exprParser)
-					node = { type = "safecall", prefix = node, method = method.value, args = args }
-				else
-					self:assert(self:consume("("), "expected '('")
-					local args = self:delimited(self.exprParser)
-					node = { type = "safecall", prefix = node, method = method.value, args = args }
-				end
+				self:consume("?.")
+				self:assert(self:consume("("), "expected '('")
+				local args = self:delimited(self.exprParser)
+				node = { type = "safecall", prefix = node, method = method.value, args = args }
 			elseif self:consume("(") then
 				local args = self:delimited(self.exprParser)
 				node = { type = "safecall", prefix = node, args = args }
@@ -708,41 +702,40 @@ function Parser:parseFuncBody()
 		paramTypes = paramTypes, body = body }
 end
 
-function Parser:consumeBlock(start, finish)
-	if start and not self:consume(start) then return end
+--- Consumes statements until `isStop(parser)` reports the enclosing block's
+--- terminator.  The terminator is left unconsumed; callers own it so
+--- `consumeBlock` can report the expected token and `consumeIfBody` can stop
+--- on any of `end`/`elseif`/`else`.
+function Parser:consumeStmtsUntil(isStop, message)
 	local stmts = {}
 	while true do
 		while self:consume(";") do end
-		self:assert(self.i <= self.len, "expected '" .. finish .. "'")
-		if self:consume(finish) then break end
+		self:assert(self.i <= self.len, message)
+		if isStop(self) then break end
 		local stmt = self:consumeStmt()
 		if stmt then stmts[#stmts + 1] = stmt end
 	end
 	return { type = "block", body = stmts }
 end
 
-function Parser:consumeIfBody()
-	local stmts = {}
-	while true do
-		while self:consume(";") do end
-		self:assert(self.i <= self.len, "expected block terminator")
-		local t = self.tokens[self.i]
-		if t and (t.type == "end" or t.type == "elseif" or t.type == "else") then
-			return { type = "block", body = stmts }
-		end
-		local stmt = self:consumeStmt()
-		if stmt then stmts[#stmts + 1] = stmt end
-	end
+function Parser:consumeBlock(start, finish)
+	if start and not self:consume(start) then return end
+	return self:consumeStmtsUntil(function(p) return p:consume(finish) end, "expected '" .. finish .. "'")
 end
 
---- `@dec` ... `@dec` before a function declaration wraps the function value,
---- so `@dec local function f() end` is `local f = dec(function() end)` and
---- `@dec function t.f() end` is `t.f = dec(function() end)`.  The innermost
---- decorator (the one nearest the declaration) is applied first.
----@param decs Node[]
----@param isLocal boolean
----@return Node
-function Parser:parseDecoratedFunction(decs, isLocal)
+function Parser:consumeIfBody()
+	return self:consumeStmtsUntil(function(p)
+		local t = p.tokens[p.i]
+		return t and (t.type == "end" or t.type == "elseif" or t.type == "else")
+	end, "expected block terminator")
+end
+
+--- Parses `name` plus its optional `.field`/`:method` suffix.
+--- `isLocal` names (`local function f`) take no suffix.
+---@return Token.Ident name
+---@return Node[] vars assignment targets, base ident first
+---@return boolean selfParam whether a `:` method declared the implicit `self`
+function Parser:parseFunctionName(isLocal)
 	local name = self:assert(self:ident(), "expected function name")
 	local vars = { { type = "ident", value = name.value } }
 	local selfParam = false
@@ -761,6 +754,26 @@ function Parser:parseDecoratedFunction(decs, isLocal)
 			end
 		end
 	end
+	return name, vars, selfParam
+end
+
+function Parser:parseLocalFunction(isConst)
+	local name = self:assert(self:ident(), "expected function name")
+	local funcNode = self:parseFuncBody()
+	-- `recursive`: the name is in scope inside its own body.
+	return { type = "local", isConst = isConst or nil, recursive = true,
+		vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
+end
+
+--- `@dec` ... `@dec` before a function declaration wraps the function value,
+--- so `@dec local function f() end` is `local f = dec(function() end)` and
+--- `@dec function t.f() end` is `t.f = dec(function() end)`.  The innermost
+--- decorator (the one nearest the declaration) is applied first.
+---@param decs Node[]
+---@param isLocal boolean
+---@return Node
+function Parser:parseDecoratedFunction(decs, isLocal)
+	local name, vars, selfParam = self:parseFunctionName(isLocal)
 	local funcNode = self:parseFuncBody()
 	if selfParam then table.insert(funcNode.params, 1, "self") end
 	local expr = funcNode
@@ -814,10 +827,7 @@ function Parser:consumeStmtImpl()
 
 	if self:consume("local") then
 		if self:consume("function") then
-			local name = self:assert(self:ident(), "expected function name")
-			local funcNode = self:parseFuncBody()
-			-- `recursive`: the name is in scope inside its own body.
-			return { type = "local", recursive = true, vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
+			return self:parseLocalFunction(false)
 		end
 		local vars = self:parseAnnotatedNames()
 		if self:consume("=") then
@@ -830,9 +840,7 @@ function Parser:consumeStmtImpl()
 	local constTok = self:consume("ident")
 	if constTok and constTok.value == "const" then
 		if self:consume("function") then
-			local name = self:assert(self:ident(), "expected function name")
-			local funcNode = self:parseFuncBody()
-			return { type = "local", isConst = true, recursive = true, vars = { { type = "ident", value = name.value } }, exprs = { funcNode } }
+			return self:parseLocalFunction(true)
 		end
 		local vars = self:parseAnnotatedNames()
 		if self:consume("=") then
@@ -876,22 +884,7 @@ function Parser:consumeStmtImpl()
 	end
 
 	if self:consume("function") then
-		local name = self:assert(self:ident(), "expected function name")
-		local vars = { { type = "ident", value = name.value } }
-		local selfParam = false
-		while true do
-			if self:consume(".") then
-				local field = self:assert(self:ident(), "expected field name")
-				vars[#vars] = { type = "dot", prefix = vars[#vars], field = field.value }
-			elseif self:consume(":") then
-				local method = self:assert(self:ident(), "expected method name")
-				vars[#vars] = { type = "dot", prefix = vars[#vars], field = method.value }
-				selfParam = true
-				break
-			else
-				break
-			end
-		end
+		local _, vars, selfParam = self:parseFunctionName(false)
 		local funcNode = self:parseFuncBody()
 		if selfParam then table.insert(funcNode.params, 1, "self") end
 		return { type = "assign", vars = vars, exprs = { funcNode } }

@@ -1,20 +1,66 @@
 local byte = string.byte
 
---- Decodes a string into a 1-based array of its bytes: string.byte returns at
---- most NRET values per call, so long strings decode in 64-byte chunks.
-local function stringBytes(subject)
-	local length = #subject
-	-- Preallocated: the matcher fills the array by index, and growing it by
-	-- doubling would copy the whole table repeatedly.
+-- One refined byte-pointer ctype for every subject view: ffi.ptr(ffi.u8)
+-- allocates a ctype object, and find/match/gsub would otherwise make a fresh
+-- one per call.
+local BYTE_POINTER_TYPE = ffi.ptr(ffi.u8)
+
+--- The subject as an ffi byte pointer.  Kept separate from subjectView so
+--- gmatch's single-item scanners get the same cached pointer type.
+local function subjectPointer(subject)
+	return ffi.cast(BYTE_POINTER_TYPE, subject)
+end
+
+--- Decodes a string into an array of its bytes: string.byte returns at most
+--- NRET values per call, so long strings decode in 64-byte chunks.  `offset`
+--- selects the table's base: 0 is a 1-based array for pattern text, -1 is the
+--- 0-based view the fractional-init compatibility path needs.
+local function decodeBytes(text, offset)
+	local length = #text
+	-- Preallocated: the fill below assigns by index, and growing the table by
+	-- doubling would copy the whole array repeatedly.
 	local bytes = table.new(length)
 	local position = 1
 	while position <= length do
 		local last = position + 63 < length and position + 63 or length
-		local chunk = { byte(subject, position, last) }
-		for index = 1, #chunk do bytes[position + index - 1] = chunk[index] end
+		local chunk = { byte(text, position, last) }
+		for index = 1, #chunk do bytes[position + index - 1 + offset] = chunk[index] end
 		position = last + 1
 	end
-	return bytes, length
+	return bytes
+end
+
+--- Pattern text is compiled through a 1-based byte array.
+local function stringBytes(text)
+	return decodeBytes(text, 0), #text
+end
+
+--- The 0-based byte array for the fractional-init compatibility path: the old
+--- table answered a fractional index with nil, and a table keeps that exact
+--- behavior without a per-read integrality test.
+local function byteView(text)
+	return decodeBytes(text, -1)
+end
+
+--- The subject read view: a pointer to the subject's bytes and its length, both
+--- valid for the duration of the call because the caller keeps `subject`
+--- referenced.  The pointer is never converted to a number.
+---
+--- A fractional `init` is not a byte position: the matcher used to answer such
+--- reads with nil, so that (rare) path keeps a 0-based byte table instead.  A
+--- non-string subject collapses to an empty subject when its old `#subject`
+--- was zero; anything longer reproduced the old string.byte error, which is
+--- raised here before the matcher runs.
+local function subjectView(subject, init)
+	local length = #subject
+	if type(subject) == "string" then
+		if init % 1 == 0 then
+			return subjectPointer(subject), length
+		end
+		return byteView(subject), length
+	end
+	if length > 0 then byte(subject, 1, 1) end
+	return nil, length
 end
 
 -- The byte ranges of the classes %a %c %d %l %p %s %u %w %x, keyed by the
@@ -91,7 +137,11 @@ local function compilePattern(patternBytes)
 			position = position + 1
 		elseif current == 37 then                      -- %
 			local classByte = patternBytes[position + 1]
-			if classByte and classByte >= 49 and classByte <= 57 then   -- %1 .. %9
+			-- A '%' at the end of the pattern used to reach classRanges with a
+			-- nil byte and fail with a comparison error.  Lua's malformed
+			-- pattern message names the real problem.
+			if classByte == nil then error("malformed pattern (ends with '%')") end
+			if classByte >= 49 and classByte <= 57 then   -- %1 .. %9
 				item = { 7, classByte - 48 }
 				hasCaptures = true
 			else
@@ -112,6 +162,11 @@ local function compilePattern(patternBytes)
 				if patternBytes[scan] == nil then error("malformed pattern (missing ']')") end
 				local first = patternBytes[scan]
 				if first == 37 then
+					-- As in Lua 5.1's classend, an escape at the end of a set
+					-- leaves the set unclosed; it is not a pattern-level '%'.
+					if patternBytes[scan + 1] == nil then
+						error("malformed pattern (missing ']')")
+					end
 					local classBytes = classRanges(patternBytes[scan + 1])
 					for index = 1, #classBytes, 2 do
 						ranges[#ranges + 1] = classBytes[index]
@@ -148,4 +203,40 @@ local function compilePattern(patternBytes)
 	return items, anchored, hasCaptures
 end
 
-return { stringBytes = stringBytes, compilePattern = compilePattern }
+-- The bytes that give a Lua pattern meaning: `^$()%.[]*+-?`.  A pattern with
+-- none of them is a literal, and `find`/`match` can search it with memmem
+-- instead of compiling and walking items.
+local MAGIC_BYTES = {
+	[36] = true,   -- $
+	[37] = true,   -- %
+	[40] = true,   -- (
+	[41] = true,   -- )
+	[42] = true,   -- *
+	[43] = true,   -- +
+	[45] = true,   -- -
+	[46] = true,   -- .
+	[63] = true,   -- ?
+	[91] = true,   -- [
+	[93] = true,   -- ]
+	[94] = true,   -- ^
+}
+
+--- Whether a pattern is a literal string: it holds no magic byte, so every
+--- byte matches itself.  A non-string is not routed here, even though the
+--- pattern engine tolerates some; keeping it on the engine preserves its
+--- behavior.
+local function isLiteral(patternText)
+	if type(patternText) ~= "string" then return false end
+	for position = 1, #patternText do
+		if MAGIC_BYTES[byte(patternText, position)] then return false end
+	end
+	return true
+end
+
+return {
+	stringBytes = stringBytes,
+	subjectPointer = subjectPointer,
+	subjectView = subjectView,
+	compilePattern = compilePattern,
+	isLiteral = isLiteral,
+}

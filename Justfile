@@ -69,7 +69,7 @@ run file: build
 # harness that runs each workload N times inside each VM and reports
 # best/median, so the numbers are not dominated by process startup or by a
 # 1 ms shell clock.  Extra arguments go to the package, e.g.
-# `just bench -n 4 -r 9 -- -p lj,lua`.
+# `just bench -n 4 -r 9 -p lj,lj-int`.
 bench *args: build
     lde -C ./benchmarks run -- {{args}}
 

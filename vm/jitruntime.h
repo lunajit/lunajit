@@ -18,7 +18,36 @@ typedef int (*JitFn)(Value *args, int nargs, Value *ret, const void *consts,
 // A function that keeps bailing is blacklisted and stays in the interpreter.
 #define JIT_MAX_BAILS 16
 
+// jitTryRun's failures.  A machine-code result is a count, so it is never
+// negative: -1 means nothing ran, -2 that the code ran and bailed.
+#define JIT_SKIP (-1)
+#define JIT_BAIL (-2)
+
+// The live jit.on()/jit.off() flag.  jithot.c owns the definition; the
+// header-inline call path reads it directly, as the runtime always has.
+extern int jitEnabled;
+
 bool jitOn(void);   // jit.on()/jit.off(), as a live flag
+
+// Runs `fn`'s compiled code when its proto has any and the JIT is willing.
+// Returns the code's result count, JIT_BAIL when it ran and bailed, or JIT_SKIP
+// when there was nothing to run (no code, the JIT is off, or the slot is spent).
+// `*outJit` receives the Jit whenever the closure has compiled code, so the
+// caller can charge a bail to its budget.  The caller owns the fallback.
+static inline int jitTryRun(Value fn, Value *args, int nargs, Value *ret,
+                            long nres, Jit **outJit) {
+    Closure *cl = asObj(fn);
+    Value jitValue = cl->proto->jit;
+    if (!isKind(jitValue, O_CD)) return JIT_SKIP;
+    Jit *jit = (Jit *)((CData *)asObj(jitValue))->data;
+    *outJit = jit;
+    if (!jitEnabled || jit->bails > JIT_MAX_BAILS) return JIT_SKIP;
+    jit->calls++;
+    // The machine code is shared by every closure of the proto, so it reads
+    // upvalues through the closure that was actually called.
+    int got = ((JitFn)jit->code)(args, nargs, ret, jit->consts, cl, nres);
+    return got >= 0 ? got : JIT_BAIL;
+}
 
 // GETTAB/GETFIELD fast path: a plain table, or the common one-level __index
 // chain (instance -> class table).  Returns false to send the caller to index().
@@ -101,8 +130,16 @@ int callJit(CData *j, Closure *cl, Value *args, int nargs, Value *ret, int nres)
 // and reports whether its proto has now crossed the hot threshold.
 int jitTick(Closure *cl);
 
-void jitHot(Closure *cl, int fromLoop);
-void jitHotLoop(Closure *cl, int floopPc);
+// The hot triggers hand the region/function compiler a read-only view of the
+// live frame: `regs` is an array of live Values and `nregs` its length, or
+// NULL when nothing is fed (LJ_NOREGFEEDBACK=1, or a direct Lua-side call).
+// For a loop trigger `regs` is the interpreter's register base, so index i is
+// VM register i (R[0] is the globals slot, 1.. the Lua registers).  For a
+// whole-function trigger from a call, `regs` points at the call's argument
+// vector, so index i is argument i + 1; `fromLoop` selects the loop-fallback
+// form, where it is a register base like jitHotLoop's.
+void jitHot(Closure *cl, int fromLoop, Value *regs, int nregs);
+void jitHotLoop(Closure *cl, int floopPc, Value *regs, int nregs);
 
 // Allocates the closure and its upvalue-pointer array as one GC object.  The
 // `upvals` field stays a pointer to keep the JIT's reflected layout.

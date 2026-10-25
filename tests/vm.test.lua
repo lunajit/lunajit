@@ -645,6 +645,108 @@ test.it("nested generic for loops", function()
 	test.equal(eval(ITER .. "local n = 0 for _, a in iter, {1, 2}, 0 do for _, b in iter, {1, 2, 3}, 0 do n = n + 1 end end return n"), 6)
 end)
 
+-- B3: TFORCALL + JNIL replace the per-iteration MOVE/CALL/nil-test sequence.
+-- These pin the semantics that fusion could get wrong: the exit test is
+-- "nil", not "falsy", and the control value is the previous call's first
+-- result (false included).
+
+test.it("generic for compiles its iteration to TFORCALL + JNIL", function()
+	local Op = require("lj.compiler.opcode").Op
+	local src = "local t = {} for k, v in pairs(t) do t[k] = v end"
+	local proto = assert(compile(parse(lex(src, "<test>"), "<test>")))
+	local counts = {}
+	for i = 1, proto.opCount do
+		local op = proto.ops[i][1]
+		counts[op] = (counts[op] or 0) + 1
+	end
+	test.equal(counts[Op.TFORCALL], 1, "one fused iterator call")
+	test.equal(counts[Op.JNIL], 1, "one fused nil exit")
+	-- The only verbose call left is pairs(); the iterator call is fused.
+	test.equal(counts[Op.CALL], 1, "no separate iterator CALL")
+end)
+
+test.it("a false first result keeps a generic for going", function()
+	-- Only nil ends the loop, so the control value becomes false and the
+	-- iterator sees it on the next call.
+	local src = [[
+		local n = 0
+		local function iter(_, prev)
+			n = n + 1
+			if n == 1 then return false end
+			if n == 2 then return prev == false and "ok" or "bad" end
+		end
+		local got = "none"
+		for v in iter, nil, 0 do got = v end
+		return got
+	]]
+	test.equal(eval(src), "ok")
+end)
+
+test.it("a generic-for iterator that returns no values ends the loop", function()
+	test.equal(eval([[
+		local function none() end
+		local n = 0
+		for a, b in none do n = n + 1 end
+		return n
+	]]), 0)
+end)
+
+test.it("a generic-for over next sees every key exactly once", function()
+	test.equal(eval([[
+		local t = { 10, 20, 30, x = 1 }
+		local n, sum = 0, 0
+		for k, v in next, t do
+			n = n + 1
+			if type(k) == "number" then sum = sum + k * v end
+		end
+		return n * 1000 + sum
+	]]), 4000 + 140)
+end)
+
+test.it("a generic-for over a __call object iterates through the metamethod", function()
+	test.equal(eval([[
+		local self = { i = 0 }
+		local obj = setmetatable(self, { __call = function(s)
+			s.i = s.i + 1
+			if s.i <= 3 then return s.i * 7 end
+		end })
+		local sum = 0
+		for v in obj do sum = sum + v end
+		return sum
+	]]), 42)
+end)
+
+test.it("a generic-for propagates an iterator error with pcall", function()
+	test.equal(out([[
+		local ok, err = pcall(function()
+			for v in function() error("boom") end do print(v) end
+		end)
+		print(ok, err)
+	]]), "false\tboom")
+end)
+
+test.it("a generic-for closes each iteration's captured loop variables", function()
+	test.equal(out([[
+		local fns = {}
+		for i, v in ipairs({ "a", "b", "c" }) do
+			fns[i] = function() return i .. v end
+		end
+		print(fns[1](), fns[2](), fns[3]())
+	]]), "1a\t2b\t3c")
+end)
+
+test.it("a generic-for pads missing results with nil", function()
+	test.equal(eval([[
+		local function one() return 7 end
+		local seen = 0
+		for a, b in one do
+			if a == 7 and b == nil then seen = 1 end
+			break
+		end
+		return seen
+	]]), 1)
+end)
+
 -- ============================================================================
 -- Goto / labels
 -- ============================================================================

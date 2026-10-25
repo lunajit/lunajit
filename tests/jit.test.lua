@@ -51,8 +51,10 @@ test.it("decodes an ljbc image", function()
 	local proto = jitm._decode(bytecode("local a, b = ... return a * 2 + b"))
 	test.equal(proto.numParams, 0)
 	test.equal(proto.numUpvals, 0)
-	-- a * 2 folds into MULK, so there is no separate constant LOADK.
-	test.equal(#proto.ops, 5)
+	-- a * 2 folds into MULK, so there is no separate constant LOADK.  The
+	-- chunk-end RET after the explicit return is unreachable, and the compiler
+	-- peephole (B1) drops it, leaving four ops.
+	test.equal(#proto.ops, 4)
 	test.equal(#proto.consts, 1)
 	-- The number constant 2 stays as its raw 8 bytes.
 	test.equal(type(proto.consts[1]), "string")
@@ -225,14 +227,17 @@ it("executes: comparisons and NOT produce boxed booleans", function()
 	test.equal(nt, FALSE_BOX)
 end)
 
-it("executes: EQ is lj's bit equality", function()
-	-- -0.0 and 0.0 differ in bits, so they are unequal without bailing.
+it("executes: EQ uses IEEE numeric equality", function()
+	-- Numbers compare by value: signed zero is equal, NaN is not.
 	local n, r = runBits("return 0 == -0.0")
 	test.equal(n, 1)
-	test.equal(r, FALSE_BOX)
-	local n2, r2 = runBits("return nil == nil")
+	test.equal(r, TRUE_BOX)
+	local n2, r2 = runBits("return 0/0 == 0/0")
 	test.equal(n2, 1)
-	test.equal(r2, TRUE_BOX)
+	test.equal(r2, FALSE_BOX)
+	local n3, r3 = runBits("return nil == nil")
+	test.equal(n3, 1)
+	test.equal(r3, TRUE_BOX)
 end)
 
 it("bails when arithmetic meets a boolean", function()
@@ -479,10 +484,10 @@ test.it("an upvalue ffi call in a hot loop compiles to a bare call", function()
 	]]), "hello\ntrue")
 end)
 
-test.it("compiled comparisons produce lj booleans", function()
+test.it("compiled comparisons produce Lua booleans", function()
 	test.equal(p("f(1, 2)", "local f = jit.compile('local a, b = ... return a < b, a == b, not a')"), "true\tfalse\tfalse")
-	-- Bit equality: -0.0 and 0.0 are unequal, and nil equals itself.
-	test.equal(p("f()", "local f = jit.compile('return 0 == -0.0, nil == nil')"), "false\ttrue")
+	-- Numeric EQ follows IEEE: signed zero is equal and nil equals itself.
+	test.equal(p("f()", "local f = jit.compile('return 0 == -0.0, nil == nil')"), "true\ttrue")
 end)
 
 test.it("compiled if/else picks the right branch", function()
@@ -618,6 +623,191 @@ test.it("an upvalue call is inlined, not routed through the runtime helper", fun
 	test.equal(code, 0)
 	test.equal(stdout:match("([^\n]*)\n") or "", "300010000")
 	test.equal((stdout or ""):match("    call +%d+") == nil, true)
+end)
+
+test.it("the add/new/dot chain runs inside the region when inlined", function()
+	-- The methods chain (analysis/luainline.lua, emit/luainline.lua): p:add(q)
+	-- followed by :dot(q).  The guards are on the callee *protos* and every
+	-- upvalue is read from the live closure, so the chain stays inlined even
+	-- when the loop's function is called again and builds a fresh Point table
+	-- and fresh closures of the same protos -- which is exactly how the
+	-- benchmark harness wraps a chunk (`function(n) ... end`).
+	--
+	-- The profile is the observable: the generic path allocates one table per
+	-- iteration (newtab) and enters jitRtCall, while the inlined path only
+	-- allocates one table per loop run, when the region materializes the sunk
+	-- constructor.  8 runs of 5000 iterations separate the two by orders of
+	-- magnitude, and a region that fell back once per iteration would show it
+	-- in `bails`.
+	local src = [[
+		local run = function(n)
+			for _ = 1, n do
+				local Point = {}
+				Point.__index = Point
+				function Point.new(x, y) return setmetatable({ x = x, y = y }, Point) end
+				function Point:add(o) return Point.new(self.x + o.x, self.y + o.y) end
+				function Point:dot(o) return self.x * o.x + self.y * o.y end
+				local p, q = Point.new(1, 2), Point.new(3, 4)
+				local acc = 0
+				for i = 1, 5000 do acc = acc + p:add(q):dot(q) end
+				print(acc)
+			end
+		end
+		run(8)
+	]]
+	local image = bytecode(src)
+	local function profiled(env)
+		local code, stdout, stderr = process.exec(VM, { "-" }, {
+			stdin = image, env = env,
+		})
+		test.equal(code, 0)
+		test.equal(stdout, string.rep("180000\n", 8))
+		return stderr or ""
+	end
+
+	local inline = profiled({ LJ_LUAINLINE = "1", LJ_PROFILE = "1" })
+	test.includes(inline, "bails: 0")
+	local newtab = tonumber(inline:match("newtab%s+(%d+)")) or 0
+	local call = tonumber(inline:match("call%s+(%d+)")) or 0
+	test.equal(call < 500, true)       -- no jitRtCall for the chain
+	if os.getenv("LJ_NOLUAINLINESINK") == nil then
+		-- With the sink on, one table per region run rather than per
+		-- iteration.  (The no-sink variant is exercised below.)
+		test.equal(newtab < 200, true)
+	end
+
+	-- The same source with the pass explicitly refused takes the generic
+	-- path: one table allocation per iteration.  J4b/J7 already remove the
+	-- constructor's helper round trip without inlining, so the table counter
+	-- is the detector of the inlined code, not the call counter.
+	local plain = profiled({ LJ_PROFILE = "1", LJ_NOLUAINLINE = "1" })
+	local plainNewtab = tonumber(plain:match("newtab%s+(%d+)")) or 0
+	test.equal(plainNewtab > 30000, true) -- one table per iteration
+end)
+
+test.it("J5 hoists the invariant add/new/dot chain into the region prologue", function()
+	-- analysis/luainline.lua proves the receiver, the argument and every field
+	-- the chain reads are loop-invariant: nothing in the region writes a table
+	-- or runs Lua code, and the registers the chain reads are region-entry
+	-- values.  emit/luainline.lua then evaluates the chain once, in the
+	-- prologue, and the body keeps only the result load and the accumulator
+	-- add.  LJ_LIDBG reports the decision; the second loop re-reads p's fields
+	-- on its own entry, so a hoist that cached them across entries would print
+	-- the wrong sum.
+	local src = [[
+		local function run(n)
+			local Point = {}
+			Point.__index = Point
+			function Point.new(x, y) return setmetatable({ x = x, y = y }, Point) end
+			function Point:add(o) return Point.new(self.x + o.x, self.y + o.y) end
+			function Point:dot(o) return self.x * o.x + self.y * o.y end
+			local p, q = Point.new(1, 2), Point.new(3, 4)
+			local acc = 0
+			for i = 1, n do acc = acc + p:add(q):dot(q) end
+			p.x = 10
+			for i = 1, n do acc = acc + p:add(q):dot(q) end
+			return acc
+		end
+		print(run(5000))
+		print(run(5000))
+	]]
+	local expected = "495000\n495000\n"     -- 36 per iteration, then 63
+	local code, stdout, stderr = process.exec(VM, { "-" }, {
+		stdin = bytecode(src), env = { LJ_LIDBG = "1", LJ_PROFILE = "1" },
+	})
+	test.equal(code, 0)
+	test.equal(stdout, expected)
+	test.includes(stderr, "licm=true")
+	test.includes(stderr, "bails: 0")
+	-- The per-iteration inliner stays the fallback and must agree.
+	local code2, stdout2 = process.exec(VM, { "-" }, {
+		stdin = bytecode(src), env = { LJ_NOLICM = "1" },
+	})
+	test.equal(code2, 0)
+	test.equal(stdout2, expected)
+end)
+
+test.it("J5 leaves a chain the region can mutate on the per-iteration path", function()
+	-- The hoist needs the chain's inputs to be loop-invariant.  A store to the
+	-- receiver's field, and a call that might do one, both refuse it; the
+	-- region then keeps the per-iteration inline chain (or the generic call),
+	-- which must agree with the interpreter on every sum.
+	local src = [[
+		local function bump(t, v) t.x = v end
+		local function run(n)
+			local Point = {}
+			Point.__index = Point
+			function Point.new(x, y) return setmetatable({ x = x, y = y }, Point) end
+			function Point:add(o) return Point.new(self.x + o.x, self.y + o.y) end
+			function Point:dot(o) return self.x * o.x + self.y * o.y end
+			local p, q = Point.new(1, 2), Point.new(3, 4)
+			local acc = 0
+			for i = 1, n do
+				p.x = i % 7              -- a write to the receiver's field
+				acc = acc + p:add(q):dot(q)
+			end
+			for i = 1, n do
+				bump(p, i % 7)           -- a call that could write anything
+				acc = acc + p:add(q):dot(q)
+			end
+			return acc
+		end
+		print(run(5000))
+		print(run(5000))
+	]]
+	local expected = "419982\n419982\n"     -- 209991 per loop
+	local code, stdout, stderr = process.exec(VM, { "-" }, {
+		stdin = bytecode(src), env = { LJ_LIDBG = "1" },
+	})
+	test.equal(code, 0)
+	test.equal(stdout, expected)
+	test.includes(stderr, "licm=false")
+	local code2, stdout2 = process.exec(VM, { "-" }, {
+		stdin = bytecode(src), env = { LJ_NOLICM = "1" },
+	})
+	test.equal(code2, 0)
+	test.equal(stdout2, expected)
+end)
+
+test.it("a rebound method or __index leaves the inline chain for the generic call", function()
+	-- The inline body bakes each callee's *proto* and reads upvalues live, so
+	-- a method replaced between two runs of the loop must fail its guard and
+	-- make the region bail at the call, which re-runs the original ops.
+	local src = [[
+		local Point = {}
+		Point.__index = Point
+		function Point.new(x, y) return setmetatable({ x = x, y = y }, Point) end
+		function Point:add(o) return Point.new(self.x + o.x, self.y + o.y) end
+		function Point:dot(o) return self.x * o.x + self.y * o.y end
+		local p, q = Point.new(1, 2), Point.new(3, 4)
+		local function run(n)
+			local acc = 0
+			for i = 1, n do acc = acc + p:add(q):dot(q) end
+			return acc
+		end
+		print(run(3000))                     -- compiles the region inlined
+		Point.dot = function() return 1 end  -- a different proto
+		print(run(3000))
+		Point.dot = function(self, o) return self.x * o.x + self.y * o.y end
+		print(run(3000))                     -- a fresh closure of dot's proto
+		Point.__index = { dot = Point.dot, add = Point.add }
+		print(run(3000))                     -- Point.__index is not Point
+	]]
+	local expected = "108000\n3000\n108000\n108000"
+	test.equal(out(src), expected)
+	local code, stdout = process.exec(VM, { "-" }, {
+		stdin = bytecode(src), env = { LJ_LUAINLINE = "1" },
+	})
+	test.equal(code, 0)
+	test.equal(stdout, expected .. "\n")
+	-- Without the sink the constructor is materialized eagerly; both halves of
+	-- the pass must agree on every result.
+	local code2, stdout2 = process.exec(VM, { "-" }, {
+		stdin = bytecode(src),
+		env = { LJ_LUAINLINE = "1", LJ_NOLUAINLINESINK = "1" },
+	})
+	test.equal(code2, 0)
+	test.equal(stdout2, expected .. "\n")
 end)
 
 test.it("a region bail reports the op to resume at, so nothing is re-run", function()
@@ -1435,4 +1625,290 @@ test.it("a self-call passes the callee its own upvalues", function()
 		for _ = 1, 100 do s = s + B(5) end
 		print(s, B(5), A(5))
 	]]), "4200\t42\t50")
+end)
+
+-- ============================================================================
+-- The setmetatable intrinsic (J4b).  A compiled CALL whose callee was just
+-- fetched from the globals by the name `setmetatable` becomes the native's own
+-- body -- two checks and a `meta` store -- instead of a jitRtCall round trip.
+-- The guard is the callee Value, so anything else (a rebound global, a frozen
+-- table, a metatable that is neither table nor nil) takes the generic path,
+-- which owns the errors.
+-- ============================================================================
+
+test.it("a compiled setmetatable constructor builds the same objects", function()
+	-- The loop drives Point.new past the hot threshold, so the constructor's
+	-- own body is compiled code and its setmetatable is the intrinsic.
+	test.equal(out([[
+		local Point = {}
+		Point.__index = Point
+		function Point.new(x, y) return setmetatable({ x = x, y = y }, Point) end
+		function Point:dot(o) return self.x * o.x + self.y * o.y end
+		local p, q, acc = Point.new(1, 2), Point.new(3, 4), 0
+		for i = 1, 5000 do acc = acc + Point.new(i, i):dot(q) end
+		print(acc, getmetatable(p) == Point, p:dot(q))
+	]]), "87517500\ttrue\t11")
+end)
+
+test.it("a compiled setmetatable stores the metatable and detaches on nil", function()
+	test.equal(out([[
+		local mt = {}
+		local t = setmetatable({}, mt)
+		for i = 1, 200 do
+			setmetatable(t, mt)
+		end
+		local attached = getmetatable(t) == mt
+		for i = 1, 200 do
+			setmetatable(t, nil)
+		end
+		print(attached, getmetatable(t))
+	]]), "true\tnil")
+end)
+
+test.it("a compiled setmetatable keeps the native's errors and raw semantics", function()
+	-- A frozen subject, a non-table metatable and a non-table subject are all
+	-- the native's rejections, and a sealed subject is accepted; none of them
+	-- may consult __newindex, because setmetatable is raw.
+	test.equal(out([[
+		local mt = { __newindex = function() error("__newindex ran") end }
+		local function ctor(t, m) return setmetatable(t, m) end
+		for i = 1, 200 do ctor({}, mt) end
+		local hits = 0
+		local spy = { __newindex = function() hits = hits + 1 end }
+		local target = {}
+		for i = 1, 50 do ctor(target, spy) end
+		print(hits, getmetatable(target) == spy)
+		print(pcall(ctor, table.freeze({}), mt))
+		print(pcall(ctor, {}, 42))
+		print(pcall(ctor, 42, {}))
+		print(getmetatable(ctor(table.seal({}), mt)) == mt)
+	]]), ([[
+0	true
+false	attempt to set a metatable on a frozen table
+false	metatable must be a table or nil
+false	setmetatable expects a table
+true
+]]):gsub("\n$", ""))
+end)
+
+test.it("a rebound setmetatable global is honored by compiled code", function()
+	test.equal(out([[
+		local real = setmetatable
+		local function ctor(t, m) return setmetatable(t, m) end
+		for i = 1, 200 do ctor({}, {}) end
+		setmetatable = function(a, b) return "rebound" end
+		print(ctor({}, {}))
+		setmetatable = real
+		print(getmetatable(ctor({}, {})) ~= nil)
+	]]), "rebound\ntrue")
+end)
+
+test.it("the setmetatable intrinsic removes the native call", function()
+	-- The profile counts calls into jitRtCall.  With the intrinsic the hot
+	-- loop's only remaining helper call is getmetatable's, so the count must
+	-- roughly halve; LJ_NOMETAFAST=1 is the bisection knob and must restore
+	-- the second call without changing the result.
+	local function run(env)
+		local code, stdout, stderr = process.exec(VM, { "-" }, {
+			stdin = bytecode([[
+				local mt = {}
+				local t = {}
+				for i = 1, 20000 do setmetatable(t, mt) end
+				print(getmetatable(t) == mt)
+			]]),
+			env = env,
+		})
+		test.equal(code, 0)
+		local both = (stdout or "") .. "\n" .. (stderr or "")
+		return tonumber((both):match("    call +(%d+)") or "0"), (stdout or "")
+	end
+	local on, onOut = run({ LJ_PROFILE = "1" })
+	local off, offOut = run({ LJ_PROFILE = "1", LJ_NOMETAFAST = "1" })
+	test.equal(onOut:match("([^\n]*)\n"), "true")
+	test.equal(offOut:match("([^\n]*)\n"), "true")
+	-- Every hot iteration makes the one call in the loop body: none with the
+	-- intrinsic, one per iteration without it.
+	test.equal(on, 0, "intrinsic call count " .. on)
+	test.equal(off > 19000, true, "knob call count " .. off)
+end)
+
+-- ============================================================================
+-- The upvalue-resolved direct call (J3b)
+--
+-- `function Point:add(o) return Point.new(...) end` compiles to
+-- `GETUPV Point; GETFIELD new; CALL`, in a whole-function compile with no SELF
+-- and no live frame.  The pass resolves the field through the compiled
+-- closure's upvalue and bakes the callee's Proto as the guard, then calls that
+-- proto's machine code directly.  The dynamic-result form -- the one a tail
+-- return compiles to, `CALL a,b,0; RET a,0` -- forwards this frame's own result
+-- slot and nres instead of marshalling results back, so the callee's result
+-- count passes through unchanged.  LJ_NODEVIRT2=1 is the bisection knob.
+-- ============================================================================
+
+test.it("the upvalue-resolved constructor call removes the helper round trip", function()
+	local src = [[
+		local Point = {}
+		Point.__index = Point
+		function Point.new(x, y) return setmetatable({ x = x, y = y }, Point) end
+		function Point:add(o) return Point.new(self.x + o.x, self.y + o.y) end
+		function Point:dot(o) return self.x * o.x + self.y * o.y end
+		local p, q = Point.new(1, 2), Point.new(3, 4)
+		local acc = 0
+		for i = 1, 20000 do acc = acc + p:add(q):dot(q) end
+		print(acc)
+	]]
+	local function run(env)
+		local code, stdout, stderr = process.exec(VM, { "-" }, {
+			stdin = bytecode(src),
+			env = env,
+		})
+		test.equal(code, 0)
+		local both = (stdout or "") .. "\n" .. (stderr or "")
+		return tonumber((both):match("    call +(%d+)") or "0"), (stdout or "")
+	end
+	local on, onOut = run({ LJ_PROFILE = "1" })
+	-- Disable the inliner too: it also covers this chain and would otherwise
+	-- hide the constructor's generic call, making the knob's negative control
+	-- vacuous.
+	local off, offOut = run({ LJ_PROFILE = "1", LJ_NODEVIRT2 = "1", LJ_NOLUAINLINE = "1" })
+	test.equal(onOut:match("([^\n]*)\n"), "720000")
+	test.equal(offOut:match("([^\n]*)\n"), "720000")
+	-- The constructor was the one call the region still made through
+	-- jitRtCall; the knob has to put it back without changing the answer.
+	test.equal(on, 0, "direct constructor call count " .. on)
+	test.equal(off > 19000, true, "knob call count " .. off)
+end)
+
+test.it("the forwarded tail return passes every result through", function()
+	-- The constructor returns two values, so `return T.new(...)` must return
+	-- two, and the truncation is the caller's nres -- 2 in the loop, 1 in the
+	-- single-result assignment, -1 in the print-like multi-value call.
+	test.equal(out([[
+		local T = {}
+		T.__index = T
+		function T.new(a, b) return setmetatable({ a = a, b = b }, T), a + b end
+		function T:pair(o) return T.new(self.a + o.a, self.b + o.b) end
+		local x, y = T.new(1, 2), T.new(10, 20)
+		local a, b
+		for i = 1, 3000 do a, b = x:pair(y) end
+		local only = x:pair(y)
+		print(a.a, a.b, b, only.a, only.b, select("#", x:pair(y)))
+	]]), "11\t22\t33\t11\t22\t2")
+end)
+
+test.it("a rebound constructor field is honored by the direct call", function()
+	-- The guard is the callee's Proto, so a rebound field with a different
+	-- body falls back to the generic path and its answer.
+	test.equal(out([[
+		local T = {}
+		T.__index = T
+		function T.new(a) return setmetatable({ a = a }, T) end
+		function T:mk(o) return T.new(self.a + o.a) end
+		local x, y = T.new(1), T.new(2)
+		local s = 0
+		for i = 1, 3000 do s = s + x:mk(y).a end
+		local still = getmetatable(x) == T
+		T.new = function(a) return "rebound:" .. a end
+		print(s, x:mk(y), still)
+	]]), "9000\trebound:3\ttrue")
+end)
+
+test.it("an open upvalue closes before the forwarded tail return", function()
+	-- The forwarded call returns from this frame without running the RET op,
+	-- so the close has to happen on that path too: `g` outlives `f` and must
+	-- see the last iteration's x.  (The argument is a register, not a call, so
+	-- the CALL has a fixed arity -- the shape the direct call covers.)
+	test.equal(out([[
+		local Box = {}
+		Box.__index = Box
+		function Box.new(v) return setmetatable({ v = v }, Box) end
+		local saved
+		local function f(k)
+			local x = k * 2
+			local g = function() return x end
+			saved = g
+			return Box.new(x)
+		end
+		local function drive(n)
+			local last
+			for i = 1, n do last = f(i) end
+			return last
+		end
+		local last = drive(3000)
+		print(last.v, saved())
+	]]), "6000\t6000")
+end)
+
+test.it("jit.off after a forwarded constructor still agrees", function()
+	test.equal(out([[
+		local T = {}
+		T.__index = T
+		function T.new(a) return setmetatable({ a = a }, T) end
+		function T:mk(o) return T.new(self.a + o.a) end
+		local x, y = T.new(1), T.new(2)
+		local s = 0
+		for i = 1, 3000 do s = s + x:mk(y).a end
+		jit.off()
+		for i = 1, 1000 do s = s + x:mk(y).a end
+		jit.on()
+		for i = 1, 1000 do s = s + x:mk(y).a end
+		print(s)
+	]]), "15000")
+end)
+
+test.it("the direct call passes the callee its own upvalues", function()
+	-- A and B are closures of one proto, so both match the Proto compare.  B
+	-- is installed after `call` was compiled; the fast path must still hand
+	-- the callee *its* closure (B's tag), which is what "Ax", "By" says: an
+	-- implementation that baked the compile-time closure would answer "Ay".
+	test.equal(out([[
+		local T = { new = function() return "unset" end }
+		local function make(tag)
+			return function(v) return tag .. v end
+		end
+		T.new = make("A")
+		local function call(v) return T.new(v) end
+		local s = ""
+		for i = 1, 3000 do s = s .. call("x") end
+		T.new = make("B")
+		local after = call("y")
+		T.new = tostring    -- not a Lua closure: the guard must refuse it
+		print(s:sub(1, 4), after, select("#", call("z")), call("q"))
+	]]), "AxAx\tBy\t1\tq")
+end)
+
+test.it("the direct call marshals args like jitRtCall", function()
+	-- A fixed-arity site can hand the callee fewer or more arguments than it
+	-- declares, and a vararg callee takes them as they come; the direct call
+	-- must not change any of that.
+	test.equal(out([[
+		local T = {}
+		T.new = function(a, b) return a, b end
+		local function one(x) return T.new(x) end
+		local function three(x, y, z) return T.new(x, y, z) end
+		local a, b
+		for i = 1, 3000 do a, b = one(1) end
+		local c, d = three(1, 2, 3)
+		local V = {}
+		V.new = function(...) return ... end
+		local function two(x, y) return V.new(x, y) end
+		local x, y
+		for i = 1, 3000 do x, y = two(1, 2) end
+		print(a, b, c, d, x, y, select("#", two(1, 2, 3)))
+	]]), "1\tnil\t1\t2\t1\t2\t2")
+end)
+
+test.it("a bailed forwarded call falls back with the interpreter's error", function()
+	-- The callee's machine code can bail on an argument the guard cannot know
+	-- about; the fast path has to come back through the helper, which re-runs
+	-- the call in the interpreter with the same error.
+	test.equal(out([[
+		local T = {}
+		T.new = function(a) return a + 1 end
+		local function f(x) return T.new(x) end
+		local s = 0
+		for i = 1, 3000 do s = s + f(i) end
+		local ok, err = pcall(f, "s")
+		print(s, ok, err)
+	]]), "4504500\tfalse\tattempt to perform arithmetic on a non-number")
 end)

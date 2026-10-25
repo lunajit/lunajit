@@ -1,4 +1,4 @@
--- The x86-64 assembler (src/asm/init.lua).
+-- The x86-64 assembler (src/asm/*.lua).
 --
 -- Two layers of tests:
 --
@@ -184,6 +184,24 @@ test.it("undefined labels are an error", function()
 	local ok, err = pcall(function() a:bytes() end)
 	test.falsy(ok)
 	test.includes(err, "undefined label")
+end)
+
+-- -------------------------------------------------------- buffer growth
+
+test.it("immediates survive a buffer grow", function()
+	local a = asm.new()
+	-- 600 seven-byte mov imm32 instructions is 4200 bytes, past the 4096
+	-- initial buffer; the 586th write straddles that boundary.
+	for i = 1, 600 do a:mov(rax, i) end
+	a:add(rax, -5)
+	local bytes = a:bytes()
+	test.equal(#bytes, 600 * 7 + 7)
+	-- The instruction whose immediate crossed the boundary is intact.
+	test.equal(bytes:sub(585 * 7 + 1, 585 * 7 + 7),
+		string.char(0x48, 0xC7, 0xC0, 0x4A, 0x02, 0x00, 0x00))
+	local h = a:hex()
+	test.equal(h:sub(1, 20), "48 c7 c0 01 00 00 00")
+	test.equal(h:sub(-20), "48 81 c0 fb ff ff ff")
 end)
 
 -- ---------------------------------------------------------------- SSE

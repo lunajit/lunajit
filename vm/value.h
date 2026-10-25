@@ -95,6 +95,9 @@ _Static_assert(offsetof(Table, alen) == 24, "Table.alen must sit at offset 24 (J
 _Static_assert(offsetof(Table, acap) == 28, "Table.acap must sit at offset 28 (JIT layout)");
 _Static_assert(offsetof(Table, arr) == 32, "Table.arr must sit at offset 32 (JIT layout)");
 _Static_assert(offsetof(Table, meta) == 112, "Table.meta must sit at offset 112 (JIT layout)");
+// The JIT's setmetatable intrinsic tests TB_FROZEN as a byte at Table.flags.
+_Static_assert(TB_FROZEN == 2 && TB_SEALED == 1,
+               "Table.flags bit values are hardcoded by the JIT");
 
 typedef struct Proto {
     OBJ_HEADER;
@@ -127,12 +130,10 @@ typedef struct {
     OBJ_HEADER;
     Proto *proto;
     Upval **upvals;
-    // Hot-compilation state; src/jit mirrors this layout, so the order must not
-    // change.
-    Value jit;         // NIL: not compiled; FALSE: blacklisted; else the jit cdata
-    int32_t calls;     // the hot counter: calls and back-edges until compilation
-    Value region;      // machine code for one numeric for-loop, same encoding
-    int32_t regionPc;  // the region's FLOOP op (0-based), -1 when none
+    // No hot-compilation state here: the machine code and the hot counters are
+    // per-proto (see Proto above), because every closure of a proto shares
+    // them.  src/jit mirrors proto@16 and upvals@24, so these two fields must
+    // not move.
 } Closure;
 
 typedef int (*NativeFn)(Value *args, int nargs, Value *ret);

@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "bytecode.h"
@@ -21,6 +22,13 @@ Value compilerFn = NIL;
 const CType *jitType;
 
 Upval *openLists[MAXFRAMES];
+
+// Constant-key GETFIELD/SELF cache, one entry per bytecode pc (mod the table
+// size) for the whole interpreter; see TabFieldIC in tables.h.  Shared by every
+// frame and proto, which is safe because each lookup revalidates the entry
+// against the table actually being indexed.  BSS, 8 bytes per entry.
+static TabFieldIC fieldIC[TABFIELD_IC_SIZE];
+static int fieldICEnabled = -1;   // lazy: LJ_NOIC=1 disables the cache
 
 void gcMarkOpenLists(void) {
     for (size_t i = 0; i < MAXFRAMES; i++)
@@ -56,6 +64,62 @@ typedef struct {
     int efDepth;               // the st[] slot holding this frame's record
 } CallState;
 
+// What runRegion found for a loop back edge.  `jit` is NULL when the slot was
+// just blacklisted; otherwise `cont` is jitRunCode's continuation, and the
+// caller applies its own completion test (the two callers differ on purpose).
+typedef struct {
+    Jit *jit;
+    int cont;
+} RegionRun;
+
+// Charges a region bail to the slot: the profile counter and the permanent
+// blacklist budget, which every completion failure shares.
+static inline void regionBail(Jit *jit) {
+    if (profEnabled) profBail();
+    jit->bails++;
+}
+
+// The region dispatch shared by L_JMP and the numeric-for back edge: pick the
+// compiled region that owns thisPc, blacklist a slot whose bail budget is spent,
+// and run it.  `ef->ip` becomes the current instruction first, so a traceback
+// from inside the code points at the back edge (V12).  `floopA` is the FLOOP's
+// register base for profile attribution, or -1 for a plain JMP.  Returns false
+// when no region owns the pc, so the caller counts a hot tick instead.
+// always_inline: this is the back-edge fast path, and the constant floopA lets
+// the JMP call site drop the profile block entirely.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline bool runRegion(Closure *cl, Proto *proto, int thisPc, Value *regs,
+                             ErrFrame *ef, const uint8_t *curIp, int floopA,
+                             RegionRun *run) {
+    int which;
+    if (isKind(proto->region, O_CD) && proto->regionPc == thisPc) which = 0;
+    else if (isKind(proto->region2, O_CD) && proto->regionPc2 == thisPc) which = 1;
+    else return false;
+    Value reg = which ? proto->region2 : proto->region;
+    Jit *jit = (Jit *)((CData *)asObj(reg))->data;
+    if (jit->bails > JIT_MAX_BAILS) {
+        if (which) proto->region2 = FALSE; else proto->region = FALSE;
+        run->jit = NULL;
+        return true;
+    }
+    if (profEnabled && floopA >= 0 &&
+        isNum(regs[floopA]) && isNum(regs[floopA + 1]) && isNum(regs[floopA + 2])) {
+        // attribute the region's body ops to the proto's pcs
+        double fin = asNum(regs[floopA + 1]), step = asNum(regs[floopA + 2]);
+        double it = asNum(regs[floopA]);
+        uint64_t iters = 1;
+        if (step > 0 && it <= fin) iters = (uint64_t)((fin - it) / step) + 1;
+        else if (step < 0 && it >= fin) iters = (uint64_t)((it - fin) / (-step)) + 1;
+        profRegion(proto, thisPc, iters);
+    }
+    ef->ip = curIp;
+    run->jit = jit;
+    run->cont = jitRunCode(jit, cl, regs, 0, regs, 0);
+    return true;
+}
+
 int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     // Inline call frames; the VM stack bounds the total Lua frame count.
     CallState st[STACK / REGS];
@@ -87,6 +151,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     *openCell = NULL;
     Upval *open = NULL;
     if (!openListsHooked) { openListsHooked = 1; gcAtMark(gcMarkOpenLists); }
+    if (fieldICEnabled < 0) fieldICEnabled = getenv("LJ_NOIC") == NULL;
     const uint8_t *code = p->code;
     // ip points at the next instruction; jumps advance it by offset*4, and the
     // targets are validated when the bytecode is read.
@@ -124,7 +189,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         [BAND] = &&L_BAND, [BOR] = &&L_BOR, [BXOR] = &&L_BXOR,
         [SHL] = &&L_SHL, [SHR] = &&L_SHR, [SAR] = &&L_SAR,
         [CONCAT] = &&L_CONCAT, [EQ] = &&L_EQ, [LT] = &&L_LT,
-        [LE] = &&L_LE,
+        [LE] = &&L_LE, [EQK] = &&L_EQK, [LTK] = &&L_LTK, [LEK] = &&L_LEK,
         [JMP] = &&L_JMP, [JF] = &&L_JF, [CALL] = &&L_CALL,
         [RET] = &&L_RET,
         [CLOSURE] = &&L_CLOSURE, [GETUPV] = &&L_GETUPV,
@@ -132,6 +197,7 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
         [CLOSE] = &&L_CLOSE, [VARARG] = &&L_VARARG,
         [SETLIST] = &&L_SETLIST, [FPREP] = &&L_FPREP,
         [FLOOP] = &&L_FLOOP, [FFLOOP] = &&L_FFLOOP,
+        [TFORCALL] = &&L_TFORCALL, [JNIL] = &&L_JNIL,
     };
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
@@ -157,23 +223,6 @@ L_GETTAB: {
             curEf->ip = i;
             Value t = R[b], k = R[c];
             if (!getTabFast(t, k, &R[a]) && !getByteCdata(t, k, &R[a])) R[a] = index(t, k);
-            NEXT();
-        }
-L_GETFIELD: {
-            curEf->ip = i;
-            Value t = R[b], k = constKey(p, c);
-            if (!getTabFast(t, k, &R[a])) R[a] = index(t, k);
-            NEXT();
-        }
-L_SELF: {
-            curEf->ip = i;
-            // The receiver is the table itself, not the result of the lookup.
-            // It is stored before the lookup, which can run a metamethod that
-            // allocates, and R[b] may be the slot being overwritten.
-            Value t = R[b];
-            R[a + 1] = t;
-            Value k = constKey(p, c);
-            if (!getTabFast(t, k, &R[a])) R[a] = index(t, k);
             NEXT();
         }
 L_SETTAB: {
@@ -227,6 +276,65 @@ L_BNOT:
                       int64_t x = toInt(R[b], "attempt to perform bitwise op on a non-number"), \
                               y = toInt(R[c], "attempt to perform bitwise op on a non-number"); \
                       R[a] = bitResult(R[b], R[c], (expr)); NEXT(); }
+// R[a] = R[b] == y, where y is R[c] or K[c].  Shared by EQ and EQK so the two
+// forms cannot drift: numbers compare as IEEE doubles (-0.0 == 0.0, NaN !=
+// NaN), a constant is never a table, so the __eq branch can only fire for the
+// register form.
+#define CMPEQ(y) { Value rv = (y); \
+            if (isNum(R[b]) && isNum(rv)) { \
+                R[a] = boo(asNum(R[b]) == asNum(rv)); \
+            } \
+            else if (R[b] == rv) R[a] = TRUE; \
+            else if ((isKind(R[b], O_CD) || isKind(rv, O_CD))) { \
+                double x, z; \
+                R[a] = boo(coerce(R[b], &x) && coerce(rv, &z) && x == z); \
+            } \
+            else if (isKind(R[b], O_TAB) && isKind(rv, O_TAB) && !isNil(getmeta(R[b], MM_EQ))) { \
+                curEf->ip = i; \
+                R[a] = boo(!isFalsy(call1(getmeta(R[b], MM_EQ), R[b], rv))); \
+            } \
+            else R[a] = FALSE; \
+            NEXT(); }
+// R[a] = R[b] < y, where y is R[c] or K[c].  The comparison semantics are
+// spelled out once per form so LT/LTK (and LE/LEK) cannot drift.
+#define CMPLT(y) { Value rv = (y); \
+            if (isNum(R[b]) && isNum(rv)) { \
+                R[a] = boo(asNum(R[b]) < asNum(rv)); \
+            } else if (isKind(R[b], O_STR) && isKind(rv, O_STR)) { \
+                Str *x = asObj(R[b]), *z = asObj(rv); \
+                int d = memcmp(x->data, z->data, x->len < z->len ? x->len : z->len); \
+                R[a] = boo(d ? d < 0 : x->len < z->len); \
+            } else { \
+                curEf->ip = i; \
+                double x, z; \
+                if (coerce(R[b], &x) && coerce(rv, &z)) R[a] = boo(x < z); \
+                else R[a] = boo(!isFalsy(metaBin(MM_LT, R[b], rv, \
+                                                 "attempt to compare incompatible values"))); \
+            } \
+            NEXT(); }
+// A native <=, not !(b < a): the latter would report NaN <= x as true.  The
+// __le fallback is `not (b < a)` reversed, so it stays explicit.
+#define CMPLE(y) { Value rv = (y); \
+            if (isNum(R[b]) && isNum(rv)) { \
+                R[a] = boo(asNum(R[b]) <= asNum(rv)); \
+            } else if (isKind(R[b], O_STR) && isKind(rv, O_STR)) { \
+                Str *x = asObj(R[b]), *z = asObj(rv); \
+                int d = memcmp(x->data, z->data, x->len < z->len ? x->len : z->len); \
+                R[a] = boo(d ? d < 0 : x->len <= z->len); \
+            } else { \
+                curEf->ip = i; \
+                double x, z; \
+                if (coerce(R[b], &x) && coerce(rv, &z)) R[a] = boo(x <= z); \
+                else { \
+                    Value h = getmeta(R[b], MM_LE); \
+                    if (isNil(h)) h = getmeta(rv, MM_LE); \
+                    if (isNil(h)) \
+                        R[a] = boo(!isFalsy(metaBin(MM_LT, rv, R[b], \
+                                                     "attempt to compare incompatible values"))); \
+                    else R[a] = boo(!isFalsy(call1(h, R[b], rv))); \
+                } \
+            } \
+            NEXT(); }
 // R[a] = R[b] <op> K[c], where the constant follows the LOADK convention.
 #define ARITHK(mm, arith, expr) { Value kv = p->consts[c]; \
     double x, y; \
@@ -258,61 +366,12 @@ L_SHL: BITOP((int64_t)((uint64_t)x << (y & 63)))
 L_SHR: BITOP((int64_t)((uint64_t)x >> (y & 63)))
 L_SAR: BITOP(x >> (y & 63))
 L_CONCAT: curEf->ip = i; R[a] = jitRtConcat(R[b], R[c]); NEXT();
-L_EQ:
-            if (R[b] == R[c]) R[a] = TRUE;
-            else if ((isKind(R[b], O_CD) || isKind(R[c], O_CD))) {
-                // Numeric cdata compares with numbers by value.
-                double x, y;
-                R[a] = boo(coerce(R[b], &x) && coerce(R[c], &y) && x == y);
-            }
-            else if (isKind(R[b], O_TAB) && isKind(R[c], O_TAB) && !isNil(getmeta(R[b], MM_EQ))) {
-                curEf->ip = i;
-                R[a] = boo(!isFalsy(call1(getmeta(R[b], MM_EQ), R[b], R[c])));
-            }
-            else R[a] = FALSE;
-            NEXT();
-L_LT:
-            if (isNum(R[b]) && isNum(R[c])) {
-                R[a] = boo(asNum(R[b]) < asNum(R[c]));
-            } else if (isKind(R[b], O_STR) && isKind(R[c], O_STR)) {
-                // Strings may contain NUL bytes, so compare by length.
-                Str *x = asObj(R[b]), *y = asObj(R[c]);
-                int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
-                R[a] = boo(d ? d < 0 : x->len < y->len);
-            } else {
-                curEf->ip = i;
-                double x, y;
-                if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = boo(x < y);
-                else R[a] = boo(!isFalsy(metaBin(MM_LT, R[b], R[c],
-                                                 "attempt to compare incompatible values")));
-            }
-            NEXT();
-L_LE:
-            // A native <=, not !(b < a): the latter would report NaN <= x as
-            // true.
-            if (isNum(R[b]) && isNum(R[c])) {
-                R[a] = boo(asNum(R[b]) <= asNum(R[c]));
-            } else if (isKind(R[b], O_STR) && isKind(R[c], O_STR)) {
-                Str *x = asObj(R[b]), *y = asObj(R[c]);
-                int d = memcmp(x->data, y->data, x->len < y->len ? x->len : y->len);
-                R[a] = boo(d ? d < 0 : x->len <= y->len);
-            } else {
-                curEf->ip = i;
-                double x, y;
-                if (coerce(R[b], &x) && coerce(R[c], &y)) R[a] = boo(x <= y);
-                else {
-                    Value h = getmeta(R[b], MM_LE);
-                    if (isNil(h)) h = getmeta(R[c], MM_LE);
-                    if (isNil(h)) {
-                        // Lua's fallback: a <= b is `not (b < a)`.
-                        R[a] = boo(!isFalsy(metaBin(MM_LT, R[c], R[b],
-                                                     "attempt to compare incompatible values")));
-                    } else {
-                        R[a] = boo(!isFalsy(call1(h, R[b], R[c])));
-                    }
-                }
-            }
-            NEXT();
+L_EQ: CMPEQ(R[c])
+L_EQK: CMPEQ(p->consts[c])
+L_LT: CMPLT(R[c])
+L_LTK: CMPLT(p->consts[c])
+L_LE: CMPLE(R[c])
+L_LEK: CMPLE(p->consts[c])
 L_JMP: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             int16_t off = (int16_t)bc;
@@ -321,25 +380,18 @@ L_JMP: {
             if (jitOn() && off < 0) {
                 Proto *proto = cl->proto;
                 int thisPc = CURPC;
-                int which = -1;
-                if (isKind(proto->region, O_CD) && proto->regionPc == thisPc) which = 0;
-                else if (isKind(proto->region2, O_CD) && proto->regionPc2 == thisPc) which = 1;
-                if (which >= 0) {
-                    Value reg = which ? proto->region2 : proto->region;
-                    Jit *jit = (Jit *)((CData *)asObj(reg))->data;
-                    if (jit->bails > JIT_MAX_BAILS) {
-                        if (which) proto->region2 = FALSE; else proto->region = FALSE;
-                    } else {
-                        ef.ip = i;
-                        int cont = jitRunCode(jit, cl, R, 0, R, 0);
+                RegionRun run;
+                if (runRegion(cl, proto, thisPc, R, curEf, i, -1, &run)) {
+                    if (run.jit) {
+                        int cont = run.cont;
                         // The region runs the loop to completion and returns the
                         // pc after the loop, or <= 0 after a guard failure.
                         ip = code + (size_t)(cont > 0 ? cont - 1 : thisPc) * 4;
-                        if (cont <= 0) { if (profEnabled) profBail(); jit->bails++; }
+                        if (cont <= 0) regionBail(run.jit);
                         NEXT();
                     }
                 } else if ((isNil(proto->region) || isNil(proto->region2)) && jitTick(cl)) {
-                    jitHotLoop(cl, thisPc);
+                    jitHotLoop(cl, thisPc, R, proto->numRegs ? proto->numRegs : REGS);
                 }
             }
             ip += off * 4;
@@ -363,13 +415,23 @@ L_CALL: {
                 Closure *callee = asObj(fn);
                 Proto *calleeProto = callee->proto;
                 Value jitValue = calleeProto->jit;
+                int compiled = 0;
                 if (isKind(jitValue, O_CD)) {
-                    got = callJit(asObj(jitValue), callee, &R[a + 1], callArgs, &R[a], want);
-                } else {
+                    Jit *jit = NULL;
+                    got = jitTryRun(fn, &R[a + 1], callArgs, &R[a], want, &jit);
+                    if (got >= 0) {
+                        if (want >= 0 && got > want) got = want;
+                        if (profEnabled) profJitCall();
+                        compiled = 1;
+                    } else if (got == JIT_BAIL && jitEnabled && jit->bails <= JIT_MAX_BAILS) {
+                        jit->bails++;
+                    }
+                }
+                if (!compiled) {
                     // Inline: no C call and no run() re-entry.  The hot counter
                     // still runs, so a closure that becomes hot is dispatched
                     // through machine code from its next call on.
-                    if (isNil(jitValue) && jitTick(callee)) jitHot(callee, 0);
+                    if (isNil(jitValue) && jitTick(callee)) jitHot(callee, 0, &R[a + 1], callArgs);
                     if (stackTop + REGS > STACK) fail("stack overflow");
                     CallState *s = &st[depth++];
                     s->cl = cl; s->R = R; s->p = p; s->code = code; s->ip = ip;
@@ -413,6 +475,82 @@ L_CALL: {
             if (a + got > REGS) fail("too many results");
             if (want < 0) top = a + got;
             else for (int j = got; j < want; j++) R[a + j] = NIL;
+            NEXT();
+        }
+L_TFORCALL: {
+            // B3 generic-for iteration.  Semantics are exactly the ops it
+            // replaced: control = previous first result (the compiler seeds
+            // R[b] with the initial control before the loop), call the
+            // iterator with (state, control), and write `c` results to R[b..],
+            // padding with nil.  JNIL then ends the loop on a nil first result.
+            curEf->ip = i;
+            R[a + 2] = R[b];
+            int want = c;
+            int got;
+            Value fn = R[a];
+            if (isKind(fn, O_CLO)) {
+                Closure *callee = asObj(fn);
+                Proto *calleeProto = callee->proto;
+                Value jitValue = calleeProto->jit;
+                int compiled = 0;
+                if (isKind(jitValue, O_CD)) {
+                    Jit *jit = NULL;
+                    got = jitTryRun(fn, &R[a + 1], 2, &R[b], want, &jit);
+                    if (got >= 0) {
+                        if (got > want) got = want;
+                        if (profEnabled) profJitCall();
+                        compiled = 1;
+                    } else if (got == JIT_BAIL && jitEnabled && jit->bails <= JIT_MAX_BAILS) {
+                        jit->bails++;
+                    }
+                }
+                if (!compiled) {
+                    // Same inline-frame path as CALL, with the fixed two
+                    // arguments and the results landing on the loop variables.
+                    if (isNil(jitValue) && jitTick(callee)) jitHot(callee, 0, &R[a + 1], 2);
+                    if (stackTop + REGS > STACK) fail("stack overflow");
+                    CallState *s = &st[depth++];
+                    s->cl = cl; s->R = R; s->p = p; s->code = code; s->ip = ip;
+                    s->open = open; s->frame = frame;
+                    s->va = va; s->nva = nva;
+                    s->top = top; s->nout = nout;
+                    s->retOff = b; s->want = want;
+                    s->efDepth = depth - 1;
+                    Value *argp = &R[a + 1];
+                    R = &stack[stackTop];
+                    frame = stackTop;
+                    stackTop += REGS;
+                    p = calleeProto;
+                    cl = callee;
+                    int calleeRegs = p->numRegs ? p->numRegs : REGS;
+                    for (int j = 0; j < calleeRegs; j++) R[j] = NIL;
+                    R[0] = globals;
+                    int calleeParams = p->numParams;
+                    for (int j = 0; j < calleeParams && j < 2; j++) R[j + 1] = argp[j];
+                    va = argp + calleeParams;
+                    nva = 2 > calleeParams ? 2 - calleeParams : 0;
+                    open = NULL;
+                    *openCell = NULL;
+                    code = p->code;
+                    ip = code;
+                    top = 0; nout = 0;
+                    curEf = &s->ef;
+                    *curEf = (ErrFrame){ errTop, callee, NULL };
+                    errTop = curEf;
+                    NEXT();
+                }
+            } else {
+                got = call(fn, &R[a + 1], 2, &R[b], want);
+            }
+            for (int j = got; j < want; j++) R[b + j] = NIL;
+            NEXT();
+        }
+L_JNIL: {
+            // The generic-for terminator is the first value being nil, not
+            // falsy: `false` keeps the loop going (as the EQ/NOT it replaced
+            // did).
+            uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
+            if (isNil(R[a])) ip += (int16_t)bc * 4;
             NEXT();
         }
 L_RET: {
@@ -529,43 +667,26 @@ L_FPREP: {
                 curEf->ip = i;                                          \
                 int thisPc = CURPC;                                     \
                 Proto *proto = cl->proto;                               \
-                int which = -1;                                         \
-                if (isKind(proto->region, O_CD) && proto->regionPc == thisPc) which = 0; \
-                else if (isKind(proto->region2, O_CD) && proto->regionPc2 == thisPc) which = 1; \
-                if (which >= 0) {                                       \
-                    Value reg = which ? proto->region2 : proto->region;  \
-                    Jit *jit = (Jit *)((CData *)asObj(reg))->data;      \
-                    if (jit->bails > JIT_MAX_BAILS) {                   \
-                        if (which) proto->region2 = FALSE; else proto->region = FALSE; \
-                    } else {                                            \
-                        if (profEnabled && isNum(R[a]) && isNum(R[a + 1]) && isNum(R[a + 2])) { \
-                            /* attribute the region's body ops to the proto's pcs */ \
-                            double fin = asNum(R[a + 1]), step = asNum(R[a + 2]), it = asNum(R[a]); \
-                            uint64_t iters = 1;                         \
-                            if (step > 0 && it <= fin) iters = (uint64_t)((fin - it) / step) + 1; \
-                            else if (step < 0 && it >= fin) iters = (uint64_t)((it - fin) / (-step)) + 1; \
-                            profRegion(proto, thisPc, iters);           \
-                        }                                               \
-                        int cont = jitRunCode(jit, cl, R, 0, R, 0);     \
+                RegionRun run;                                          \
+                if (runRegion(cl, proto, thisPc, R, curEf, i, a, &run)) { \
+                    if (run.jit) {                                      \
+                        int cont = run.cont;                            \
                         if (cont > 0) {                                 \
                             /* completion returns the pc after the FLOOP; any */ \
                             /* other pc is a bail, and has to be counted here */ \
                             /* or a region that fails every iteration is never */ \
                             /* blacklisted.                                 */ \
-                            if (cont != thisPc + 2) {                   \
-                                if (profEnabled) profBail();            \
-                                jit->bails++;                           \
-                            }                                           \
+                            if (cont != thisPc + 2) regionBail(run.jit); \
                             ip = code + (size_t)(cont - 1) * 4; NEXT();  \
                         }                                               \
-                        if (profEnabled) profBail();                    \
-                        jit->bails++;                                   \
+                        regionBail(run.jit);                            \
                         /* resume at the FPREP, which precedes the body */ \
                         ip = i + (int64_t)(int16_t)(bc) * 4;            \
                         NEXT();                                         \
                     }                                                   \
                 } else if ((isNil(proto->region) || isNil(proto->region2)) && jitTick(cl)) { \
-                    jitHotLoop(cl, thisPc);                             \
+                    jitHotLoop(cl, thisPc, R,                           \
+                        proto->numRegs ? proto->numRegs : REGS);        \
                 }                                                       \
             }                                                           \
             ip += (int16_t)(bc) * 4;                                    \
@@ -621,6 +742,68 @@ L_NEWREC: {
             // The values live in the frame, which is a GC root, so no extra
             // rooting is needed across the allocations inside.
             R[a + 1] = newRecord(R[a], &R[a + 2], 1, b, &p->consts[c]);
+            NEXT();
+        }
+// GETFIELD/SELF sit at the end of the handler list on purpose.  run() is one
+// huge computed-goto function, so inserting the cache's code between the table
+// handlers above shifted every handler after it: the tables benchmark, whose
+// loop never executes either opcode, moved by 8% between two placements of the
+// same code.  Only the dispatch table's labels matter to correctness.
+L_GETFIELD: {
+            curEf->ip = i;
+            Value t = R[b], k = constKey(p, c);
+            // Only metatable-less tables use the cache.  A metatable can
+            // answer from __index and the cache stores no table pointer, so it
+            // could not tell which table a negative answer was about; and their
+            // answer is exactly what getTabFast returns, with nothing to add.
+            if (fieldICEnabled && isKind(t, O_TAB) && !((Table *)asObj(t))->meta) {
+                Table *tab = (Table *)asObj(t);
+                TabFieldIC *e = tabFieldEntry(fieldIC, (uint32_t)CURPC);
+                Slot *s = tabFieldHit(e, tab, k);
+                if (s) { R[a] = s->val; NEXT(); }
+                if (tab->cap && !isNum(k) && !isNil(k)) {
+                    s = findSlot(tab->slots, tab->cap, k);
+                    if (!isNil(s->key) && !isNil(s->val)) {
+                        tabFieldSet(e, tab, s);
+                        R[a] = s->val;
+                        NEXT();
+                    }
+                    R[a] = NIL;
+                    NEXT();
+                }
+                R[a] = tabGet(tab, k);   // numeric or nil key, or no hash part
+                NEXT();
+            }
+            if (!getTabFast(t, k, &R[a])) R[a] = index(t, k);
+            NEXT();
+        }
+L_SELF: {
+            curEf->ip = i;
+            // The receiver is the table itself, not the result of the lookup.
+            // It is stored before the lookup, which can run a metamethod that
+            // allocates, and R[b] may be the slot being overwritten.
+            Value t = R[b];
+            R[a + 1] = t;
+            Value k = constKey(p, c);
+            if (fieldICEnabled && isKind(t, O_TAB) && !((Table *)asObj(t))->meta) {
+                Table *tab = (Table *)asObj(t);
+                TabFieldIC *e = tabFieldEntry(fieldIC, (uint32_t)CURPC);
+                Slot *s = tabFieldHit(e, tab, k);
+                if (s) { R[a] = s->val; NEXT(); }
+                if (tab->cap && !isNum(k) && !isNil(k)) {
+                    s = findSlot(tab->slots, tab->cap, k);
+                    if (!isNil(s->key) && !isNil(s->val)) {
+                        tabFieldSet(e, tab, s);
+                        R[a] = s->val;
+                        NEXT();
+                    }
+                    R[a] = NIL;
+                    NEXT();
+                }
+                R[a] = tabGet(tab, k);
+                NEXT();
+            }
+            if (!getTabFast(t, k, &R[a])) R[a] = index(t, k);
             NEXT();
         }
 L_BADOP: fail("bad opcode");

@@ -29,7 +29,7 @@ local defs = require("bench.defs")
 
 -- ---------------------------------------------------------------- output
 
-local useColor = os.getenv and os.getenv("NO_COLOR") == nil or true
+local useColor = os.getenv ~= nil and os.getenv("NO_COLOR") == nil
 if not io.stdout or not os.getenv then useColor = false end
 
 local function sgr(code)

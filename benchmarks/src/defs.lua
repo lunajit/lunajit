@@ -59,8 +59,8 @@ function M.discover(dir, names)
 end
 
 --- The workload source of one benchmark, with its leading comment block
---- stripped: everything up to the last line that starts with "--" at column 1
---- (benchmark bodies never start a line with "--").
+--- stripped: only the run of comment lines at the very start of the file is
+--- removed, so a comment later in the body never truncates the code.
 ---@param dir string
 ---@param name string
 ---@return string|nil source
@@ -70,13 +70,19 @@ function M.body(dir, name)
 	if not f then return nil, err end
 	local src = f:read("*a")
 	f:close()
-	local last
-	for line in src:gmatch("[^\n]*") do
-		if line:sub(1, 2) == "--" and line:sub(1, 3) ~= "---" then last = line end
+	-- Walk whole lines from the top while they are comments.  Stopping at the
+	-- first line that is not one keeps the body byte-for-byte intact after the
+	-- header.
+	local pos = 1
+	while true do
+		local nl = src:find("\n", pos, true)
+		local line = src:sub(pos, (nl and nl - 1) or #src)
+		if line:sub(1, 2) ~= "--" then break end
+		if not nl then return src end
+		pos = nl + 1
 	end
-	if not last then return src end
-	local _, e = src:find(last, 1, true)
-	local rest = src:sub(e + 1)
+	if pos == 1 then return src end
+	local rest = src:sub(pos)
 	if not rest:find("%S") then return src end
 	return rest
 end

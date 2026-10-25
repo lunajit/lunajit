@@ -1,6 +1,5 @@
 #include <dlfcn.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "cdata.h"
@@ -82,6 +81,27 @@ int ffiTypeSpec(Value v) {
     return 0;
 }
 
+// F_PTR and F_STR return kinds: a null pointer is nil.
+Value boxPtr(void *p) { return p ? newPtrCdata(p) : NIL; }
+Value boxStr(const char *p) { return p ? newStr(p, (uint32_t)strlen(p)) : NIL; }
+
+FFun *newFFun(void *fn, const uint8_t *sig, int nargs) {
+    FFun *f = gcAllocZeroed(sizeof(FFun) + (size_t)nargs, O_FFN);
+    f->fn = fn;
+    f->ret = sig[0];
+    f->nargs = (uint16_t)nargs;
+    memcpy(f->args, sig + 1, (size_t)nargs);
+    return f;
+}
+
+int sigFromTable(Value retSpec, Table *argsT, uint8_t *sig) {
+    int nargs = argsT ? (int)tabLen(argsT) : 0;
+    sig[0] = (uint8_t)ffiTypeSpec(retSpec);
+    for (int i = 0; i < nargs; i++)
+        sig[i + 1] = (uint8_t)ffiTypeSpec(tabGet(argsT, num(i + 1)));
+    return nargs;
+}
+
 static void pushInt(uint64_t *iargs, int *ni, uint64_t x) {
     if (*ni == 6) fail("ffi: too many integer-class arguments (max 6)");
     iargs[(*ni)++] = x;
@@ -126,11 +146,6 @@ static void ffiMarshal(Value v, int type, uint64_t *iargs, int *ni, uint64_t *da
 }
 
 int callForeign(FFun *f, Value *args, int nargs, Value *ret, int nres) {
-    if (getenv("LJ_FFIDBG")) {
-        fprintf(stderr, "callForeign fn=%p nargs=%d args:", (void *)f, nargs);
-        for (int i = 0; i < nargs; i++) fprintf(stderr, " 0x%llx", (unsigned long long)args[i]);
-        fputc('\n', stderr);
-    }
     if (nargs != (int)f->nargs) fail("ffi: wrong number of arguments");
     uint64_t iargs[6] = { 0 };
     uint64_t dargs[8] = { 0 };
@@ -149,9 +164,9 @@ int callForeign(FFun *f, Value *args, int nargs, Value *ret, int nres) {
     case F_F32:    { uint32_t lo = (uint32_t)out[1]; float x; memcpy(&x, &lo, 4); ret[0] = num((double)x); break; }
     case F_DOUBLE: { union { uint64_t u; double d; } c = { out[1] }; ret[0] = num(c.d); break; }
     case F_STR:
-        ret[0] = out[0] ? newStr((const char *)(uintptr_t)out[0], (uint32_t)strlen((const char *)(uintptr_t)out[0])) : NIL;
+        ret[0] = boxStr((const char *)(uintptr_t)out[0]);
         break;
-    default:       ret[0] = out[0] ? newPtrCdata((void *)(uintptr_t)out[0]) : NIL; break;  // F_PTR
+    default:       ret[0] = boxPtr((void *)(uintptr_t)out[0]); break;  // F_PTR
     }
     return 1;
 }
@@ -192,21 +207,14 @@ Value ffiBindSig(void *h, const char *name, const uint8_t *sig, int nargs) {
         snprintf(msg, sizeof msg, "ffi: symbol '%s' not found", name);
         fail(msg);
     }
-    FFun *f = gcAllocZeroed(sizeof(FFun) + (size_t)nargs, O_FFN);
-    f->fn = sym;
-    f->ret = sig[0];
-    f->nargs = (uint16_t)nargs;
-    memcpy(f->args, sig + 1, (size_t)nargs);
-    return obj(f);
+    return obj(newFFun(sym, sig, nargs));
 }
 
 Value ffiBind(void *h, const char *name, Table *argsT, Value retSpec) {
     int nargs = argsT ? (int)tabLen(argsT) : 0;
     if (nargs > 255) fail("ffi: too many arguments");
     uint8_t sig[256];
-    sig[0] = (uint8_t)ffiTypeSpec(retSpec);
-    for (int i = 0; i < nargs; i++)
-        sig[i + 1] = (uint8_t)ffiTypeSpec(tabGet(argsT, num(i + 1)));
+    sigFromTable(retSpec, argsT, sig);
     return ffiBindSig(h, name, sig, nargs);
 }
 

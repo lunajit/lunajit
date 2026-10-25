@@ -34,7 +34,11 @@ Table *newTablePrealloc(uint32_t arraySize, uint32_t hashSize) {
         Value *arr = malloc(cap * sizeof(Value));
         if (!arr) fail("out of memory");
         gcSideAlloc((size_t)cap * sizeof(Value));
-        for (uint32_t i = 0; i < cap; i++) arr[i] = NIL;
+        // No nil fill: only slots below `alen` are ever read (tabGet's array
+        // fast path, tabLen, next, the collector's mark loop, and the JIT's
+        // inline paths all stop at alen), and alen is 0 here.  Clearing the
+        // capacity was a full memcpy-sized store per allocation for a
+        // table-heavy workload to read back nothing.
         t->arr = arr;
         t->acap = cap;
     }
@@ -102,7 +106,9 @@ void tabSet(Table *t, Value key, Value v) {
                 Value *arr = realloc(t->arr, cap * sizeof(Value));
                 if (!arr) fail("out of memory");
                 gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
-                for (uint32_t i = t->acap; i < cap; i++) arr[i] = NIL;
+                // The tail past `alen` is unreachable (see newTablePrealloc),
+                // and this branch only ever appends at alen+1, so the new slots
+                // are written before anything can read them.
                 t->arr = arr;
                 t->acap = cap;
             }

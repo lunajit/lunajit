@@ -15,7 +15,7 @@
 --   median      <ms, median of reps>
 --   runs        <ms per rep, comma separated, in run order>
 --   result      <what the benchmark printed on its last measured run>
---   warmup      <ms of the discarded warm-up run>
+--   warmup      <ms spent in all discarded warm-up runs>
 --   error       <message>            (on failure; stops the file)
 --
 -- Configuration arrives in the BENCH_* environment rather than as script
@@ -103,9 +103,23 @@ for _, name in ipairs(defs.discover(dir)) do
 
 	-- Warm-up: JIT compilation of the hot paths happens here, and a warm-up
 	-- that is itself measured would report the compiler, not the workload.
-	local t0 = clock()
-	quiet(run, n)
-	field("warmup", string.format("%.4f", (clock() - t0) * 1000))
+	-- BENCH_WARMUP controls how many discarded runs that takes.
+	local warmupMs = 0
+	local warmupOk = true
+	if warmup > 0 then
+		local t0 = clock()
+		for _ = 1, warmup do
+			local okw, errw = quiet(run, n)
+			if not okw then
+				field("error", "warm-up run failed: " .. tostring(errw))
+				warmupOk = false
+				break
+			end
+		end
+		warmupMs = (clock() - t0) * 1000
+	end
+	field("warmup", string.format("%.4f", warmupMs))
+	if not warmupOk then goto continue end
 
 	local runs = {}
 	for r = 1, reps do

@@ -128,7 +128,7 @@ Proto *readProto(Reader *r) {
     for (uint32_t i = 0; i < p->numOps; i++) {
         const uint8_t *op = p->code + (size_t)i * 4;
         switch (op[0]) {
-        case JMP: case JF: case FPREP: case FLOOP: case FFLOOP: {
+        case JMP: case JF: case FPREP: case FLOOP: case FFLOOP: case JNIL: {
             uint16_t bc = (uint16_t)op[2] | ((uint16_t)op[3] << 8);
             int32_t t = (int32_t)i + 1 + (int16_t)bc;
             if (t < 0 || t >= (int32_t)p->numOps) readFail(rootBase, "pc out of range");
@@ -147,8 +147,19 @@ Proto *readProto(Reader *r) {
             break;
         }
         case GETFIELD: case SETFIELD: case SELF:
-        case ADDK: case SUBK: case MULK: case MODK: {
+        case ADDK: case SUBK: case MULK: case MODK:
+        case EQK: case LTK: case LEK: {
             if (op[3] > p->numConsts) readFail(rootBase, "constant index out of range");
+            break;
+        }
+        case TFORCALL: {
+            // a..a+2 hold the iterator, its state and the control value; the
+            // handler writes results to b..b+c-1 and pads with nil, so both
+            // spans must be inside the frame.  c >= 1 keeps the nil test in
+            // the following JNIL meaningful.
+            uint32_t base = op[2], vars = op[3], n = op[4];
+            if (base + 2 >= REGS || n < 1 || vars + n > REGS)
+                readFail(rootBase, "generic-for register span out of range");
             break;
         }
         // NEWREC's constant is the field-name list, so it has to be a string:

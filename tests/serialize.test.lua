@@ -33,6 +33,13 @@ local function runProto(proto)
 	return stdout
 end
 
+--- Lowercase hex of a byte string, for byte-for-byte expectations.
+---@param s string
+---@return string
+local function hex(s)
+	return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
 -- ============================================================================
 -- ljbc images
 -- ============================================================================
@@ -170,6 +177,58 @@ end)
 test.it("serialize omits the magic so nested protos can embed", function()
 	local proto = compile("return 1")
 	test.equal(proto:bytecode(), "ljb2" .. proto:serialize())
+end)
+
+test.it("writes one four-byte field per instruction, WIDE and wrapped", function()
+	local proto = setmetatable({
+		numParams = 0, hasVararg = false, numRegs = 3,
+		upvalues = {}, constants = {},
+		ops = {
+			{ 0, -1, -2, -3 },  -- normal: every operand wraps two's-complement
+			{ 1, 2, 300, 0 },   -- LOADK (WIDE): index split little-endian
+			{ 28, 0, -3, 0 },   -- JMP (WIDE): negative offset as u16
+		},
+		opCount = 3,
+		lines = { 1, 1, 2 },
+		cols = { 1, 1, 5 },
+	}, Proto)
+	-- header: 00 00 03 | 00 00 | 00 00 | 03 00
+	-- ops:    00 ff fe fd | 01 02 2c 01 | 1c 00 fd ff
+	-- debug:  02 02 02 | 01 02 08
+	test.equal(hex(proto:serialize()),
+		"00000300000000030000fffefd01022c011c00fdff020202010208")
+end)
+
+test.it("serializes a fixed corpus to identical bytes", function()
+	-- Captured from the pre-batching encoder.  Each case exercises a
+	-- different part of the wire format: plain ops, constants, nested protos,
+	-- WIDE operands (positive index and signed jump), and debug runs.
+	-- B1 re-blessed every case: the peephole drops unreachable instructions
+	-- (the chunk-end RET after an explicit return) and folds MOVE;RET, which
+	-- lowers each header's op count and the debug runs, with every other
+	-- field unchanged.  These pins lock the default output; LJ_NOOPT=1 brings
+	-- the pre-B1 hex back, so a run with that knob set fails here by design.
+	--
+	-- B2 (compare-constant EQK/LTK/LEK) re-blessed case 3 only: `n < 500`
+	-- becomes one LTK instead of LOADK + LT, so the image shrinks by one
+	-- instruction.  LJ_NOCMPK=1 reproduces the pre-B2 case-3 hex.
+	local corpus = {
+		{ "return 42",
+			"6c6a6232000002000001000200030000000000004540010101001f010200020202" },
+		{ "local t = {a = 1} return t.a",
+			"6c6a623200000300000200050003000000000000f03f04010061060100010102010005010202040201021f020200030202020024" },
+		{ "local n = 0 while n < 500 do n = n + 1 end return n",
+			"6c6a6232000003000003000600030000000000000000030000000000407f4003000000000000f03f01010100310201021d020200280101031c00fcff1f01020001020202001802002201001c" },
+		{ "local function f(a, b, ...) return a + b, ... end return f(1, 2, 3)",
+			"6c6a6232000006000004000700050201050000000003000b030102240400001f03000003023a03000000000000f03f03000000000000004003000000000000084020010100000201000103020001040300010504001e0204001f020000010202060064" },
+		{ [[return -3.14, "hello\nworld", true, false, nil]],
+			"6c6a6232000006000004000600031f85eb51b81e09c0040b0068656c6c6f0a776f726c64020101010100010202000103030001040400010500001f010600060202" },
+		{ "local x = 1 local function f() return x + 2 end return f()",
+			"6c6a623200000400000200050003000000000000f03f05000002010001000300010003000000000000004021010100280101011f0102000302400101010020020200000302001e0301001f030000010202010018030048" },
+	}
+	for i, case in ipairs(corpus) do
+		test.equal(hex(compile(case[1]):bytecode()), case[2], "corpus case " .. i)
+	end
 end)
 
 test.it("the header records the parameter count and vararg flag", function()

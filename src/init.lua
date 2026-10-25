@@ -181,7 +181,8 @@ end
 --- The modules that make up the standard library, in dependency order.
 local STDLIB_MODULES = {
 	"ffi", "base", "buffer", "table", "math", "os",
-	"pattern", "matcher", "string", "format", "bit", "io", "package",
+	"pattern", "matcher", "string", "match", "format", "bit",
+	"stream", "io", "package",
 }
 
 --- Bundles the standard library into a single chunk that, when run on the lj
@@ -208,7 +209,11 @@ local function embedStdlib(out)
 end
 
 --- The modules that make up the compiler, in dependency order.
-local COMPILER_MODULES = { "span", "validate", "lexer", "parser", "opcode", "codegen" }
+local COMPILER_MODULES = {
+	"span", "validate", "lexer", "parser",
+	"opcodes", "dump", "disasm", "serialize", "opcode",
+	"context", "constants", "call", "expr", "loop", "stmt", "optimize", "init", "codegen",
+}
 
 --- Bundles the compiler into a single chunk that, when run on the lj VM,
 --- returns a `compile(source, name?) -> bytecode | nil, err` function.
@@ -252,11 +257,38 @@ end
 
 --- The modules that make up the JIT, in dependency order.
 local JIT_MODULES = {
+	{ "lj.asm.buffer",  "src/asm/buffer.lua" },
+	{ "lj.asm.encode",  "src/asm/encode.lua" },
+	{ "lj.asm.mem",     "src/asm/mem.lua" },
+	{ "lj.asm.sse",     "src/asm/sse.lua" },
+	{ "lj.asm.control", "src/asm/control.lua" },
 	{ "lj.asm", "src/asm/init.lua" },
 	{ "lj.jit.opcode",   "src/jit/opcode.lua" },
 	{ "lj.jit.bytecode", "src/jit/bytecode.lua" },
 	{ "lj.jit.reflect",  "src/jit/reflect.lua" },
+	{ "lj.jit.analysis.support",   "src/jit/analysis/support.lua" },
+	{ "lj.jit.analysis.cmpbranch", "src/jit/analysis/cmpbranch.lua" },
+	{ "lj.jit.analysis.calls",     "src/jit/analysis/calls.lua" },
+	{ "lj.jit.analysis.luainline", "src/jit/analysis/luainline.lua" },
+	{ "lj.jit.analysis.facts",     "src/jit/analysis/facts.lua" },
+	{ "lj.jit.analysis.sink",      "src/jit/analysis/sink.lua" },
+	{ "lj.jit.analysis.frame",     "src/jit/analysis/frame.lua" },
+	{ "lj.jit.analysis.region",    "src/jit/analysis/region.lua" },
+	{ "lj.jit.analysis",           "src/jit/analysis/init.lua" },
+	{ "lj.jit.emit.guards",        "src/jit/emit/guards.lua" },
+	{ "lj.jit.emit.upvalues",      "src/jit/emit/upvalues.lua" },
+	{ "lj.jit.emit.tables",        "src/jit/emit/tables.lua" },
+	{ "lj.jit.emit.calls",         "src/jit/emit/calls.lua" },
+	{ "lj.jit.emit.luainline",     "src/jit/emit/luainline.lua" },
+	{ "lj.jit.emit.loops",         "src/jit/emit/loops.lua" },
+	{ "lj.jit.emit.sink",          "src/jit/emit/sink.lua" },
+	{ "lj.jit.emit.ops_core",      "src/jit/emit/ops_core.lua" },
+	{ "lj.jit.emit.ops_control",   "src/jit/emit/ops_control.lua" },
+	{ "lj.jit.emit.ops_misc",      "src/jit/emit/ops_misc.lua" },
+	{ "lj.jit.emit.ops",           "src/jit/emit/ops.lua" },
+	{ "lj.jit.emit",               "src/jit/emit/init.lua" },
 	{ "lj.jit.codegen",  "src/jit/codegen.lua" },
+	{ "lj.jit.exec",     "src/jit/exec.lua" },
 	{ "lj.jit", "src/jit/init.lua" },
 }
 
