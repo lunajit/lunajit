@@ -42,10 +42,11 @@
 // linked in by `just build` from vm/target/*.s (see src/init.lua writeImage).
 // Each is a byte range; the length is END - START.
 //
-// They are stored compressed — raw DEFLATE, which is 40% of the size and
-// therefore worth having when they are most of the binary — so each is
-// inflated before it is read.  The images are the only compressed input: a
-// .ljbc on disk or in a string is read as it stands.
+// Each bundle starts with a mode byte (see src/init.lua writeImage): a raw
+// image is read in place, while a compressed one is a bare DEFLATE stream that
+// is inflated before it is read.  The default build keeps the stdlib and
+// compiler raw and the JIT compressed.  A .ljbc on disk or in a string is read
+// as it stands.
 extern const unsigned char STDLIB[], STDLIB_END[];
 extern const unsigned char COMPILER[], COMPILER_END[];
 extern const unsigned char JIT[], JIT_END[];
@@ -80,13 +81,14 @@ static int startupTrace(void) {
 
 // Loads an ljbc image — or source, compiled through the embedded compiler —
 // and runs its chunk; returns how many values it returned.
-// The embedded bundles below are loaded on demand rather than at startup.
-// Between them they are most of what a short program spends its life on: the
-// jit bundle is ~830us of inflate and run and is not needed until something
-// first gets hot, and the compiler is ~670us and is not needed at all when the
-// input is already bytecode -- which is what an embedding program has.  Each
-// loader is idempotent and re-entrant-safe, because running a bundle can
-// itself trip the trigger that asks for another one.
+// The stdlib is loaded during startup; the compiler and JIT are loaded on
+// demand.  Between them they are most of what a short program spends its life
+// on: the JIT bundle is inflated and run on first hot use or jit.compile (a low
+// LJ_JIT_HOT can load it during stdlib startup), and the compiler is loaded on
+// the first source chunk and is not needed at all when the input is already
+// bytecode -- which is what an embedding program has.  Each loader is
+// idempotent and re-entrant-safe, because running a bundle can itself trip the
+// trigger that asks for another one.
 static int loadingBundle;
 static int jitLoaded;
 // >0 while an embedded bundle is being executed.  They publish globals in
@@ -135,10 +137,11 @@ static int runImage(const uint8_t *data, size_t size, const char *name, Value *a
     return run(cl, args, nargs, ret, 1);
 }
 
-// Runs one of the embedded images.  They are compressed (see the externs
-// above), so this decodes the image first.  Nothing keeps a pointer into the
-// decoded bytes — readProto copies the code, the upvalue list, and every
-// string constant — so the buffer goes as soon as the proto exists.
+// Runs one of the embedded images.  The mode byte says whether it is raw or a
+// DEFLATE stream; a compressed image is decoded first.  Nothing keeps a
+// pointer into the decoded bytes — readProto copies the code, the upvalue
+// list, and every string constant — so the buffer goes as soon as the proto
+// exists.
 static int runEmbedded(const uint8_t *data, size_t size, const char *name,
                        Value *args, int nargs, Value *ret) {
     double t = nowUs();

@@ -1,6 +1,10 @@
 set shell := ["sh", "-c"]
 
 vm := "vm/target/lj"
+luajit := "luajit"
+# Bootstrap needs the lj module tree and the lde-managed process dependency on
+# package.path.  `lde sync` creates target/process; the workflow runs it first.
+bootstrap_luapath := "target/?.lua;target/?/init.lua;target/process/?.lua;target/process/?/init.lua;target/process/raw/?.lua;./?.lua;./?/init.lua;;"
 
 default: test
 
@@ -42,6 +46,26 @@ images := "vm/target/stdlib.s vm/target/compiler.s vm/target/jit.s"
 # errors are longjmp -- so the tables are dead weight, and dropping them
 # takes .eh_frame from 8 KB to 140 bytes.  This one costs nothing.
 build: stdlib
+    mkdir -p vm/target
+    gcc -Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer \
+        -fno-asynchronous-unwind-tables -fno-unwind-tables \
+        -o {{vm}} vm/*.c {{images}} -lm {{dl}}
+
+# Bootstrap the Lua images with a plain LuaJIT host, then link the same C
+# interpreter.  This is the fallback path for a clean checkout: it uses the
+# lde-managed process dependency but not lde as the compiler host.  Run
+# `lde sync` first so target/process and target/lj exist.
+bootstrap-prepare:
+    mkdir -p target vm/target
+    [ -e target/process ] || (echo "bootstrap: run 'lde sync' first" >&2; exit 1)
+    [ -e target/lj ] || ln -s "$PWD/src" target/lj
+
+bootstrap-images: bootstrap-prepare
+    LUA_PATH='{{bootstrap_luapath}}' {{luajit}} src/init.lua embed vm/target/stdlib
+    LUA_PATH='{{bootstrap_luapath}}' {{luajit}} src/init.lua embed-compiler vm/target/compiler
+    LUA_PATH='{{bootstrap_luapath}}' {{luajit}} src/init.lua embed-jit vm/target/jit
+
+bootstrap: bootstrap-images
     mkdir -p vm/target
     gcc -Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer \
         -fno-asynchronous-unwind-tables -fno-unwind-tables \

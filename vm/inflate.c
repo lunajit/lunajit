@@ -1,12 +1,13 @@
-// inflate — a raw DEFLATE decoder (RFC 1951), used once per embedded image at
-// startup.  See inflate.h for why the images are compressed and what the
-// input layout is.
+// inflate — a raw DEFLATE decoder (RFC 1951), used once per compressed
+// embedded image when that bundle is loaded.  See inflate.h for the input
+// layout.  The stdlib and compiler are raw in the default build; the JIT is
+// inflated lazily on first hot use or jit.compile.
 //
 // This is the reference design, not a fast one: codes are read one bit at a
 // time and the Huffman tables are walked by length counts.  That is a few
-// milliseconds for the whole of lj's own images, all of it before any user
-// code runs, and the alternative (first-level lookup tables) is several times
-// the code for a startup cost nobody can measure.
+// hundred microseconds per large image, and the alternative (first-level
+// lookup tables) is several times the code for a startup cost nobody can
+// measure.
 
 #include <stdlib.h>
 #include <string.h>

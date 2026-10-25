@@ -32,9 +32,10 @@ API: C libraries bind through the FFI.
 ## Build and test
 
 ```sh
-just build     # compiles the Lua images, then the C interpreter
-just test      # the whole suite
-just bench     # the in-process benchmark harness
+just build       # compiles the Lua images with lde, then the C interpreter
+just bootstrap   # compiles the images with plain LuaJIT (run `lde sync` first)
+just test        # the whole suite
+just bench       # the in-process benchmark harness
 ```
 
 Run a program:
@@ -119,8 +120,15 @@ error. `LJ_NOJIT=1` turns it off; `jit.on()`/`jit.off()` toggle it at runtime.
 
 ## Startup
 
-The standard library is the only bundle a run always pays for. The compiler is
-inflated the first time something is handed *source*, and the JIT the first
-time something gets hot, so a program that loads `.ljbc` never touches either.
+The standard library is the only bundle a run always pays for. By default the
+standard library and compiler are embedded raw, so they are read directly
+rather than inflated; the JIT is DEFLATE-compressed and is inflated on the
+first hot use or when `jit.compile` is called. A `LJ_JIT_HOT` value low enough
+to trigger during stdlib startup can load it earlier. A program that loads
+`.ljbc` never touches the compiler.
+
+Set `LJ_EMBED_RAW=stdlib,compiler,jit` to embed all images raw, or
+`LJ_EMBED_RAW=""` / `none` to compress all three. `all` and `none` must be used
+alone; unknown bundle names are rejected. The default is `stdlib,compiler`.
 
 `LJ_STARTUP=1` prints every phase to stderr.
