@@ -124,3 +124,10 @@ void jitRtSetlist(Value t, Value idx, const Value *slotB, int count) {
 // The F_PTR and F_STR cases of callForeign, for inlined foreign calls.
 Value jitRtPtrbox(void *p) { PROF_RT(RT_PTRBOX); return boxPtr(p); }
 Value jitRtStrbox(const char *p) { PROF_RT(RT_STRBOX); return boxStr(p); }
+
+// The F_I64/F_U64 cases of callForeign, for inlined foreign calls: the target
+// hands back the exact bit pattern, so box it through the same scalar helper
+// the interpreter uses.  Routing it through a double (the old inline
+// conversion) loses every bit above 2^53.
+Value jitRtBoxI64(uint64_t bits) { return newScalarCdataCached(CT_I64, bits); }
+Value jitRtBoxU64(uint64_t bits) { return newScalarCdataCached(CT_U64, bits); }

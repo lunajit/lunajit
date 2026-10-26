@@ -1,6 +1,8 @@
 # lj FFI parity and performance plan
 
-Status: design plan. No code in this document has been implemented.
+Status: design plan, with the Phase 0 harness and a Phase 1 slice implemented
+in the isolated `lj-ffi-work` workspace (see “Implementation status” below).
+The rest of the phases remain design work.
 
 This plan defines the work needed for lj's FFI to be a practical drop-in for
 LuaJIT's FFI, to remove the current semantic desyncs, and to make scalar FFI
@@ -10,6 +12,33 @@ It extends, and is subordinate to, the architecture rules in `PLAN.md` and the
 measurement contract in `BENCHMARKS_PLAN.md`. The existing low-level API
 (`ffi.lib` / `ffi.fn` / `ffi.struct`) remains supported; the LuaJIT-compatible
 API is a front-end over the same VM primitives.
+
+### Implementation status (isolated worktree, 2026-10-26)
+
+Implemented:
+
+- Exact `i64`/`u64` storage, constructors/casts (including exact integer
+  strings), sticky-64 arithmetic/bitwise/comparisons, exact FFI argument
+  marshalling and returns, and numeric `tostring` with exact decimal digits
+  and no `LL`/`ULL` suffix.
+- `CDataRef`: pointer-to-struct `p.x`, `p[i].x`, nested `s.p.x`, alias
+  write-through, whole-aggregate copy, null-pointer `== nil`, element-count
+  typed pointer differences, and function-pointer struct fields.
+- JIT exact return boxing for inline `F_I64`/`F_U64` calls (raw register to a
+  builtin i64/u64 cdata) plus a bounded scalar-return cache; raw `K_I64`/
+  `K_U64` register kinds remain the later phase.
+- FFI validation harness, native ABI/layout fixtures, `just ffi-fixture`, and
+  `just ffi-validate` (build + full test suite + FFI benchmark gate).
+- New differential/unit coverage for exact numbers, pointers/refs, JIT 64-bit
+  returns, and the harness. Baseline suite was 1661 tests; the integrated
+  worktree is 1716 tests, all passing.
+
+Temporary measured costs versus the pre-change baseline: inline calls returning
+`u64`/`i64` pay one exact-cdata box (about 1.25–1.30x on `strlen`/`u64` return
+microbenchmarks), and the exact-integer conformance cases are about 1.2–1.4x.
+The post-change baseline in `benchmarks/target/baseline-ffi-exact.json` is the
+gate for subsequent work. Deferred as planned: arrays/unions/bitfields, the Lua
+cdef front-end, varargs/stack/by-value calls, callbacks, metatype, and SIMD.
 
 The one intentional C-semantics divergence is array metadata: **a cdata array
 does not store its element count at runtime**. A fixed array's length is part of

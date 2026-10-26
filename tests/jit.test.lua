@@ -817,7 +817,7 @@ test.it("a region bail reports the op to resume at, so nothing is re-run", funct
 	-- loop was done and re-run the iteration from the loop head, committing
 	-- its side effects twice.  A cdata operand is what makes EQ bail.
 	test.equal(out([[
-		local p = ffi.cast(ffi.ptr, 0)   -- never nil, so EQ must decide by value
+		local p = ffi.cast(ffi.ptr, 4096)   -- non-null, so EQ must decide by value
 		local n = 0
 		for i = 1, 2000 do
 			if p ~= nil then n = n + 1 end
@@ -827,7 +827,7 @@ test.it("a region bail reports the op to resume at, so nothing is re-run", funct
 	-- Same shape with a running sum, where a duplicated iteration shows up as
 	-- a wrong number rather than a wrong count.
 	test.equal(out([[
-		local p = ffi.cast(ffi.ptr, 0)
+		local p = ffi.cast(ffi.ptr, 4096)
 		local acc = 0
 		for i = 1, 500 do
 			acc = acc + math.floor(i * 1.5)

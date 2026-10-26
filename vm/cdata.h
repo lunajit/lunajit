@@ -21,14 +21,33 @@ const CType *ctypeOf(Value v);
 
 Value newCdata(const CType *ct);    // zero-initialized payload
 Value newPtrCdata(void *p);
+// A pointer cdata of the given refined pointer type (keeps `base`).
+Value newPtrCdataOf(const CType *ct, void *p);
+// A cdata of a builtin scalar type, boxed from exact bits.
+Value newScalarCdata(int ct, uint64_t bits);
+// Same, with a bounded cache for repeated FFI returns.  Numeric scalars are
+// immutable and cannot take a finalizer, so sharing is safe; identity is not
+// part of the cdata contract.
+Value newScalarCdataCached(int ct, uint64_t bits);
+// A typed view of `owner`'s storage.  `owner` may be NIL for external memory.
+Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr, uint8_t flags);
+
+// The CType and storage a cdata or cdata reference names, or NULL for a value
+// that is neither.
+const CType *cdataType(Value v);
+uint8_t *cdataPtr(Value v);
+// Reads the bytes of cdata/ref storage when the value has `ct` (or a reference
+// to it); NULL otherwise.  Used for whole-aggregate copies.
+const uint8_t *cdataBytes(Value v, const CType *ct);
 
 // Anything pointer-shaped: nil is NULL, strings are their bytes, ptr cdata is
-// its payload, struct cdata decays to its address, numbers are raw addresses.
+// its payload, integer cdata its exact address, struct cdata decays to its
+// address, numbers are raw addresses.
 void *valueToPtr(Value v);
 
 // Structs take string keys; a refined pointer (ffi.ptr(T)) takes numeric ones
-// and indexes like C, with no bounds check.  Each returns false when the field
-// does not exist.
+// and indexes like C, with no bounds check; a reference delegates through its
+// target.  Each returns false when the field does not exist.
 bool cdataGet(CData *c, Value k, Value *out);
 bool cdataSet(CData *c, Value k, Value v);
 
@@ -46,8 +65,35 @@ Value newRecord(Value fn, const Value *vals, int stride, int n, const Value *nam
 Value arithResult(Value xv, Value yv, int op, double res);
 Value bitResult(Value xv, Value yv, int64_t res);
 
+// Comparison helpers: `mode` is 0 (==), 1 (<) or 2 (<=).  Returns -1 when the
+// pair is not a cdata comparison this function handles (the caller falls back
+// to coercion/metamethods), else 0 or 1 for the result.
+#define CDATA_CMP_EQ 0
+#define CDATA_CMP_LT 1
+#define CDATA_CMP_LE 2
+int cdataCompare(Value x, Value y, int mode);
+
+// Exact conversions.  `cdataToI64` sign/zero-extends integer cdata, converts
+// floating cdata through the C double conversion, and reads a pointer's
+// address.  `ffiNumToI64`/`ffiNumToU64` implement the LuaJIT double conversion
+// rules (out-of-range/NaN to INT64_MIN; uint64 wraps as LuaJIT does).
+int64_t cdataToI64(Value v, const char *what);
+uint64_t cdataToU64(Value v, const char *what);
+int64_t ffiNumToI64(double d);
+uint64_t ffiNumToU64(double d);
+
 void cdataInit(CData *c, Value v);
 
+// Exact scalar payload access; scalarLoad/scalarStore remain the lossy double
+// paths used by tonumber and float fields.
 double scalarLoad(const uint8_t *p, int ct);
+int64_t scalarLoadI64(const uint8_t *p, int ct);
+uint64_t scalarLoadU64(const uint8_t *p, int ct);
 void scalarStore(uint8_t *p, int ct, double d);
 void scalarStoreI64(uint8_t *p, int ct, int64_t x);
+void scalarStoreU64(uint8_t *p, int ct, uint64_t x);
+
+static inline bool ctIsInt(int ct) { return ct >= CT_I8 && ct <= CT_U64; }
+static inline bool ctIsUnsigned(int ct) {
+    return ct >= CT_U8 && ct <= CT_U64 && ((ct - CT_I8) & 1) != 0;
+}

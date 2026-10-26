@@ -478,6 +478,7 @@ Value openLibs(void) {
     ljObjTypeName[O_STR] = ljTypeStrs[3];
     ljObjTypeName[O_TAB] = ljTypeStrs[4];
     ljObjTypeName[O_CD] = ljTypeStrs[5];
+    ljObjTypeName[O_CDV] = ljTypeStrs[5];
     ljObjTypeName[O_CT] = ljTypeStrs[5];
 
     Table *ctypeMeta = newTable();

@@ -4,8 +4,10 @@ os = {}
 
 local CLOCKS_PER_SEC = ffi.os == "windows" and 1000 or 1000000
 
-function os.clock() return libc.clock() / CLOCKS_PER_SEC end
-function os.time() return libc.time(nil) end
+-- clock/time return i64 cdata now that FFI integers are exact; the Lua os API
+-- returns a number.
+function os.clock() return tonumber(libc.clock()) / CLOCKS_PER_SEC end
+function os.time() return tonumber(libc.time(nil)) end
 function os.exit(code) libc.exit(code ?? 0) end
 
 --- libc's getenv returns a NUL-terminated C string; the copy takes strlen's

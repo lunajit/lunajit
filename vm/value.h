@@ -48,7 +48,8 @@ enum {
     O_PRO,   // compiled prototype
     O_FFN,   // bound foreign function
     O_CT,    // ctype
-    O_CD,    // cdata
+    O_CD,    // cdata (owned payload inline)
+    O_CDV,   // cdata reference: a typed view of someone else's memory
     O_UPV,   // upvalue (never stored in a Value)
 };
 
@@ -178,3 +179,27 @@ typedef struct {
     Value fin;       // ffi.gc finalizer: a callable, or NIL
     uint8_t data[];
 } CData;
+
+// A reference into another object's storage: an aggregate field, a pointer or
+// array element.  It owns no payload; `ptr` addresses memory kept alive by
+// `owner`.  A reference is a Value like any other cdata (type() == "cdata"),
+// and every get/set/sizeof/cast path dispatches on the object kind.
+enum {
+    CDREF_READONLY = 1,     // const field or global
+    CDREF_EXTERNAL = 2,     // memory not owned by `owner`
+    CDREF_ARRAY     = 4,    // an array element
+    CDREF_FIELD     = 8     // a struct/union field
+};
+
+typedef struct {
+    OBJ_HEADER;
+    const CType *ct;
+    Value owner;     // the object whose storage `ptr` points into, or NIL
+    uint8_t *ptr;    // start of the referenced object
+    uint8_t flags;
+} CDataRef;
+
+static inline bool isCdata(Value v) {
+    return isObj(v) && (((Obj *)asObj(v))->kind == O_CD ||
+                        ((Obj *)asObj(v))->kind == O_CDV);
+}

@@ -167,3 +167,7 @@ Value jitRtNewrec(Value fn, const Value *vals, int n, const Value *names);
 void jitRtClose(Upval **open, Value *slotA);
 Value jitRtPtrbox(void *p);
 Value jitRtStrbox(const char *p);
+// Exact F_I64/F_U64 returns for inlined foreign calls: the raw payload becomes
+// a builtin i64/u64 cdata, never a double.
+Value jitRtBoxI64(uint64_t bits);
+Value jitRtBoxU64(uint64_t bits);

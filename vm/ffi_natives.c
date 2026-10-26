@@ -161,8 +161,9 @@ NAT_PUB(nativeNewCdata) {
     CData *cdata = asObj(cdataValue);
     if (ctype->ct == CT_STRUCT) {
         if (isNil(init)) { RET(0, cdataValue); return 1; }
-        if (isKind(init, O_CD) && ((CData *)asObj(init))->ct == ctype) {
-            memcpy(cdata->data, ((CData *)asObj(init))->data, ctype->size);
+        const uint8_t *src = cdataBytes(init, ctype);
+        if (src) {
+            memcpy(cdata->data, src, ctype->size);
             RET(0, cdataValue);
             return 1;
         }
@@ -190,6 +191,12 @@ NAT_PUB(nativeNewCdata) {
 NAT_PUB(nativeFfiGc) {
     if (!isKind(ARG(0), O_CD)) fail("ffi.gc expects a cdata");
     CData *cdata = asObj(ARG(0));
+    // LuaJIT only allows finalizers on pointer/aggregate/function-pointer
+    // cdata.  In particular, numeric scalars are immutable and shared by the
+    // scalar-return cache, so a finalizer there would be wrong.
+    if (cdata->ct->ct != CT_PTR && cdata->ct->ct != CT_STRUCT &&
+        cdata->ct->ct != CT_FN)
+        fail("ffi.gc: invalid C type");
     Value fin = ARG(1);
     if (!isNil(fin) && !isKind(fin, O_CLO) && !isKind(fin, O_NAT) && !isKind(fin, O_FFN))
         fail("ffi.gc: the finalizer must be a function or nil");
@@ -232,7 +239,8 @@ NAT_PUB(nativeFfiSizeof) {
     (void)nargs;
     Value v = ARG(0);
     if (isKind(v, O_CT)) { RET(0, num(((CType *)asObj(v))->size)); return 1; }
-    if (isKind(v, O_CD)) { RET(0, num(((CData *)asObj(v))->ct->size)); return 1; }
+    const CType *t = cdataType(v);
+    if (t) { RET(0, num(t->size)); return 1; }
     fail("ffi.sizeof expects a ctype or cdata");
     return 0;
 }

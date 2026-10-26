@@ -416,5 +416,20 @@ bench-list: build
 bench-serve:
     python3 -m http.server 8790 --bind 127.0.0.1 --directory benchmarks/web
 
+# --- FFI fixtures and validation --------------------------------------------
+# The FFI tests load this shared library with ffi.lib(); they skip cleanly when
+# it has not been built.  layout.c is the layout oracle the parser/layout tests
+# diff against.  Both are host-native; cross-target fixtures are built by the
+# target lanes.
+ffi-fixture:
+    mkdir -p tests/ffi/native
+    cc -O2 -fPIC {{ if os() == "macos" { "-dynamiclib" } else { "-shared" } }} -o tests/ffi/native/libffi_fixture.{{ if os() == "macos" { "dylib" } else { "so" } }} tests/ffi/native/ffi_fixture.c
+    cc -O2 -std=c11 -o tests/ffi/native/layout tests/ffi/native/layout.c
+
+# Build + test + the FFI benchmark regression gate.  The loop also builds the
+# fixture above before running the suite.
+ffi-validate:
+    lua tools/ffi_validate.lua
+
 clean:
     rm -rf vm/target benchmarks/target

@@ -215,6 +215,12 @@ void gcMarkObj(void *p) {
         if (jitType && cdata->ct == jitType) gcMark(((Jit *)cdata->data)->fallback);
         break;
     }
+    case O_CDV: {
+        CDataRef *ref = (CDataRef *)o;
+        gcMarkObj((void *)ref->ct);
+        gcMark(ref->owner);
+        break;
+    }
     }
 }
 

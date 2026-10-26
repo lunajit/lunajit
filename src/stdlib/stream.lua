@@ -54,7 +54,7 @@ local function readAll(stream)
 			capacity = capacity * 2
 			out = libc.realloc(out, capacity)
 		end
-		local read = libc.fread(out + length, 1, bufferSize, stream)
+		local read = tonumber(libc.fread(out + length, 1, bufferSize, stream))
 		length = length + read
 		if read < bufferSize then break end
 	end
@@ -68,7 +68,7 @@ end
 --- or the stream ends, so an interactive line would not arrive until EOF.
 --- `keep` decides whether the newline is part of the result.
 local function readLine(stream, keep)
-	local length = libc.getline(lineBuffer, lineCapacity, stream)
+	local length = tonumber(libc.getline(lineBuffer, lineCapacity, stream))
 	local text = length >= 0 and ffi.string(lineBuffer[0], length) or nil
 	-- getline may have allocated a buffer even when it hit EOF; free it either
 	-- way and let the next call start from NULL.
@@ -125,7 +125,7 @@ local function readOne(stream, format)
 	if type(format) == "number" then
 		if format <= 0 then return "" end
 		ensureBuffer(format)
-		local read = libc.fread(readBuffer, 1, format, stream)
+		local read = tonumber(libc.fread(readBuffer, 1, format, stream))
 		return read > 0 and ffi.string(readBuffer, read) or nil
 	end
 
@@ -173,7 +173,7 @@ function File:seek(whence, offset)
 	local origin = WHENCE[whence ?? "cur"]
 	if not origin then return nil, "invalid whence" end
 	if libc.fseek(stream, offset ?? 0, origin) ~= 0 then return nil, "seek failed" end
-	return libc.ftell(stream)
+	return tonumber(libc.ftell(stream))
 end
 
 function File:flush()
