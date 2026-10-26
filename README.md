@@ -35,7 +35,9 @@ API: C libraries bind through the FFI.
 just build       # compiles the Lua images with lde, then the C interpreter
 just bootstrap   # compiles the images with plain LuaJIT (run `lde sync` first)
 just test        # the whole suite
-just bench       # the in-process benchmark harness
+just bench       # fine-grained suite; writes JSON + the static site
+just bench-quick # tagged smoke subset
+just bench-serve # preview benchmarks/web on localhost:8790
 ```
 
 Stage-0 targets are interpreter-only (no JIT bundle) and build through the same

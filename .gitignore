@@ -4,3 +4,4 @@ Cargo.lock
 *.o
 .s*/
 .lye
+benchmarks/web/data

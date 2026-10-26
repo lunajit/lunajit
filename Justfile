@@ -392,17 +392,29 @@ test-one name: build
 run file: build
     lde run -- run {{file}}
 
-# The benchmark suite is its own lde package (benchmarks/): an in-process
-# harness that runs each workload N times inside each VM and reports
-# best/median, so the numbers are not dominated by process startup or by a
-# 1 ms shell clock.  Extra arguments go to the package, e.g.
-# `just bench -n 4 -r 9 -p lj,lj-int`.
+# The benchmark suite is its own lde package (benchmarks/): a fine-grained
+# case catalog measured in isolated child processes against lj, LuaJIT and
+# Lua 5.4.  It writes JSON plus the static site under benchmarks/web/data.
+# Extra arguments go to the package, e.g.
+# `just bench --only tables/unpack --platforms lj,luajit,lua`.
 bench *args: build
-    lde -C ./benchmarks run -- {{args}}
+    lde -C ./benchmarks run -- --perf {{args}}
 
-# List the benchmarks and which platforms are available.
+# A small, tagged subset for local smoke checks.
+bench-quick *args: build
+    lde -C ./benchmarks run -- --quick --perf {{args}}
+
+# The whole catalog plus perf counters (may take a while).
+bench-full *args: build
+    lde -C ./benchmarks run -- --full --perf {{args}}
+
+# List the cases and which platforms are available.
 bench-list: build
     lde -C ./benchmarks run -- --list
+
+# Preview the generated interactive site locally.
+bench-serve:
+    python3 -m http.server 8790 --bind 127.0.0.1 --directory benchmarks/web
 
 clean:
     rm -rf vm/target benchmarks/target
