@@ -1,6 +1,7 @@
 set shell := ["sh", "-c"]
 
 vm := "vm/target/lj"
+vm_nojit := "vm/target/lj-nojit"
 luajit := "luajit"
 # Bootstrap needs the lj module tree and the lde-managed process dependency on
 # package.path.  `lde sync` creates target/process; the workflow runs it first.
@@ -17,11 +18,44 @@ stdlib:
     lde run -- embed-compiler vm/target/compiler
     lde run -- embed-jit vm/target/jit
 
+# The interpreter-only build embeds no JIT bundle, so it does not compile one.
+stdlib-nojit:
+    mkdir -p vm/target
+    lde run -- embed vm/target/stdlib
+    lde run -- embed-compiler vm/target/compiler
+
 # Compile the C interpreter.
 # libdl for ffi's dlopen (glibc only; folded into libc elsewhere).
 dl := if os() == "linux" { "-ldl" } else { "" }
 
 images := "vm/target/stdlib.s vm/target/compiler.s vm/target/jit.s"
+images_nojit := "vm/target/stdlib.s vm/target/compiler.s"
+
+# --- C source selection ------------------------------------------------------
+# The build links explicit units, not a `vm/*.c` glob, so a target contains
+# only the code its capabilities call for (vm/platform.h).  These groups are
+# the extension point for the Windows, AArch64, RISC-V, and wasm lanes in
+# PLAN.md: a cross build adds its platform/ABI/backend units here and selects
+# the matching `images_*` set.
+#
+# vm_common_*: portable interpreter, compiler support, GC, and runtime helpers.
+# vm_ffi: the SysV AMD64 foreign-call trampoline (LJ_HAS_FFI=1).
+# vm_jit: machine-code entry, hot counters, and the jit natives (LJ_HAS_JIT=1).
+#
+# The concatenation order matches the shell's old `vm/*.c` expansion, so the
+# shipping binary stays reproducible byte-for-byte; the groups sit where the
+# capability boundaries fall in that order.
+vm_common_early := "vm/bytecode.c vm/call.c vm/cdata.c vm/closure.c vm/convert.c vm/ctype.c vm/error.c"
+vm_ffi := "vm/ffi.c vm/ffi_natives.c"
+vm_common_mid := "vm/gc.c vm/gc_mark.c vm/inflate.c vm/interp.c"
+vm_jit := "vm/jitcall.c vm/jithot.c vm/jit_natives.c"
+vm_common_late := "vm/jitrt.c vm/libs.c vm/load.c vm/meta.c vm/prof.c vm/strings.c vm/tables.c vm/vm.c"
+vm_common := vm_common_early + " " + vm_common_mid + " " + vm_common_late
+vm_sources := vm_common_early + " " + vm_ffi + " " + vm_common_mid + " " + vm_jit + " " + vm_common_late
+# The no-JIT build swaps the JIT units for the facade and embeds no jit image.
+vm_sources_nojit := vm_common + " " + vm_ffi + " vm/scratch.c vm/jit_stub.c"
+
+cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables"
 
 # -Wno-array-bounds: gcc false-positives on NaN-boxing's bit-masked pointers.
 # -O2, not -O3: for a single-hot-function interpreter, -O3's extra inlining
@@ -47,9 +81,21 @@ images := "vm/target/stdlib.s vm/target/compiler.s vm/target/jit.s"
 # takes .eh_frame from 8 KB to 140 bytes.  This one costs nothing.
 build: stdlib
     mkdir -p vm/target
-    gcc -Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer \
-        -fno-asynchronous-unwind-tables -fno-unwind-tables \
-        -o {{vm}} vm/*.c {{images}} -lm {{dl}}
+    gcc {{cflags}} -o {{vm}} {{vm_sources}} {{images}} -lm {{dl}}
+
+# Interpreter-only build: the same shared units, with the JIT execution units
+# excluded and vm/jit_stub.c supplying the facade (platform.h sets LJ_HAS_JIT=0
+# from -DLJ_NOJIT=1).  The JIT bundle is not linked, so this binary never emits
+# or runs machine code; `jit.compile` reports that the JIT is unavailable.
+build-nojit: stdlib-nojit
+    mkdir -p vm/target
+    gcc {{cflags}} -DLJ_NOJIT=1 -o {{vm_nojit}} {{vm_sources_nojit}} {{images_nojit}} -lm {{dl}}
+
+# Smoke-run the interpreter-only binary.  The full suite is JIT-shaped (many
+# tests assert that hot functions produced machine code), so it is not a
+# target here; `just test` covers the JIT build.
+smoke-nojit: build-nojit
+    echo 'print("nojit ok")' | {{vm_nojit}} -
 
 # Bootstrap the Lua images with a plain LuaJIT host, then link the same C
 # interpreter.  This is the fallback path for a clean checkout: it uses the
@@ -67,15 +113,13 @@ bootstrap-images: bootstrap-prepare
 
 bootstrap: bootstrap-images
     mkdir -p vm/target
-    gcc -Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer \
-        -fno-asynchronous-unwind-tables -fno-unwind-tables \
-        -o {{vm}} vm/*.c {{images}} -lm {{dl}}
+    gcc {{cflags}} -o {{vm}} {{vm_sources}} {{images}} -lm {{dl}}
 
 # Compile with sanitizers, for debugging the interpreter.
 debug: stdlib
     mkdir -p vm/target
     # -fno-sanitize=function: callJit calls raw machine code, which has no CFI cookie.
-    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -fno-sanitize=function -o {{vm}} vm/*.c {{images}} -lm {{dl}}
+    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -fno-sanitize=function -o {{vm}} {{vm_sources}} {{images}} -lm {{dl}}
 
 # Run the whole test suite (compiler tests + the C VM through lde-test).
 test: build

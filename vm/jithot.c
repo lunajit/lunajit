@@ -9,9 +9,14 @@
 
 #include "interp.h"
 #include "jitruntime.h"
+#include "platform.h"
 #include "prof.h"
 #include "strings.h"
 #include "tables.h"
+
+#if !LJ_HAS_JIT
+#error "vm/jithot.c is only for JIT-enabled builds"
+#endif
 
 #define JIT_HOT 56
 

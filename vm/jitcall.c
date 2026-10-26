@@ -1,9 +1,11 @@
-// lj — entering compiled code: the JitFn call chain and the marshalling pool.
+// lj — entering compiled code: the JitFn call chain.
 //
 // callJit, jitRunCode and jitRtCall stay in one translation unit on purpose:
 // gcc -O2 inlines the callJit -> jitRunCode chain, and the call helper's
 // frame-local fast path is the hot path for every compiled call.  Splitting
 // them adds a call per compiled call (see the -O2 vs -Os note in the Justfile).
+// The marshalling pool is the implementation fragment below; the no-JIT build
+// gets the same fragment from scratch.c instead.
 
 #include <stdlib.h>
 
@@ -11,8 +13,13 @@
 #include "error.h"
 #include "interp.h"
 #include "jitruntime.h"
+#include "platform.h"
 #include "prof.h"
 #include "scratch.h"
+
+#if !LJ_HAS_JIT
+#error "vm/jitcall.c is only for JIT-enabled builds"
+#endif
 
 #define PROF_RT(kind) do { if (profEnabled) profRt(kind); } while (0)
 
@@ -45,52 +52,14 @@ int jitRunCode(Jit *jit, Closure *cl, Value *args, int nargs, Value *ret, int nr
     return ((JitFn)jit->code)(args, nargs, ret, jit->consts, use, nres);
 }
 
-// Marshalling buffers for jitRtCall (see scratch.h).  They cannot be locals: a
-// REGS-sized pair is 4 KB per level of compiled recursion, which turns deep
-// recursion into a SIGSEGV instead of a "stack overflow" error.  They cannot be
-// one static buffer either, because a call out of generated code re-enters run()
-// and can reach this helper again while the outer invocation still uses its
-// buffer.  So they are a stack of slabs keyed by nesting depth, the first
-// SCRATCH_INLINE levels static and the rest on the heap.
+// jitRtCall marshals small calls in its own frame; anything wider goes through
+// the shared pool.  Both sizes are in Values.
 #define SMALL_ARGS 8
 #define SMALL_OUT  4
 
-#define SCRATCH_INLINE 64
-static Scratch scratchInline[SCRATCH_INLINE];
-static Scratch **scratchSpill;
-static size_t scratchSpillCap;
-static size_t scratchDepth;      // live invocations, across all levels
-
-// Out of line: the inline levels are the common case, and this frame would
-// otherwise be added to every call.  A longjmp can skip a release, so a spilled
-// level is reclaimed by the next use at that depth.
-__attribute__((noinline))
-static Scratch *scratchSpillGet(size_t level) {
-    if (level >= scratchSpillCap) {
-        size_t cap = level + 16;
-        Scratch **grown = realloc(scratchSpill, cap * sizeof *grown);
-        if (!grown) fail("out of memory");
-        for (size_t i = scratchSpillCap; i < cap; i++) grown[i] = NULL;
-        scratchSpill = grown;
-        scratchSpillCap = cap;
-    }
-    if (!scratchSpill[level]) {
-        scratchSpill[level] = malloc(sizeof(Scratch));
-        if (!scratchSpill[level]) fail("out of memory");
-    }
-    return scratchSpill[level];
-}
-
-Scratch *scratchEnter(void) {
-    size_t level = scratchDepth++;
-    if (level < SCRATCH_INLINE) return &scratchInline[level];
-    return scratchSpillGet(level);
-}
-
-void scratchLeave(Scratch *scratch) {
-    scratchDepth--;
-    (void)scratch;
-}
+// The pool stays in this translation unit so jitRtCall and jitRtCallBig keep
+// their existing code generation (an out-of-line pool costs a few bytes).
+#include "scratch_impl.h"
 
 // The slow path: argument lists or result counts too wide for the frame-local
 // buffers of jitRtCall.  Out of line, so its own frame is not added to every

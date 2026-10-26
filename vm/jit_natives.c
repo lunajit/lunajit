@@ -9,9 +9,14 @@
 #include "meta.h"
 #include "natives.h"
 #include "natives_internal.h"
+#include "platform.h"
 #include "prof.h"
 #include "strings.h"
 #include "tables.h"
+
+#if !LJ_HAS_JIT
+#error "vm/jit_natives.c is only for JIT-enabled builds"
+#endif
 
 // ffi.jitbind(fn, fallback): marks a struct cdata as a JIT-compiled function and
 // stores the interpreted closure it falls back to.  The first cdata bound

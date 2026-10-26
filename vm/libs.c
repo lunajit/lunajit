@@ -14,6 +14,7 @@
 #include "meta.h"
 #include "natives.h"
 #include "natives_internal.h"
+#include "platform.h"
 #include "strings.h"
 #include "tables.h"
 #include "value.h"
@@ -397,10 +398,14 @@ Value openLibs(void) {
     for (int i = 0; i < ctBuiltinCount(); i++)
         tabSet(asObj(ffiLib), str(ctBuiltinName(i)), obj((void *)ctBuiltin(i)));
 
-#if defined(_WIN32)
+#if LJ_OS_WINDOWS
     Value os = str("windows");
-#elif defined(__APPLE__)
+#elif LJ_OS_MACOS
     Value os = str("macos");
+#elif LJ_OS_ANDROID
+    Value os = str("android");
+#elif LJ_OS_WASI
+    Value os = str("wasi");
 #else
     Value os = str("linux");
 #endif

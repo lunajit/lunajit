@@ -4,6 +4,7 @@ local lex     = require("lj.compiler.lexer")
 local parse   = require("lj.compiler.parser")
 local compile = require("lj.compiler.codegen")
 local optimize = require("lj.compiler.optimize")
+local platform = require("lj.platform")
 local process = require("process")
 
 --- Path to the C interpreter.
@@ -22,6 +23,13 @@ commands:
   embed-jit <out>       Compile the JIT compiler into <out>.ljbc and <out>.s
   bundle-compiler <out.lua>  Write the compiler bundle source (traceback lines refer to it)
   bundle-jit <out.lua>       Write the JIT bundle source (traceback lines refer to it)
+
+environment:
+  LJ_TARGET_OS=<linux|macos|windows|android|wasi|web>
+  LJ_TARGET_ARCH=<x86_64|aarch64|riscv64|wasm32>
+  LJ_TARGET_ABI=<sysv64|win64|aapcs64|winarm64|riscv64-lp64d|wasm32>
+      Select the build target; defaults come from the LuaJIT host.  A target
+      embeds only its own JIT modules, and a no-JIT target embeds no JIT bundle.
 
 ]])
 	os.exit(1)
@@ -113,7 +121,9 @@ end
 ---@param name string  C symbol prefix (STDLIB, COMPILER, JIT)
 ---@param image string
 ---@param out string  output stem, e.g. "vm/target/stdlib"
-local function writeImage(name, image, out)
+---@param target? table  platform descriptor; defaults to the build target
+local function writeImage(name, image, out, target)
+	target = target or platform.resolve()
 	-- LJ_EMBED_RAW selects the bundles to embed uncompressed.  It accepts a
 	-- comma/space-separated list of "stdlib", "compiler", and "jit"; "all" and
 	-- "none" must be used alone.  Tokens are case-insensitive and unknown
@@ -208,12 +218,19 @@ local function writeImage(name, image, out)
 		os.exit(1)
 	end
 	-- ELF needs .rodata; Mach-O has no .rodata section, so use __TEXT,__const.
-	-- Builds run on LuaJIT, whose jit.os identifies Darwin.  LJ_ASM_SECTION is
-	-- an escape hatch for unusual hosts.
+	-- The target, not the host, decides the object format.  PE and wasm need
+	-- their own image emitters and are explicit build errors for now rather
+	-- than silently shipping a wrong section.
 	local section = os.getenv("LJ_ASM_SECTION")
 	if not section then
-		local macho = type(jit) == "table" and jit.os == "OSX"
-		section = macho and ".section __TEXT,__const" or ".section .rodata"
+		if target.object == "elf" then
+			section = ".section .rodata"
+		elseif target.object == "macho" then
+			section = ".section __TEXT,__const"
+		else
+			error("lj: image embedding for " .. target.object ..
+				" targets is not implemented", 0)
+		end
 	end
 	f:write(string.format([[
 %s
@@ -256,8 +273,9 @@ end
 --- runs before the user's chunk.
 ---@param out string
 local function embedStdlib(out)
+	local target = platform.resolve()
 	optimize.enableFusion()
-	writeImage("STDLIB", compileSource(stdlibBundle(), "<stdlib>"):bytecode({ debug = false }), out)
+	writeImage("STDLIB", compileSource(stdlibBundle(), "<stdlib>"):bytecode({ debug = false }), out, target)
 end
 
 --- The modules that make up the compiler, in dependency order.
@@ -304,52 +322,25 @@ end
 --- the VM runs it and keeps the returned compile function for load()/loadstring().
 ---@param out string
 local function embedCompiler(out)
+	local target = platform.resolve()
 	optimize.enableFusion()
-	writeImage("COMPILER", compileSource(compilerBundle(), "<compiler>"):bytecode({ debug = false }), out)
+	writeImage("COMPILER", compileSource(compilerBundle(), "<compiler>"):bytecode({ debug = false }), out, target)
 end
 
---- The modules that make up the JIT, in dependency order.
-local JIT_MODULES = {
-	{ "lj.asm.buffer",  "src/asm/buffer.lua" },
-	{ "lj.asm.encode",  "src/asm/encode.lua" },
-	{ "lj.asm.mem",     "src/asm/mem.lua" },
-	{ "lj.asm.sse",     "src/asm/sse.lua" },
-	{ "lj.asm.control", "src/asm/control.lua" },
-	{ "lj.asm", "src/asm/init.lua" },
-	{ "lj.jit.opcode",   "src/jit/opcode.lua" },
-	{ "lj.jit.bytecode", "src/jit/bytecode.lua" },
-	{ "lj.jit.reflect",  "src/jit/reflect.lua" },
-	{ "lj.jit.analysis.support",   "src/jit/analysis/support.lua" },
-	{ "lj.jit.analysis.cmpbranch", "src/jit/analysis/cmpbranch.lua" },
-	{ "lj.jit.analysis.calls",     "src/jit/analysis/calls.lua" },
-	{ "lj.jit.analysis.luainline", "src/jit/analysis/luainline.lua" },
-	{ "lj.jit.analysis.facts",     "src/jit/analysis/facts.lua" },
-	{ "lj.jit.analysis.sink",      "src/jit/analysis/sink.lua" },
-	{ "lj.jit.analysis.frame",     "src/jit/analysis/frame.lua" },
-	{ "lj.jit.analysis.region",    "src/jit/analysis/region.lua" },
-	{ "lj.jit.analysis",           "src/jit/analysis/init.lua" },
-	{ "lj.jit.emit.guards",        "src/jit/emit/guards.lua" },
-	{ "lj.jit.emit.upvalues",      "src/jit/emit/upvalues.lua" },
-	{ "lj.jit.emit.tables",        "src/jit/emit/tables.lua" },
-	{ "lj.jit.emit.calls",         "src/jit/emit/calls.lua" },
-	{ "lj.jit.emit.luainline",     "src/jit/emit/luainline.lua" },
-	{ "lj.jit.emit.loops",         "src/jit/emit/loops.lua" },
-	{ "lj.jit.emit.sink",          "src/jit/emit/sink.lua" },
-	{ "lj.jit.emit.ops_core",      "src/jit/emit/ops_core.lua" },
-	{ "lj.jit.emit.ops_control",   "src/jit/emit/ops_control.lua" },
-	{ "lj.jit.emit.ops_misc",      "src/jit/emit/ops_misc.lua" },
-	{ "lj.jit.emit.ops",           "src/jit/emit/ops.lua" },
-	{ "lj.jit.emit",               "src/jit/emit/init.lua" },
-	{ "lj.jit.codegen",  "src/jit/codegen.lua" },
-	{ "lj.jit.exec",     "src/jit/exec.lua" },
-	{ "lj.jit", "src/jit/init.lua" },
-}
-
---- Bundles the JIT into a single chunk that publishes the `jit` global.
+--- Bundles the JIT into a single chunk that publishes the `jit` global.  The
+--- module list comes from the target descriptor, so a bundle never carries
+--- another target's assembler or backend.
+---@param target table  platform descriptor
 ---@return string source of the bundle
-local function jitBundle()
+local function jitBundle(target)
+	target = target or platform.resolve()
+	local modules = platform.jitModules(target)
+	if not modules then
+		error(string.format("lj: %s-%s has no JIT; there is no JIT bundle",
+			target.os, target.arch), 0)
+	end
 	local parts = { "-- The lj JIT, bundled into one chunk; generated, do not edit.\n" }
-	for _, mod in ipairs(JIT_MODULES) do
+	for _, mod in ipairs(modules) do
 		parts[#parts + 1] = "package.preload['" .. mod[1] .. "'] = function()\n"
 		parts[#parts + 1] = readFile(mod[2])
 		parts[#parts + 1] = "\nend\n"
@@ -358,11 +349,23 @@ local function jitBundle()
 	return table.concat(parts)
 end
 
---- Compiles the JIT bundle into a binary image the VM embeds and runs at startup.
+--- Compiles the JIT bundle into a binary image the VM embeds and runs at
+--- startup.  A target without a JIT gets no image at all; the build's image
+--- list then has nothing to embed.  Stale images from an earlier target are
+--- removed so a no-JIT build cannot pick one up.
 ---@param out string
 local function embedJit(out)
+	local target = platform.resolve()
+	if not target.has_jit then
+		for _, ext in ipairs({ ".ljbc", ".deflate", ".s" }) do
+			os.remove(out .. ext)
+		end
+		print(string.format("%s: not embedded (%s-%s has no JIT)",
+			out, target.os, target.arch))
+		return
+	end
 	optimize.enableFusion()
-	writeImage("JIT", compileSource(jitBundle(), "<jit>"):bytecode({ debug = false }), out)
+	writeImage("JIT", compileSource(jitBundle(target), "<jit>"):bytecode({ debug = false }), out, target)
 end
 
 local args = { ... }
@@ -386,7 +389,7 @@ elseif args[1] == "bundle-compiler" then
 	writeFile(args[2], compilerBundle())
 elseif args[1] == "bundle-jit" then
 	if #args < 2 then usage() end
-	writeFile(args[2], jitBundle())
+	writeFile(args[2], jitBundle(platform.resolve()))
 elseif args[1] == "dis" then
 	if #args < 2 then usage() end
 	print(protoOf(args[2]):disasm(args[2]))

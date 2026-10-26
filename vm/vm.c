@@ -33,6 +33,7 @@
 #include "interp.h"
 #include "jitruntime.h"
 #include "natives.h"
+#include "platform.h"
 #include "prof.h"
 #include "strings.h"
 #include "tables.h"
@@ -49,7 +50,9 @@
 // as it stands.
 extern const unsigned char STDLIB[], STDLIB_END[];
 extern const unsigned char COMPILER[], COMPILER_END[];
+#if LJ_HAS_JIT
 extern const unsigned char JIT[], JIT_END[];
+#endif
 
 static uint8_t *readAll(FILE *f, size_t *outLen) {
     size_t cap = 1 << 16, len = 0;
@@ -90,7 +93,9 @@ static int startupTrace(void) {
 // idempotent and re-entrant-safe, because running a bundle can itself trip the
 // trigger that asks for another one.
 static int loadingBundle;
+#if LJ_HAS_JIT
 static int jitLoaded;
+#endif
 // >0 while an embedded bundle is being executed.  They publish globals in
 // order -- stdlib, then compiler, then jit -- and one that ran early would
 // read a global the previous bundle has not defined yet (with a low
@@ -103,12 +108,16 @@ static int runEmbedded(const uint8_t *data, size_t size, const char *name,
                        Value *args, int nargs, Value *ret);
 
 void loadJitBundle(void) {
+#if LJ_HAS_JIT
     if (jitLoaded || loadingBundle || bundleDepth > 0) return;
     jitLoaded = 1;
     loadingBundle = 1;
     Value ret = NIL;
     runEmbedded(JIT, (size_t)(JIT_END - JIT), "<jit>", NULL, 0, &ret);
     loadingBundle = 0;
+#else
+    // An interpreter-only build embeds no JIT bundle; there is nothing to load.
+#endif
 }
 
 void loadCompilerBundle(void) {

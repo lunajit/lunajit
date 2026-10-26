@@ -7,11 +7,18 @@
 #include "error.h"
 #include "ffi.h"
 #include "gc.h"
+#include "platform.h"
 #include "strings.h"
 #include "tables.h"
 
-#if !defined(__x86_64__) || defined(_WIN32)
+#if !LJ_HAS_FFI
+#error "vm/ffi.c is not part of a build without FFI (LJ_HAS_FFI=0)"
+#endif
+#if !LJ_ARCH_X86_64 || !LJ_ABI_SYSV64
 #error "lj's ffi currently requires x86-64 with the SysV ABI (linux or macos)"
+#endif
+#if !LJ_HAS_DLOPEN
+#error "vm/ffi.c needs LJ_HAS_DLOPEN"
 #endif
 
 // ffiCall(fn, iargs, dargs, out, nd): calls fn with the SysV AMD64 ABI,
@@ -21,7 +28,7 @@
 extern void ffiCall(void *fn, const uint64_t *iargs, const double *dargs,
                     uint64_t *out, long nd);
 
-#ifdef __APPLE__
+#if LJ_OS_MACOS
 #define FFICALL_SYM "_ffiCall"
 #else
 #define FFICALL_SYM "ffiCall"
@@ -55,7 +62,7 @@ __asm__(
     "movq %rax, 0(%r11)\n"
     "movsd %xmm0, 8(%r11)\n"
     "ret\n"
-#ifndef __APPLE__
+#if LJ_OS_LINUX || LJ_OS_ANDROID
     ".section .note.GNU-stack,\"\",@progbits\n"
     ".previous\n"   // back to .text: leaving the assembler in the note
                     // section corrupts everything compiled after this block
