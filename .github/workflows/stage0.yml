@@ -1,0 +1,104 @@
+name: Stage 0 targets
+
+# Interpreter-only lanes that need no privileged cross toolchain.  These are
+# the stage-0 gates from PLAN.md §14: the native no-JIT build (the fast proxy
+# for any interpreter target) and wasm32-wasip1 under wasmtime.  The AArch64,
+# Android, RISC-V, and Windows lanes need podman/binfmt, an Android/riscv
+# container, or a Windows host (PLAN.md §15.7), so they stay in the local
+# verification matrix rather than a stock runner here.
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  nojit:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - uses: lde-org/setup-lde@v2
+        with:
+          version: nightly
+
+      - name: Sync lde dependencies
+        run: lde sync
+
+      - name: Build and smoke the interpreter-only VM
+        run: |
+          just build-nojit
+          just smoke-nojit
+
+      - name: Target-neutral suite on the no-JIT VM
+        run: |
+          LJ_VM="$PWD/vm/target/lj-nojit" lde test -- \
+            tests/vm.test.lua tests/stdlib.test.lua tests/ffi.test.lua
+
+  wasm:
+    runs-on: ubuntu-22.04
+    env:
+      WASI_SDK: ${{ runner.temp }}/wasi-sdk
+      WASMTIME: ${{ runner.temp }}/wasmtime/wasmtime
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - uses: lde-org/setup-lde@v2
+        with:
+          version: nightly
+
+      - name: Sync lde dependencies
+        run: lde sync
+
+      # Versions verified by the stage-0 lane; both are relocatable tarballs.
+      - name: Cache wasi-sdk and wasmtime
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ runner.temp }}/wasi-sdk
+            ${{ runner.temp }}/wasmtime
+          key: wasi-sdk-34.0-wasmtime-50.0.0
+
+      - name: Install wasi-sdk
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fL -o "$RUNNER_TEMP/wasi-sdk.tar.gz" \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+          mkdir -p "$WASI_SDK"
+          tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C "$WASI_SDK" --strip-components=1
+          rm "$RUNNER_TEMP/wasi-sdk.tar.gz"
+
+      - name: Install wasmtime
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fL -o "$RUNNER_TEMP/wasmtime.tar.xz" \
+            https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.0/wasmtime-v50.0.0-x86_64-linux.tar.xz
+          mkdir -p "$(dirname "$WASMTIME")"
+          tar -xJf "$RUNNER_TEMP/wasmtime.tar.xz" -C "$(dirname "$WASMTIME")" --strip-components=1
+          rm "$RUNNER_TEMP/wasmtime.tar.xz"
+
+      - name: Build and run the wasm smoke
+        run: |
+          just build-wasm
+          just smoke-wasm
+
+      - name: Run the interpreter/stdlib/FFI suites against wasm
+        run: just test-wasm
+

@@ -1,0 +1,149 @@
+name: Build
+
+# Reusable build for the lj binary.  Callers own the trigger and publishing
+# policy; this workflow owns the platform matrix and the two supported build
+# hosts:
+#
+#   normal:    lde (LuaJIT-backed package runner) builds the Lua images
+#   bootstrap: plain LuaJIT builds the Lua images, using lde only to sync the
+#              process dependency; this is the clean-checkout fallback
+#
+# lj is x86-64 SysV only today (the FFI checks __x86_64__), so Windows and
+# arm64 runners are intentionally absent.
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: "Where the zip goes: none, artifact, nightly, or release."
+        type: string
+        default: "none"
+      run_tests:
+        description: Run the full test suite on the normal build.
+        type: boolean
+        default: false
+      bootstrap:
+        description: Build the Lua images with plain LuaJIT instead of lde.
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            outfile: lj-linux-x86-64
+            zipfile: lj-linux-x86-64.zip
+            luajit_tarball: luajit-linux-x86-64-gnu.tar.gz
+          - os: macos-15-intel
+            outfile: lj-macos-x86-64
+            zipfile: lj-macos-x86-64.zip
+            luajit_tarball: luajit-macos-x86-64.tar.gz
+
+    runs-on: ${{ matrix.os }}
+
+    env:
+      OUTFILE: ${{ matrix.outfile }}
+      ZIPFILE: ${{ matrix.zipfile }}
+      BOOTSTRAP: ${{ inputs.bootstrap }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Install zip (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zip unzip
+
+      # lde supplies the package runner and, for bootstrap mode, resolves the
+      # lde.lock dependency tree (including process) into target/.
+      - uses: lde-org/setup-lde@v2
+        with:
+          version: nightly
+
+      - name: Sync lde dependencies
+        run: lde sync
+
+      - name: Cache LuaJIT
+        if: inputs.bootstrap
+        id: cache-luajit
+        uses: actions/cache@v5
+        with:
+          path: luajit-dist
+          key: ${{ matrix.luajit_tarball }}
+
+      - name: Install LuaJIT
+        if: inputs.bootstrap && steps.cache-luajit.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          curl -fL -o luajit.tar.gz \
+            "https://github.com/lde-org/luajit/releases/download/latest/${{ matrix.luajit_tarball }}"
+          mkdir -p luajit-dist
+          tar -xzf luajit.tar.gz -C luajit-dist --strip-components=1
+          rm luajit.tar.gz
+
+      - name: Add LuaJIT to PATH
+        if: inputs.bootstrap
+        shell: bash
+        run: echo "$GITHUB_WORKSPACE/luajit-dist" >> "$GITHUB_PATH"
+
+      - name: Build lj (lde host)
+        if: "!inputs.bootstrap"
+        run: just build
+
+      - name: Run tests
+        if: inputs.run_tests && !inputs.bootstrap
+        run: just test
+
+      - name: Build lj (LuaJIT bootstrap host)
+        if: inputs.bootstrap
+        run: just bootstrap
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          printf 'print("lj ok")\n' > "$RUNNER_TEMP/lj-smoke.lua"
+          ./vm/target/lj "$RUNNER_TEMP/lj-smoke.lua" | grep -qx 'lj ok'
+
+      - name: Package binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp vm/target/lj "dist/$OUTFILE"
+          (cd dist && zip -q "$ZIPFILE" "$OUTFILE")
+          unzip -l "dist/$ZIPFILE"
+
+      - name: Upload artifact
+        if: inputs.publish == 'artifact'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.zipfile }}
+          path: dist/${{ matrix.zipfile }}
+
+      - name: Upload nightly release asset
+        if: inputs.publish == 'nightly'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: nightly
+          name: Nightly Build
+          prerelease: true
+          body: |
+            Automated nightly build from ${{ github.ref_name }}.
+            Commit: ${{ github.sha }}
+            Run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          files: dist/${{ matrix.zipfile }}
+          fail_on_unmatched_files: true
+
+      - name: Upload tagged release asset
+        if: inputs.publish == 'release'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/${{ matrix.zipfile }}
+          fail_on_unmatched_files: true
