@@ -89,12 +89,16 @@ struct Table {
 };
 
 // The JIT hardcodes these offsets; reordering a field must update it too.
+// They are LP64 facts: wasm32 has 4-byte pointers, so the same fields do not
+// land at the same offsets and the JIT does not exist there to read them.
+#if UINTPTR_MAX > 0xFFFFFFFFu
 _Static_assert(offsetof(Table, flags) == 2, "Table.flags must sit at offset 2 (JIT layout)");
 _Static_assert(offsetof(Table, n) == 16, "Table.n must sit at offset 16 (JIT layout)");
 _Static_assert(offsetof(Table, alen) == 24, "Table.alen must sit at offset 24 (JIT layout)");
 _Static_assert(offsetof(Table, acap) == 28, "Table.acap must sit at offset 28 (JIT layout)");
 _Static_assert(offsetof(Table, arr) == 32, "Table.arr must sit at offset 32 (JIT layout)");
 _Static_assert(offsetof(Table, meta) == 112, "Table.meta must sit at offset 112 (JIT layout)");
+#endif
 // The JIT's setmetatable intrinsic tests TB_FROZEN as a byte at Table.flags.
 _Static_assert(TB_FROZEN == 2 && TB_SEALED == 1,
                "Table.flags bit values are hardcoded by the JIT");

@@ -38,6 +38,29 @@ just test        # the whole suite
 just bench       # the in-process benchmark harness
 ```
 
+Stage-0 targets are interpreter-only (no JIT bundle) and build through the same
+Justfile. Each cross recipe re-enters `just` with `LJ_TARGET_ARCH`/`LJ_TARGET_OS`
+so the C FFI unit, the image emitter, and `src/platform.lua` agree:
+
+```sh
+just build-nojit     # interpreter-only x86-64, no JIT image
+just smoke-nojit
+just build-aarch64   # AArch64 Linux (arm64 container; native on arm64)
+just test-aarch64    # vm/stdlib/ffi against the AArch64 binary
+just build-android   # Android AArch64 via Termux/bionic
+just smoke-android
+RISCV_CC=riscv64-linux-gnu-gcc just build-riscv64
+RISCV_RUNNER='qemu-riscv64-static -L /path/to/sysroot' just smoke-riscv64
+just test-riscv64
+just build-windows-nojit   # llvm-mingw cross build; or clang @vm/build-windows.rsp
+just build-wasm            # wasm32-wasip1 (needs WASI_SDK)
+just smoke-wasm            # runs under WASMTIME
+```
+
+`build-aarch64`/`build-android` need `podman` (with qemu-user/binfmt); the wasm
+recipes need `WASI_SDK` (34.0) and `WASMTIME` (50.0.0, with exceptions enabled); both default under `/tmp`. Windows ARM64 is
+an explicit build error until the AArch64 backend lands.
+
 Run a program:
 
 ```sh

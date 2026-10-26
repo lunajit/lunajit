@@ -18,12 +18,26 @@
 // This file keeps only process setup: read the input, start the runtime,
 // run the stdlib, the embedded compiler, and the user's chunk.
 
-// clock_gettime: the startup trace below needs a monotonic clock.
+// The startup trace below needs a monotonic clock: clock_gettime on POSIX,
+// QueryPerformanceCounter on Windows.  The binary-mode switch keeps bytecode
+// on stdin and program output on stdout byte-exact on Windows, where the
+// default CRT mode would translate CRLF and stop at ^Z.
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 199309L
+#endif
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+// lj's value.h owns TRUE/FALSE (NaN-boxed booleans); windows.h's macro
+// versions would rewrite them in every later header.
+#undef TRUE
+#undef FALSE
+#endif
 
 #include "bytecode.h"
 #include "convert.h"
@@ -40,18 +54,22 @@
 #include "value.h"
 
 // The embedded images: bytecode for the stdlib, compiler, and JIT bundles,
-// linked in by `just build` from vm/target/*.s (see src/init.lua writeImage).
-// Each is a byte range; the length is END - START.
+// linked in by `just build` from vm/target/*.s or *.c (see src/init.lua
+// writeImage).  Each carries an explicit u32 length, which is the only form
+// that works on wasm, where there is no .incbin and no assembler.
 //
 // Each bundle starts with a mode byte (see src/init.lua writeImage): a raw
 // image is read in place, while a compressed one is a bare DEFLATE stream that
 // is inflated before it is read.  The default build keeps the stdlib and
 // compiler raw and the JIT compressed.  A .ljbc on disk or in a string is read
 // as it stands.
-extern const unsigned char STDLIB[], STDLIB_END[];
-extern const unsigned char COMPILER[], COMPILER_END[];
+extern const unsigned char STDLIB[];
+extern const uint32_t STDLIB_LEN;
+extern const unsigned char COMPILER[];
+extern const uint32_t COMPILER_LEN;
 #if LJ_HAS_JIT
-extern const unsigned char JIT[], JIT_END[];
+extern const unsigned char JIT[];
+extern const uint32_t JIT_LEN;
 #endif
 
 static uint8_t *readAll(FILE *f, size_t *outLen) {
@@ -71,9 +89,17 @@ static uint8_t *readAll(FILE *f, size_t *outLen) {
 // Startup phases, for LJ_STARTUP=1.  Process startup is the one thing an
 // embedding program cannot amortise, so it is worth being able to see.
 static double nowUs(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1e6 / (double)freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+#endif
 }
 
 static int startupTrace(void) {
@@ -113,7 +139,7 @@ void loadJitBundle(void) {
     jitLoaded = 1;
     loadingBundle = 1;
     Value ret = NIL;
-    runEmbedded(JIT, (size_t)(JIT_END - JIT), "<jit>", NULL, 0, &ret);
+    runEmbedded(JIT, (size_t)JIT_LEN, "<jit>", NULL, 0, &ret);
     loadingBundle = 0;
 #else
     // An interpreter-only build embeds no JIT bundle; there is nothing to load.
@@ -124,7 +150,7 @@ void loadCompilerBundle(void) {
     if (!isNil(compilerFn) || loadingBundle) return;
     loadingBundle = 1;
     Value ret = NIL;
-    if (runEmbedded(COMPILER, (size_t)(COMPILER_END - COMPILER), "<compiler>", NULL, 0, &ret) > 0)
+    if (runEmbedded(COMPILER, (size_t)COMPILER_LEN, "<compiler>", NULL, 0, &ret) > 0)
         compilerFn = ret;
     loadingBundle = 0;
 }
@@ -190,6 +216,13 @@ static void mark(const char *what, double *last) {
 }
 
 int main(int argc, char **argv) {
+#if defined(_WIN32)
+    // The CLI protocol is bytes, not text: - reads a bytecode image from stdin
+    // and print() output is compared byte-for-byte by the test harness.
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
     double t0 = nowUs(), tPhase = t0;
     const char *path = argc > 1 ? argv[1] : "-";
     size_t size;
@@ -209,11 +242,14 @@ int main(int argc, char **argv) {
     gcRoot(&globals);
     gcRoot(&errValue);
     Value prims = openLibs();
+    // Rooted until the stdlib chunk's frame owns it: decoding that image
+    // allocates, and `prims` is otherwise only a C local.
+    gcRoot(&prims);
     mark("openLibs", &tPhase);
 
     Value ret = NIL;
     gcRoot(&compilerFn);
-    runEmbedded(STDLIB, (size_t)(STDLIB_END - STDLIB), "src/stdlib/init.lua", &prims, 1, &ret);
+    runEmbedded(STDLIB, (size_t)STDLIB_LEN, "src/stdlib/init.lua", &prims, 1, &ret);
     mark("stdlib", &tPhase);
     // Whether profiling is on, for the Lua-side jit bundle (it records
     // compile failures for the profiler's report; see src/jit/init.lua).

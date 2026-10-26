@@ -53,6 +53,27 @@ test.it("host defaults map Windows and use Win64 executables", function()
 	test.equal(p.executable_memory, "virtualalloc")
 end)
 
+test.it("only x86-64 linux and macos claim an implemented JIT", function()
+	-- has_jit is the target-matrix intent; jit_implemented is what this tree
+	-- can actually emit (PLAN.md §14).  A stage-0 interpreter target must not
+	-- claim a backend even though its row says the matrix will have one.
+	local implemented = {
+		{ "linux", "x86_64", true },
+		{ "macos", "x86_64", true },
+		{ "linux", "aarch64", false },
+		{ "macos", "aarch64", false },
+		{ "linux", "riscv64", false },
+		{ "windows", "x86_64", false },
+		{ "windows", "aarch64", false },
+		{ "android", "aarch64", false },
+		{ "wasi", "wasm32", false },
+	}
+	for _, row in ipairs(implemented) do
+		local p = resolve({ os = row[1], arch = row[2] })
+		test.equal(p.jit_implemented, row[3], row[1] .. "/" .. row[2])
+	end
+end)
+
 test.it("an unidentified host is an explicit build error", function()
 	local ok, err = pcall(platform.host, { os = "BSD", arch = "x64" })
 	test.falsy(ok)

@@ -11,6 +11,7 @@
 #include "gc.h"
 #include "natives.h"
 #include "natives_internal.h"
+#include "platform.h"
 #include "strings.h"
 #include "tables.h"
 
@@ -62,8 +63,8 @@ NAT_PUB(nativeFfiFn) {
     CType *ctype = gcAllocZeroed(sizeof(CType), O_CT);
     ctype->ct = CT_FN;
     ctype->nfields = (uint16_t)nparams;
-    ctype->size = 8;
-    ctype->align = 8;
+    ctype->size = sizeof(void *);   // a wasm function pointer is a table index
+    ctype->align = sizeof(void *);
     ctype->fields = NULL;
     ctype->base = NULL;
     ctype->sig = malloc((size_t)nparams + 1);
@@ -126,11 +127,20 @@ NAT_PUB(nativeNewCdata) {
     if (ctype->ct == CT_VOID || ctype->ct == CT_STR || ctype->ct == CT_BOOL)
         fail("ffi: this type is only valid in function signatures");
     if (ctype->ct == CT_FN) {
+#if LJ_ARCH_WASM32
+        // A wasm function pointer is a table index, not an address a call can
+        // be dispatched through; the F_FN/table-index path is the follow-up
+        // work in PLAN.md §6.2.  Fail at the bind site instead of treating the
+        // index as a registry entry.
+        (void)init;
+        fail("ffi: calling a function pointer is not available on wasm");
+#else
         void *code = valueToPtr(init);
         if (!code) fail("ffi: a function type expects a code pointer");
         FFun *fn = newFFun(code, ctype->sig, ctype->nfields);
         RET(0, obj(fn));
         return 1;
+#endif
     }
     if (ctype->ct == CT_PTR) {
         if (nargs == 1) { RET(0, ARG(0)); return 1; }   // ffi.ptr() is ffi.ptr
@@ -138,8 +148,8 @@ NAT_PUB(nativeNewCdata) {
             // ffi.ptr(ffi.u8) is a pointer to u8.
             CType *refined = gcAllocZeroed(sizeof(CType), O_CT);
             refined->ct = CT_PTR;
-            refined->size = 8;
-            refined->align = 8;
+            refined->size = sizeof(void *);
+            refined->align = sizeof(void *);
             refined->fields = NULL;
             refined->sig = NULL;
             refined->base = ctypeOf(init);

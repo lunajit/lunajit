@@ -2,6 +2,18 @@
 -- results (a pipe delivers whatever is available, not a full buffer), and
 -- read("n") must push its terminating byte back on non-seekable input so a
 -- following read sees it.
+--- Creates a directory tree on the harness host.  cmd.exe has no `mkdir -p`
+--- and its builtin rejects the flag, so a Windows host needs the plain form
+--- (which does create intermediate directories).
+local function mkdirp(dir)
+	dir = dir:gsub("[/\\]+$", "")
+	if package.config:sub(1, 1) == "\\" then
+		os.execute("mkdir " .. dir:gsub("/", "\\") .. " 2>nul")
+	else
+		os.execute("mkdir -p " .. dir)
+	end
+end
+
 
 local test    = require("lde-test")
 local process = require("process")
@@ -15,7 +27,7 @@ local PIPE_PATH = "target/modules/io_bugs_pipe.lua"
 ---@param input string
 ---@return string
 local function withPipe(src, input)
-	os.execute("mkdir -p target/modules")
+	mkdirp("target/modules")
 	local file = assert(io.open(PIPE_PATH, "w"))
 	file:write(src)
 	file:close()

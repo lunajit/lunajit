@@ -15,9 +15,11 @@ static const struct { const char *name; uint8_t ct; uint32_t size, align; } CT_D
     { "i16", CT_I16, 2, 2 }, { "u16", CT_U16, 2, 2 },
     { "i32", CT_I32, 4, 4 }, { "u32", CT_U32, 4, 4 },
     { "i64", CT_I64, 8, 8 }, { "u64", CT_U64, 8, 8 },
-    { "ptr", CT_PTR, 8, 8 }, { "void", CT_VOID, 0, 1 },
+    // Pointers are linear-memory offsets on wasm32, so their width follows the
+    // target, not the host that built the table.
+    { "ptr", CT_PTR, sizeof(void *), sizeof(void *) }, { "void", CT_VOID, 0, 1 },
     // Signature-only types: valid in ffi.fn, not constructible.
-    { "str", CT_STR, 8, 8 }, { "bool", CT_BOOL, 1, 1 },
+    { "str", CT_STR, sizeof(void *), sizeof(void *) }, { "bool", CT_BOOL, 1, 1 },
 };
 #define NCT ((int)(sizeof CT_DEFS / sizeof *CT_DEFS))
 
@@ -74,6 +76,6 @@ Value newCdata(const CType *ct) {
 Value newPtrCdata(void *p) {
     ctInitBuiltins();
     Value v = newCdata(&ctBuiltins[CT_PTR]);
-    memcpy(((CData *)asObj(v))->data, &p, 8);
+    memcpy(((CData *)asObj(v))->data, &p, sizeof p);
     return v;
 }

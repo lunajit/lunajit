@@ -677,13 +677,25 @@ end)
 -- package / require
 -- ============================================================================
 
+--- Creates a directory tree on the harness host.  cmd.exe has no `mkdir -p`
+--- and its builtin rejects the flag, so a Windows host needs the plain form
+--- (which does create intermediate directories).
+local function mkdirp(dir)
+	dir = dir:gsub("[/\\]+$", "")
+	if package.config:sub(1, 1) == "\\" then
+		os.execute("mkdir " .. dir:gsub("/", "\\") .. " 2>nul")
+	else
+		os.execute("mkdir -p " .. dir)
+	end
+end
+
 --- Compiles `src` to a .ljbc module under target/modules and returns its dir.
 ---@param name string
 ---@param src string
 ---@return string dir
 local function writeModule(name, src)
 	local dir = "target/modules"
-	os.execute("mkdir -p " .. dir .. "/" .. (name:match("(.*)/") or ""))
+	mkdirp(dir .. "/" .. (name:match("(.*)/") or ""))
 	local proto = compile(parse(lex(src, name), name))
 	local f = assert(io.open(dir .. "/" .. name .. ".ljbc", "wb"))
 	f:write(proto:bytecode())
@@ -761,7 +773,7 @@ local TMP = "target/modules/io_test.txt"
 ---@param src string
 ---@return string
 local function withFile(src)
-	os.execute("mkdir -p target/modules")
+	mkdirp("target/modules")
 	return out(("local TMP = '%s' "):format(TMP) .. src)
 end
 

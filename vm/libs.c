@@ -369,6 +369,13 @@ Value openLibs(void) {
     ctInitBuiltins();
 
     Table *prims = newTable();
+    // Rooted explicitly: while the table is being filled its only reference is
+    // this C local, and every constructor below can collect.  The conservative
+    // C-stack scan finds a spilled local on the native targets but cannot see
+    // a wasm engine local, so a wasm collection here swept the primitives
+    // table and the next tabSet freed a garbage slots pointer (WASM lane
+    // report).  This is necessary on every target, not only wasm.
+    gcPushRoot(prims);
     for (size_t i = 0; i < sizeof NATIVES / sizeof *NATIVES; i++) {
         Native *fn = newNative(NATIVES[i].fn);
         Table *dst = prims;
@@ -410,5 +417,21 @@ Value openLibs(void) {
     Value os = str("linux");
 #endif
     tabSet(asObj(ffiLib), str("os"), os);
+
+    // The target architecture, for packages and tests that must branch on the
+    // running VM rather than on the build host (LuaJIT's ffi.arch).  A test
+    // that runs machine code or asserts a register model has to know whether
+    // LJ_VM is the x86-64 binary or a cross-run AArch64 one.
+#if LJ_ARCH_X86_64
+    Value arch = str("x86_64");
+#elif LJ_ARCH_AARCH64
+    Value arch = str("aarch64");
+#elif LJ_ARCH_RISCV64
+    Value arch = str("riscv64");
+#else
+    Value arch = str("wasm32");
+#endif
+    tabSet(asObj(ffiLib), str("arch"), arch);
+    gcPopRoot();
     return obj(prims);
 }

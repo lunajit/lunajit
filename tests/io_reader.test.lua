@@ -1,5 +1,17 @@
 -- io reader: file:read("l"/"L"), read("*a"), and read("n"), on regular
 -- files, pipes and across the shared read buffer's boundaries.
+--- Creates a directory tree on the harness host.  cmd.exe has no `mkdir -p`
+--- and its builtin rejects the flag, so a Windows host needs the plain form
+--- (which does create intermediate directories).
+local function mkdirp(dir)
+	dir = dir:gsub("[/\\]+$", "")
+	if package.config:sub(1, 1) == "\\" then
+		os.execute("mkdir " .. dir:gsub("/", "\\") .. " 2>nul")
+	else
+		os.execute("mkdir -p " .. dir)
+	end
+end
+
 
 local test    = require("lde-test")
 local lex     = require("lj.compiler.lexer")
@@ -24,7 +36,7 @@ local TMP = "target/modules/io_reader.txt"
 ---@param src string
 ---@return string
 local function withFile(src)
-	os.execute("mkdir -p target/modules")
+	mkdirp("target/modules")
 	return out(("local TMP = '%s' "):format(TMP) .. src)
 end
 
@@ -33,7 +45,7 @@ end
 ---@param input string
 ---@return string
 local function withPipe(src, input)
-	os.execute("mkdir -p target/modules")
+	mkdirp("target/modules")
 	local path = "target/modules/io_reader_pipe.lua"
 	local file = assert(io.open(path, "w"))
 	file:write(src)

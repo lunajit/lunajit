@@ -1,5 +1,5 @@
 -- The ffi library (vm.c): ffi.lib() / lib:bind() and calls into libc/libm
--- through the raw SysV AMD64 trampoline.
+-- through the target's foreign-call trampoline (SysV AMD64 or AAPCS64).
 
 local test    = require("lde-test")
 local lex     = require("lj.compiler.lexer")
@@ -25,6 +25,21 @@ end
 local function p(expr, prelude)
 	return out((prelude or "") .. " print(" .. expr .. ")")
 end
+
+-- The one machine-code test below writes x86-64 bytes and calls them, so it is
+-- only meaningful on an x86-64 target VM.  Probe the VM (`ffi.arch`), not the
+-- build host: LJ_VM may name a cross-run AArch64 binary on an x86 host.
+local vmArch = (function()
+	local ok, value = pcall(p, "ffi.arch", "local ffi = require('ffi')")
+	if not ok or type(value) ~= "string" then return nil end
+	return value
+end)()
+local vmOs = (function()
+	local ok, value = pcall(p, "ffi.os", "local ffi = require('ffi')")
+	if not ok or type(value) ~= "string" then return nil end
+	return value
+end)()
+local x86It = test.skipIf(vmArch ~= "x86_64")
 
 local LIBC = "local ffi = require('ffi') local libc = ffi.lib('c', {" ..
 	"strlen = ffi.fn({ ffi.str }, ffi.u64)," ..
@@ -279,18 +294,39 @@ test.it("ffi.array called with a pointer views that memory", function()
 	}, " ")), "7\t9")
 end)
 
-test.it("a function type called with a code pointer calls machine code", function()
-	-- int64_t f(int64_t x) { return x + 1 }: mov rax, rdi; inc rax; ret
-	local prelude = table.concat({
-		"local C = ffi.lib('c', { mmap = ffi.fn({ ffi.ptr, ffi.u64, ffi.i32, ffi.i32, ffi.i32, ffi.i64 }, ffi.ptr),",
-		"mprotect = ffi.fn({ ffi.ptr, ffi.u64, ffi.i32 }, ffi.i32),",
-		"memcpy = ffi.fn({ ffi.ptr, ffi.str, ffi.u64 }, ffi.ptr) })",
-		"local code = '\\72\\137\\248\\72\\255\\192\\195'",
-		"local p = C.mmap(nil, 4096, 3, 0x22, -1, 0)",
-		"C.memcpy(p, code, #code)",
-		"C.mprotect(p, 4096, 5)",
-		"local f = ffi.fn({ ffi.i64 }, ffi.i64)(p)",
-	}, " ")
+x86It("a function type called with a code pointer calls machine code", function()
+	-- int64_t f(int64_t x) { return x + 1 }, in the target's x86-64 ABI: SysV
+	-- passes x in rdi (mov rax, rdi = 48 89 f8), Win64 in rcx (mov rax, rcx =
+	-- 48 89 c8); both continue with inc rax; ret.  The allocator is the
+	-- target's too: POSIX mmap/mprotect, or VirtualAlloc with
+	-- PAGE_EXECUTE_READWRITE on Windows (x86 has a coherent I-cache, so no
+	-- flush is needed).  ffi.copy writes the bytes either way.
+	local codes = {
+		unix    = "'\\72\\137\\248\\72\\255\\192\\195'",
+		windows = "'\\72\\137\\200\\72\\255\\192\\195'",
+	}
+	local code = vmOs == "windows" and codes.windows or codes.unix
+	local prelude
+	if vmOs == "windows" then
+		prelude = table.concat({
+			"local K = ffi.lib('kernel32', { VirtualAlloc = ffi.fn({ ffi.ptr, ffi.u64, ffi.i32, ffi.i32 }, ffi.ptr) })",
+			"local code = " .. code,
+			"local p = K.VirtualAlloc(nil, 4096, 0x3000, 0x40)",
+			"ffi.copy(p, code, #code)",
+			"local f = ffi.fn({ ffi.i64 }, ffi.i64)(p)",
+		}, " ")
+	else
+		prelude = table.concat({
+			"local C = ffi.lib('c', { mmap = ffi.fn({ ffi.ptr, ffi.u64, ffi.i32, ffi.i32, ffi.i32, ffi.i64 }, ffi.ptr),",
+			"mprotect = ffi.fn({ ffi.ptr, ffi.u64, ffi.i32 }, ffi.i32),",
+			"memcpy = ffi.fn({ ffi.ptr, ffi.str, ffi.u64 }, ffi.ptr) })",
+			"local code = " .. code,
+			"local p = C.mmap(nil, 4096, 3, 0x22, -1, 0)",
+			"C.memcpy(p, code, #code)",
+			"C.mprotect(p, 4096, 5)",
+			"local f = ffi.fn({ ffi.i64 }, ffi.i64)(p)",
+		}, " ")
+	end
 	test.equal(p("f(41)", prelude), "42")
 end)
 

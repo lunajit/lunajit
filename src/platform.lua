@@ -20,6 +20,8 @@
 --                     riscv64-lp64d | wasm32
 --   object            elf | macho | pe | wasm
 --   has_jit           the target has a JIT in the target matrix
+--   jit_implemented   this tree has a backend and emitter for the target;
+--                     has_jit is the matrix intent, this is the implementation
 --   has_ffi           the target has a foreign-function interface
 --   has_dlopen        dynamic loading is dlopen (else LoadLibrary or none)
 --   backend           x86_64 | aarch64 | riscv64 | nil for a no-JIT target
@@ -117,6 +119,12 @@ local ABI_VALUES = {
 -- target would eventually use; this table is deliberately target-specific:
 -- Win64 and AArch64 need ABI/frame work that has not landed, so they must not
 -- silently embed the x86 SysV emitter just because the ISA matches.
+--
+-- Stage 0 (PLAN.md §14): only x86-64 Linux/macOS have a JIT.  AArch64, RISC-V,
+-- Windows x86-64, and wasm are interpreter-only in this tree, so
+-- `jit_implemented` is false for them even where `has_jit` records the matrix
+-- intent, and `jitModules` refuses to emit a bundle rather than shipping the
+-- x86 backend to another target.
 local IMPLEMENTED_TARGETS = {
 	["linux/x86_64"] = true,
 	["macos/x86_64"] = true,
@@ -175,6 +183,7 @@ local function describe(osName, archName, abi)
 		abi = target.abi,
 		object = target.object,
 		has_jit = target.has_jit,
+		jit_implemented = IMPLEMENTED_TARGETS[key] == true,
 		has_ffi = target.has_ffi,
 		has_dlopen = target.has_dlopen,
 		backend = target.backend,

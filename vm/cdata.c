@@ -11,6 +11,11 @@
 #include "strings.h"
 #include "tables.h"
 
+// The payload width of a pointer/str cdata: 8 on LP64, 4 on wasm32.  Payloads
+// are always allocated at least 8 bytes, so a 4-byte write leaves the rest
+// zeroed rather than reading the previous owner's bytes.
+#define PTR_BYTES (sizeof(void *))
+
 double scalarLoad(const uint8_t *p, int ct) {
     switch (ct) {
     case CT_F32: { float x; memcpy(&x, p, 4); return (double)x; }
@@ -23,7 +28,7 @@ double scalarLoad(const uint8_t *p, int ct) {
     case CT_U32: { uint32_t x; memcpy(&x, p, 4); return x; }
     case CT_I64: { int64_t x; memcpy(&x, p, 8); return (double)x; }
     case CT_U64: { uint64_t x; memcpy(&x, p, 8); return (double)x; }
-    case CT_PTR: { void *x; memcpy(&x, p, 8); return (double)(uintptr_t)x; }
+    case CT_PTR: { void *x; memcpy(&x, p, PTR_BYTES); return (double)(uintptr_t)x; }
     default: return 0;
     }
 }
@@ -52,7 +57,7 @@ void scalarStore(uint8_t *p, int ct, double d) {
     case CT_U32: { uint32_t x = (uint32_t)(uint64_t)(int64_t)d; memcpy(p, &x, 4); break; }
     case CT_I64: { int64_t x = (int64_t)d; memcpy(p, &x, 8); break; }
     case CT_U64: { uint64_t x = (uint64_t)d; memcpy(p, &x, 8); break; }
-    case CT_PTR: { void *x = (void *)(uintptr_t)(uint64_t)d; memcpy(p, &x, 8); break; }
+    case CT_PTR: { void *x = (void *)(uintptr_t)(uint64_t)d; memcpy(p, &x, PTR_BYTES); break; }
     default: break;
     }
 }
@@ -62,7 +67,7 @@ void *valueToPtr(Value v) {
     if (isKind(v, O_STR)) return ((Str *)asObj(v))->data;
     if (isKind(v, O_CD)) {
         CData *c = asObj(v);
-        if (c->ct->ct == CT_PTR) { void *p; memcpy(&p, c->data, 8); return p; }
+        if (c->ct->ct == CT_PTR) { void *p; memcpy(&p, c->data, PTR_BYTES); return p; }
         return c->data;
     }
     return (void *)(uintptr_t)toInt(v, "ffi: a pointer must be a string, cdata, number or nil");
@@ -78,7 +83,7 @@ static Value elemLoad(const CType *t, const uint8_t *p) {
     }
     if (t->ct == CT_PTR) {
         void *ptr;
-        memcpy(&ptr, p, 8);
+        memcpy(&ptr, p, PTR_BYTES);
         return newPtrCdata(ptr);
     }
     return num(scalarLoad(p, t->ct));
@@ -92,7 +97,7 @@ static inline const CType *cdataTarget(CData *c, Value k, uint8_t **out) {
     if (c->ct->ct == CT_PTR && c->ct->base && isNum(k)) {
         const CType *t = c->ct->base;
         void *ptr;
-        memcpy(&ptr, c->data, 8);
+        memcpy(&ptr, c->data, PTR_BYTES);
         *out = (uint8_t *)ptr + (int64_t)asNum(k) * (int64_t)t->size;
         return t;
     }
@@ -123,7 +128,7 @@ static void elemStore(const CType *t, uint8_t *p, Value v) {
         memcpy(p, ((CData *)asObj(v))->data, t->size);
     } else if (t->ct == CT_PTR) {
         void *ptr = valueToPtr(v);
-        memcpy(p, &ptr, 8);
+        memcpy(p, &ptr, PTR_BYTES);
     } else {
         scalarStore(p, t->ct, toNum(v, "ffi: a number expected for this field"));
     }
@@ -162,8 +167,8 @@ Value arithResult(Value xv, Value yv, int op, double res) {
     CData *py = isKind(yv, O_CD) ? asObj(yv) : NULL;
     if (op == ARITH_SUB && px && py && px->ct->ct == CT_PTR && py->ct->ct == CT_PTR) {
         uintptr_t x, y;
-        memcpy(&x, px->data, 8);
-        memcpy(&y, py->data, 8);
+        memcpy(&x, px->data, PTR_BYTES);
+        memcpy(&y, py->data, PTR_BYTES);
         return num((double)((intptr_t)x - (intptr_t)y));
     }
     // Pointer arithmetic must not pass through `res`: a double cannot retain
@@ -178,13 +183,13 @@ Value arithResult(Value xv, Value yv, int op, double res) {
     }
     if (p && p->ct->ct == CT_PTR && (op == ARITH_ADD || op == ARITH_SUB) && isNum(offset)) {
         uintptr_t raw;
-        memcpy(&raw, p->data, 8);
+        memcpy(&raw, p->data, PTR_BYTES);
         int64_t scale = p->ct->base ? (int64_t)p->ct->base->size : 1;
         int64_t off = (int64_t)asNum(offset) * scale;
         if (op == ARITH_SUB) off = -off;
         raw += (uintptr_t)off;
         Value v = newCdata(p->ct);
-        memcpy(((CData *)asObj(v))->data, &raw, 8);
+        memcpy(((CData *)asObj(v))->data, &raw, PTR_BYTES);
         return v;
     }
     if (!isKind(xv, O_CD) && !isKind(yv, O_CD)) return num(res);
@@ -208,11 +213,11 @@ void cdataInit(CData *c, Value v) {
         // ffi.u64 is also used to carry raw pointers for the JIT. Preserve
         // its bits rather than converting the address through a double.
         if (isKind(v, O_CD) && ((CData *)asObj(v))->ct->ct == CT_U64) {
-            memcpy(c->data, ((CData *)asObj(v))->data, 8);
+            memcpy(c->data, ((CData *)asObj(v))->data, PTR_BYTES);
             return;
         }
         void *p = valueToPtr(v);
-        memcpy(c->data, &p, 8);
+        memcpy(c->data, &p, PTR_BYTES);
         return;
     }
     if (isKind(v, O_CD)) {
@@ -222,7 +227,7 @@ void cdataInit(CData *c, Value v) {
         // Preserve all address bits when a pointer becomes ffi.u64. Lua
         // numbers cannot represent arbitrary 64-bit virtual addresses.
         if (c->ct->ct == CT_U64 && s->ct->ct == CT_PTR) {
-            memcpy(c->data, s->data, 8);
+            memcpy(c->data, s->data, PTR_BYTES);
             return;
         }
         scalarStore(c->data, c->ct->ct, scalarLoad(s->data, s->ct->ct));

@@ -27,7 +27,7 @@ bool getByteCdata(Value t, Value k, Value *out) {
     int64_t i = (int64_t)d;
     if (i < 0 || (double)i != d) return false;
     void *p;
-    memcpy(&p, cdata->data, 8);
+    memcpy(&p, cdata->data, sizeof p);   // 4 bytes on wasm32, 8 on LP64
     *out = num((double)((uint8_t *)p)[i]);
     return true;
 }
