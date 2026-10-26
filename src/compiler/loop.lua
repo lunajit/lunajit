@@ -33,6 +33,13 @@ local compileExprList = expr.compileExprList
 -- time, like B2's LJ_NOCMPK (expr.lua).
 local tforFusion = not (os.getenv and os.getenv("LJ_NOTFORCALL"))
 
+-- A body that contains a call can still take the FFLOOP back edge: a call
+-- writes results at and above its base register and never below it, and the
+-- body's call bases are allocated above the loop state.  LJ_NOFFCALL=1 keeps
+-- the pre-change conservative `any call writes everything` rule so the two
+-- streams can be A/B measured on one build, like the other LJ_NO* switches.
+local ffloopCalls = not (os.getenv and os.getenv("LJ_NOFFCALL"))
+
 local compileStmt
 
 --- Ops that write their destination register R[ins[2]]; everything else writes
@@ -46,20 +53,31 @@ for _, op in ipairs({
 	Op.ADDK, Op.SUBK, Op.MULK, Op.MODK,
 	Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.SAR,
 	Op.CONCAT, Op.EQ, Op.LT, Op.LE, Op.EQK, Op.LTK, Op.LEK,
-	Op.CLOSURE, Op.GETUPV,
+	Op.CLOSURE, Op.GETUPV, Op.FLOOP, Op.FFLOOP,
 }) do WRITES_A[op] = true end
 
---- True when executing `ins` can write register `reg` (conservative: dynamic
---- ops count as writing anything).
+--- True when executing `ins` can write register `reg`.  Register writes are
+--- exact; a call is the one dynamic op, and it only ever writes at or above
+--- its frame base.
 local function opWritesReg(ins, reg)
 	local op, a = ins[1], ins[2]
-	if op == Op.CALL or op == Op.VARARG then return true end
+	-- A call writes results at and above its base register (the VM passes
+	-- &R[a] as the result area for every callee kind and never writes below
+	-- it), so a register below the base survives.  The body allocates its call
+	-- bases above the loop state, which is why this is enough to make a
+	-- body containing calls FFLOOP-eligible.
+	if op == Op.CALL or op == Op.VARARG then
+		if not ffloopCalls then return true end
+		return reg >= a
+	end
 	-- TFORCALL writes the control slot and the loop variables; its span is
 	-- a+2 .. a+1+c (see compileGenericFor).
 	if op == Op.TFORCALL then
 		return reg >= a + 2 and reg <= a + 1 + ins[4]
 	end
 	if op == Op.FPREP then return reg >= a and reg <= a + 2 end
+	-- NEWREC leaves the callee in R[a] and writes the record to R[a + 1].
+	if op == Op.NEWREC then return reg == a + 1 end
 	-- SELF also writes the slot after its destination, so it is not `a` alone.
 	if op == Op.SELF then return reg == a or reg == a + 1 end
 	return WRITES_A[op] and a == reg

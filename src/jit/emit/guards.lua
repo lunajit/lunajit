@@ -23,7 +23,12 @@ function M.install(e)
 	local bailSeq = 0
 
 	local function bailAt()
-		m:mov(rax, e.curOp)   -- the 1-based op to resume at
+		-- A region's bail returns a pc to the interpreter, which runs in the
+		-- original bytecode's pc space; expansion only changed the JIT's view.
+		-- The reverse map resumes at the op that owns the expanded pc, so a
+		-- fused prelude's halves are never re-entered separately.
+		local pc = region and region.bail and region.bail[e.curOp] or e.curOp
+		m:mov(rax, pc)   -- the 1-based op to resume at
 		m:jmp("bail")
 	end
 	local function bailTo()

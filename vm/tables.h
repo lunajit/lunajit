@@ -87,8 +87,9 @@ static inline Value tabGet(Table *t, Value k) {
 // either: __index can answer, and a negative result would have to name the
 // table it was about, which is exactly the pointer this cache refuses to hold.
 typedef struct {
-    uint32_t cap;   // table hash capacity the entry was filled for; 0 = empty
-    uint32_t slot;  // index into that capacity's slot array
+    const uint8_t *code; // owning proto's bytecode; a pc alone collides across protos
+    uint32_t cap;        // table hash capacity the entry was filled for; 0 = empty
+    uint32_t slot;       // index into that capacity's slot array
 } TabFieldIC;
 
 // LJ_NOIC=1 disables the cache (no lookup, no fill): the bisection knob for
@@ -97,23 +98,28 @@ typedef struct {
 #define TABFIELD_IC_SIZE ((uint32_t)1 << TABFIELD_IC_BITS)
 #define TABFIELD_IC_MASK (TABFIELD_IC_SIZE - 1)
 
-static inline TabFieldIC *tabFieldEntry(TabFieldIC *cache, uint32_t pc) {
-    return &cache[pc & TABFIELD_IC_MASK];
+static inline TabFieldIC *tabFieldEntry(TabFieldIC *cache, uint32_t pc,
+                                        const uint8_t *code) {
+    uint32_t h = pc * 0x9E3779B1u ^ (uint32_t)((uintptr_t)code >> 2);
+    return &cache[h & TABFIELD_IC_MASK];
 }
 
 // A validated hit: only when the table still has the capacity the entry was
 // filled for, the slot is in bounds, it holds this exact key, and the value is
 // not nil.  A nil value is a delete, which must fall back to the plain path, so
 // it is a miss here.
-static inline Slot *tabFieldHit(TabFieldIC *e, Table *t, Value k) {
-    if (e->cap != t->cap || e->slot >= t->cap) return NULL;
+static inline Slot *tabFieldHit(TabFieldIC *e, Table *t, Value k,
+                                const uint8_t *code) {
+    if (e->code != code || e->cap != t->cap || e->slot >= t->cap) return NULL;
     Slot *s = &t->slots[e->slot];
     if (s->key != k || isNil(s->val)) return NULL;
     return s;
 }
 
 // Records that `t->slots[slot]` answers `k`, the shape found by findSlot.
-static inline void tabFieldSet(TabFieldIC *e, Table *t, Slot *s) {
+static inline void tabFieldSet(TabFieldIC *e, Table *t, Slot *s,
+                               const uint8_t *code) {
+    e->code = code;
     e->cap = t->cap;
     e->slot = (uint32_t)(s - t->slots);
 }

@@ -213,6 +213,7 @@ test.it("the default JIT manifest is the existing x86-64 module order", function
 		{ "lj.jit.emit.ops",           "src/jit/emit/ops.lua" },
 		{ "lj.jit.emit",               "src/jit/emit/init.lua" },
 		{ "lj.jit.codegen",  "src/jit/codegen.lua" },
+		{ "lj.jit.expand",   "src/jit/expand.lua" },
 		{ "lj.jit.exec",     "src/jit/exec.lua" },
 		{ "lj.jit",          "src/jit/init.lua" },
 	})

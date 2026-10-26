@@ -4,6 +4,7 @@
 #include "gc.h"
 #include "prof.h"
 #include "tables.h"
+#include "interp.h"
 
 Table *newTable(void) {
     Table *t = gcAlloc(sizeof(Table), O_TAB);
@@ -34,6 +35,7 @@ Table *newTablePrealloc(uint32_t arraySize, uint32_t hashSize) {
         Value *arr = malloc(cap * sizeof(Value));
         if (!arr) fail("out of memory");
         gcSideAlloc((size_t)cap * sizeof(Value));
+        gcSideOwnerAdd(t);
         // No nil fill: only slots below `alen` are ever read (tabGet's array
         // fast path, tabLen, next, the collector's mark loop, and the JIT's
         // inline paths all stop at alen), and alen is 0 here.  Clearing the
@@ -53,6 +55,7 @@ Table *newTablePrealloc(uint32_t arraySize, uint32_t hashSize) {
             Slot *slots = malloc(cap * sizeof(Slot));
             if (!slots) fail("out of memory");
             gcSideAlloc((size_t)cap * sizeof(Slot));
+            gcSideOwnerAdd(t);
             for (uint32_t i = 0; i < cap; i++) slots[i].key = slots[i].val = NIL;
             t->slots = slots;
             t->cap = cap;
@@ -77,6 +80,10 @@ static bool tabHas(Table *t, Value k) {
 
 void tabSet(Table *t, Value key, Value v) {
     if (profEnabled) profSlow(SLOW_TABSET);
+    // Every write path funnels through here or setTabFast; this one also covers
+    // rawset, __newindex handlers, insertions and rehashes, all of which can
+    // rebind a global.
+    if (globals == obj(t)) globalsVersion++;
     if (isNil(key)) fail("table index is nil");
     if (isNum(key) && asNum(key) != asNum(key)) fail("table index is NaN");
     // Immutable tables reject stores here, the single gate every write path
@@ -106,6 +113,7 @@ void tabSet(Table *t, Value key, Value v) {
                 Value *arr = realloc(t->arr, cap * sizeof(Value));
                 if (!arr) fail("out of memory");
                 gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
+                if (!t->acap) gcSideOwnerAdd(t);   // realloc grew a fresh buffer, not a live one
                 // The tail past `alen` is unreachable (see newTablePrealloc),
                 // and this branch only ever appends at alen+1, so the new slots
                 // are written before anything can read them.
@@ -126,6 +134,7 @@ void tabSet(Table *t, Value key, Value v) {
         Slot *slots = malloc(cap * sizeof(Slot));
         if (!slots) fail("out of memory");
         gcSideAlloc((size_t)cap * sizeof(Slot));
+        if (t->slots == t->small) gcSideOwnerAdd(t);   // replacing the inline slots, if any
         for (uint32_t i = 0; i < cap; i++) slots[i].key = slots[i].val = NIL;
         uint32_t n = 0;
         for (uint32_t i = 0; i < t->cap; i++) {

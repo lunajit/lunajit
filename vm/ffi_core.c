@@ -148,17 +148,23 @@ void ffiSplitArgs(const CallArgs *a, int maxInt, int maxFp,
 
 // Converts one Value into its positional slot.  The ABI unit decides which
 // register or stack slot that position becomes.
-static void ffiMarshal(Value v, int type, CallArgs *a, int index) {
+//
+// The scalar cases test the common Value shape inline before falling back to
+// the converters.  toNum/toInt and valueToPtr live in another unit, so each one
+// is a real call with its own argument checks; a memcpy through the ffi passes
+// three of them per call and the benchmark's table.concat issues two calls per
+// element.
+static inline void ffiMarshal(Value v, int type, CallArgs *a, int index) {
     a->cls[index] = FFI_CLS_INT;
     switch (type) {
     case F_DOUBLE: {
-        double d = toNum(v, "ffi: a number argument expected");
+        double d = isNum(v) ? asNum(v) : toNum(v, "ffi: a number argument expected");
         a->cls[index] = FFI_CLS_FP;
         memcpy(&a->arg[index], &d, 8);
         return;
     }
     case F_F32: {
-        float f = (float)toNum(v, "ffi: a number argument expected");
+        float f = (float)(isNum(v) ? asNum(v) : toNum(v, "ffi: a number argument expected"));
         uint64_t bits = 0;
         // Passed raw in the low 32 bits of the register; the callee ignores the
         // upper half for a float parameter.
@@ -168,17 +174,27 @@ static void ffiMarshal(Value v, int type, CallArgs *a, int index) {
         return;
     }
     case F_STR:
-        if (!isKind(v, O_STR) && !isKind(v, O_CD)) fail("ffi: a string argument expected");
-        a->arg[index] = (uint64_t)(uintptr_t)valueToPtr(v);
+        if (isKind(v, O_STR))
+            a->arg[index] = (uint64_t)(uintptr_t)((Str *)asObj(v))->data;
+        else if (!isKind(v, O_CD))
+            fail("ffi: a string argument expected");
+        else
+            a->arg[index] = (uint64_t)(uintptr_t)valueToPtr(v);
         return;
     case F_PTR:
-        a->arg[index] = (uint64_t)(uintptr_t)valueToPtr(v);
+        if (isNum(v))
+            a->arg[index] = (uint64_t)(int64_t)asNum(v);
+        else if (isKind(v, O_STR))
+            a->arg[index] = (uint64_t)(uintptr_t)((Str *)asObj(v))->data;
+        else
+            a->arg[index] = (uint64_t)(uintptr_t)valueToPtr(v);
         return;
     case F_BOOL:
         a->arg[index] = isFalsy(v) ? 0 : 1;
         return;
     default:
-        a->arg[index] = (uint64_t)toInt(v, "ffi: a number argument expected");
+        a->arg[index] = isNum(v) ? (uint64_t)(int64_t)asNum(v)
+                                 : (uint64_t)toInt(v, "ffi: a number argument expected");
         return;
     }
 }

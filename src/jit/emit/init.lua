@@ -184,7 +184,7 @@ function M.compile(plan)
 			m:load(rax, rbp, slot(r))
 			m:store(r13, 8 * r, rax)
 		end
-		m:mov(rax, last + 1)
+		m:mov(rax, region.exit or (last + 1))
 		e.epilogue()
 		m:label("bail")
 		e.flushSlots()

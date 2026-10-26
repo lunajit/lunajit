@@ -75,6 +75,31 @@ local Op = {
 	GETUPV2    = 54, -- R[a] = upvalue[b]; R[a+1] = upvalue[c]
 	JT         = 55, -- R[a] = not R[a]; if the old R[a] was truthy then pc += b (WIDE, signed)
 	MOVE2      = 56, -- R[a] = R[b]; R[a+1] = R[c]
+	CALLG      = 57, -- R[a] = _G[K[k]]; CALL R[a], shape
+	CALL1      = 58, -- R[a+1] = R[s]; CALL R[a], 2, c
+	GETUPVFIELD= 59, -- R[a] = upvalue[up][K[k]]
+	CALLG1     = 60, -- R[a]=_G[K[k]]; R[a+1]=R[s]; CALL 1/1
+	CALLU      = 61, -- R[a]=upvalue[up]; CALL shape
+	CALLU1SUB  = 62, -- R[a]=upvalue[up](R[b]-K[k]); 1/1
+	SELFCALL1  = 63, -- SELF + one argument call, 1 result
+	MODKADDK   = 64, -- R[a] = R[b] % K[c&15] + K[c>>4]
+	MULKMODK   = 65, -- R[a] = (R[b] * K[c&15]) % K[c>>4]
+	EQKJF      = 66, -- R[a] = R[a] == K[b]; if false jump (WIDE? no, signed8)
+	ADDLOOP    = 67, -- R[a]+=R[b]; numeric-for control at a+1, branch c
+	TYPEEQ     = 68, -- type(R[b]) == K[c&15], branch c>>4
+	TABADD     = 69, -- R[a] += R[b][R[c]]
+	LTKJF      = 70, -- if not (R[a] < K[b]) jump c; result dead
+	LEKJF      = 71, -- if not (R[a] <= K[b]) jump c; result dead
+	MULSETTAB  = 72, -- R[a][R[b]] = R[b] * K[c]
+	GETFIELD2  = 73, -- R[a],R[a+1] = two tables' field c>>4
+	MULSETTABLOOP = 74,
+	TABADDLOOP = 75,
+	MULKMODADDLOOP = 76,
+	UPVADD = 77,
+	FIELDADD = 78,
+	FIELDMUL = 79,
+	NEWTAB2 = 80,
+	CALL0 = 81,
 }
 
 --- Ops whose b operand is a 16-bit field spanning encoded bytes 3-4.
@@ -309,5 +334,115 @@ function Proto:jmpIfTrue(a, offset) return self:emit(Op.JT, a, offset, 0) end
 
 --- R[dst] = R[src1]; R[dst+1] = R[src2].
 function Proto:move2(dst, src1, src2) return self:emit(Op.MOVE2, dst, src1, src2) end
+
+--- R[dst] = globals[K[k]], then a call at dst.  `shape` packs both CALL counts:
+--- `nargs + 1 | ((nres + 1) << 4)`.
+function Proto:callGlobal(dst, k, nargs, nres)
+	return self:emit(Op.CALLG, dst, k, (nargs + 1) + (nres + 1) * 16)
+end
+
+--- R[dst + 1] = R[src], then the one-argument call based at dst; the result
+--- count is `nres` (0 would mean "all results", which the encoding excludes).
+function Proto:callOne(dst, src, nres)
+	return self:emit(Op.CALL1, dst, src, nres + 1)
+end
+
+--- R[dst] = upvalue[up][K[k]].
+function Proto:getUpvalField(dst, up, k) return self:emit(Op.GETUPVFIELD, dst, up, k) end
+
+--- R[dst] = globals[K[k]], R[dst + 1] = R[src], then a one-argument call with
+--- one wanted result at dst.
+function Proto:callGlobal1(dst, k, src) return self:emit(Op.CALLG1, dst, k, src) end
+
+--- R[dst] = upvalue[up], then a call at dst.  `shape` packs both CALL counts:
+--- `nargs + 1 | ((nres + 1) << 4)`.
+function Proto:callUpval(dst, up, nargs, nres)
+	return self:emit(Op.CALLU, dst, up, (nargs + 1) + (nres + 1) * 16)
+end
+
+--- R[dst] = upvalue[up], R[dst + 1] = R[src] - K[k], then a one-argument call
+--- with one wanted result.  The register and the constant index share a byte.
+function Proto:callUpvalSub(dst, up, src, k)
+	return self:emit(Op.CALLU1SUB, dst, up, src + k * 16)
+end
+
+--- R[dst] = R[tbl][K[k]], R[dst + 1] = R[tbl], R[dst + 2] = R[src], then a
+--- one-argument call with one wanted result.  The method index and the argument
+--- register share a byte.
+function Proto:selfCall1(dst, tbl, k, src)
+	return self:emit(Op.SELFCALL1, dst, tbl, src * 16 + k)
+end
+
+--- R[dst] = R[src] % K[k1] + K[k2]; both constant indexes share a byte.
+function Proto:modKAddK(dst, src, k1, k2)
+	return self:emit(Op.MODKADDK, dst, src, k1 + k2 * 16)
+end
+
+--- R[dst] = (R[src] * K[k1]) % K[k2].
+function Proto:mulKModK(dst, src, k1, k2)
+	return self:emit(Op.MULKMODK, dst, src, k1 + k2 * 16)
+end
+
+--- R[dst] = R[dst] == K[k]; if false, pc += offset.  The branch offset is one
+--- signed byte.
+function Proto:eqkBranch(dst, k, offset)
+	return self:emit(Op.EQKJF, dst, k, offset)
+end
+
+--- R[dst] += R[src], then the numeric-for control at R[dst + 1] (counter),
+--- R[dst + 2] (limit) and R[dst + 3] (step); branch if it loops.  The branch
+--- offset is one signed byte.
+function Proto:addLoop(dst, src, offset)
+	return self:emit(Op.ADDLOOP, dst, src, offset)
+end
+
+--- type(R[src]) == K[kname], then branch if false.  The constant index and the
+--- forward branch offset (1..15) share one byte, and the boolean is written to
+--- R[dst].
+function Proto:typeEq(dst, src, kname, offset)
+	return self:emit(Op.TYPEEQ, dst, src, kname + offset * 16)
+end
+
+--- R[dst] = R[dst] + R[tbl][R[key]], with GETTAB-then-ADD semantics.
+function Proto:tabAdd(dst, tbl, key) return self:emit(Op.TABADD, dst, tbl, key) end
+
+--- if not R[dst] < K[k] then pc += offset.  The boolean is not written, so the
+--- source's comparison result must be dead; the offset is one signed byte.
+function Proto:ltkBranch(dst, k, offset) return self:emit(Op.LTKJF, dst, k, offset) end
+
+--- if not R[dst] <= K[k] then pc += offset.
+function Proto:lekBranch(dst, k, offset) return self:emit(Op.LEKJF, dst, k, offset) end
+
+--- R[tbl][R[key]] = R[key] * K[k], with MUL-then-SETTAB semantics.
+function Proto:mulSetTab(tbl, key, k) return self:emit(Op.MULSETTAB, tbl, key, k) end
+
+--- R[dst] = R[tbl][K[k]] and R[dst + 1] = R[other][K[k]]: two reads of one
+--- constant key, with `other` and `k` sharing a byte (both up to 15).
+function Proto:getFieldPair(dst, tbl, other, k)
+	return self:emit(Op.GETFIELD2, dst, tbl, other + k * 16)
+end
+
+--- R[dst] = upvalue[up] + K[k], and upvalue[up] = R[dst] (ADDK semantics).
+function Proto:upvAdd(dst, up, k) return self:emit(Op.UPVADD, dst, up, k) end
+
+--- R[dst] = R[tbl][K[k]] + R[other][K[k]] (two tables, one key).
+function Proto:fieldAdd(dst, tbl, other, k)
+	return self:emit(Op.FIELDADD, dst, tbl, other + k * 16)
+end
+
+--- R[dst] = R[tbl][K[k]] * R[other][K[k]].
+function Proto:fieldMul(dst, tbl, other, k)
+	return self:emit(Op.FIELDMUL, dst, tbl, other + k * 16)
+end
+
+--- R[dst] = { K[k1] = R[v1], K[k2] = R[v2] }: a fresh table with two named
+--- fields, built without the two stores.
+function Proto:newTable2(dst, v1, k1, v2, k2)
+	return self:emit(Op.NEWTAB2, dst, v1 + k1 * 16, v2 + k2 * 16)
+end
+
+--- R[dst] = R[src]; CALL dst,1,nres+1: a call with no arguments whose callee
+--- is loaded straight into the call's base register.
+function Proto:call0(dst, src, nres) return self:emit(Op.CALL0, dst, src, nres + 1) end
 
 return Proto

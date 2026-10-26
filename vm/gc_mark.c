@@ -1,6 +1,6 @@
 // lj — the mark/sweep half of the garbage collector.
 //
-// Allocation and the C-stack base live in gc.c; gc_internal.h is the private
+// Allocation and the block layout live in gc.c; gc_internal.h is the private
 // interface between them.
 
 #include <setjmp.h>
@@ -35,19 +35,29 @@ int rootCount;
 // all that keeps the object alive.  A plain Value array cannot be used here:
 // the pinned object is the FFun itself, and the address may be stale or bogus
 // by the time Lua hands it over, so the pin is an object pointer checked
-// against the heap list rather than a dereference.
+// against the heap rather than a dereference.
 static void **pinned;
 static size_t pinnedCount, pinnedCap;
+
+bool gcIsHeapObject(const void *p) {
+    uintptr_t a = (uintptr_t)p;
+    if (a & 15) return false;
+    GcBlock *block = gcBlockOf(a);
+    if (block) return gcSlotSet(block, p);
+    // Oversized objects are malloc'd outside the arena.  There are few, and
+    // this test runs only when the JIT pins an address.
+    for (size_t i = 0; i < gcDirectCount; i++)
+        if (gcDirect[i] == (GcLink *)p) return true;
+    return false;
+}
 
 bool gcPinAt(void *addr) {
     if (!addr) return false;
     for (size_t i = 0; i < pinnedCount; i++)
         if (pinned[i] == addr) return true;   // already pinned
-    // Pointer comparisons only: gcMarkObj's heap-set check is the same
-    // reason.  A foreign or stale address must not crash the VM.
-    GcLink *o = heapHead;
-    while (o && o != addr) o = o->next;
-    if (!o) return false;
+    // Pointer comparisons only: gcIsHeapObject's block test is the same reason.
+    // A foreign or stale address must not crash the VM.
+    if (!gcIsHeapObject(addr)) return false;
     if (pinnedCount == pinnedCap) {
         size_t cap = pinnedCap ? pinnedCap * 2 : 64;
         void **grown = realloc(pinned, cap * sizeof *grown);
@@ -98,29 +108,56 @@ void gcAtSweep(void (*fn)(void)) {
 typedef struct FinNode { Value fin, target; struct FinNode *next; } FinNode;
 static FinNode *finQueue;
 
-// Heap membership set, built at the start of each collection so the conservative
-// C-stack scan can tell heap objects from lookalike words.
-static GcLink **heapSet;
-static size_t heapSetCap;
+// Oversized objects live outside the block bitmap, so membership probes this
+// hash set, built at the start of each collection.  `directSetMask == 0` means
+// there are none, the common case.
+static GcLink **directSet;
+static size_t directSetAlloc, directSetMask;
 
-static void heapSetInsert(GcLink *o) {
-    size_t i = (uintptr_t)o >> 4 & (heapSetCap - 1);
-    while (heapSet[i]) i = (i + 1) & (heapSetCap - 1);
-    heapSet[i] = o;
+static void directSetBuild(void) {
+    if (!gcDirectCount) { directSetMask = 0; return; }
+    size_t want = 64;
+    while (want < gcDirectCount * 2) want *= 2;
+    if (want > directSetAlloc) {
+        GcLink **grown = realloc(directSet, want * sizeof *grown);
+        if (!grown) fail("out of memory");
+        directSet = grown;
+        directSetAlloc = want;
+    }
+    memset(directSet, 0, want * sizeof *directSet);
+    directSetMask = want - 1;
+    for (size_t j = 0; j < gcDirectCount; j++) {
+        GcLink *o = gcDirect[j];
+        size_t i = ((uintptr_t)o >> 4) & directSetMask;
+        while (directSet[i]) i = (i + 1) & directSetMask;
+        directSet[i] = o;
+    }
 }
 
-static bool heapSetHas(GcLink *o) {
-    size_t i = (uintptr_t)o >> 4 & (heapSetCap - 1);
-    while (heapSet[i] && heapSet[i] != o) i = (i + 1) & (heapSetCap - 1);
-    return heapSet[i] == o;
+static bool directHas(const void *p) {
+    if (!directSetMask) return false;
+    size_t i = ((uintptr_t)p >> 4) & directSetMask;
+    while (directSet[i]) {
+        if (directSet[i] == p) return true;
+        i = (i + 1) & directSetMask;
+    }
+    return false;
 }
 
 void gcMarkObj(void *p) {
     GcLink *o = p;
-    // heapSetHas only compares pointers, and must run before o is dereferenced,
-    // because the conservative scan feeds us garbage words.
-    if (!o || !heapSetHas(o) || o->gcMark) return;
+    // The membership test only compares pointers, and must run before o is
+    // dereferenced, because the conservative scan feeds us garbage words.
+    if (!o || ((uintptr_t)o & 15)) return;
+    GcBlock *block = gcBlockOf((uintptr_t)o);
+    if (block) {
+        if (!gcSlotSet(block, o)) return;
+    } else if (!directHas(o)) {
+        return;
+    }
+    if (o->gcMark) return;
     o->gcMark = 1;
+    if (block) block->live++;
     switch (o->kind) {
     case O_STR:
     case O_NAT:
@@ -195,33 +232,63 @@ static void markCStack(void) {
     setjmp(jb);
     uintptr_t top = (uintptr_t)&jb & ~(sizeof(void *) - 1);
     uintptr_t bottom = (uintptr_t)stackBottom;
+    // Most words here are stack data and saved registers, not heap pointers.
+    // Reject those inline: an unaligned word cannot be an object, and only a
+    // word the block bitmap (or the oversized-object set) calls live goes on to
+    // the expensive path.
     for (uintptr_t p = top; p < bottom; p += sizeof(void *)) {
         uintptr_t w = *(uintptr_t *)p;
-        if (isObj(w)) gcMarkObj(asObj(w));
-        else gcMarkObj((void *)w);
+        if (isObj(w)) w = (uintptr_t)asObj((Value)w);
+        if (w & 15) continue;
+        GcBlock *block = gcBlockOf(w);
+        if (block ? gcSlotSet(block, (void *)w) : directHas((void *)w))
+            gcMarkObj((void *)w);
     }
+}
+
+// Releases the malloc'd memory an object owns.  Returns the number of side
+// buffers released, which is what the block's owner count was raised by for a
+// table (see gcSideOwnerAdd).
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline unsigned gcReleaseFields(GcLink *o) {
+    switch (o->kind) {
+    case O_TAB: {
+        Table *table = (Table *)o;
+        unsigned buffers = (table->arr != NULL) + (table->slots != table->small);
+        gcSideFree((size_t)table->acap * sizeof(Value));
+        free(table->arr);
+        if (table->slots != table->small) {
+            gcSideFree((size_t)table->cap * sizeof(Slot));
+            free(table->slots);
+        }
+        return buffers;
+    }
+    case O_STR: {
+        Str *s = (Str *)o;
+        if (s->data != s->small) { gcSideFree((size_t)s->len + 1); free(s->data); }
+        break;
+    }
+    case O_PRO: {
+        Proto *proto = (Proto *)o;
+        free(proto->upvals); free(proto->consts); free(proto->code);
+        free(proto->lines); free(proto->cols);
+        break;
+    }
+    case O_CT: {
+        CType *ctype = (CType *)o;
+        free(ctype->fields); free(ctype->sig);
+        break;
+    }
+    default: break;   // O_CLO, O_UPV, O_NAT, O_FFN, O_CD own nothing here
+    }
+    return 0;
 }
 
 #ifdef LJ_GC_FULL_CLEANUP
 static void gcFinalize(GcLink *o) {
-    switch (o->kind) {
-    case O_STR: {
-        Str *s = (Str *)o;
-        if (s->data != s->small) free(s->data);
-        break;
-    }
-    case O_TAB: {
-        Table *t = (Table *)o;
-        free(t->arr);
-        if (t->slots != t->small) free(t->slots);
-        break;
-    }
-    case O_CLO:   break;  // the upvalue-pointer array is inline after Closure
-    case O_PRO:   free(((Proto *)o)->upvals); free(((Proto *)o)->consts); free(((Proto *)o)->code);
-                  free(((Proto *)o)->lines); free(((Proto *)o)->cols); break;
-    case O_CT:    free(((CType *)o)->fields); free(((CType *)o)->sig); break;
-    case O_NAT: case O_FFN: case O_CD: case O_UPV: break;
-    }
+    gcReleaseFields(o);
 }
 #endif
 
@@ -257,21 +324,80 @@ void gcDrainFinalizers(void) {
     draining = false;
 }
 
+// Recycles a block whose objects are all dead, none on a free list, and none
+// owning a side buffer: the whole megabyte becomes bump space again without a
+// single object header being read.
+static void gcReclaimBlock(GcBlock *block) {
+    // Its freed slots are just unused extents now: unlinking the class lists
+    // and dropping the heads is all the cleanup they need.
+    for (int c = 0; c < GC_NCLASS; c++) {
+        if (block->freeHead[c]) {
+            gcClassUnlink(block, c);
+            block->freeHead[c] = NULL;
+        }
+    }
+    block->objects = NULL;
+    block->live = block->sideBufs = block->keepWalk = 0;
+    memset(block->bits, 0, GC_BLOCK_BITS * sizeof(uint64_t));
+    if (block == gcBumpBlock) {
+        // The current bump block is the common case for a churning heap.
+        gcBump = block->data;
+        gcBumpEnd = block->data + GC_BLOCK_CAP;
+    } else {
+        block->freeNext = gcFreeBlocks;
+        gcFreeBlocks = block;
+    }
+}
+
+// Sweeps one block by object extents.  `live` accumulates the live count;
+// `cdataKeep` compacts the cdata array, whose entries are visited here and in
+// the oversized-object pass.
+static void gcSweepBlock(GcBlock *block, size_t *live, size_t *cdataKeep) {
+    if (block->objects && block->live == 0
+        && block->sideBufs == 0 && block->keepWalk == 0) {
+        gcReclaimBlock(block);
+        return;
+    }
+    // The block's own list is in address order within one contiguous megabyte,
+    // so this is a walk a prefetcher can follow: start the next header's fetch
+    // as soon as its address is known and the sweep is not one cold miss per
+    // object.
+    GcLink *o = block->objects;
+    GcLink *keep = NULL;
+    if (o) __builtin_prefetch(o);
+    while (o) {
+        GcLink *next = o->next;
+        if (next) __builtin_prefetch(next);
+        if (o->gcMark) {
+            o->gcMark = 0;
+            (*live)++;
+            o->next = keep;
+            keep = o;
+            if (o->kind == O_CD) gcCdata[(*cdataKeep)++] = o;
+        } else {
+            unsigned buffers = gcReleaseFields(o);
+            if (buffers) block->sideBufs = block->sideBufs >= buffers
+                                         ? block->sideBufs - buffers : 0;
+            gcSlotClear(block, o);
+            int c = o->gcClass;
+            if (!block->freeHead[c]) gcClassLink(block, c);
+            o->next = block->freeHead[c];
+            block->freeHead[c] = o;
+        }
+        o = next;
+    }
+    block->objects = keep;
+}
+
 void gcCollect(void) {
     if (!stackBottom) return;   // before gcInit: nothing to do yet
 
     size_t heapBefore = heapCount;
 
-    size_t want = 16;
-    while (want < heapCount * 2) want *= 2;
-    if (want > heapSetCap) {
-        free(heapSet);
-        heapSet = malloc(want * sizeof(GcLink *));
-        if (!heapSet) fail("out of memory");
-        heapSetCap = want;
-    }
-    memset(heapSet, 0, heapSetCap * sizeof(GcLink *));
-    for (GcLink *o = heapHead; o; o = o->next) heapSetInsert(o);
+    for (GcBlock *block = gcBlocks; block; block = block->next) block->live = 0;
+    // Only the oversized objects need a side set: class-sized ones are covered
+    // by their block's bitmap, which costs nothing to consult here.
+    directSetBuild();
 
     for (int i = 0; i < rootCount; i++) gcMark(*roots[i]);
     for (size_t i = 0; i < pinnedCount; i++) gcMarkObj(pinned[i]);
@@ -283,14 +409,16 @@ void gcCollect(void) {
         gcMark(node->target);
     }
     markCStack();
-    // Structures outside the heap list drop their dead members now, while the
-    // mark bits are still valid and before anything is freed.
+    // Structures outside the heap drop their dead members now, while the mark
+    // bits are still valid and before anything is freed.
     for (int i = 0; i < sweepHookCount; i++) sweepHooks[i]();
 
     // A dead cdata with an armed finalizer stays alive (disarmed and queued)
-    // until gcDrainFinalizers runs the callback.
-    for (GcLink *o = heapHead; o; o = o->next) {
-        if (!o->gcMark && o->kind == O_CD && !isNil(((CData *)o)->fin)) {
+    // until gcDrainFinalizers runs the callback.  Only cdata can carry a
+    // finalizer, and the side array lists them all.
+    for (size_t i = 0; i < gcCdataCount; i++) {
+        GcLink *o = gcCdata[i];
+        if (!o->gcMark && !isNil(((CData *)o)->fin)) {
             Value fin = ((CData *)o)->fin;
             // The callback runs with this cdata as its argument, so everything
             // it can observe must survive the sweep; marking the header alone
@@ -301,61 +429,27 @@ void gcCollect(void) {
         }
     }
 
-    size_t live = 0;
-    // The free lists are rebuilt as tails and spliced in once at the end.
-    GcLink *newTail[GC_NCLASS];
-    for (int c = 0; c < GC_NCLASS; c++) newTail[c] = NULL;
-    GcLink **link = &heapHead;
-    while (*link) {
-        GcLink *o = *link;
+    size_t live = 0, cdataKeep = 0;
+    for (GcBlock *block = gcBlocks; block; block = block->next)
+        gcSweepBlock(block, &live, &cdataKeep);
+
+    // Oversized objects are individually malloc'd and freed.
+    size_t directKeep = 0;
+    for (size_t i = 0; i < gcDirectCount; i++) {
+        GcLink *o = gcDirect[i];
         if (o->gcMark) {
             o->gcMark = 0;
             live++;
-            link = &o->next;
+            gcDirect[directKeep++] = o;
+            if (o->kind == O_CD) gcCdata[cdataKeep++] = o;
             continue;
         }
-        *link = o->next;
-        heapCount--;
-        switch (o->kind) {
-        case O_TAB: {
-            Table *table = (Table *)o;
-            gcSideFree((size_t)table->acap * sizeof(Value));
-            if (table->slots != table->small) {
-                gcSideFree((size_t)table->cap * sizeof(Slot));
-                free(table->slots);
-            }
-            if (table->arr) free(table->arr);
-            break;
-        }
-        case O_STR: {
-            Str *s = (Str *)o;
-            if (s->data != s->small) { gcSideFree((size_t)s->len + 1); free(s->data); }
-            break;
-        }
-        case O_PRO: {
-            Proto *proto = (Proto *)o;
-            free(proto->upvals); free(proto->consts); free(proto->code);
-            free(proto->lines); free(proto->cols);
-            break;
-        }
-        case O_CT: {
-            CType *ctype = (CType *)o;
-            free(ctype->fields); free(ctype->sig);
-            break;
-        }
-        default: break;   // O_CLO, O_UPV, O_NAT, O_FFN, O_CD own nothing here
-        }
-        // Class-sized objects go on their class's free list; only oversized ones
-        // are freed.
-        if (o->gcClass == GC_DIRECT) free(o);
-        else {
-            int c = o->gcClass;
-            if (newTail[c]) newTail[c]->next = o;
-            else gcFree[c] = o;
-            o->next = NULL;
-            newTail[c] = o;
-        }
+        gcReleaseFields(o);
+        free(o);
     }
+    gcDirectCount = directKeep;
+    gcCdataCount = cdataKeep;
+    heapCount = live;
     gcSideThreshold = gcSideBytes + (1u << 24);
 
     // The threshold bounds the ratio of garbage to live data, which is what peak
@@ -382,31 +476,48 @@ void gcAtShutdown(void (*fn)(void)) {
 void gcShutdown(void) {
     // No mark-sweep at exit: queue every armed finalizer directly, run them,
     // then free the heap.
-    for (GcLink *o = heapHead; o; o = o->next)
-        if (o->kind == O_CD && !isNil(((CData *)o)->fin)) queueFinalizer(o);
+    for (size_t i = 0; i < gcCdataCount; i++) {
+        GcLink *o = gcCdata[i];
+        if (!isNil(((CData *)o)->fin)) queueFinalizer(o);
+    }
     gcDrainFinalizers();
     free(pinned);
     pinned = NULL;
     pinnedCount = pinnedCap = 0;
-    free(heapSet);
-    heapSet = NULL;
-    heapSetCap = 0;
+    free(directSet);
+    directSet = NULL;
+    directSetAlloc = directSetMask = 0;
+    free(gcBlockMap);
+    gcBlockMap = NULL;
+    gcBlockMapMask = 0;
+    gcBlockCache = NULL;
     for (int i = 0; i < shutdownFnCount; i++) shutdownFns[i]();
 #ifdef LJ_GC_FULL_CLEANUP
-    // Free every object so a sanitizer run reports no leaks.
-    while (heapHead) {
-        GcLink *o = heapHead;
-        heapHead = o->next;
-        gcFinalize(o);
-        if (o->gcClass == GC_DIRECT) free(o);
+    // Free every allocated object so a sanitizer run reports no leaks.  Slots
+    // whose bit is clear are on a free list: their side buffers were released
+    // by the sweep that freed them.
+    for (GcBlock *block = gcBlocks; block; block = block->next)
+        for (GcLink *o = block->objects; o; o = o->next)
+            gcFinalize(o);
+    for (size_t i = 0; i < gcDirectCount; i++) {
+        gcFinalize(gcDirect[i]);
+        free(gcDirect[i]);
     }
 #endif
+    free(gcDirect);
+    gcDirect = NULL;
+    gcDirectCount = gcDirectCap = 0;
+    free(gcCdata);
+    gcCdata = NULL;
+    gcCdataCount = gcCdataCap = 0;
     while (gcBlocks) {
         GcBlock *block = gcBlocks;
         gcBlocks = block->next;
-        free(block);
+        free(block->raw);
     }
     gcBump = gcBumpEnd = NULL;
+    gcBumpBlock = gcFreeBlocks = NULL;
+    for (int c = 0; c < GC_NCLASS; c++) gcClassBlocks[c] = NULL;
     heapCount = 0;
     rootCount = 0;
     shutdownFnCount = 0;

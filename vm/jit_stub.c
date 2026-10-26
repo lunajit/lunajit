@@ -68,6 +68,8 @@ int jitRtCall(Value fn, const Value *argA, int nargs, Value *slotA, int want, in
 
 // --- the Lua facade ---------------------------------------------------------
 
+NAT(nativeJitActive) { (void)args; (void)nargs; RET(0, FALSE); return 1; }
+
 NAT(nativeJitCompile) {
     (void)args; (void)nargs; (void)ret;
     fail("JIT is not available on this platform");
@@ -119,6 +121,10 @@ NAT_PUB(nativeJitIndex) {
         const char *name = ((Str *)asObj(ARG(1)))->data;
         if (!strcmp(name, "compile")) {
             RET(0, obj(newNative(nativeJitCompile)));
+            return 1;
+        }
+        if (!strcmp(name, "_active")) {
+            RET(0, obj(newNative(nativeJitActive)));
             return 1;
         }
         if (!strcmp(name, "iscompiled")) {

@@ -105,6 +105,11 @@ static inline bool setTabFast(Value t, Value k, Value v) {
         return false;
     }
     if (!table->meta) {
+        // A hash-part write to the globals table can rebind a global, so it
+        // invalidates the TYPEEQ cache.  Array-part writes cannot (the cache's
+        // key is a field name), which is why the check lives here and not
+        // above: it must cost the array-heavy store paths nothing.
+        if (t == globals) globalsVersion++;
         Value key = normKey(k);
         if (table->n >= (table->cap + 1) / 2) { tabSet(table, k, v); return true; }
         Slot *slot = findSlot(table->slots, table->cap, key);

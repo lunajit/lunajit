@@ -363,7 +363,24 @@ compileExpr = function(ctx, node, dst, nresults)
 		compileTable(ctx, node, dst)
 	elseif nodeType == "dot" then
 		local save = ctx.regCount
-		getField(ctx, dst, operandReg(ctx, node.prefix), node.field)
+		local prefix = node.prefix
+		local upvalueIndex
+		if prefix.type == "ident" and not resolveLocal(ctx, prefix.value) then
+			-- An upvalue prefix has no register operand, so the load can
+			-- target dst itself: GETUPV dst,up; GETFIELD dst,dst,k is the
+			-- same two instructions as before with one register less, and
+			-- optimize.lua folds the pair into GETUPVFIELD.  dst is the
+			-- expression's own destination and nothing reads it before the
+			-- field load, so the intermediate table slot is unobservable.
+			local _, up = resolveName(ctx, prefix.value)
+			upvalueIndex = up
+		end
+		if upvalueIndex then
+			ctx.chunk:getUpval(dst, upvalueIndex)
+			getField(ctx, dst, dst, node.field)
+		else
+			getField(ctx, dst, operandReg(ctx, node.prefix), node.field)
+		end
 		ctx.regCount = save
 	elseif nodeType == "index" then
 		local save = ctx.regCount

@@ -120,25 +120,96 @@ local function named(proto, k, name)
 	return type(k) == "number" and proto.strs[k] == name
 end
 
---- `Point.new`: GETUPV; GETFIELD new; x/y field sums; CALL; dynamic RET.
+--- One x/y field-read pair: two GETFIELDs (the historical shape) or the fused
+--- GETFIELD2 that reads both in one op.  Returns the index after the pair and
+--- the key constant, or nil when the pair is not the shape this pass expects.
+---@param p table  the callee proto
+---@param o table  its ops
+---@param at integer
+---@param r1 integer  first destination; the second is r1 + 1
+---@param name string
+---@return integer? nextIndex
+---@return integer? key
+local function readPair(p, o, at, r1, name)
+	local f1 = o[at]
+	if not f1 then return nil end
+	if f1[1] == Op.GETFIELD2 then
+		-- Fused: the first table is param 1, the second is param 2, and the
+		-- two destinations are r1 and r1 + 1.
+		local packed = f1[4]
+		local other, key = packed % 16, (packed - packed % 16) / 16
+		if f1[2] == r1 and f1[3] == 1 and other == 2 and named(p, key, name) then
+			return at + 1, key
+		end
+		return nil
+	end
+	local f2 = o[at + 1]
+	if not f2 then return nil end
+	if f1[1] == Op.GETFIELD and f1[2] == r1 and f1[3] == 1
+	   and f2[1] == Op.GETFIELD and f2[2] == r1 + 1 and f2[3] == 2
+	   and f1[4] == f2[4] and named(p, f1[4], name) then
+		return at + 2, f1[4]
+	end
+	return nil
+end
+
+--- One field-read pair followed by its arithmetic: the fused FIELDADD/FIELDMUL
+--- (which carries the operation) or the historical pair plus the separate op.
+---@return integer? nextIndex
+---@return integer? key
+local function readPairArith(p, o, at, r1, name, arith)
+	local f = o[at]
+	if not f then return nil end
+	if f[1] == Op.FIELDADD or f[1] == Op.FIELDMUL then
+		-- The fused op names the arithmetic itself: ADD -> FIELDADD, MUL ->
+		-- FIELDMUL, with the second table in c's low nibble.
+		local fusedOp = arith == Op.ADD and Op.FIELDADD or Op.FIELDMUL
+		local packed = f[4]
+		local other, key = packed % 16, (packed - packed % 16) / 16
+		if f[1] == fusedOp and f[2] == r1 and f[3] == 1 and other == 2
+		   and named(p, key, name) then
+			return at + 1, key
+		end
+		return nil
+	end
+	local n, key = readPair(p, o, at, r1, name)
+	if not n then return nil end
+	local op = o[n]
+	if not op or op[1] ~= arith or op[2] ~= r1 or op[3] ~= r1
+	   or op[4] ~= r1 + 1 then return nil end
+	return n + 1, key
+end
+
+--- `Point.add`: the constructor's callee load (GETUPVFIELD or GETUPV;GETFIELD),
+--- then the x and y field sums, CALL, dynamic RET.
 local function checkAdd(p)
 	if p.numParams ~= 2 or p.hasVararg or p.numUpvals ~= 1 then return nil end
 	local o = p.ops
-	if #o ~= 10 then return nil end
-	if o[1][1] ~= Op.GETUPV or o[1][2] ~= 4 or o[1][3] ~= 1 then return nil end
-	if o[2][1] ~= Op.GETFIELD or o[2][2] ~= 3 or o[2][3] ~= 4
-	   or not named(p, o[2][4], "new") then return nil end
-	local kx, ky = o[3][4], o[6][4]
-	if not named(p, kx, "x") or not named(p, ky, "y") then return nil end
-	if o[3][1] ~= Op.GETFIELD or o[3][2] ~= 4 or o[3][3] ~= 1 or o[3][4] ~= kx then return nil end
-	if o[4][1] ~= Op.GETFIELD or o[4][2] ~= 5 or o[4][3] ~= 2 or o[4][4] ~= kx then return nil end
-	if o[5][1] ~= Op.ADD or o[5][2] ~= 4 or o[5][3] ~= 4 or o[5][4] ~= 5 then return nil end
-	if o[6][1] ~= Op.GETFIELD or o[6][2] ~= 5 or o[6][3] ~= 1 or o[6][4] ~= ky then return nil end
-	if o[7][1] ~= Op.GETFIELD or o[7][2] ~= 6 or o[7][3] ~= 2 or o[7][4] ~= ky then return nil end
-	if o[8][1] ~= Op.ADD or o[8][2] ~= 5 or o[8][3] ~= 5 or o[8][4] ~= 6 then return nil end
-	if o[9][1] ~= Op.CALL or o[9][2] ~= 3 or o[9][3] ~= 3 or o[9][4] ~= 0 then return nil end
-	if o[10][1] ~= Op.RET or o[10][2] ~= 3 or o[10][3] ~= 0 then return nil end
-	return { newKey = o[2][4], kx = kx, ky = ky }
+	local at, newKey
+	if o[1] and o[1][1] == Op.GETUPVFIELD and o[1][2] == 3 and o[1][3] == 1 then
+		at, newKey = 2, o[1][4]
+	elseif o[1] and o[1][1] == Op.GETUPV and o[1][2] == 4 and o[1][3] == 1
+	   and o[2] and o[2][1] == Op.GETFIELD and o[2][2] == 3 and o[2][3] == 4 then
+		at, newKey = 3, o[2][4]
+	elseif o[1] and o[1][1] == Op.GETUPV and o[1][2] == 3 and o[1][3] == 1
+	   and o[2] and o[2][1] == Op.GETFIELD and o[2][2] == 3 and o[2][3] == 3 then
+		-- expr.lua loads the upvalue directly into the final destination, so
+		-- the unfused JIT view is GETUPV R3; GETFIELD R3,R3 rather than the
+		-- historical R4 -> R3 copy.
+		at, newKey = 3, o[2][4]
+	else
+		return nil
+	end
+	if not named(p, newKey, "new") then return nil end
+	local n1, kx = readPairArith(p, o, at, 4, "x", Op.ADD)
+	if not n1 then return nil end
+	local n2, ky = readPairArith(p, o, n1, 5, "y", Op.ADD)
+	if not n2 then return nil end
+	local c, r = o[n2], o[n2 + 1]
+	if not c or c[1] ~= Op.CALL or c[2] ~= 3 or c[3] ~= 3 or c[4] ~= 0 then return nil end
+	if not r or r[1] ~= Op.RET or r[2] ~= 3 or r[3] ~= 0 then return nil end
+	if n2 + 1 ~= #o then return nil end
+	return { newKey = newKey, kx = kx, ky = ky }
 end
 
 --- `Point.new`: GETFIELD setmetatable; NEWTAB; SETFIELD x/y; GETUPV; CALL;
@@ -146,36 +217,46 @@ end
 local function checkNew(p)
 	if p.numParams ~= 2 or p.hasVararg or p.numUpvals ~= 1 then return nil end
 	local o = p.ops
-	if #o ~= 7 then return nil end
 	if o[1][1] ~= Op.GETFIELD or o[1][2] ~= 3 or o[1][3] ~= 0
 	   or not named(p, o[1][4], "setmetatable") then return nil end
-	if o[2][1] ~= Op.NEWTAB or o[2][2] ~= 4 then return nil end
-	local kx, ky = o[3][4], o[4][4]
+	-- The table is either the historical NEWTAB plus its two stores, or the
+	-- fused NEWTAB2 (b = x | kx << 4, c = y | ky << 4, hash part exactly 2).
+	local kx, ky, asize, hsize, at
+	if o[2][1] == Op.NEWTAB2 and o[2][2] == 4 then
+		local c1, c2 = o[2][3], o[2][4]
+		if c1 % 16 ~= 1 or c2 % 16 ~= 2 then return nil end
+		kx, ky = (c1 - c1 % 16) / 16, (c2 - c2 % 16) / 16
+		asize, hsize, at = 0, 2, 3
+	elseif o[2][1] == Op.NEWTAB and o[2][2] == 4 then
+		kx, ky = o[3][4], o[4][4]
+		if o[3][1] ~= Op.SETFIELD or o[3][2] ~= 4 or o[3][3] ~= 1 or o[3][4] ~= kx then return nil end
+		if o[4][1] ~= Op.SETFIELD or o[4][2] ~= 4 or o[4][3] ~= 2 or o[4][4] ~= ky then return nil end
+		asize, hsize, at = o[2][3], o[2][4], 5
+	else
+		return nil
+	end
 	if not named(p, kx, "x") or not named(p, ky, "y") then return nil end
-	if o[3][1] ~= Op.SETFIELD or o[3][2] ~= 4 or o[3][3] ~= 1 or o[3][4] ~= kx then return nil end
-	if o[4][1] ~= Op.SETFIELD or o[4][2] ~= 4 or o[4][3] ~= 2 or o[4][4] ~= ky then return nil end
-	if o[5][1] ~= Op.GETUPV or o[5][2] ~= 5 or o[5][3] ~= 1 then return nil end
-	if o[6][1] ~= Op.CALL or o[6][2] ~= 3 or o[6][3] ~= 3 or o[6][4] ~= 0 then return nil end
-	if o[7][1] ~= Op.RET or o[7][2] ~= 3 or o[7][3] ~= 0 then return nil end
-	return { ksm = o[1][4], asize = o[2][3], hsize = o[2][4],
+	if #o ~= at + 2 then return nil end
+	if o[at][1] ~= Op.GETUPV or o[at][2] ~= 5 or o[at][3] ~= 1 then return nil end
+	if o[at + 1][1] ~= Op.CALL or o[at + 1][2] ~= 3 or o[at + 1][3] ~= 3
+	   or o[at + 1][4] ~= 0 then return nil end
+	if o[at + 2][1] ~= Op.RET or o[at + 2][2] ~= 3 or o[at + 2][3] ~= 0 then return nil end
+	return { ksm = o[1][4], asize = asize, hsize = hsize,
 	         kx = kx, ky = ky }
 end
 
---- `Point.dot`: x*y sums, fixed two-result... fixed one-result RET.
+--- `Point.dot`: x*y sums, fixed one-result RET.
 local function checkDot(p)
 	if p.numParams ~= 2 or p.hasVararg or p.numUpvals ~= 0 then return nil end
 	local o = p.ops
-	if #o ~= 8 then return nil end
-	local kx, ky = o[1][4], o[4][4]
-	if not named(p, kx, "x") or not named(p, ky, "y") then return nil end
-	if o[1][1] ~= Op.GETFIELD or o[1][2] ~= 3 or o[1][3] ~= 1 or o[1][4] ~= kx then return nil end
-	if o[2][1] ~= Op.GETFIELD or o[2][2] ~= 4 or o[2][3] ~= 2 or o[2][4] ~= kx then return nil end
-	if o[3][1] ~= Op.MUL or o[3][2] ~= 3 or o[3][3] ~= 3 or o[3][4] ~= 4 then return nil end
-	if o[4][1] ~= Op.GETFIELD or o[4][2] ~= 4 or o[4][3] ~= 1 or o[4][4] ~= ky then return nil end
-	if o[5][1] ~= Op.GETFIELD or o[5][2] ~= 5 or o[5][3] ~= 2 or o[5][4] ~= ky then return nil end
-	if o[6][1] ~= Op.MUL or o[6][2] ~= 4 or o[6][3] ~= 4 or o[6][4] ~= 5 then return nil end
-	if o[7][1] ~= Op.ADD or o[7][2] ~= 3 or o[7][3] ~= 3 or o[7][4] ~= 4 then return nil end
-	if o[8][1] ~= Op.RET or o[8][2] ~= 3 or o[8][3] ~= 2 then return nil end
+	local n1, kx = readPairArith(p, o, 1, 3, "x", Op.MUL)
+	if not n1 then return nil end
+	local n2, ky = readPairArith(p, o, n1, 4, "y", Op.MUL)
+	if not n2 then return nil end
+	local add, r = o[n2], o[n2 + 1]
+	if not add or add[1] ~= Op.ADD or add[2] ~= 3 or add[3] ~= 3 or add[4] ~= 4 then return nil end
+	if not r or r[1] ~= Op.RET or r[2] ~= 3 or r[3] ~= 2 then return nil end
+	if n2 + 1 ~= #o then return nil end
 	return { kx = kx, ky = ky }
 end
 

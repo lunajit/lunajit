@@ -9,6 +9,7 @@ local ffi = require("ffi")
 local reflect = require("lj.jit.reflect")
 local ptrU64 = reflect.ptrU64
 local analysis = require("lj.jit.analysis")
+local expand = require("lj.jit.expand")
 local emit = require("lj.jit.emit")
 
 local onLj = type(ffi) == "table" and type(ffi.lib) == "function"
@@ -47,6 +48,10 @@ local M = {}
 ---   (see reflect.liveRegister); read-only and valid only during this call
 ---@return string code, string consts
 function M.compileProto(proto, region, closure, live)
+	-- Host/unit-test protos come straight from the image reader; the live VM
+	-- path already expanded its reflected copy.  Expanding here makes both
+	-- paths see only the historical op pairs.
+	proto.ops, proto.opCount = expand.ops(proto.ops, proto)
 	return emit.compile(analysis.analyze(proto, region, closure, runtime(), live))
 end
 

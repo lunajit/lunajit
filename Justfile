@@ -336,12 +336,25 @@ _build-windows-nojit: stdlib-nojit
 # The scripts hold the exact flags, so they also run outside `just`.
 wasi_sdk := env_var_or_default("WASI_SDK", "/tmp/wasi-sdk")
 wasmtime := env_var_or_default("WASMTIME", "/tmp/wasmtime/wasmtime")
+vm_wasm := "vm/target/lj.wasm"
 
 build-wasm:
     WASI_SDK={{wasi_sdk}} vm/build-wasm.sh
 
 smoke-wasm chunk="": build-wasm
     WASMTIME={{wasmtime}} vm/smoke-wasm.sh {{chunk}}
+
+# Run the target-neutral FFI suite against the wasm module through a wrapper
+# that preserves stdin, argv, and a test environment variable.
+test-wasm-ffi: build-wasm
+    WASMTIME={{wasmtime}} WASM="$PWD/{{vm_wasm}}" LJ_VM="$PWD/vm/wasm-run.sh" lde test -- tests/ffi.test.lua
+
+# Full interpreter/stdlib/FFI surface for the no-JIT wasm target.  JIT/asm
+# suites stay in the native x86 job; the target facade reports no machine code.
+test-wasm: build-wasm
+    WASMTIME={{wasmtime}} WASM="$PWD/{{vm_wasm}}" LJ_VM="$PWD/vm/wasm-run.sh" \
+      lde test -- tests/vm.test.lua tests/stdlib.test.lua tests/ffi.test.lua
+
 
 # Bootstrap the Lua images with a plain LuaJIT host, then link the same C
 # interpreter.  This is the fallback path for a clean checkout: it uses the

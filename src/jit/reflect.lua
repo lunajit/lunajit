@@ -124,10 +124,11 @@ local function traceCall(ops, strs, consts, i)
 	local j, guard = i - 1, 0
 	while j >= 1 do
 		local o = ops[j]
-		local fusedWrite = o[1] == Op.MOVE2 or o[1] == Op.GETUPV2 or o[1] == Op.GETUPVSELF
+		local op = o[1]
+		local fusedWrite = op == Op.MOVE2 or op == Op.GETUPV2 or op == Op.GETUPVSELF
 		if fusedWrite and (r == o[2] or r == o[2] + 1) then return nil end
-		if DST[o[1]] and o[2] == r then
-			if o[1] ~= Op.MOVE then break end
+		if DST[op] and o[2] == r then
+			if op ~= Op.MOVE then break end
 			guard = guard + 1
 			if guard > 2 then return nil end
 			hops = hops or {}
@@ -159,6 +160,13 @@ local function traceCall(ops, strs, consts, i)
 	if g2[1] == Op.GETFIELD and g2[2] == r and g2[3] == r + 1 and strs[g2[4]] and
 	   g1[1] == Op.GETFIELD and g1[2] == r + 1 and g1[3] == 0 and strs[g1[4]] then
 		return shape({ lib = strs[g1[4]], name = strs[g2[4]], first = j - 1, last = j })
+	end
+	if g2[1] == Op.GETFIELD and g2[2] == r and g2[3] == r and strs[g2[4]] and
+	   g1[1] == Op.GETUPV and g1[2] == r and consts and consts[g2[4]] then
+		-- The same pair written into one register (GETUPV dst; GETFIELD
+		-- dst,dst), which is what the compiler emits for an upvalue field
+		-- before optimize.lua fuses it.
+		return shape({ upv = g1[3], keyIdx = g2[4], name = strs[g2[4]], first = j - 1, last = j })
 	end
 	if g2[1] == Op.GETFIELD and g2[2] == r and g2[3] == r + 1 and strs[g2[4]] and
 	   g1[1] == Op.GETUPV and g1[2] == r + 1 and consts and consts[g2[4]] then
@@ -494,6 +502,7 @@ local function reflectProto(base)
 	end
 	return {
 		numParams = heads % 256, hasVararg = floor(heads / 256) % 256 ~= 0,
+		numRegs = floor(heads / 65536) % 256,
 		numUpvals = nupvals, consts = consts, strs = strs,
 		-- One string copy for the whole op array: indexing cdata bytes is a
 		-- C call per byte, and decodeOps over a string is a plain Lua loop.

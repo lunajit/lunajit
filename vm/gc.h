@@ -29,9 +29,20 @@ void gcCollect(void);
 // malloc'd by their constructors rather than by gcAlloc, so they get their own
 // byte budget, checked in gcReserve below.
 extern size_t gcSideBytes, gcSideThreshold;
-void gcSideAlloc(size_t bytes);
-void gcSideFree(size_t bytes);
-void gcSideRealloc(size_t oldBytes, size_t newBytes);
+// Inline: the sweep runs these once per dead table or long string, and a call
+// there is pure overhead next to the branch on an empty buffer.
+static inline void gcSideAlloc(size_t bytes) { gcSideBytes += bytes; }
+static inline void gcSideFree(size_t bytes) {
+    if (gcSideBytes > bytes) gcSideBytes -= bytes; else gcSideBytes = 0;
+}
+static inline void gcSideRealloc(size_t oldBytes, size_t newBytes) {
+    if (newBytes > oldBytes) gcSideAlloc(newBytes - oldBytes);
+    else gcSideFree(oldBytes - newBytes);
+}
+// Notes a side buffer newly owned by `obj` (a table), so a block whose objects
+// all died and own no buffers can be recycled without visiting their headers.
+// Called once per buffer a table acquires, next to gcSideAlloc in tables.c.
+void gcSideOwnerAdd(void *obj);
 
 // The budget is checked here rather than where the bytes are counted: a side
 // buffer is allocated inside its object's constructor, where collecting would

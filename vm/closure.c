@@ -1,5 +1,7 @@
 // lj — closure construction and open-upvalue closing for generated code.
 
+#include <string.h>
+
 #include "gc.h"
 #include "interp.h"
 #include "jitruntime.h"
@@ -9,15 +11,28 @@
 
 Closure *newClosure(Proto *proto) {
     // A closure and its fixed-size upvalue pointer array have the same lifetime,
-    // so keep them contiguous.
+    // so keep them contiguous.  The header is written before this returns and
+    // no allocation happens in between, so only the upvalue array needs
+    // clearing: the next allocation (one per captured upvalue) can collect, and
+    // the collector traces every entry the proto declares.
     size_t bytes = sizeof(Closure) + (size_t)proto->numUpvals * sizeof(Upval *);
-    Closure *cl = gcAllocZeroed(bytes, O_CLO);
-    // The proto goes in first: gcAllocZeroed can collect, and a collection in
-    // between would mark a closure whose proto field is still nil, while the
-    // proto is reachable only through the caller's local.
+    Closure *cl = gcAlloc(bytes, O_CLO);
     cl->proto = proto;
     cl->upvals = (Upval **)(cl + 1);
+    if (proto->numUpvals)
+        memset(cl->upvals, 0, (size_t)proto->numUpvals * sizeof(Upval *));
     return cl;
+}
+
+// Allocates and initializes an open upvalue over `slot`.  Everything the
+// collector traces is stored before the next allocation (`gcAlloc` can only
+// collect before the object exists), so no zeroing is needed.
+static Upval *newUpval(Value *slot, Upval *next) {
+    Upval *upval = gcAlloc(sizeof(Upval), O_UPV);
+    upval->slot = slot;
+    upval->closed = NIL;
+    upval->next = next;
+    return upval;
 }
 
 Value jitRtClosure(Value proto, Closure *parent, Value *slot0, Upval **open) {
@@ -36,10 +51,7 @@ Value jitRtClosure(Value proto, Closure *parent, Value *slot0, Upval **open) {
         Upval *upval = *open;
         while (upval && upval->slot != slot) upval = upval->next;
         if (!upval) {
-            upval = gcAllocZeroed(sizeof(Upval), O_UPV);
-            upval->slot = slot;
-            upval->closed = NIL;
-            upval->next = *open;
+            upval = newUpval(slot, *open);
             *open = upval;
         }
         cl->upvals[j] = upval;

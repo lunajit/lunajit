@@ -4,7 +4,7 @@ local FALSE_BYTES = "\2\0\0\0\0\0\xFC\x7F"
 local TRUE_BYTES  = "\3\0\0\0\0\0\xFC\x7F"
 
 local opcode = require("lj.jit.opcode")
-local WIDE, SIGNED = opcode.WIDE, opcode.SIGNED
+local WIDE, SIGNED, SIGNED_C = opcode.WIDE, opcode.SIGNED, opcode.SIGNED_C
 
 local function decodeOps(s, off, nops)
 	local ops = {}
@@ -16,6 +16,7 @@ local function decodeOps(s, off, nops)
 			if SIGNED[op] and w >= 32768 then w = w - 65536 end
 			ops[i] = { op, a, w, 0 }
 		else
+			if SIGNED_C[op] and c >= 128 then c = c - 256 end
 			ops[i] = { op, a, b, c }
 		end
 	end
@@ -64,7 +65,8 @@ local function readChunk(img)
 	local function readProto()
 		local numParams = u8()
 		local hasVararg = u8() ~= 0
-		u8()               -- numRegs; the jit manages its own frame
+		local numRegs = u8()   -- the frame size; also the first register a
+		                       -- lowering may use as scratch (see expand.lua)
 		local nupv, nconsts, nops = u16(), u16(), u16()
 		p = p + nupv * 2   -- upvalue descriptors; the jit rejects upvalues anyway
 		local consts, strs = {}, {}
@@ -105,6 +107,7 @@ local function readChunk(img)
 		end
 		return {
 			numParams = numParams, hasVararg = hasVararg, numUpvals = nupv,
+			numRegs = numRegs,
 			consts = consts, strs = strs, ops = ops,
 		}
 	end

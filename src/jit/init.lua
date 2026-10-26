@@ -58,6 +58,7 @@ local peek4, peekPtr, reflectProto = reflect.peek4, reflect.peekPtr, reflect.ref
 local codegen = require("lj.jit.codegen")
 local compileProto = codegen.compileProto
 local exec = require("lj.jit.exec")
+local expand = require("lj.jit.expand")
 local ffi = require("ffi")
 
 local M = {}
@@ -232,6 +233,8 @@ function M.compile(src)
 		if not bc then error(err, 0) end
 	end
 	local proto = readChunk(bc)
+	proto.ops = expand.ops(proto.ops, proto)
+	proto.opCount = #proto.ops
 	local fallback = assert(load(bc, "=(jit)"))
 	return exec.newMachine(proto, fallback, nil)
 end
@@ -261,6 +264,8 @@ function M._hot(closure, fromLoop, regs, nregs)
 		exec.setup()
 		protoAddr = peekPtr(ffi.addr(closure), 16)
 		local proto = reflectProto(protoAddr)
+		proto.ops = expand.ops(proto.ops, proto)
+		proto.opCount = #proto.ops
 		if M.debug then
 			io.stderr:write("jit: hot fromLoop=", tostring(fromLoop), " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")
 			for i = 1, #proto.ops do
@@ -314,16 +319,30 @@ function M._hotloop(closure, floopPc, regs, nregs)
 		exec.setup()
 		protoAddr = peekPtr(ffi.addr(closure), 16)
 		local proto = reflectProto(protoAddr)
+		local originalOp = proto.ops[floopPc]
+		local ops, pcMap, bailMap = expand.ops(proto.ops, proto)
+		proto.ops, proto.opCount = ops, #ops
+		-- The VM's regionPc and the region's success continuation are in the
+		-- original bytecode's pc space; expansion changed only the JIT's view.
+		local originalHi = floopPc
 		local raw = ffi.cast(ffi.ptr(ffi.u8), protoAddr)
 		-- Slot 1 holds an object (its high byte is 0xFF) once the first
 		-- region has been compiled; slot 2 is still NIL or was just
 		-- blacklisted to FALSE when this is the second compile.
 		insideFirstRegion = raw[REGION_SLOT + 7] ~= 0xFF
-		local ops = proto.ops
-		local hi = floopPc
+		local hi = pcMap[originalHi] or originalHi
+		-- ADDLOOP expands into ADD + FFLOOP; the region edge is the FFLOOP.
+		if originalOp and originalOp[1] == Op.ADDLOOP then hi = hi + 1 end
 		local lo
 		local ins = ops[hi]
 		if not ins then error("jit: not a loop edge", 0) end
+		-- ADDLOOP folds its back edge into the accumulator add, so the VM
+		-- reports the fused pc as the hot edge.  Expanded, that pc is the ADD
+		-- and the FFLOOP it stands for is the next instruction.
+		if ins[1] == Op.ADD and ops[hi + 1] and ops[hi + 1][1] == Op.FFLOOP then
+			hi = hi + 1
+			ins = ops[hi]
+		end
 		if ins[1] == Op.FLOOP or ins[1] == Op.FFLOOP then
 			-- The FLOOP jumps back to the body's first op; the FPREP precedes
 			-- it and skips to hi + 1 when the range is empty.
@@ -375,7 +394,8 @@ function M._hotloop(closure, floopPc, regs, nregs)
 		if M._regionProbe then
 			M._regionProbe(closure, floopPc, live and live.regs, live and live.nregs)
 		end
-		local f = exec.newMachine(proto, closure, { lo = lo, hi = hi }, live)
+		local f = exec.newMachine(proto, closure,
+			{ lo = lo, hi = hi, exit = originalHi + 1, bail = bailMap }, live)
 		exec.publish(protoAddr, insideFirstRegion and REGION_SLOT or REGION2_SLOT, f)
 		return f
 	end)

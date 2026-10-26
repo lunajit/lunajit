@@ -34,7 +34,7 @@ int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
             if (got == JIT_BAIL && jitEnabled && jit->bails <= JIT_MAX_BAILS) jit->bails++;
             return run(cl, args, nargs, ret, nres);
         }
-        if (isNil(jitValue) && jitTick(cl)) jitHot(cl, 0, args, nargs);
+        if (isNil(jitValue) && jitEnabled && jitTick(cl)) jitHot(cl, 0, args, nargs);
         return run(cl, args, nargs, ret, nres);
     }
     if (isKind(fn, O_FFN)) return callForeign(asObj(fn), args, nargs, ret, nres);

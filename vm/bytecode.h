@@ -44,6 +44,53 @@ enum {
     TFORCALL, JNIL,
     // Fusion opcodes emitted by optimize.lua for the embedded bundles.
     GETUPVSELF, GETUPV2, JT, MOVE2,
+    // Interpreter superinstructions (INTERP_PERF.md §B):
+    //   CALLG a,k,shape: R[a] = _G[K[k]]; then CALL R[a],shape.
+    //     shape = (nargs+1) | ((nres+1) << 4), both nibbles non-zero.
+    //   CALL1 a,s,c: R[a+1] = R[s]; then CALL R[a],2,c.
+    //   GETUPVFIELD a,up,k: R[a] = upvalue[up][K[k]].
+    CALLG, CALL1, GETUPVFIELD,
+    // Second wave:
+    //   CALLG1 a,k,s: R[a] = _G[K[k]]; R[a+1] = R[s]; CALL a,2,2.
+    //   CALLU a,up,shape: R[a] = upvalue[up]; CALL a,shape.
+    //   CALLU1SUB a,up,c: c=(source | const<<4); R[a]=upvalue[up](R[source]-K[const]); 1/1.
+    //   SELFCALL1 a,b,c: c=(method | arg<<4); SELF R[a],R[b],K[method]; R[a+2]=R[arg]; CALL 1/1.
+    CALLG1, CALLU, CALLU1SUB, SELFCALL1,
+    // Arithmetic/branch fusions (constant indexes packed in one byte):
+    //   MODKADDK a,b,c: R[a] = R[b] % K[c&15] + K[c>>4]
+    //   MULKMODK a,b,c: R[a] = (R[b] * K[c&15]) % K[c>>4]
+    //   EQKJF a,b,off: R[a] = R[a] == K[b]; if false pc += off (signed 8)
+    MODKADDK, MULKMODK, EQKJF,
+    // ADDLOOP a,b,off: R[a] += R[b], then the numeric-for control at
+    // R[a+1] (counter), R[a+2] (limit), R[a+3] (step); branch off if it loops.
+    ADDLOOP,
+    // TYPEEQ a,b,c: type(R[b]) == K[c&15] then branch c>>4 (forward, 1..15).
+    // The global `type` is honored by the handler; the native case is inlined.
+    TYPEEQ,
+    // TABADD a,b,c: R[a] = R[a] + R[b][R[c]], with GETTAB then ADD semantics.
+    TABADD,
+    // CMPKJF for the lax branch shape when the comparison result is dead:
+    //   LTK a,dst,k; JF a,off  -> LTKJF lhs,k,off
+    //   LEK ...                -> LEKJF ...
+    LTKJF, LEKJF,
+    // MULSETTAB a,b,c: R[a][R[b]] = R[b] * K[c], with MUL then SETTAB semantics.
+    MULSETTAB,
+    // GETFIELD2 a,b,c: R[a] = R[b][K[c>>4]]; R[a+1] = R[c&15][K[c>>4]].
+    GETFIELD2,
+    // Loop-body fusions; packed fields require registers/consts <=15:
+    //   MULSETTABLOOP a,b,c: R[a][R[b]]=R[b]*K[c&15]; FFLOOP base b, offset c>>4-8
+    //   TABADDLOOP a,b,c: R[a]+=R[b][R[c&15]]; FFLOOP base a+1, offset c>>4-8
+    //   MULKMODADDLOOP a,b,c: R[a]+=mod(R[b]*K[b>>4], K[c&15]); loop base a+1,
+    //     offset (a>>4)-8; a low nibble is the sum register.
+    MULSETTABLOOP, TABADDLOOP, MULKMODADDLOOP,
+    // UPVADD a,up,k: R[a] = upvalue[up] + K[k]; upvalue[up] = R[a].
+    // FIELDADD/FIELDMUL a,b,c: R[a] = two tables' K[c>>4] fields added/multiplied;
+    // table2 is c&15.
+    UPVADD, FIELDADD, FIELDMUL,
+    // NEWTAB2 a,b,c: R[a] = { K[b>>4]=R[b&15], K[c>>4]=R[c&15] }.
+    NEWTAB2,
+    // CALL0 a,b,c: R[a] = R[b]; CALL a,1,c (zero arguments, c results+1).
+    CALL0,
     // Not an opcode: the number of them.  Size every per-opcode array by this,
     // never by the last member's name.
     OP_COUNT
@@ -54,7 +101,7 @@ enum {
 // assume so a renumbering fails the build instead of silently changing the
 // bytecode format.  tests/opcode_numbers.test.lua checks the Lua copies and
 // the profiler names against this enum.
-_Static_assert(OP_COUNT == 57,
+_Static_assert(OP_COUNT == 82,
                "opcode count changed: update src/compiler/opcodes.lua, "
                "src/jit/opcode.lua and vm/prof.c");
 _Static_assert(MOVE == 0, "MOVE must stay opcode 0");
@@ -69,7 +116,25 @@ _Static_assert(TFORCALL == 51 && JNIL == 52,
                "TFORCALL/JNIL must stay opcodes 51/52");
 _Static_assert(GETUPVSELF == 53 && GETUPV2 == 54 && JT == 55 && MOVE2 == 56,
                "fusion opcode numbering changed");
-_Static_assert(OP_COUNT == MOVE2 + 1, "OP_COUNT must directly follow MOVE2");
+_Static_assert(CALLG == 57 && CALL1 == 58 && GETUPVFIELD == 59,
+               "superinstruction numbering changed");
+_Static_assert(CALLG1 == 60 && CALLU == 61 && CALLU1SUB == 62 && SELFCALL1 == 63,
+               "second-wave superinstruction numbering changed");
+_Static_assert(MODKADDK == 64 && MULKMODK == 65 && EQKJF == 66,
+               "third-wave superinstruction numbering changed");
+_Static_assert(ADDLOOP == 67, "ADDLOOP numbering changed");
+_Static_assert(TYPEEQ == 68, "TYPEEQ numbering changed");
+_Static_assert(TABADD == 69, "TABADD numbering changed");
+_Static_assert(LTKJF == 70 && LEKJF == 71, "branch fusion numbering changed");
+_Static_assert(MULSETTAB == 72, "MULSETTAB numbering changed");
+_Static_assert(GETFIELD2 == 73, "GETFIELD2 numbering changed");
+_Static_assert(MULSETTABLOOP == 74 && TABADDLOOP == 75 && MULKMODADDLOOP == 76,
+               "loop fusion numbering changed");
+_Static_assert(UPVADD == 77 && FIELDADD == 78 && FIELDMUL == 79,
+               "value fusion numbering changed");
+_Static_assert(NEWTAB2 == 80, "NEWTAB2 numbering changed");
+_Static_assert(CALL0 == 81, "CALL0 numbering changed");
+_Static_assert(OP_COUNT == CALL0 + 1, "OP_COUNT must follow CALL0");
 
 typedef struct {
     const uint8_t *p, *end;

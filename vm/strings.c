@@ -53,13 +53,41 @@ static inline uint32_t probeEntry(Str **tbl, uint32_t cap, Str *e) {
     return j;
 }
 
+// Byte equality for the lengths the intern table mostly sees, without the
+// memcmp call.  Every concat, every gmatch token, and every field name that is
+// re-interned goes through this, and the call into glibc's AVX2 memcmp entry
+// (setup plus the PLT jump) cost more than the comparison itself for the 2-16
+// byte strings that dominate: `strings` spent 5% of its time in that entry
+// point.  Loads are sized to what fits, so no read crosses either buffer's end.
+static inline bool bytesEq(const char *a, const char *b, uint32_t len) {
+    if (len > 16) return memcmp(a, b, len) == 0;
+    uint32_t i = 0;
+    if (len >= 8) {
+        uint64_t x, y;
+        memcpy(&x, a, 8);
+        memcpy(&y, b, 8);
+        if (x != y) return false;
+        i = 8;
+    }
+    if (len - i >= 4) {
+        uint32_t x, y;
+        memcpy(&x, a + i, 4);
+        memcpy(&y, b + i, 4);
+        if (x != y) return false;
+        i += 4;
+    }
+    for (; i < len; i++)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
 // The interned string equal to s[0..len), or NULL.
 static Str *findInterned(Str **tbl, uint32_t cap, uint32_t h, const char *s, uint32_t len) {
     uint32_t mask = cap - 1;
     uint32_t i = h & mask;
     while (tbl[i]) {
         Str *e = tbl[i];
-        if (e->hash == h && e->len == len && !memcmp(e->data, s, len)) return e;
+        if (e->hash == h && e->len == len && bytesEq(e->data, s, len)) return e;
         i = (i + 1) & mask;
     }
     return NULL;

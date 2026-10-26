@@ -40,6 +40,9 @@ local vmOs = (function()
 	return value
 end)()
 local x86It = test.skipIf(vmArch ~= "x86_64")
+local wasm = vmArch == "wasm32"
+local nativeOnly = test.skipIf(wasm)
+local envName = wasm and "LJ_WASM_TEST" or "PATH"
 
 local LIBC = "local ffi = require('ffi') local libc = ffi.lib('c', {" ..
 	"strlen = ffi.fn({ ffi.str }, ffi.u64)," ..
@@ -97,7 +100,7 @@ test.it("negative int returns keep their sign", function()
 end)
 
 test.it("string returns become lj strings", function()
-	test.equal(p("type(getenv('PATH')), #getenv('PATH') > 0",
+	test.equal(p("type(getenv('" .. envName .. "')), #getenv('" .. envName .. "') > 0",
 		"local getenv = require('ffi').lib('c'):bind('getenv', { ffi.str }, ffi.str)"), "string\ttrue")
 end)
 
@@ -141,7 +144,7 @@ test.it("bound functions can be passed around and pcall'd", function()
 	test.equal(p("pcall(libc.strlen, 'abc')", LIBC), "true\t3")
 end)
 
-test.it("variadic C functions work with double args in al", function()
+nativeOnly("variadic C functions work with double args in al", function()
 	-- snprintf is variadic; al must hold the number of vector registers.
 	test.equal(out([[
 		local ffi = require('ffi')
@@ -161,8 +164,13 @@ end)
 -- ============================================================================
 
 test.it("binding an unknown symbol errors with its name", function()
-	test.equal(p("select(2, pcall(function() libc:bind('lj_no_such_symbol', {}, ffi.void) end))", LIBC)
-		:gsub("lj_no_such_symbol", "<sym>"), "ffi: symbol '<sym>' not found")
+	local got = p("select(2, pcall(function() libc:bind('lj_no_such_symbol', {}, ffi.void) end))", LIBC)
+		:gsub("lj_no_such_symbol", "<sym>")
+	if wasm then
+		test.truthy(got:find("is not in the wasm import registry", 1, true), got)
+	else
+		test.equal(got, "ffi: symbol '<sym>' not found")
+	end
 end)
 
 test.it("an unknown type errors at bind time, not call time", function()
@@ -171,8 +179,13 @@ test.it("an unknown type errors at bind time, not call time", function()
 end)
 
 test.it("opening a missing library errors", function()
-	test.equal(p("select(2, pcall(function() ffi.lib('lj-no-such-library') end))",
-		"local ffi = require('ffi')"), "ffi: cannot open library 'lj-no-such-library'")
+	local got = p("select(2, pcall(function() ffi.lib('lj-no-such-library') end))",
+		"local ffi = require('ffi')")
+	if wasm then
+		test.truthy(got:find("not available on wasm", 1, true), got)
+	else
+		test.equal(got, "ffi: cannot open library 'lj-no-such-library'")
+	end
 end)
 
 test.it("calling with the wrong number of arguments errors", function()
@@ -244,7 +257,8 @@ end)
 
 test.it("ffi.ptr() is the generic ptr type, ffi.ptr(ty) refines", function()
 	test.equal(p("ffi.ptr() == ffi.ptr"), "true")
-	test.equal(p("type(ffi.ptr(ffi.u8)), ffi.sizeof(ffi.ptr(ffi.u8))"), "cdata\t8")
+	test.equal(p("type(ffi.ptr(ffi.u8)), ffi.sizeof(ffi.ptr(ffi.u8))"),
+		"cdata\t" .. (wasm and 4 or 8))
 	test.equal(p("type(ffi.ptr(ffi.f64))"), "cdata")
 end)
 
@@ -541,7 +555,7 @@ end)
 -- ffi.jitbind
 -- ============================================================================
 
-test.it("ffi.jitbind validates its arguments", function()
+nativeOnly("ffi.jitbind validates its arguments", function()
 	test.equal(p("select(2, pcall(ffi.jitbind, {}, load('return 1')))", "local ffi = require('ffi')"),
 		"ffi.jitbind expects a struct cdata")
 	test.equal(p("select(2, pcall(ffi.jitbind, cd, 42))",
@@ -626,4 +640,44 @@ test.it("a record literal still copies from a cdata", function()
 		local b = P(a)
 		print(a.x, b.x, a == b)
 	]]), "1\t1\tfalse")
+end)
+
+
+-- ============================================================================
+-- wasm-specific surface
+-- ============================================================================
+
+test.it("wasm exposes its target identity and 32-bit pointers", function()
+	if not wasm then return end
+	test.equal(p("ffi.arch, ffi.os, ffi.sizeof(ffi.ptr), ffi.sizeof(ffi.ptr(ffi.u8))"),
+		"wasm32\twasi\t4\t4")
+end)
+
+test.it("wasm's static registry rejects an unknown namespace and a mismatched signature", function()
+	if not wasm then return end
+	test.equal(p("select(2, pcall(function() ffi.lib('dl') end))",
+		"local ffi = require('ffi')"):find("not available on wasm", 1, true) ~= nil, true)
+	test.equal(p("select(2, pcall(function() ffi.lib('c'):bind('strlen', { ffi.i32 }, ffi.u64) end))",
+		"local ffi = require('ffi')"):find("declared with a different signature", 1, true) ~= nil, true)
+end)
+
+test.it("wasm's eager libc allowlist actually calls", function()
+	if not wasm then return end
+	test.equal(out([[
+		local ffi = require("ffi")
+		local libc = ffi.lib("c", {
+			strlen = ffi.fn({ ffi.str }, ffi.u64),
+			memcpy = ffi.fn({ ffi.ptr, ffi.ptr, ffi.u64 }, ffi.ptr),
+			malloc = ffi.fn({ ffi.u64 }, ffi.ptr),
+			free = ffi.fn({ ffi.ptr }, ffi.void),
+			cos = ffi.fn({ ffi.f64 }, ffi.f64),
+			pow = ffi.fn({ ffi.f64, ffi.f64 }, ffi.f64),
+			memmem = ffi.fn({ ffi.ptr, ffi.u64, ffi.ptr, ffi.u64 }, ffi.ptr),
+		})
+		local p = libc.malloc(32)
+		libc.memcpy(p, "abcdef", 7)
+		print(libc.strlen(p), libc.cos(0), libc.pow(2, 10),
+			ffi.string(libc.memmem(p, 6, "cd", 2), 2))
+		libc.free(p)
+	]]), "6\t1\t1024\tcd")
 end)

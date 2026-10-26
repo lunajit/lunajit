@@ -17,6 +17,12 @@ local Op = {
 	EQK = 48, LTK = 49, LEK = 50,
 	TFORCALL = 51, JNIL = 52,
 	GETUPVSELF = 53, GETUPV2 = 54, JT = 55, MOVE2 = 56,
+	CALLG = 57, CALL1 = 58, GETUPVFIELD = 59,
+	CALLG1 = 60, CALLU = 61, CALLU1SUB = 62, SELFCALL1 = 63,
+	MODKADDK = 64, MULKMODK = 65, EQKJF = 66, ADDLOOP = 67, TYPEEQ = 68,
+	TABADD = 69, LTKJF = 70, LEKJF = 71, MULSETTAB = 72, GETFIELD2 = 73,
+	MULSETTABLOOP = 74, TABADDLOOP = 75, MULKMODADDLOOP = 76,
+	UPVADD = 77, FIELDADD = 78, FIELDMUL = 79, NEWTAB2 = 80, CALL0 = 81,
 }
 
 local NAMES = {}
@@ -27,6 +33,11 @@ local WIDE = { [Op.LOADK] = true, [Op.JMP] = true, [Op.JF] = true, [Op.CLOSURE] 
                [Op.JNIL] = true, [Op.JT] = true }
 local SIGNED = { [Op.JMP] = true, [Op.JF] = true, [Op.FPREP] = true, [Op.FLOOP] = true,
                  [Op.FFLOOP] = true, [Op.JNIL] = true, [Op.JT] = true }
+-- Ops that carry a signed *byte* branch in the c field instead of a 16-bit
+-- word in b: the decoder sign-extends it, and the analysis/emit code sees a
+-- normal signed offset.
+local SIGNED_C = { [Op.EQKJF] = true, [Op.ADDLOOP] = true,
+                   [Op.LTKJF] = true, [Op.LEKJF] = true }
 
 local DST = {
 	[Op.MOVE] = true, [Op.LOADK] = true, [Op.GETTAB] = true, [Op.GETFIELD] = true,
@@ -42,6 +53,8 @@ local DST = {
 	[Op.CALL] = true, [Op.CLOSURE] = true, [Op.GETUPV] = true, [Op.VARARG] = true,
 	[Op.FPREP] = true, [Op.FLOOP] = true, [Op.FFLOOP] = true,
 	[Op.GETUPVSELF] = true, [Op.GETUPV2] = true, [Op.JT] = true, [Op.MOVE2] = true,
+	[Op.CALLG1] = true, [Op.CALLU] = true, [Op.CALLU1SUB] = true, [Op.SELFCALL1] = true,
 }
 
-return { Op = Op, NAMES = NAMES, WIDE = WIDE, SIGNED = SIGNED, DST = DST }
+return { Op = Op, NAMES = NAMES, WIDE = WIDE, SIGNED = SIGNED, SIGNED_C = SIGNED_C,
+         DST = DST }

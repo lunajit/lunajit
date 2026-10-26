@@ -3,6 +3,7 @@
 // The ffi and jit natives live in ffi_natives.c and jit_natives.c; load and
 // loadbc in load.c.  Every native is registered in one table here.
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,33 +20,32 @@
 #include "tables.h"
 #include "value.h"
 
-// The seven result strings are interned and immortal, so cache them once.
-static Value typeStrs[7];
-static bool typeStrsReady;
+// The seven result strings, interned once in openLibs and rooted there: the
+// intern table is weak, so a static Value that the collector cannot see would
+// be swept and the cached name would dangle.  Initialising them at start-up
+// also removes a ready-check from every type() call -- the `type` benchmark
+// makes two million of them.  Exported through vm/natives.h, where ljTypeName
+// and the interpreter's folded type(v) paths read them inline.
+Value ljTypeStrs[7];
+
+// Object kind -> its name, copied from ljTypeStrs in openLibs.  Keyed by the
+// kind byte the value already points at, so a type() of an object costs one
+// load instead of kind -> index -> ljTypeStrs.  Strings, tables, cdata and
+// ctypes have their own names; every other object kind (closure, native, proto,
+// foreign function) is a "function".  The values are copies, so the names stay
+// alive through the ljTypeStrs roots.
+Value ljObjTypeName[O_UPV + 1];
 
 NAT(nativeType) {
-    if (!typeStrsReady) {
-        typeStrsReady = true;
-        typeStrs[0] = newStr("nil", 3);
-        typeStrs[1] = newStr("number", 6);
-        typeStrs[2] = newStr("boolean", 7);
-        typeStrs[3] = newStr("string", 6);
-        typeStrs[4] = newStr("table", 5);
-        typeStrs[5] = newStr("cdata", 5);
-        typeStrs[6] = newStr("function", 8);
-    }
-    int typeIndex;
-    Value v = ARG(0);
-    if (isNum(v)) typeIndex = 1;
-    else if (v == TRUE || v == FALSE) typeIndex = 2;
-    else if (isKind(v, O_STR)) typeIndex = 3;
-    else if (isKind(v, O_TAB)) typeIndex = 4;
-    else if (isKind(v, O_CD) || isKind(v, O_CT)) typeIndex = 5;
-    else if (!isNil(v)) typeIndex = 6;
-    else typeIndex = 0;
-    RET(0, typeStrs[typeIndex]);
+    RET(0, ljTypeName(ARG(0)));
     return 1;
 }
+
+// The address of the registered type() native, so a call site can check that
+// the global it resolved is exactly this function before answering type(v)
+// with ljTypeName.  The registration below names the same static function;
+// there is no second definition that could drift from it.
+NativeFn ljTypeNativeFn = nativeType;
 
 NAT(nativeRawget) { Table *t = checkTab(ARG(0), "rawget expects a table"); RET(0, tabGet(t, ARG(1))); return 1; }
 NAT(nativeRawset) { Table *t = checkTab(ARG(0), "rawset expects a table"); tabSet(t, ARG(1), ARG(2)); RET(0, obj(t)); return 1; }
@@ -133,6 +133,9 @@ NAT(nativeSetmetatable) {
     if (t->flags & TB_FROZEN) fail("attempt to set a metatable on a frozen table");
     Value meta = ARG(1);
     t->meta = isNil(meta) ? NULL : checkTab(meta, "metatable must be a table or nil");
+    // An __index on _G can answer a global that has no entry of its own, so the
+    // TYPEEQ cache must be dropped when the metatable changes.
+    if (obj(t) == globals) globalsVersion++;
     RET(0, obj(t));
     return 1;
 }
@@ -185,11 +188,18 @@ NAT(nativeUnpack) {
     return got;
 }
 
+// A number argument without the converter call: the matcher's scanner passes
+// constants, so the common case is a plain number Value and toNum's coercion
+// (numeric strings, cdata) only has to run for the unusual one.
+static inline double argNum(Value v, const char *what) {
+    return isNum(v) ? asNum(v) : toNum(v, what);
+}
+
 NAT(nativeStringSub) {
     Str *s = checkStr(ARG(0), "string.sub expects a string");
     double len = s->len;
-    double i = isNil(ARG(1)) ? 1 : toNum(ARG(1), "string.sub expects a number");
-    double j = isNil(ARG(2)) ? -1 : toNum(ARG(2), "string.sub expects a number");
+    double i = isNil(ARG(1)) ? 1 : argNum(ARG(1), "string.sub expects a number");
+    double j = isNil(ARG(2)) ? -1 : argNum(ARG(2), "string.sub expects a number");
     if (i < 0) i = len + i + 1;
     if (j < 0) j = len + j + 1;
     if (i < 1) i = 1;
@@ -213,11 +223,11 @@ NAT(nativeStringSub) {
 // advances one byte.
 NAT(nativeStringScan) {
     Str *s = checkStr(ARG(0), "string.gmatch expects a string");
-    double fromNum = toNum(ARG(1), "string.gmatch expects a number");
-    int quantifier = (int)toNum(ARG(2), "string.gmatch expects a number");
-    int negated = (int)toNum(ARG(3), "string.gmatch expects a number");
-    uint8_t lo = (uint8_t)(int)toNum(ARG(4), "string.gmatch expects a number");
-    uint8_t hi = (uint8_t)(int)toNum(ARG(5), "string.gmatch expects a number");
+    double fromNum = argNum(ARG(1), "string.gmatch expects a number");
+    int quantifier = (int)argNum(ARG(2), "string.gmatch expects a number");
+    int negated = (int)argNum(ARG(3), "string.gmatch expects a number");
+    uint8_t lo = (uint8_t)(int)argNum(ARG(4), "string.gmatch expects a number");
+    uint8_t hi = (uint8_t)(int)argNum(ARG(5), "string.gmatch expects a number");
     uint32_t len = s->len;
     uint32_t pos = (uint32_t)fromNum;
     const uint8_t *data = (const uint8_t *)s->data;
@@ -255,8 +265,8 @@ NAT(nativeStringScan) {
 
 NAT(nativeStringByte) {
     Str *s = checkStr(ARG(0), "string.byte expects a string");
-    double i = isNil(ARG(1)) ? 1 : toNum(ARG(1), "string.byte expects a number");
-    double j = isNil(ARG(2)) ? i : toNum(ARG(2), "string.byte expects a number");
+    double i = isNil(ARG(1)) ? 1 : argNum(ARG(1), "string.byte expects a number");
+    double j = isNil(ARG(2)) ? i : argNum(ARG(2), "string.byte expects a number");
     if (i < 0) i = s->len + i + 1;
     if (j < 0) j = s->len + j + 1;
     if (i < 1) i = 1;
@@ -271,6 +281,99 @@ NAT(nativeStringChar) {
     int len = nargs > NRET ? NRET : nargs;
     for (int i = 0; i < len; i++) buf[i] = (char)(int)toNum(args[i], "string.char expects numbers");
     RET(0, newStr(buf, (uint32_t)len));
+    return 1;
+}
+
+// Lua's % for doubles: a - floor(a / b) * b, sign of the divisor.
+static double floorMod(double a, double b) { return a - floor(a / b) * b; }
+
+// The Lua `concatIndex` coercion: tonumber(value), then
+// (value - value % 1) % 4294967296, so a negative or fractional index lands
+// where the unsigned 32-bit cast put it.
+static double concatIndex(Value v) {
+    double d;
+    if (!coerce(v, &d)) fail("table.concat index expects a number");
+    return floorMod(d - floorMod(d, 1), 4294967296);
+}
+
+static void concatAppend(char **buf, uint64_t *len, uint64_t *cap, const char *src, uint32_t n) {
+    if (*len + n > *cap) {
+        uint64_t next = *cap;
+        while (next < *len + n) next *= 2;
+        char *grown = realloc(*buf, (size_t)next);
+        if (!grown) fail("out of memory");
+        *buf = grown;
+        *cap = next;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+}
+
+// table.concat(elements, separator?, first?, last?): the range's values are
+// read raw (a metatable's __index never runs) and rendered like rawtostring,
+// then joined into one interned string.
+//
+// This used to be Lua in src/stdlib/table.lua, and half of the `strings`
+// benchmark went through it: per element one native type() call to pick the
+// rawtostring path and two ffi memcpy calls, each marshalling three arguments
+// through a foreign call, plus a buffer metatable.  The whole join now runs
+// here with one buffer, one toStr per non-string element, and one newStr.
+NAT(nativeTableConcat) {
+    Table *t = checkTab(ARG(0), "table.concat expects a table");
+
+    // The separator is coerced once.  `separator ?? ""` means nil (or absent)
+    // is the empty string; anything else that is not a string is rendered like
+    // rawtostring did.
+    char sepBuf[32];
+    const char *separator = "";
+    uint32_t separatorLength = 0;
+    Value sep = ARG(1);
+    if (isKind(sep, O_STR)) {
+        Str *s = asObj(sep);
+        separator = s->data;
+        separatorLength = s->len;
+    } else if (!isNil(sep)) {
+        separator = toStr(sep, sepBuf, &separatorLength);
+    }
+
+    double first = isNil(ARG(2)) ? 1 : concatIndex(ARG(2));
+    double last = isNil(ARG(3)) ? tabLen(t) : concatIndex(ARG(3));
+
+    uint64_t length = 0, capacity = 64;
+    char *out = malloc((size_t)capacity);
+    if (!out) fail("out of memory");
+    char elemBuf[32];
+    // The same walk the interpreter's numeric for performs (vm/interp.c FPREP
+    // and FLOOP), including its edge cases: the body is skipped only when the
+    // initial `first > last` comparison holds, so a NaN bound still runs one
+    // iteration, and the counter advances by one before the exit test.
+    double index = first;
+    if (!(first > last)) {
+        for (;;) {
+            if (index != first && separatorLength)
+                concatAppend(&out, &length, &capacity, separator, separatorLength);
+            Value v = tabGet(t, num(index));
+            const char *elem;
+            uint32_t elemLength;
+            if (isKind(v, O_STR)) {
+                Str *s = asObj(v);
+                elem = s->data;
+                elemLength = s->len;
+            } else {
+                elem = toStr(v, elemBuf, &elemLength);
+                if (elemLength >= (uint32_t)sizeof elemBuf) elemLength = sizeof elemBuf - 1;
+            }
+            concatAppend(&out, &length, &capacity, elem, elemLength);
+            index += 1;
+            if (!(index <= last)) break;
+        }
+    }
+    // A Str's length is 32 bits; the Lua buffer it replaces was bounded the
+    // same way, by the allocation the realloc would have to satisfy.
+    if (length > 0xFFFFFFFFu) fail("out of memory");
+    Value result = newStr(out, (uint32_t)length);
+    free(out);
+    RET(0, result);
     return 1;
 }
 
@@ -337,6 +440,7 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { NULL, "_scan", nativeStringScan },
     { "string", "byte", nativeStringByte },
     { "string", "char", nativeStringChar },
+    { "table", "concat", nativeTableConcat },
     { "table", "new", nativeTableNew },
     { "table", "clone", nativeTableClone },
     { "table", "seal", nativeTableSeal },
@@ -360,6 +464,21 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
 
 Value openLibs(void) {
     initMeta();
+
+    // The type() names, interned and rooted once: see typeStrs.
+    static const struct { const char *name; uint8_t len; } typeNames[7] = {
+        { "nil", 3 }, { "number", 6 }, { "boolean", 7 }, { "string", 6 },
+        { "table", 5 }, { "cdata", 5 }, { "function", 8 },
+    };
+    for (int i = 0; i < 7; i++) {
+        ljTypeStrs[i] = newStr(typeNames[i].name, typeNames[i].len);
+        gcRoot(&ljTypeStrs[i]);
+    }
+    for (int k = 0; k <= O_UPV; k++) ljObjTypeName[k] = ljTypeStrs[6];
+    ljObjTypeName[O_STR] = ljTypeStrs[3];
+    ljObjTypeName[O_TAB] = ljTypeStrs[4];
+    ljObjTypeName[O_CD] = ljTypeStrs[5];
+    ljObjTypeName[O_CT] = ljTypeStrs[5];
 
     Table *ctypeMeta = newTable();
     Native *constructor = newNative(nativeNewCdata);

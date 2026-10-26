@@ -18,6 +18,8 @@
 #error "vm/jit_natives.c is only for JIT-enabled builds"
 #endif
 
+static int nativeJitActive(Value *args, int nargs, Value *ret);
+
 // ffi.jitbind(fn, fallback): marks a struct cdata as a JIT-compiled function and
 // stores the interpreted closure it falls back to.  The first cdata bound
 // registers its struct type.
@@ -105,6 +107,10 @@ NAT_PUB(nativeJitIndex) {
     // _pinAt is not part of the Lua bundle: it exists so reflection can root
     // the FFuns it resolves through upvalues.  Serving it here keeps the
     // native table's registration (libs.c) unchanged.
+    if (isKind(ARG(1), O_STR) && !strcmp(((Str *)asObj(ARG(1)))->data, "_active")) {
+        RET(0, obj(newNative(nativeJitActive)));
+        return 1;
+    }
     if (isKind(ARG(1), O_STR) && !strcmp(((Str *)asObj(ARG(1)))->data, "_pinAt")) {
         RET(0, obj(newNative(nativeJitPinAt)));
         return 1;
@@ -114,6 +120,8 @@ NAT_PUB(nativeJitIndex) {
     RET(0, isKind(jitLib, O_TAB) ? tabGet(asObj(jitLib), ARG(1)) : NIL);
     return 1;
 }
+
+NAT(nativeJitActive) { (void)args; (void)nargs; RET(0, boo(jitOn())); return 1; }
 
 NAT_PUB(nativeJitOn) { (void)args; (void)nargs; (void)ret; jitSetEnabled(1); return 0; }
 NAT_PUB(nativeJitOff) {

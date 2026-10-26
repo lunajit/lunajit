@@ -204,9 +204,9 @@ function M.analyze(plan)
 	end
 	for t in pairs(targets) do
 		if region then
-			if t < first or t > last + 1 then error("jit: jump target out of range", 0) end
+			if t < first or t > last + 1 then error(string.format("jit: jump target out of range target=%d first=%d last=%d nops=%d", t, first, last, nops), 0) end
 		elseif t < 1 or t > nops then
-			error("jit: jump target out of range", 0)
+			error(string.format("jit: jump target out of range target=%d first=%d last=%d nops=%d", t, first, last, nops), 0)
 		end
 	end
 	plan.maxReg = maxReg

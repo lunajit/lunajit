@@ -123,6 +123,13 @@ hostIt("the facts pass records one span per pc", function()
 		for i = 1, n do s = s + i end
 		return s, tab, z, f()
 	]]))
+	-- The analyzer consumes the expanded stream: jit.compile/_hot/_hotloop
+	-- lower the call superinstructions first (expand.ops), and the write spans
+	-- are recorded for that view.  `t:m(q)` is a SELFCALL1 in the serialized
+	-- bytecode, so expand it exactly as the JIT entry points do.
+	local expand = require("lj.jit.expand")
+	proto.ops = expand.ops(proto.ops)
+	proto.opCount = #proto.ops
 	-- rt is only consulted for support checks by the analysis; emission is
 	-- not part of this test.
 	local plan = analysis.analyze(proto, nil, nil, {})

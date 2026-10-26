@@ -1,10 +1,15 @@
 // lj — the allocation half of the garbage collector.
 //
-// The heap is a set of malloc'd blocks; gcAlloc bumps through the current block
+// The heap is a set of 1 MiB blocks; gcAlloc bumps through the current block
 // instead of calling malloc per object, and dead objects are recycled through
-// size-classed free lists.  Objects never move: Values are raw SIGN|QNAN|ptr and
-// the conservative C-stack scan assumes stable addresses.  Marking and sweeping
-// live in gc_mark.c.
+// size-classed free lists.  Objects never move: Values are raw SIGN|QNAN|ptr
+// and the conservative C-stack scan assumes stable addresses.  Marking and
+// sweeping live in gc_mark.c.
+//
+// Each block carries a slot bitmap, maintained by the allocation and sweep
+// paths: the conservative scan uses it to tell a heap address from a lookalike
+// word, and the sweep walks a block by extents to recycle a wholly dead one in
+// one step.
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -15,29 +20,27 @@
 #include "gc_internal.h"
 
 size_t heapCount, gcThreshold = GC_MIN_THRESHOLD;
-GcLink *heapHead;
 void *stackBottom;
 
+// Bytes held by malloc'd side buffers (a table's array or hash part, a long
+// string's bytes).  The accounting functions are inline in gc.h: the sweep
+// calls them once per dead object.
 size_t gcSideBytes, gcSideThreshold = (1u << 25);
-
-// Notes the bytes, and does not collect: called from an object's constructor
-// before the field that owns the buffer is set.
-void gcSideAlloc(size_t bytes) { gcSideBytes += bytes; }
-void gcSideFree(size_t bytes) {
-    if (gcSideBytes > bytes) gcSideBytes -= bytes; else gcSideBytes = 0;
-}
-void gcSideRealloc(size_t oldBytes, size_t newBytes) {
-    if (newBytes > oldBytes) gcSideAlloc(newBytes - oldBytes);
-    else gcSideFree(oldBytes - newBytes);
-}
 
 // A request rounds up to the next class, so a recycled object of a class is
 // always at least the size of any request that class serves.
 static const uint16_t gcClassSize[GC_NCLASS] = { 32, 48, 64, 96, 128, 192, 256 };
 
-GcLink *gcFree[GC_NCLASS];
+GcBlock *gcClassBlocks[GC_NCLASS];
 void *gcBump, *gcBumpEnd;
-GcBlock *gcBlocks;
+GcBlock *gcBlocks, *gcBumpBlock, *gcFreeBlocks, **gcBlockMap, *gcBlockCache;
+size_t gcBlockMapMask;
+
+GcLink **gcDirect;
+size_t gcDirectCount, gcDirectCap;
+
+GcLink **gcCdata;
+size_t gcCdataCount, gcCdataCap;
 
 // Maps ceil(size / 16) -- sizes grouped in 16-byte buckets -- to a class in
 // gcClassSize.  A 17-entry table rather than a compare chain on the allocation
@@ -71,21 +74,83 @@ static void gcCheckClassOf(void) {
 }
 #endif
 
-// Bump-allocates from the current block, growing the block list when it runs
-// out.  Class requests are pre-rounded, so this keeps 16-byte alignment.
+// Adds a block to the index.  Blocks arrive once per megabyte of fresh arena,
+// so rebuilding the small table here is off the allocation path's hot part.
+static void gcBlockIndex(GcBlock *block) {
+    size_t blocks = 0;
+    if (gcBlockMap)
+        for (size_t i = 0; i <= gcBlockMapMask; i++)
+            if (gcBlockMap[i]) blocks++;
+    size_t have = gcBlockMap ? gcBlockMapMask + 1 : 0;
+    size_t need = have;
+    while (need < (blocks + 1) * 2) need = need ? need * 2 : 64;
+    if (need > have) {
+        GcBlock **map = calloc(need, sizeof *map);
+        if (!map) fail("out of memory");
+        if (gcBlockMap) {
+            for (size_t i = 0; i <= gcBlockMapMask; i++) {
+                GcBlock *b = gcBlockMap[i];
+                if (!b) continue;
+                size_t j = ((uintptr_t)b->data >> 20) * 2654435761u & (need - 1);
+                while (map[j]) j = (j + 1) & (need - 1);
+                map[j] = b;
+            }
+            free(gcBlockMap);
+        }
+        gcBlockMap = map;
+        gcBlockMapMask = need - 1;
+    }
+    size_t i = ((uintptr_t)block->data >> 20) * 2654435761u & gcBlockMapMask;
+    while (gcBlockMap[i]) i = (i + 1) & gcBlockMapMask;
+    gcBlockMap[i] = block;
+}
+
+// Allocates and registers a fresh block.  `data` is aligned to the block size
+// so an address in the heap maps to exactly one block by its high bits; the
+// untouched alignment padding costs address space, not resident pages.
+static GcBlock *gcNewBlock(void) {
+    size_t bytes = sizeof(GcBlock) + GC_BLOCK_CAP - 1 + GC_BLOCK_CAP
+                 + GC_BLOCK_BITS * sizeof(uint64_t);
+    GcBlock *block = malloc(bytes);
+    if (!block) fail("out of memory");
+    block->next = gcBlocks;
+    block->freeNext = NULL;
+    block->raw = block;
+    block->data = (uint8_t *)(((uintptr_t)(block + 1) + GC_BLOCK_CAP - 1)
+                              & ~(uintptr_t)(GC_BLOCK_CAP - 1));
+    block->bits = (uint64_t *)(block->data + GC_BLOCK_CAP);
+    memset(block->bits, 0, GC_BLOCK_BITS * sizeof(uint64_t));
+    block->objects = NULL;
+    block->live = 0;
+    block->sideBufs = block->keepWalk = 0;
+    for (int c = 0; c < GC_NCLASS; c++) {
+        block->freeHead[c] = NULL;
+        block->classPrev[c] = block->classNext[c] = NULL;
+    }
+    gcBlocks = block;
+    gcBlockIndex(block);
+    return block;
+}
+
+// Bump-allocates an object `size` bytes long (pre-rounded to its class).
 static void *gcBumpAlloc(size_t size) {
-    if ((uintptr_t)gcBump + size > (uintptr_t)gcBumpEnd) {
-        size_t cap = size > (1 << 20) ? size : (1 << 20);
-        GcBlock *block = malloc(sizeof(GcBlock) + cap);
-        if (!block) fail("out of memory");
-        block->next = gcBlocks;
-        block->cap = cap;
-        gcBlocks = block;
+    GcBlock *block = gcBumpBlock;
+    if (!block || (uintptr_t)gcBump + size > (uintptr_t)gcBumpEnd) {
+        GcBlock *next = gcFreeBlocks;
+        if (next) {
+            // Recycled blocks were reset by the sweep: empty bitmap.
+            gcFreeBlocks = next->freeNext;
+            next->freeNext = NULL;
+        } else {
+            next = gcNewBlock();
+        }
+        block = gcBumpBlock = next;
         gcBump = block->data;
-        gcBumpEnd = block->data + cap;
+        gcBumpEnd = block->data + GC_BLOCK_CAP;
     }
     void *p = gcBump;
-    gcBump = (uint8_t *)gcBump + size;
+    gcBump = (uint8_t *)p + size;
+    gcSlotMark(block, p);
     return p;
 }
 
@@ -105,21 +170,65 @@ void *gcAlloc(size_t size, uint8_t kind) {
     // initialize every field, so only the mark bit needs clearing.
     int c = gcClassOf(size);
     GcLink *o;
-    if (c != GC_DIRECT && (o = gcFree[c])) {
-        gcFree[c] = o->next;
+    GcBlock *block = NULL;
+    if (c != GC_DIRECT && (block = gcClassBlocks[c]) != NULL) {
+        // Reuse a freed slot from the block that freed one most recently, so
+        // a churning heap keeps its working set in the same megabyte.
+        o = block->freeHead[c];
+        block->freeHead[c] = o->next;
+        if (!block->freeHead[c]) gcClassUnlink(block, c);
+        // The sweep cleared this slot's bit when the object died; restate it
+        // so the conservative scan treats the recycled object as an object.
+        gcSlotMark(block, o);
     } else if (c != GC_DIRECT) {
         o = gcBumpAlloc(gcClassSize[c]);
+        block = gcBumpBlock;
     } else {
         o = malloc(size);
         if (!o) fail("out of memory");
+        // Oversized objects live outside the blocks, so record them for the
+        // per-collection direct hash and the sweep.
+        if (gcDirectCount == gcDirectCap) {
+            size_t cap = gcDirectCap ? gcDirectCap * 2 : 32;
+            GcLink **grown = realloc(gcDirect, cap * sizeof *grown);
+            if (!grown) fail("out of memory");
+            gcDirect = grown;
+            gcDirectCap = cap;
+        }
+        gcDirect[gcDirectCount++] = o;
     }
     o->kind = kind;
     o->gcMark = 0;
     o->gcClass = (uint8_t)c;
-    o->next = heapHead;
-    heapHead = o;
+    if (block) {
+        o->next = block->objects;
+        block->objects = o;
+    }
     heapCount++;
+    if (kind == O_CD) {
+        // Oversized and class-sized alike: the finalizer pass needs every
+        // cdata, and this array is far shorter than the heap.
+        if (gcCdataCount == gcCdataCap) {
+            size_t cap = gcCdataCap ? gcCdataCap * 2 : 16;
+            GcLink **grown = realloc(gcCdata, cap * sizeof *grown);
+            if (!grown) fail("out of memory");
+            gcCdata = grown;
+            gcCdataCap = cap;
+        }
+        gcCdata[gcCdataCount++] = o;
+    }
+    // Kinds that either come off a collector-owned list (O_CD) or own side
+    // buffers allocated outside tables.c (O_STR, O_PRO, O_CT) can only be
+    // cleaned up by visiting the object, so their blocks stay walkable.  Tables
+    // are the exception: gcSideOwnerAdd tracks their buffers per block.
+    if (c != GC_DIRECT && (kind == O_STR || kind == O_PRO || kind == O_CT || kind == O_CD))
+        gcBlockOf((uintptr_t)o)->keepWalk++;
     return o;
+}
+
+void gcSideOwnerAdd(void *obj) {
+    GcBlock *block = gcBlockOf((uintptr_t)obj);
+    if (block) block->sideBufs++;
 }
 
 void *gcAllocZeroed(size_t size, uint8_t kind) {

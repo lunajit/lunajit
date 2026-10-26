@@ -20,6 +20,12 @@
 -- more MOVEs.  Eight instructions (32 bytes) shorter.  LJ_NOTFORCALL=1
 -- reproduces the pre-B3 pin.
 --
+-- The interpreter superinstructions re-blessed entry 1 once more (285 -> 277
+-- bytes): its `for i = 1, 10, 2 do x = x + i end` now takes ADDLOOP, and its
+-- `while x < 100` and `repeat ... until x < 50` take the compare-and-branch
+-- pairs, each dropping whole instructions.  The other four entries are
+-- byte-identical; LJ_NOCALLFUSE=1 reproduces the pre-superinstruction pins.
+--
 -- The corpus covers labelled jumps, numeric/generic for, while/repeat,
 -- compound assignment, ternaries, coalescing, varargs, nested functions,
 -- closures and constant folding.  It deliberately avoids NaN and -0.0, whose
@@ -74,7 +80,7 @@ while x < 100 do x = x + 1 end
 repeat x = x - 1 until x < 50
 do local a = 1; do goto done ::done:: a = a + 1 end end
 return x, y]=],
-		285, 2278265529,
+		277, 0x7e4a03dc,
 	},
 	{
 		[=[local a = 1

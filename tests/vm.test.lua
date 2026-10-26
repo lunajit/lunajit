@@ -661,8 +661,10 @@ test.it("generic for compiles its iteration to TFORCALL + JNIL", function()
 	end
 	test.equal(counts[Op.TFORCALL], 1, "one fused iterator call")
 	test.equal(counts[Op.JNIL], 1, "one fused nil exit")
-	-- The only verbose call left is pairs(); the iterator call is fused.
-	test.equal(counts[Op.CALL], 1, "no separate iterator CALL")
+	-- The only loop-metering call left is the iterator; `pairs(t)` itself is a
+	-- one-argument fused call (GETFIELD + MOVE + CALL -> CALL1).
+	test.equal(counts[Op.CALL] or 0, 0, "no separate iterator CALL")
+	test.equal(counts[Op.CALL1], 1, "pairs() uses the fused one-argument call")
 end)
 
 test.it("a false first result keeps a generic for going", function()
@@ -1377,4 +1379,56 @@ test.it("handles a jump further than a byte can encode", function()
 	for i = 1, 400 do body[#body + 1] = ("x = x + %d"):format(i) end
 	local src = "local x = 0 if x == 0 then\n" .. table.concat(body, "\n") .. "\nend return x"
 	test.equal(eval(src), 80200)
+end)
+
+-- The collector recycles a whole arena block once every object in it is dead,
+-- none is on a free list and none owns a malloc'd side buffer.  These cases
+-- keep live data of each owning kind across enough churn to force several
+-- collections, so a block recycled too early shows up as corrupt data.
+test.it("keeps a live array and identity across arena block churn", function()
+	local src = [[
+		local live = {}
+		for i = 1, 4096 do live[i] = i * 3 end
+		live.name = "kept"
+		local expected = "kept"
+		for i = 1, 150000 do
+			local t = { i, i + 1 }
+			if t[2] - t[1] ~= 1 then return "corrupt" end
+		end
+		local sum = 0
+		for i = 1, #live do sum = sum + live[i] end
+		return sum .. ":" .. live.name .. ":" .. #live .. ":" .. expected
+	]]
+	test.equal(eval(src), "25171968:kept:4096:kept")
+end)
+
+test.it("keeps a live grown hash part across arena block churn", function()
+	local src = [[
+		local t = {}
+		for i = 1, 300 do t["k" .. i] = i end
+		for i = 1, 150000 do local x = { i } end
+		local sum = 0
+		for i = 1, 300 do sum = sum + t["k" .. i] end
+		return sum
+	]]
+	test.equal(eval(src), 45150)
+end)
+
+test.it("keeps live closures and their upvalues across arena block churn", function()
+	local src = [[
+		local fns = {}
+		for i = 1, 64 do
+			local n = i
+			fns[i] = function() n = n + 1 return n end
+		end
+		for i = 1, 150000 do
+			local n = 0
+			local f = function() n = n + 1 return n end
+			if f() + f() ~= 3 then return "corrupt" end
+		end
+		local sum = 0
+		for i = 1, 64 do sum = sum + fns[i]() end
+		return sum
+	]]
+	test.equal(eval(src), 2144)
 end)

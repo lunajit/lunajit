@@ -96,29 +96,44 @@ local function nestedBytecode(src)
 	error("golden corpus: no nested proto in " .. src)
 end
 
---- The last backward branch of a chunk, with the `lo`/`hi` pair `_hotloop`
---- would use for its region compile.  A numeric-for FLOOP/FFLOOP jumps back to
---- the FPREP that opens the loop (lo = hi + offset); a while/repeat backward
---- JMP/JF jumps to the first op after its target (lo = hi + 1 + offset).
+--- Expand the call/arith superinstructions exactly as the JIT entry points do,
+--- and (for a region entry) return the `lo`/`hi` pair `_hotloop` would use.
+--- The backward branch is found in the serialized stream first, because
+--- expansion changes every pc after the first fused op; an ADDLOOP's back edge
+--- becomes the FFLOOP that follows its expanded ADD.
 ---@param proto lj.jit.Proto
----@return number  hi
----@return number  lo
-local function backEdge(proto)
+---@return number? hi
+---@return number? lo
+local function expandProto(proto)
 	local ops = proto.ops
+	local branch
 	for i = #ops, 1, -1 do
 		local op, b = ops[i][1], ops[i][3]
-		if (op == jitm._op.JMP or op == jitm._op.JF
-		    or op == jitm._op.FLOOP or op == jitm._op.FFLOOP) and b < 0 then
-			local lo
-			if op == jitm._op.FLOOP or op == jitm._op.FFLOOP then
-				lo = i + b
-			else
-				lo = i + 1 + b
-			end
-			if lo >= 1 and lo < i then return i, lo end
+		if op == jitm._op.ADDLOOP then
+			if ops[i][4] < 0 then branch = i end
+		elseif op == jitm._op.JMP or op == jitm._op.JF
+		    or op == jitm._op.FLOOP or op == jitm._op.FFLOOP then
+			if b < 0 then branch = i end
 		end
+		if branch then break end
 	end
-	error("golden corpus: no backward branch in the source")
+	local expand = require("lj.jit.expand")
+	local newOps, pcMap = expand.ops(ops)
+	proto.ops, proto.opCount = newOps, #newOps
+	if not branch then return nil end
+	local hi = pcMap[branch] or branch
+	if newOps[hi] and newOps[hi][1] == jitm._op.ADD then hi = hi + 1 end
+	local ins = newOps[hi]
+	if not ins then return nil end
+	local lo
+	if ins[1] == jitm._op.FLOOP or ins[1] == jitm._op.FFLOOP then
+		lo = hi + ins[3]
+	elseif ins[1] == jitm._op.JMP or ins[1] == jitm._op.JF then
+		lo = hi + 1 + ins[3]
+	else
+		return nil
+	end
+	return hi, lo
 end
 
 -- The corpus.  Every runtime-free supported opcode appears at least once:
@@ -216,6 +231,28 @@ local CORPUS = {
 		local s = 0
 		for i = 1, n, 2 do s = s + i end
 		return s
+	]] },
+	-- Numeric for whose last body op is not an accumulator add: the back edge
+	-- stays a plain FFLOOP (the ADDLOOP entries above fuse the add into it).
+	{ name = "numeric_for_ffloop_sub", src = [[
+		local s = 0
+		for i = 1, 10 do s = s - i end
+		return s
+	]] },
+	-- The packed arithmetic pairs the optimizer emits.
+	{ name = "arith_packed", src = [[
+		local a = ...
+		local x = a % 3 + 1
+		local y = a * 2 % 7
+		return x, y
+	]] },
+	-- A computed value compared against a literal and branched on: the EQK
+	-- writes the register it read, so the pair fuses to EQKJF.
+	{ name = "compare_branch_k", src = [[
+		local a = ...
+		local x = 0
+		if a + 1 == 2 then x = 1 else x = 2 end
+		return x
 	]] },
 	-- While: condition is truthiness, the LT in the body feeds the next
 	-- condition without an intervening JF.
@@ -338,6 +375,9 @@ local GOLDEN = {
 	["numeric_for_ffloop"] = { hash = 0xf5fbdcee, codeLen = 337, constsLen = 24 },
 	["numeric_for_floop"] = { hash = 0x026c8a95, codeLen = 424, constsLen = 24 },
 	["numeric_for_vararg_limit"] = { hash = 0xeff1e2c6, codeLen = 376, constsLen = 24 },
+	["numeric_for_ffloop_sub"] = { hash = 0xa86dba62, codeLen = 337, constsLen = 24 },
+	["arith_packed"] = { hash = 0x712edee2, codeLen = 355, constsLen = 32 },
+	["compare_branch_k"] = { hash = 0x3b34454f, codeLen = 379, constsLen = 24 },
 	["while_loop"] = { hash = 0x5331f4d8, codeLen = 277, constsLen = 24 },
 	["repeat_loop"] = { hash = 0x631350d0, codeLen = 253, constsLen = 24 },
 	["upvalue_read"] = { hash = 0x35734815, codeLen = 216, constsLen = 0 },
@@ -360,8 +400,9 @@ local function generated(entry)
 	else
 		proto = jitm._decode(bytecode(entry.src))
 	end
+	local hi, lo = expandProto(proto)
 	if entry.region then
-		local hi, lo = backEdge(proto)
+		if not hi then error("golden corpus: no backward branch in " .. entry.name) end
 		return jitm._compileProto(proto, { lo = lo, hi = hi })
 	end
 	return jitm._compileProto(proto)
@@ -407,6 +448,8 @@ it("the corpus covers every runtime-free supported opcode", function()
 		VARARG = true, FPREP = true, FLOOP = true, FFLOOP = true,
 		ADDK = true, SUBK = true, MULK = true, MODK = true,
 		GETUPV = true, SETUPV = true,
+		-- Superinstructions the optimizer emits from ordinary sources.
+		ADDLOOP = true, MODKADDK = true, MULKMODK = true, EQKJF = true,
 	}
 	local names = {}
 	for name, code in pairs(jitm._op) do names[code] = name end

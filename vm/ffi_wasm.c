@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "cdata.h"
 #include "error.h"
@@ -47,7 +48,7 @@ enum {
     W_MALLOC, W_REALLOC, W_FREE, W_MEMCPY, W_MEMMEM,
     // The rest of the curated allowlist, beyond what the stdlib binds eagerly.
     W_ABS, W_TOUPPER, W_TOLOWER, W_STRCMP, W_STRNCMP, W_POW,
-    W_MEMSET, W_MEMMOVE, W_MEMCMP
+    W_MEMSET, W_MEMMOVE, W_MEMCMP, W_ISATTY
 };
 
 typedef struct {
@@ -111,6 +112,7 @@ static const WasmSym SYMBOLS[] = {
     S("memset", MEMSET, F_PTR, F_PTR, F_INT, F_U64),
     S("memmove", MEMMOVE, F_PTR, F_PTR, F_PTR, F_U64),
     S("memcmp", MEMCMP, F_INT, F_PTR, F_PTR, F_U64),
+    S("isatty", ISATTY, F_BOOL, F_INT),
 };
 
 #undef S
@@ -305,6 +307,9 @@ void ffiCallWasm(void *fn, CallArgs *a) {
         break;
     case W_MEMCMP:
         out[0] = retI32(memcmp(argPtr(I[0]), argPtr(I[1]), argSize(I[2], "memcmp length")));
+        break;
+    case W_ISATTY:
+        out[0] = retI32(isatty((int)(int32_t)(uint32_t)I[0]));
         break;
     default:
         fail("ffi: unhandled wasm import");

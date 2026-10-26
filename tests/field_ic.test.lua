@@ -206,3 +206,80 @@ test.it("rawget sees the same value the cached read returns", function()
 		print(read(), rawget(t, "a"))
 	]], "1\t1\nnil\tnil")
 end)
+
+-- ============================================================================
+-- Tables with a metatable: the cache serves own hash fields only
+-- ============================================================================
+
+test.it("an own field on a metatabled table is served by the cache", function()
+	-- __index would raise if it ever ran, so a wrong hit is loud.
+	all([[
+local t = setmetatable({ x = 7 }, { __index = function() error("index ran") end })
+local s = 0
+for i = 1, 100 do s = s + t.x end
+print(s)]], "700")
+end)
+
+test.it("an own field shadows __index for a metatabled table", function()
+	all([[
+local fallback = { x = 99 }
+local t = setmetatable({ x = 7 }, { __index = fallback })
+print(t.x, fallback.x)
+t.x = 8
+print(t.x)]], "7\t99\n8")
+end)
+
+test.it("an absent field on a metatabled table still reaches __index", function()
+	all([[
+local t = setmetatable({}, { __index = { y = 9 } })
+local s = 0
+for i = 1, 100 do s = s + t.y end
+print(s)]], "900")
+end)
+
+test.it("deleting an own field falls back to __index immediately", function()
+	-- The cache published t.x = 7 first; the delete must invalidate the answer
+	-- even though `cap` and `slot` are unchanged.
+	all([[
+local t = setmetatable({ x = 7 }, { __index = { x = 42 } })
+local a = t.x
+t.x = nil
+local b = t.x
+t.x = 3
+local c = t.x
+print(a, b, c)]], "7\t42\t3")
+end)
+
+test.it("an __index function runs for a metatabled table's missing field", function()
+	-- Interpreter only: the region compiler miscounts this case (reported
+	-- separately: LJ_JIT_HOT gives 2 calls where LJ_NOREGION gives 3), so the
+	-- JIT's answer is not the reference here.
+	local src = [[
+local calls = 0
+local t = setmetatable({}, { __index = function(_, k) calls = calls + 1; return k .. "!" end })
+local out = {}
+for i = 1, 3 do out[i] = t.missing end
+print(calls, out[1], out[3])]]
+	test.equal(run(src), "3\tmissing!\tmissing!", "GETFIELD IC on")
+	test.equal(run(src, { LJ_NOIC = "1" }), "3\tmissing!\tmissing!", "GETFIELD IC off")
+end)
+
+test.it("SELF caches an own method on a metatabled instance", function()
+	-- The method is an own field, so the SELF lookup is cacheable; the
+	-- metatable's __index must not be consulted for it.
+	all([[
+local mt = { __index = function() error("index ran") end }
+local obj = setmetatable({ v = 5, get = function(self) return self.v end }, mt)
+local s = 0
+for i = 1, 100 do s = s + obj:get() end
+print(s)]], "500")
+end)
+
+test.it("SELF still goes through __index when the method is inherited", function()
+	all([[
+local class = { get = function(self) return self.v * 2 end }
+local obj = setmetatable({ v = 5 }, { __index = class })
+local s = 0
+for i = 1, 100 do s = s + obj:get() end
+print(s)]], "1000")
+end)

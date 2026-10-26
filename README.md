@@ -55,6 +55,8 @@ just test-riscv64
 just build-windows-nojit   # llvm-mingw cross build; or clang @vm/build-windows.rsp
 just build-wasm            # wasm32-wasip1 (needs WASI_SDK)
 just smoke-wasm            # runs under WASMTIME
+just test-wasm            # vm + stdlib + ffi against the wasm VM
+just test-wasm-ffi        # FFI suite only
 ```
 
 `build-aarch64`/`build-android` need `podman` (with qemu-user/binfmt); the wasm

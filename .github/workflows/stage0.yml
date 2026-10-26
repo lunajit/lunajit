@@ -99,3 +99,6 @@ jobs:
           just build-wasm
           just smoke-wasm
 
+      - name: Run the interpreter/stdlib/FFI suites against wasm
+        run: just test-wasm
+

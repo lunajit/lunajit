@@ -65,7 +65,7 @@ $CLANG --target=wasm32-wasip1 --sysroot="$SYSROOT" \
     -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false \
     -Wl,-z,stack-size="$STACK_SIZE" \
     -Wl,--initial-memory=67108864 -Wl,--max-memory=1073741824 \
-    -Wl,--export-table -Wl,--export-memory \
+    -Wl,--export-table -Wl,--growable-table -Wl,--export-memory \
     -o "$OUT" $SOURCES vm/target/stdlib.c vm/target/compiler.c \
     -lsetjmp -lm -lwasi-emulated-process-clocks
 

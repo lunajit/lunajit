@@ -14,6 +14,10 @@ typedef struct CType CType;
 extern Value stack[STACK];
 extern size_t stackTop;      // first free register slot
 extern Value globals;        // the globals table
+// Bumped whenever the globals table's contents or its metatable can change.
+// A cached lookup into it (TYPEEQ's `_G.type`) then needs one compare to
+// validate, instead of a field-cache probe per comparison.
+extern uint32_t globalsVersion;
 extern Value compilerFn;     // the embedded compiler's compile(), or NIL
 
 // Inflates and runs the embedded bundles, once each, on demand.
