@@ -60,7 +60,8 @@ int ffiTypeSpec(Value v) {
         case CT_F64: return F_DOUBLE;
         case CT_I64: return F_I64;
         case CT_U64: return F_U64;
-        case CT_PTR: case CT_STRUCT: case CT_FN: return F_PTR;
+        case CT_PTR: case CT_STRUCT: case CT_UNION: case CT_ARRAY:
+        case CT_FN: return F_PTR;
         case CT_VOID: return F_VOID;
         case CT_STR: return F_STR;
         case CT_BOOL: return F_BOOL;

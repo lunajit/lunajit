@@ -176,6 +176,24 @@ const uint8_t *cdataBytes(Value v, const CType *ct) {
     return NULL;
 }
 
+// Array types are created per ffi.arraytype() call and are not canonicalized,
+// so two arrays are the same C type when their element type and count match.
+// Every other aggregate keeps pointer identity, matching the struct field copy
+// rule that already existed.
+static bool ctypeCompatible(const CType *a, const CType *b) {
+    if (a == b) return true;
+    if (!a || !b || a->ct != b->ct) return false;
+    if (a->ct == CT_ARRAY)
+        return a->n == b->n && ctypeCompatible(a->base, b->base);
+    return false;
+}
+
+const uint8_t *cdataCopySource(Value v, const CType *ct) {
+    const CType *vt = cdataType(v);
+    if (!vt || !ctypeCompatible(vt, ct)) return NULL;
+    return cdataPtr(v);
+}
+
 typedef struct {
     const CType *ct;
     uint8_t *data;
@@ -231,6 +249,10 @@ static void *cdataToAddress(Value v) {
         void *x; memcpy(&x, p, PTR_BYTES); return x;
     }
     case CT_STRUCT: return p;
+    case CT_ARRAY: case CT_UNION:
+        // Arrays and unions decay to their storage's address, never to a
+        // numeric value (LuaJIT's pointer-decay rule for aggregate arguments).
+        return p;
     case CT_F32: case CT_F64:
         return (void *)(uintptr_t)ffiNumToU64(scalarLoad(p, t->ct));
     default:
@@ -251,7 +273,9 @@ void *valueToPtr(Value v) {
             memcpy(&p, c->data, PTR_BYTES);
             return p;
         }
-        if (c->ct->ct == CT_STRUCT) return c->data;
+        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_ARRAY ||
+            c->ct->ct == CT_UNION)
+            return c->data;
     }
     if (isCdata(v)) return cdataToAddress(v);
     return (void *)(uintptr_t)ffiNumToU64(toNum(
@@ -265,9 +289,14 @@ void *valueToPtr(Value v) {
 static Value elemLoad(Value owner, const CType *t, const uint8_t *p) {
     switch (t->ct) {
     case CT_STRUCT:
+    case CT_UNION:
         // A reference, not a copy: nested writes (`s.p.x = v`) and aliases
         // must see the same storage.
         return newCdataRef(t, owner, (uint8_t *)p, CDREF_FIELD);
+    case CT_ARRAY:
+        // An array inside a struct or another array: index it through this
+        // view, so a[i][j] and s.a[i] reach the owning storage.
+        return newCdataRef(t, owner, (uint8_t *)p, CDREF_ARRAY);
     case CT_PTR: {
         void *ptr;
         memcpy(&ptr, p, PTR_BYTES);
@@ -307,7 +336,8 @@ static Value elemLoad(Value owner, const CType *t, const uint8_t *p) {
 static double valueAsDouble(Value v) {
     if (isCdata(v)) {
         const CType *t = cdataType(v);
-        if (t->ct == CT_STRUCT || t->ct == CT_VOID)
+        if (t->ct == CT_STRUCT || t->ct == CT_UNION ||
+            t->ct == CT_ARRAY || t->ct == CT_VOID)
             fail("ffi: a number expected for this field");
         return scalarLoad(cdataPtr(v), t->ct);
     }
@@ -320,7 +350,8 @@ static double valueAsDouble(Value v) {
 static uint64_t valueToBits(Value v) {
     if (isCdata(v)) {
         const CType *t = cdataType(v);
-        if (t->ct == CT_STRUCT || t->ct == CT_VOID)
+        if (t->ct == CT_STRUCT || t->ct == CT_UNION ||
+            t->ct == CT_ARRAY || t->ct == CT_VOID)
             fail("ffi: a number expected for this field");
         return scalarLoadU64(cdataPtr(v), t->ct);
     }
@@ -333,6 +364,23 @@ static void elemStore(const CType *t, uint8_t *p, Value v) {
     case CT_STRUCT: {
         const uint8_t *src = cdataBytes(v, t);
         if (!src) fail("ffi: incompatible struct field assignment");
+        memcpy(p, src, t->size);
+        return;
+    }
+    case CT_UNION: {
+        // A union field holds an aggregate: whole-value assignment copies as
+        // many bytes as the union occupies.  Its own field writes go through
+        // cdataSet, not this path.
+        const uint8_t *src = cdataCopySource(v, t);
+        if (!src) fail("ffi: incompatible union field assignment");
+        memcpy(p, src, t->size);
+        return;
+    }
+    case CT_ARRAY: {
+        // Arrays are assignable as a whole when element type and count match;
+        // element writes use cdataSet on the array reference instead.
+        const uint8_t *src = cdataCopySource(v, t);
+        if (!src) fail("ffi: incompatible array field assignment");
         memcpy(p, src, t->size);
         return;
     }
@@ -389,6 +437,7 @@ static void elemStore(const CType *t, uint8_t *p, Value v) {
 // Field / element resolution
 // ---------------------------------------------------------------------------
 
+// Shared by structs and unions: interned names make this a pointer compare.
 static const CType *structField(const CType *st, Value k, uint8_t *base, uint8_t **out) {
     if (!isKind(k, O_STR)) return NULL;
     Str *name = asObj(k);
@@ -417,6 +466,33 @@ static bool integerIndex(Value k, int64_t *out) {
     return false;
 }
 
+// An array index is a Lua number or an integer cdata.  Release builds do not
+// check bounds: a C array has no runtime length, and its type carries only the
+// fixed count.  A non-integral or non-numeric key is a loud error, never a
+// silent zero.
+static int64_t arrayIndex(Value k) {
+    if (isNum(k)) {
+        double d = asNum(k);
+        int64_t i = ffiNumToI64(d);
+        if ((double)i != d) fail("ffi: an array index must be an integer");
+        return i;
+    }
+    if (isCdata(k)) {
+        const CType *t = cdataType(k);
+        if (t && ctIsInt(t->ct)) return scalarLoadI64(cdataPtr(k), t->ct);
+    }
+    fail("ffi: an array index must be a number");
+    return 0;
+}
+
+static const CType *arrayElement(const CType *at, const uint8_t *data,
+                                 int64_t index, uint8_t **out) {
+    const CType *base = at->base;
+    if (!base) fail("ffi: malformed array type");
+    *out = (uint8_t *)data + index * (int64_t)base->size;
+    return base;
+}
+
 // The element type/address a numeric pointer index names.  Element size must
 // be known; a generic ffi.ptr has base == NULL and no element type.
 static const CType *pointerElement(const CType *pt, const uint8_t *payload,
@@ -435,28 +511,32 @@ static const CType *cdataTarget(void *o, Value k, uint8_t **out, Value *owner) {
     CDataView view;
     if (!cdataView(o, &view)) return NULL;
     *owner = view.owner;
+    if (view.ct->ct == CT_ARRAY)
+        return arrayElement(view.ct, view.data, arrayIndex(k), out);
     if (view.ct->ct == CT_PTR) {
         int64_t index;
         if (integerIndex(k, &index))
             return pointerElement(view.ct, view.data, index, out);
         const CType *base = view.ct->base;
-        if (base && base->ct == CT_STRUCT && isKind(k, O_STR)) {
+        if (base && (base->ct == CT_STRUCT || base->ct == CT_UNION) &&
+            isKind(k, O_STR)) {
             void *ptr;
             memcpy(&ptr, view.data, PTR_BYTES);
             return structField(base, k, (uint8_t *)ptr, out);
         }
         return NULL;
     }
-    if (view.ct->ct == CT_STRUCT)
+    if (view.ct->ct == CT_STRUCT || view.ct->ct == CT_UNION)
         return structField(view.ct, k, view.data, out);
     return NULL;
 }
 
 bool cdataGet(CData *c, Value k, Value *out) {
     Obj *o = (Obj *)c;
-    // Owned struct fields are the hottest cdata access.  Go straight to the
-    // field table instead of materializing the generic CDataView.
-    if (o->kind == O_CD && c->ct->ct == CT_STRUCT && isKind(k, O_STR)) {
+    // Owned struct/union fields are the hottest cdata access.  Go straight to
+    // the field table instead of materializing the generic CDataView.
+    if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
+        isKind(k, O_STR)) {
         uint8_t *p;
         const CType *t = structField(c->ct, k, c->data, &p);
         if (!t) return false;
@@ -473,7 +553,8 @@ bool cdataGet(CData *c, Value k, Value *out) {
 
 bool cdataSet(CData *c, Value k, Value v) {
     Obj *o = (Obj *)c;
-    if (o->kind == O_CD && c->ct->ct == CT_STRUCT && isKind(k, O_STR)) {
+    if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
+        isKind(k, O_STR)) {
         uint8_t *p;
         const CType *t = structField(c->ct, k, c->data, &p);
         if (!t) return false;
@@ -608,6 +689,12 @@ void cdataInit(CData *c, Value v) {
         c->data[0] = isFalsy(v) ? 0 : 1;
         return;
     }
+    if (ct == CT_ARRAY || ct == CT_UNION) {
+        const uint8_t *src = cdataCopySource(v, t);
+        if (!src) fail("ffi: incompatible aggregate assignment");
+        memcpy(c->data, src, t->size);
+        return;
+    }
     if (ct == CT_STRUCT)
         fail("ffi: cannot convert this cdata to a struct");
     fail("ffi: a number expected");
@@ -620,12 +707,14 @@ void cdataInit(CData *c, Value v) {
 int64_t cdataToI64(Value v, const char *what) {
     if (isKind(v, O_CD)) {
         CData *c = asObj(v);
-        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_VOID) fail(what);
+        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION ||
+            c->ct->ct == CT_ARRAY || c->ct->ct == CT_VOID) fail(what);
         return scalarLoadI64(c->data, c->ct->ct);
     }
     if (isCdata(v)) {
         const CType *t = cdataType(v);
-        if (t->ct == CT_STRUCT || t->ct == CT_VOID) fail(what);
+        if (t->ct == CT_STRUCT || t->ct == CT_UNION ||
+            t->ct == CT_ARRAY || t->ct == CT_VOID) fail(what);
         return scalarLoadI64(cdataPtr(v), t->ct);
     }
     if (isNum(v)) return ffiNumToI64(asNum(v));
@@ -638,12 +727,14 @@ int64_t cdataToI64(Value v, const char *what) {
 uint64_t cdataToU64(Value v, const char *what) {
     if (isKind(v, O_CD)) {
         CData *c = asObj(v);
-        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_VOID) fail(what);
+        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION ||
+            c->ct->ct == CT_ARRAY || c->ct->ct == CT_VOID) fail(what);
         return scalarLoadU64(c->data, c->ct->ct);
     }
     if (isCdata(v)) {
         const CType *t = cdataType(v);
-        if (t->ct == CT_STRUCT || t->ct == CT_VOID) fail(what);
+        if (t->ct == CT_STRUCT || t->ct == CT_UNION ||
+            t->ct == CT_ARRAY || t->ct == CT_VOID) fail(what);
         return scalarLoadU64(cdataPtr(v), t->ct);
     }
     if (isNum(v)) return ffiNumToU64(asNum(v));
@@ -872,8 +963,10 @@ Value arithResult(Value xv, Value yv, int op, double res) {
 
     if (!isCdata(xv) && !isCdata(yv)) return num(res);
     const CType *ctx = cdataType(xv), *cty = cdataType(yv);
-    if ((ctx && (ctx->ct == CT_STRUCT || ctx->ct == CT_FN || ctx->ct == CT_VOID)) ||
-        (cty && (cty->ct == CT_STRUCT || cty->ct == CT_FN || cty->ct == CT_VOID)))
+    if ((ctx && (ctx->ct == CT_STRUCT || ctx->ct == CT_UNION ||
+                 ctx->ct == CT_ARRAY || ctx->ct == CT_FN || ctx->ct == CT_VOID)) ||
+        (cty && (cty->ct == CT_STRUCT || cty->ct == CT_UNION ||
+                 cty->ct == CT_ARRAY || cty->ct == CT_FN || cty->ct == CT_VOID)))
         fail("ffi: invalid arithmetic on a non-numeric cdata");
     const CType *ct = cdataResultType(xv, yv);
     Value v = newCdata(ct);

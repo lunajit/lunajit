@@ -74,49 +74,182 @@ NAT_PUB(nativeFfiFn) {
     return 1;
 }
 
-static void ffiAddField(CField *fields, int *count, Str *name, Value typeSpec) {
-    if (*count == 64) fail("ffi.struct: too many fields");
-    fields[*count].name = name;
-    fields[*count].type = ctypeOf(typeSpec);
-    fields[*count].offset = 0;
-    (*count)++;
-}
-
-// ffi.struct(spec): a new struct ctype, from a list of {name, type} tables.
-NAT_PUB(nativeFfiStruct) {
-    ctInitBuiltins();
-    CField fields[64];
-    int nfields = 0;
-    Table *spec = checkTab(ARG(0), "ffi.struct expects a list of {name, type} tables");
+// Collects the {name, type} list shared by ffi.struct and ffi.union.  `fn` is
+// the Lua-visible constructor name, used only in error messages.
+static void aggregateFields(Table *spec, const char *fn, CField *fields,
+                            int *count) {
+    char msg[128];
     int len = (int)tabLen(spec);
     for (int i = 1; i <= len; i++) {
-        Table *entry = checkTab(tabGet(spec, num(i)), "ffi.struct: entries must be {name, type} tables");
-        Str *name = checkStr(tabGet(entry, num(1)), "ffi.struct: a field name must be a string");
-        ffiAddField(fields, &nfields, name, tabGet(entry, num(2)));
+        snprintf(msg, sizeof msg, "%s: entries must be {name, type} tables", fn);
+        Table *entry = checkTab(tabGet(spec, num(i)), msg);
+        snprintf(msg, sizeof msg, "%s: a field name must be a string", fn);
+        Str *name = checkStr(tabGet(entry, num(1)), msg);
+        if (*count == 64) {
+            snprintf(msg, sizeof msg, "%s: too many fields", fn);
+            fail(msg);
+        }
+        fields[*count].name = name;
+        fields[*count].type = ctypeOf(tabGet(entry, num(2)));
+        fields[*count].offset = 0;
+        (*count)++;
     }
+}
 
-    // C layout rules: each field aligned to its type, the struct to the max.
-    uint32_t offset = 0, align = 1;
-    for (int i = 0; i < nfields; i++) {
-        uint32_t fieldAlign = fields[i].type->align;
-        offset = (offset + fieldAlign - 1) & ~(fieldAlign - 1);
-        fields[i].offset = offset;
-        offset += fields[i].type->size;
-        if (fieldAlign > align) align = fieldAlign;
+// ffi.struct(spec): a struct ctype, from a list of {name, type} tables.
+// ffi.union(spec): the same input, with every field at offset 0.
+static Value newAggregate(Value specValue, int kind) {
+    ctInitBuiltins();
+    const char *fn = kind == CT_UNION ? "ffi.union" : "ffi.struct";
+    char msg[128];
+    snprintf(msg, sizeof msg, "%s expects a list of {name, type} tables", fn);
+    Table *spec = checkTab(specValue, msg);
+
+    CField fields[64];
+    int nfields = 0;
+    aggregateFields(spec, fn, fields, &nfields);
+
+    uint32_t align = 1, size = 0;
+    if (kind == CT_UNION) {
+        // Every member starts at 0; the union is as large as its largest
+        // member and as aligned as its most-aligned member.
+        for (int i = 0; i < nfields; i++) {
+            fields[i].offset = 0;
+            if (fields[i].type->size > size) size = fields[i].type->size;
+            if (fields[i].type->align > align) align = fields[i].type->align;
+        }
+    } else {
+        // C layout rules: each field aligned to its type, the struct to the max.
+        uint32_t offset = 0;
+        for (int i = 0; i < nfields; i++) {
+            uint32_t fieldAlign = fields[i].type->align;
+            offset = (offset + fieldAlign - 1) & ~(fieldAlign - 1);
+            fields[i].offset = offset;
+            offset += fields[i].type->size;
+            if (fieldAlign > align) align = fieldAlign;
+        }
+        size = offset;
     }
+    size = (size + align - 1) & ~(align - 1);
 
-    CType *structType = gcAllocZeroed(sizeof(CType), O_CT);
-    structType->ct = CT_STRUCT;
-    structType->nfields = (uint16_t)nfields;
-    structType->align = align;
-    structType->size = (offset + align - 1) & ~(align - 1);
-    structType->base = NULL;
-    structType->sig = NULL;
-    structType->fields = malloc((size_t)(nfields ? nfields : 1) * sizeof(CField));
-    if (!structType->fields) fail("out of memory");
-    memcpy(structType->fields, fields, (size_t)nfields * sizeof(CField));
-    RET(0, obj(structType));
+    CType *type = gcAllocZeroed(sizeof(CType), O_CT);
+    type->ct = (uint8_t)kind;
+    type->nfields = (uint16_t)nfields;
+    type->align = align;
+    type->size = size;
+    type->base = NULL;
+    type->sig = NULL;
+    type->n = 0;
+    type->fields = malloc((size_t)(nfields ? nfields : 1) * sizeof(CField));
+    if (!type->fields) fail("out of memory");
+    memcpy(type->fields, fields, (size_t)nfields * sizeof(CField));
+    return obj(type);
+}
+
+NAT_PUB(nativeFfiStruct) {
+    RET(0, newAggregate(ARG(0), CT_STRUCT));
     return 1;
+}
+
+NAT_PUB(nativeFfiUnion) {
+    RET(0, newAggregate(ARG(0), CT_UNION));
+    return 1;
+}
+
+// ffi.arraytype(base, n): a fixed T[n] ctype.  The count lives in the type, so
+// no cdata array carries a runtime length field.  VLA forms are rejected.
+NAT_PUB(nativeFfiArrayType) {
+    (void)nargs;
+    const CType *base = ctypeOf(ARG(0));
+    if (base->ct == CT_VOID || base->ct == CT_FN || base->ct == CT_STR)
+        fail("ffi.arraytype: an array element type must be a C object type");
+    if (base->size == 0)
+        fail("ffi.arraytype: an array element type must have a size");
+
+    Value count = ARG(1);
+    uint32_t n;
+    if (isNil(count)) {
+        fail("ffi.arraytype expects an element count");   // no VLA in this slice
+    } else if (isNum(count)) {
+        double d = asNum(count);
+        if (d != d) fail("ffi.arraytype expects an integer element count");
+        if (d < 0) fail("ffi.arraytype: a negative element count");
+        if (d > 4294967295.0) fail("ffi.arraytype: array is too large");
+        n = (uint32_t)d;
+        if ((double)n != d) fail("ffi.arraytype expects an integer element count");
+    } else if (isCdata(count)) {
+        const CType *t = cdataType(count);
+        if (!t || !ctIsInt(t->ct))
+            fail("ffi.arraytype expects an element count");
+        if (ctIsUnsigned(t->ct)) {
+            uint64_t u = scalarLoadU64(cdataPtr(count), t->ct);
+            if (u > UINT32_MAX) fail("ffi.arraytype: array is too large");
+            n = (uint32_t)u;
+        } else {
+            int64_t i = scalarLoadI64(cdataPtr(count), t->ct);
+            if (i < 0) fail("ffi.arraytype: a negative element count");
+            if ((uint64_t)i > UINT32_MAX) fail("ffi.arraytype: array is too large");
+            n = (uint32_t)i;
+        }
+    } else {
+        fail("ffi.arraytype expects an element count");
+    }
+    if (base->size && n > UINT32_MAX / base->size)
+        fail("ffi.arraytype: array is too large");
+
+    CType *type = gcAllocZeroed(sizeof(CType), O_CT);
+    type->ct = CT_ARRAY;
+    type->nfields = 0;
+    type->size = (uint32_t)(n * base->size);
+    type->align = base->align;
+    type->base = base;
+    type->sig = NULL;
+    type->fields = NULL;
+    type->n = n;
+    RET(0, obj(type));
+    return 1;
+}
+
+// One array initializer entry: `oneBased` is the Lua table key (1-based, the
+// LuaJIT sequence form) and element `oneBased - 1` receives the value.  The
+// element write itself uses cdataSet, so scalar conversions and aggregate
+// write-through stay in one place.
+static void initArrayEntry(CData *c, uint32_t oneBased, Value v) {
+    if (oneBased < 1) fail("ffi: an array initializer index must be a positive integer");
+    if (oneBased > c->ct->n) fail("ffi: too many array initializers");
+    if (!cdataSet(c, num((double)(oneBased - 1)), v))
+        fail("ffi: incompatible array element initializer");
+}
+
+// A table initializer fills a[0] from t[1], a[1] from t[2], ...; missing
+// entries stay zero and excess entries are errors, as in LuaJIT.  Dense
+// elements live in the table's array part; a sparse numeric key can sit in the
+// hash part, so both are walked.  Non-numeric keys are not initializers.
+static void initArrayFromTable(CData *c, Table *t) {
+    for (uint32_t i = 0; i < t->alen; i++) {
+        Value v = t->arr[i];
+        if (!isNil(v)) initArrayEntry(c, i + 1, v);
+    }
+    for (uint32_t s = 0; s < t->cap; s++) {
+        Value k = t->slots[s].key, v = t->slots[s].val;
+        if (isNil(k) || isNil(v) || !isNum(k)) continue;
+        double d = asNum(k);
+        if (d != d || d < 1 || d > 4294967295.0 || (double)(uint32_t)d != d)
+            fail("ffi: an array initializer index must be a positive integer");
+        initArrayEntry(c, (uint32_t)d, v);
+    }
+}
+
+// A union table initializer names one field, like a struct's; a positional
+// entry has no field to name and is an error rather than a dropped write.
+static void initUnionFromTable(CData *c, Table *t) {
+    for (uint32_t i = 0; i < t->alen; i++)
+        if (!isNil(t->arr[i])) fail("ffi: unknown union field in constructor");
+    for (uint32_t s = 0; s < t->cap; s++) {
+        Value k = t->slots[s].key, v = t->slots[s].val;
+        if (isNil(k) || isNil(v)) continue;
+        if (!cdataSet(c, k, v)) fail("ffi: unknown union field in constructor");
+    }
 }
 
 // The __call behind every ctype.
@@ -181,6 +314,45 @@ NAT_PUB(nativeNewCdata) {
         RET(0, cdataValue);
         return 1;
     }
+    if (ctype->ct == CT_ARRAY) {
+        // The payload is already zeroed; the initializer only fills elements.
+        if (isNil(init)) { RET(0, cdataValue); return 1; }
+        if (isKind(init, O_STR)) {
+            const CType *base = ctype->base;
+            if (base->ct != CT_I8 && base->ct != CT_U8)
+                fail("ffi: only a byte array can be initialized from a string");
+            Str *s = asObj(init);
+            uint32_t n = s->len < ctype->n ? s->len : ctype->n;
+            if (n) memcpy(cdata->data, s->data, n);
+            RET(0, cdataValue);
+            return 1;
+        }
+        const uint8_t *src = cdataCopySource(init, ctype);
+        if (src) {
+            memcpy(cdata->data, src, ctype->size);
+            RET(0, cdataValue);
+            return 1;
+        }
+        if (isKind(init, O_TAB)) {
+            initArrayFromTable(cdata, asObj(init));
+            RET(0, cdataValue);
+            return 1;
+        }
+        fail("ffi: an array constructor expects a table, string or cdata");
+    }
+    if (ctype->ct == CT_UNION) {
+        if (isNil(init)) { RET(0, cdataValue); return 1; }
+        const uint8_t *src = cdataCopySource(init, ctype);
+        if (src) {
+            memcpy(cdata->data, src, ctype->size);
+            RET(0, cdataValue);
+            return 1;
+        }
+        Table *fields = checkTab(init, "ffi: a union constructor expects a table or cdata");
+        initUnionFromTable(cdata, fields);
+        RET(0, cdataValue);
+        return 1;
+    }
     if (!isNil(init)) cdataInit(cdata, init);
     RET(0, cdataValue);
     return 1;
@@ -195,6 +367,7 @@ NAT_PUB(nativeFfiGc) {
     // cdata.  In particular, numeric scalars are immutable and shared by the
     // scalar-return cache, so a finalizer there would be wrong.
     if (cdata->ct->ct != CT_PTR && cdata->ct->ct != CT_STRUCT &&
+        cdata->ct->ct != CT_UNION && cdata->ct->ct != CT_ARRAY &&
         cdata->ct->ct != CT_FN)
         fail("ffi.gc: invalid C type");
     Value fin = ARG(1);

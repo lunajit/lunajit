@@ -27,18 +27,38 @@ Implemented:
 - JIT exact return boxing for inline `F_I64`/`F_U64` calls (raw register to a
   builtin i64/u64 cdata) plus a bounded scalar-return cache; raw `K_I64`/
   `K_U64` register kinds remain the later phase.
+- Fixed arrays via `ffi.arraytype(base, n)` and unions via
+  `ffi.union({ {name, type}, ... })`; array/union ctypes, array fields, 0-based
+  indexing, write-through aggregate element refs, whole-value copies, pointer
+  decay, and the no-runtime-length rule. VLA/VLS, bitfields, native enums and
+  JIT aggregate fast paths remain later phases.
+- `ffi.compat` (the Lua C-declarations front-end): lexer/parser/registry for
+  typedefs, structs, unions, fixed arrays, pointers, function prototypes and
+  function-pointer typedefs; enums are lowered to `i32` plus constants.
+  `ffi.cdef` is intentionally still absent; the surface is
+  `ffi.compat.cdef/typeof/new/cast/sizeof/alignof/offsetof/istype/load/C`.
+  Data symbols, varargs, bitfields, VLA/VLS, callbacks and metatype are not yet
+  supported, and the parser rejects them with located errors. `load`/`C`
+  return Lua proxy tables, not `userdata` namespaces; `typeof(cdata)` is exact
+  only for values created through `ffi.compat.new`/`cast` (bounded identity
+  map) until the VM exposes cdata->ctype introspection.
 - FFI validation harness, native ABI/layout fixtures, `just ffi-fixture`, and
   `just ffi-validate` (build + full test suite + FFI benchmark gate).
-- New differential/unit coverage for exact numbers, pointers/refs, JIT 64-bit
-  returns, and the harness. Baseline suite was 1661 tests; the integrated
-  worktree is 1716 tests, all passing.
+- New differential/unit coverage for exact numbers, pointers/refs, arrays,
+  unions, the cdef-compatible front-end, JIT 64-bit returns, and the harness.
+  Baseline suite was 1661 tests; the integrated worktree is 1770 tests, all
+  passing. The FFI benchmark gate covers 124 cells.
 
 Temporary measured costs versus the pre-change baseline: inline calls returning
 `u64`/`i64` pay one exact-cdata box (about 1.25–1.30x on `strlen`/`u64` return
 microbenchmarks), and the exact-integer conformance cases are about 1.2–1.4x.
-The post-change baseline in `benchmarks/target/baseline-ffi-exact.json` is the
-gate for subsequent work. Deferred as planned: arrays/unions/bitfields, the Lua
-cdef front-end, varargs/stack/by-value calls, callbacks, metatype, and SIMD.
+Aggregate access still runs through the interpreter helper path in JIT code
+(6–53x LuaJIT in the new `ffi/aggregate` case) until cdata array/union/field JIT
+fast paths land. The post-change baseline in
+`benchmarks/target/baseline-ffi-wave2.json` is the gate for subsequent work.
+Deferred as planned: VLA/VLS, bitfields/packing, native enums, JIT aggregate
+fast paths, varargs/stack/by-value calls, callbacks, metatype, SIMD, and the
+eventual `ffi.cdef` alias after the corpus gate.
 
 The one intentional C-semantics divergence is array metadata: **a cdata array
 does not store its element count at runtime**. A fixed array's length is part of
@@ -791,7 +811,14 @@ typedef struct {
 
 ### 7.2 Arrays without runtime length
 
+- Low-level constructors: `ffi.arraytype(base, n)` for a fixed array and
+  `ffi.union({ {name, type}, ... })` for a union. (Unions use the same field
+  list shape as `ffi.struct`.)
 - Fixed array: `CT_ARRAY(base, n)`, canonical keyed by `(base, n)`.
+- The current wave implements fixed arrays only. VLA/VLS forms are rejected
+  loudly until their derived-type path lands; array table initializers are
+  1-based in this slice, with zero-based `[0]` and single-element repeat still
+  to come.
 - VLA: `CT_ARRAY(base, 0)` for the declaration, and a derived type instance
   `CT_ARRAY(base, n)` created/cached by `ffi.new`/`ffi.typeof`/initialization.
   The instance carries `n`; the cdata carries only `ct`.

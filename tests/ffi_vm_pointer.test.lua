@@ -77,6 +77,21 @@ test.it("nested struct field writes go through (s.p.x = v)", function()
 	]]), "7\t1.5\tcdata")
 end)
 
+test.it("nested assignment churn survives collector stack scans", function()
+	-- Regression: a CDataRef's owner/pointer locals on the C stack made the
+	-- conservative collector probe an address that shared a 1 MiB key with a
+	-- block but lay outside it, indexing the bitmap out of bounds.
+	test.equal(out(TYPES .. [[
+		local s = S()
+		local acc = 0
+		for i = 1, 200000 do
+			s.p = P({ x = i % 17, y = i % 13 })
+			acc = acc + s.p.x + s.p.y
+		end
+		print(acc > 0)
+	]]), "true")
+end)
+
 test.it("two references to the same field see each other's writes", function()
 	test.equal(out(TYPES .. [[
 		local s = S()

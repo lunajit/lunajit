@@ -284,7 +284,7 @@ end
 
 --- The modules that make up the standard library, in dependency order.
 local STDLIB_MODULES = {
-	"ffi", "base", "buffer", "table", "math", "os",
+	"ffi", "ffi_cdef", "ffi_compat", "base", "buffer", "table", "math", "os",
 	"pattern", "matcher", "string", "match", "format", "bit",
 	"stream", "io", "package",
 }

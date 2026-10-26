@@ -50,7 +50,8 @@ bool coerce(Value v, double *out) {
     }
     if (isKind(v, O_CD)) {
         CData *c = asObj(v);
-        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_VOID) return false;
+        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION ||
+            c->ct->ct == CT_ARRAY || c->ct->ct == CT_VOID) return false;
         // Pointers coerce to their address, which gives pointer arithmetic.
         *out = scalarLoad(c->data, c->ct->ct);
         return true;
@@ -58,7 +59,8 @@ bool coerce(Value v, double *out) {
     const CType *t;
     uint8_t *p;
     if (cdataParts(v, &t, &p)) {
-        if (t->ct == CT_STRUCT || t->ct == CT_VOID) return false;
+        if (t->ct == CT_STRUCT || t->ct == CT_UNION ||
+            t->ct == CT_ARRAY || t->ct == CT_VOID) return false;
         *out = scalarLoad(p, t->ct);
         return true;
     }

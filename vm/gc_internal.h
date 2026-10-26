@@ -119,7 +119,13 @@ static inline GcBlock *gcBlockOf(uintptr_t a) {
 }
 
 static inline bool gcSlotSet(GcBlock *b, const void *p) {
-    size_t i = ((const uint8_t *)p - b->data) >> 4;
+    // The conservative C-stack scan feeds arbitrary words here.  gcBlockOf's
+    // key is the 1 MiB region, and an aligned word can share that key without
+    // lying inside this block (or lie before its data); reject the out-of-range
+    // case before indexing the bitmap.
+    uintptr_t off = (uintptr_t)p - (uintptr_t)b->data;
+    if (off >= GC_BLOCK_CAP) return false;
+    size_t i = off >> 4;
     return (b->bits[i >> 6] >> (i & 63)) & 1;
 }
 

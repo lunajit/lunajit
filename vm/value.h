@@ -155,22 +155,27 @@ typedef struct {
 } FFun;
 
 // Ctypes describe a C layout; cdata is a value of one.  Built-in ctypes are
-// immortal statics, so pointer equality is type identity; struct types are
-// created per ffi.struct() call.  A cdata carries its payload inline.
+// immortal statics, so pointer equality is type identity; struct, union and
+// array types are created per constructor call.  A cdata carries its payload
+// inline.
 
+// The two aggregate kinds are appended so every existing kind keeps its
+// numeric value: the JIT compares CT_PTR/CT_U8 by number (see src/jit/emit).
 enum { CT_F32, CT_F64, CT_I8, CT_U8, CT_I16, CT_U16, CT_I32, CT_U32,
-       CT_I64, CT_U64, CT_PTR, CT_STRUCT, CT_VOID, CT_FN, CT_STR, CT_BOOL };
+       CT_I64, CT_U64, CT_PTR, CT_STRUCT, CT_VOID, CT_FN, CT_STR, CT_BOOL,
+       CT_ARRAY, CT_UNION };
 
 typedef struct CType CType;
 typedef struct { Str *name; uint32_t offset; const CType *type; } CField;
 struct CType {
     OBJ_HEADER;
     uint8_t ct;        // CT_*
-    uint16_t nfields;  // struct fields, or fn arguments
+    uint16_t nfields;  // aggregate fields, or fn arguments
     uint32_t size, align;
-    CField *fields;    // structs only
-    const CType *base; // refined pointers only: the pointed-to type
+    CField *fields;    // struct/union fields
+    const CType *base; // pointers: pointed-to type; arrays: element type
     uint8_t *sig;      // CT_FN only: sig[0] is the return F_*, sig[1..] the args
+    uint32_t n;        // CT_ARRAY only: fixed element count (never runtime data)
 };
 
 typedef struct {

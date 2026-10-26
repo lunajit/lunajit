@@ -20,6 +20,11 @@
 #include "tables.h"
 #include "value.h"
 
+// vm/natives_internal.h normally declares the public ffi natives, but these
+// two are registered only here, so their prototypes live next to the table.
+int nativeFfiArrayType(Value *args, int nargs, Value *ret);
+int nativeFfiUnion(Value *args, int nargs, Value *ret);
+
 // The seven result strings, interned once in openLibs and rooted there: the
 // intern table is weak, so a static Value that the collector cannot see would
 // be swept and the cached name would dangle.  Initialising them at start-up
@@ -456,6 +461,8 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "jitbind", nativeJitBind },
     { "ffi", "fn", nativeFfiFn },
     { "ffi", "struct", nativeFfiStruct },
+    { "ffi", "union", nativeFfiUnion },
+    { "ffi", "arraytype", nativeFfiArrayType },
     { "ffi", "gc", nativeFfiGc },
     { "ffi", "sizeof", nativeFfiSizeof },
     { "ffi", "string", nativeFfiString },

@@ -25,6 +25,8 @@ ffi = raw.ffi
 jit = raw.jit   -- the natives; the jit bundle replaces this table with its own
 
 local libc = loadModule("ffi")
+local cdef = loadModule("ffi_cdef", ffi).new(ffi)
+loadModule("ffi_compat")(libc, cdef)
 loadModule("base", raw.rawtostring)
 local bufferNew, bufferReserve = loadModule("buffer", libc)
 loadModule("table", raw, libc, bufferNew, bufferReserve)

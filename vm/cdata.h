@@ -39,15 +39,20 @@ uint8_t *cdataPtr(Value v);
 // Reads the bytes of cdata/ref storage when the value has `ct` (or a reference
 // to it); NULL otherwise.  Used for whole-aggregate copies.
 const uint8_t *cdataBytes(Value v, const CType *ct);
+// The same, but also accepting a structurally compatible array type: separate
+// ffi.arraytype() calls are distinct ctypes, so assignment compatibility for
+// arrays compares the element type and count rather than the pointer.
+const uint8_t *cdataCopySource(Value v, const CType *ct);
 
 // Anything pointer-shaped: nil is NULL, strings are their bytes, ptr cdata is
 // its payload, integer cdata its exact address, struct cdata decays to its
 // address, numbers are raw addresses.
 void *valueToPtr(Value v);
 
-// Structs take string keys; a refined pointer (ffi.ptr(T)) takes numeric ones
-// and indexes like C, with no bounds check; a reference delegates through its
-// target.  Each returns false when the field does not exist.
+// Structs and unions take string keys; arrays and refined pointers
+// (ffi.ptr(T)) take numeric ones and index like C, with no bounds check; a
+// reference delegates through its target.  Each returns false when the field
+// does not exist.
 bool cdataGet(CData *c, Value k, Value *out);
 bool cdataSet(CData *c, Value k, Value v);
 
