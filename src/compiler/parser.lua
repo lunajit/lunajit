@@ -320,6 +320,15 @@ local compoundOp = {
 	[">>="] = ">>", ["~>>="] = "~>>", ["..="] = "..",
 }
 
+-- The parser is recursive descent, so a pathological source nests one Lua
+-- call (and, when the compiler itself has been compiled by the JIT, one C
+-- stack frame) per level.  The VM's stack budget catches the Lua case, but it
+-- cannot protect a JIT-compiled compiler's C stack, and the resulting signal
+-- is uncatchable.  Bound the structural recursion explicitly; the limit is
+-- generous compared with LuaJIT's own 200-level syntax limit, while leaving
+-- room for the several calls each level makes.
+local MAX_DEPTH = 600
+
 local Parser = {}
 Parser.__index = Parser
 
@@ -329,7 +338,23 @@ function Parser:new(tokens, src)
 		src = src,
 		i = 1,
 		len = #tokens,
+		depth = 0,
 	}, Parser)
+end
+
+--- Enters one structural nesting level, refusing the chunk when the parser
+--- would recurse deeper than MAX_DEPTH.  Every caller must pair this with
+--- `leave` on the success path; an error unwinds the parser object itself.
+function Parser:enter()
+	local depth = self.depth + 1
+	if depth > MAX_DEPTH then
+		self:_error("chunk has too many nested levels", 0)
+	end
+	self.depth = depth
+end
+
+function Parser:leave()
+	self.depth = self.depth - 1
 end
 
 function Parser:_formatMessage(message)
@@ -408,11 +433,15 @@ function Parser:identParser()
 end
 
 function Parser:parseUnary()
-	if self:consume("-") then return { type = "unm", rhs = self:consumePrefix() } end
-	if self:consume("not") or self:consume("!") then return { type = "not", rhs = self:consumePrefix() } end
-	if self:consume("#") then return { type = "len", rhs = self:consumePrefix() } end
-	if self:consume("~") then return { type = "bnot", rhs = self:consumePrefix() } end
-	return self:consumeAtom()
+	self:enter()
+	local node
+	if self:consume("-") then node = { type = "unm", rhs = self:consumePrefix() }
+	elseif self:consume("not") or self:consume("!") then node = { type = "not", rhs = self:consumePrefix() }
+	elseif self:consume("#") then node = { type = "len", rhs = self:consumePrefix() }
+	elseif self:consume("~") then node = { type = "bnot", rhs = self:consumePrefix() }
+	else node = self:consumeAtom() end
+	self:leave()
+	return node
 end
 
 --- Tokens that end a type annotation written at nesting depth zero.
@@ -488,6 +517,13 @@ function Parser:parseAnnotatedNames()
 end
 
 function Parser:consumeAtom()
+	self:enter()
+	local node = self:consumeAtomInner()
+	self:leave()
+	return node
+end
+
+function Parser:consumeAtomInner()
 	if self:consume("true") then return { type = "bool", value = true } end
 	if self:consume("false") then return { type = "bool", value = false } end
 	if self:consume("nil") then return { type = "nil" } end
@@ -626,9 +662,10 @@ function Parser:consumePrefix(noColon)
 end
 
 function Parser:parseExpr(minPrec)
+	self:enter()
 	minPrec = minPrec or 0
 	local lhs = self:consumePrefix()
-	if not lhs then return nil end
+	if not lhs then self:leave() return nil end
 	while true do
 		local tok = self.tokens[self.i]
 		local op = tok and operators[tok.type]
@@ -665,6 +702,7 @@ function Parser:parseExpr(minPrec)
 			}
 		end
 	end
+	self:leave()
 	return lhs
 end
 
@@ -707,6 +745,7 @@ end
 --- `consumeBlock` can report the expected token and `consumeIfBody` can stop
 --- on any of `end`/`elseif`/`else`.
 function Parser:consumeStmtsUntil(isStop, message)
+	self:enter()
 	local stmts = {}
 	while true do
 		while self:consume(";") do end
@@ -715,6 +754,7 @@ function Parser:consumeStmtsUntil(isStop, message)
 		local stmt = self:consumeStmt()
 		if stmt then stmts[#stmts + 1] = stmt end
 	end
+	self:leave()
 	return { type = "block", body = stmts }
 end
 

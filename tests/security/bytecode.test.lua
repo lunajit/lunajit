@@ -223,6 +223,22 @@ local function chunk(ops, constants, opts)
 	return proto
 end
 
+--- A proto tree nested `depth` levels deep, built from Proto tables so the
+--- fixture does not also have to pass the compiler/parser's own nesting limit:
+--- the loader's cap is what the case is about.
+---@param depth integer
+---@return string image
+local function deepImage(depth)
+	local inner = chunk({ { Proto.Op.RET, 0, 1, 0 } }, {}, { numRegs = 1 })
+	for _ = 2, depth do
+		inner = chunk({
+			{ Proto.Op.CLOSURE, 1, 1, 0 },   -- R1 = closure(K[1])
+			{ Proto.Op.RET, 1, 2, 0 },
+		}, { inner }, { numRegs = 2 })
+	end
+	return inner:bytecode({ debug = false })
+end
+
 -- ============================================================================
 -- Valid images still load and run
 -- ============================================================================
@@ -646,9 +662,7 @@ test.it("malformed images are rejected with a loader error", function()
 	add("root-upvalues", p:bytecode({ debug = false }), "bad upvalue index")
 
 	-- The nesting cap.
-	local deep = "return 1"
-	for _ = 1, 300 do deep = "return function() " .. deep .. " end" end
-	add("deep-nesting", chunkOf(deep):bytecode({ debug = false }), "proto nesting too deep")
+	add("deep-nesting", deepImage(300), "proto nesting too deep")
 
 	expectRejected(cases)
 end)
@@ -661,9 +675,7 @@ test.it("the loader stays usable after hundreds of malformed images", function()
 	local bad = "ljb2" .. string.char(0, 0, 0)
 	local badPath = writeImage("rootleak-bad", bad)
 	local goodPath = writeImage("rootleak-good", chunkOf("return 'alive'"):bytecode())
-	local deep = "return 1"
-	for _ = 1, 300 do deep = "return function() " .. deep .. " end" end
-	local deepPath = writeImage("rootleak-deep", chunkOf(deep):bytecode({ debug = false }))
+	local deepPath = writeImage("rootleak-deep", deepImage(300))
 
 	local script = string.format([[
 local function read(path)

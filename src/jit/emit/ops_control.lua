@@ -238,7 +238,40 @@ function M.install(e)
 			m:call(rax)
 			m:store(rbp, slot(a), rax)
 		elseif op == Op.RET then
-			if b >= 1 then
+			local capOff = plan.retNresOff or (topOff and nresOff)
+			if b >= 1 and capOff and plan.rt then
+				-- Fixed-result return truncates to the caller's want, exactly as
+				-- run()'s L_RET does.  A callee returning more values than wanted
+				-- must not write past the caller's result slot.
+				local cap, loop, done2 = "rfc" .. i, "rfl" .. i, "rfd" .. i
+				m:mov(r10, b - 1)
+				m:load(r11, rbp, capOff)
+				m:test(r11, r11)
+				m:js(cap)                 -- negative: every result
+				m:cmp(r10, r11)
+				m:jle(cap)
+				m:mov(r10, r11)           -- fewer wanted than returned
+				m:label(cap)
+				m:bxor(r11, r11)
+				m:label(loop)
+				m:cmp(r11, r10)
+				m:jae(done2)
+				m:mov(rcx, r11)
+				m:shl(rcx, 3)
+				m:mov(rax, rbx)
+				m:add(rax, rcx)           -- &ret[j]
+				m:mov(rdx, rbp)
+				m:sub(rdx, rcx)
+				m:load(rdx, rdx, slot(a)) -- slot(a + j)
+				m:store(rax, 0, rdx)
+				m:inc(r11)
+				m:jmp(loop)
+				m:label(done2)
+				m:mov(rbx, r10)           -- closeAll may clobber caller-saved r10
+				closeAll()
+				m:mov(rax, rbx)
+				epilogue()
+			elseif b >= 1 then
 				local n = b - 1
 				for j = 0, n - 1 do
 					m:load(rax, rbp, slot(a + j))
@@ -272,8 +305,9 @@ function M.install(e)
 				m:inc(r11)
 				m:jmp("rtl" .. i)
 				m:label("rtd" .. i)
+				if plan.rt then m:mov(rbx, r10) end
 				closeAll()
-				m:mov(rax, r10)
+				if plan.rt then m:mov(rax, rbx) else m:mov(rax, r10) end
 				epilogue()
 			end
 		end

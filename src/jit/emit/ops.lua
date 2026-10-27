@@ -7,6 +7,8 @@
 local opcode = require("lj.jit.opcode")
 local Op = opcode.Op
 local support = require("lj.jit.analysis.support")
+local slot = support.slot
+local asm = require("lj.asm")
 local NUMERIC_RESULT, NUMERIC_RET = support.NUMERIC_RESULT, support.NUMERIC_RET
 local core = require("lj.jit.emit.ops_core")
 local control = require("lj.jit.emit.ops_control")
@@ -49,6 +51,14 @@ function M.emit(e)
 		if plan.luaInline and plan.luaInline.skip[i] then
 			for k in pairs(numericReg) do numericReg[k] = nil end
 			goto next
+		end
+		-- A skipped callee fetch is replaced by the baked FFun Value: the inline
+		-- call already uses it, and the interpreter resumed after a bail reads
+		-- this register.  See emit/init.lua's fetchValue map.
+		local fetchValue = plan.fetchValue and plan.fetchValue[i]
+		if fetchValue then
+			m:mov(asm.r11, fetchValue)
+			m:store(asm.rbp, slot(plan.fetchReg[i]), asm.r11)
 		end
 		if chainSkip[i] then goto next end
 		local ins = ops[i]

@@ -1,13 +1,10 @@
 local rawtostring = ...
+local pcall, error, unpack = pcall, error, unpack
 
-function tostring(value)
-	local mt = getmetatable(value)
-	if mt then
-		local metamethod = mt.__tostring
-		if metamethod then return metamethod(value) end
-	end
-	return rawtostring(value)
-end
+-- The C primitive dispatches __tostring itself, through call()'s depth guard
+-- (P0-9).  Keeping the wrapper here would run the metamethod directly from Lua
+-- and miss the guard.
+tostring = rawtostring
 
 -- io.stdout exists only once the io module has loaded; print looks it up at
 -- call time.
@@ -19,9 +16,13 @@ function print(...values)
 	io.stdout:write("\n")
 end
 
-function assert(value, message)
-	if not value then error(message ?? "assertion failed!") end
-	return value
+function assert(value, ...)
+	if not value then
+		local message = ...
+		if message == nil then error("assertion failed!") end
+		error(message)
+	end
+	return value, ...
 end
 
 function select(index, ...values)
@@ -47,10 +48,19 @@ function pairs(object)
 	return next, object, nil
 end
 
+-- Packing a protected call's whole result list needs its count even when the
+-- values contain nils; a named vararg is exactly that table plus `.n`.
+local function pack(...values) return values end
+
 function xpcall(fn, handler, ...)
-	local ok, err = pcall(fn, ...)
-	if ok then return true, err end
-	return false, handler(err)
+	local results = pack(pcall(fn, ...))
+	if results[1] then
+		-- All of the function's results, plus the status.
+		return true, unpack(results, 2, results.n)
+	end
+	-- Exactly one value from the handler, as in LuaJIT.
+	local handled = handler(results[2])
+	return false, handled
 end
 
 -- Both names are deliberately lj's own: the jit bundle tells lj from the host

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "cdata.h"
+#include "call.h"
 #include "convert.h"
 #include "error.h"
 #include "gc.h"
@@ -16,6 +17,7 @@
 #include "natives.h"
 #include "natives_internal.h"
 #include "platform.h"
+#include "scratch.h"
 #include "strings.h"
 #include "tables.h"
 #include "value.h"
@@ -85,11 +87,24 @@ NAT(nativeRawequal) {
 }
 
 NAT(nativeTostring) {
+    Value v = ARG(0);
+    // __tostring used to be dispatched from src/stdlib/base.lua's Lua wrapper.
+    // Moving it here routes it through call(), whose depth guard turns a
+    // metamethod that calls tostring on itself into a catchable
+    // "stack overflow" instead of a C-stack signal (P0-9), and it is the one
+    // result of the metamethod, as in LuaJIT.
+    Value handler = getmeta(v, MM_TOSTRING);
+    if (!isFalsy(handler)) {
+        Value arg = v, res = NIL;
+        call(handler, &arg, 1, &res, 1);
+        RET(0, res);
+        return 1;
+    }
     char buf[32];
     uint32_t len;
-    const char *s = toStr(ARG(0), buf, &len);
+    const char *s = toStr(v, buf, &len);
     // A string argument is already its own string.
-    if (isKind(ARG(0), O_STR)) { RET(0, ARG(0)); return 1; }
+    if (isKind(v, O_STR)) { RET(0, v); return 1; }
     RET(0, newStr(s, len));
     return 1;
 }
@@ -173,33 +188,53 @@ NAT(nativeError) { (void)nargs; (void)ret; throwValue(ARG(0)); return 0; }
 NAT(nativePcall) {
     if (nargs < 1) fail("pcall expects a function");
     Value fn = args[0];
-    Value callArgs[REGS];
     int callNargs = nargs - 1;
     if (callNargs > REGS) fail("too many arguments");
+
+    // The argument list goes in the marshalling pool, not a REGS-sized local:
+    // every nested pcall would otherwise add 2 KB of C stack, and a chain deep
+    // enough to matter is exactly the recursion the call-depth guard must catch
+    // before the native stack runs out (P0-9).  The depth is restored on both
+    // paths below.
+    size_t savedScratch = scratchDepthSave();
+    Scratch *argScratch = scratchEnter();
+    Value *callArgs = argScratch->args;
     for (int i = 0; i < callNargs; i++) callArgs[i] = args[i + 1];
+
+    // How many result slots this pcall's caller reserved.  The status takes
+    // one, the callee gets the rest; the callee's values are filled in by
+    // call() up to that capacity (P0-11).
+    int capacity = nativeRetCap;
+    if (capacity < 2) fail("too many results");
+    int innerCap = capacity - 1;
 
     jmp_buf jb, *prev = errJmp;
     size_t savedStack = stackTop;
     ErrFrame *savedFrames = errTop;
-    // Every scratchEnter between here and the throw is skipped by the longjmp,
-    // so its scratchLeave never runs; the pool's depth is restored explicitly
-    // on both paths.
-    size_t savedScratch = scratchDepthSave();
+    // The C-call guard and the compiled-frame upvalue registry have the same
+    // problem: the unwind skips their normal bookkeeping.  Restore the depth
+    // the protected call saw and close every machine-frame upvalue list
+    // registered after this point (P0-5/P0-9).
+    int savedDepth = callDepth;
+    uint64_t savedJitOpens = jitOpenMark();
     errJmp = &jb;
     if (setjmp(jb)) {
         errJmp = prev;
         // The traceback frames the unwound frames pushed are dead too.
         errTop = savedFrames;
-        // Frames above savedStack are abandoned rather than released: open
-        // upvalues may still point into those slots, and a leak beats a
-        // dangling pointer.
+        // Close the upvalues the abandoned frames still hold open.  They point
+        // into slots that stackTop is about to give back, which the collector
+        // stops scanning; leaving them open is the UAF P0-5 describes.
+        closeUpvalsFrom(savedStack);
+        jitOpenUnwind(savedJitOpens);
         stackTop = savedStack;
         scratchDepthRestore(savedScratch);
+        callDepth = savedDepth;
         RET(0, FALSE);
         RET(1, errValue);
         return 2;
     }
-    int got = call(fn, callArgs, callNargs, ret + 1, NRET - 1);
+    int got = call(fn, callArgs, callNargs, ret + 1, innerCap);
     errJmp = prev;
     scratchDepthRestore(savedScratch);
     RET(0, TRUE);
@@ -210,8 +245,15 @@ NAT(nativeUnpack) {
     Table *t = checkTab(ARG(0), "unpack expects a table");
     double i = isNil(ARG(1)) ? 1 : toNum(ARG(1), "unpack index must be a number");
     double j = isNil(ARG(2)) ? tabLen(t) : toNum(ARG(2), "unpack index must be a number");
+    // The caller's frame decides how many results can exist here; no fixed
+    // 64-value ceiling and no silent truncation (P0-11).
+    int cap = nativeRetCap;
+    if (cap < 0) cap = 0;
     int got = 0;
-    for (; i <= j && got < NRET; i++) RET(got++, tabGet(t, num(i)));
+    for (; i <= j; i++) {
+        if (got >= cap) fail("too many results");
+        RET(got++, tabGet(t, num(i)));
+    }
     return got;
 }
 
@@ -298,8 +340,13 @@ NAT(nativeStringByte) {
     if (j < 0) j = s->len + j + 1;
     if (i < 1) i = 1;
     if (j > s->len) j = s->len;
+    int cap = nativeRetCap;
+    if (cap < 0) cap = 0;
     int got = 0;
-    for (; i <= j && got < NRET; i++) RET(got++, num((uint8_t)s->data[(int)i - 1]));
+    for (; i <= j; i++) {
+        if (got >= cap) fail("too many results");
+        RET(got++, num((uint8_t)s->data[(int)i - 1]));
+    }
     return got;
 }
 

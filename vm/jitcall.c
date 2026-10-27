@@ -10,6 +10,7 @@
 #include <stdlib.h>
 
 #include "call.h"
+#include "cdata.h"
 #include "error.h"
 #include "interp.h"
 #include "jitruntime.h"
@@ -50,6 +51,100 @@ int jitRunCode(Jit *jit, Closure *cl, Value *args, int nargs, Value *ret, int nr
     // upvalues through the closure that was actually called.
     Closure *use = cl ? cl : asObj(jit->fallback);
     return ((JitFn)jit->code)(args, nargs, ret, jit->consts, use, nres);
+}
+
+// ---------------------------------------------------------------------------
+// The prologue/epilogue helpers emitted code calls.
+//
+// P0-7: compiled frames recurse on the C stack, which the interpreter's
+// stackTop budget knows nothing about.  Each machine frame reserves Value slots
+// proportional to its byte size, so the shared budget bounds the C stack the
+// compiled recursion can consume and run()'s ordinary nested calls see the same
+// pressure.  A throw unwinds the reservation through pcall's stackTop restore;
+// a normal return releases it in the epilogue.
+void jitRtEnterFrame(long cost) {
+    if (cost < 1) cost = 1;
+    if ((size_t)cost > STACK - stackTop) fail("stack overflow");
+    stackTop += (size_t)cost;
+}
+
+uint64_t jitRtLeaveFrame(uint64_t ret, long cost) {
+    if (cost > 0) stackTop -= (size_t)cost;
+    return ret;
+}
+
+// P0-6: true when an open upvalue aliases one of the region's interpreter
+// registers *and* the region itself touches that register (the compile-time
+// mask has one bit per register; bit set = read or written inside the loop).
+// A region that can run user code must not hold a private copy of such a slot:
+// a callee can change it through the upvalue between the copy-in and copy-back.
+// Registers captured but untouched are fine -- jitRtRegionRefresh syncs them
+// just before the write-back.  A region cannot create a new upvalue over its
+// own frame (CLOSURE is refused inside a region), so the captured set cannot
+// change while it owns the loop.
+int jitRtRegionCaptured(Value *regs, long nregs, const uint8_t *mask) {
+    if (!regs || nregs <= 0 || !mask) return 1;
+    if (regs < stack || regs >= stack + STACK) return 1;
+    size_t off = (size_t)(regs - stack);
+    if (off % REGS) return 1;
+    size_t frame = off / REGS;
+    if (frame >= MAXFRAMES) return 1;
+    for (Upval *upval = openLists[frame]; upval; upval = upval->next) {
+        if (upval->slot < regs || upval->slot >= regs + nregs) continue;
+        long r = (long)(upval->slot - regs);
+        if (mask[r >> 3] & (uint8_t)(1u << (r & 7))) return 1;
+    }
+    return 0;
+}
+
+// Sync captured-but-untouched machine slots from the interpreter frame just
+// before a region writes its copy back: a callee may have written the
+// interpreter slot through the upvalue, and that value must win.  Registers in
+// the touched mask are skipped -- with no user-code op in the region they can
+// only have been written by the region itself, whose machine copy is
+// authoritative.  `slot0` is the machine frame's address for R[0]; R[r] lives
+// at slot0[-r].
+void jitRtRegionRefresh(Value *regs, long nregs, Value *slot0, const uint8_t *mask) {
+    if (!regs || nregs <= 0 || !slot0 || !mask) return;
+    if (regs < stack || regs >= stack + STACK) return;
+    size_t off = (size_t)(regs - stack);
+    if (off % REGS) return;
+    size_t frame = off / REGS;
+    if (frame >= MAXFRAMES) return;
+    for (Upval *upval = openLists[frame]; upval; upval = upval->next) {
+        if (upval->slot < regs || upval->slot >= regs + nregs) continue;
+        long r = (long)(upval->slot - regs);
+        if (mask[r >> 3] & (uint8_t)(1u << (r & 7))) continue;
+        slot0[-r] = regs[r];
+    }
+}
+
+// H3: a whole-function guard bail after an observable op cannot restart at pc 1.
+// Generated code copied its register file (ascending) and supplied the original
+// pc, the varargs, the frame top and its open-upvalue chain; runResume adopts
+// them and continues the interpreter without replaying the completed prefix.
+int jitRtResume(void *cl, Value *regs, long nregs, long pc, Value *va, long nva,
+                long top, Upval *open, Value *ret, long nres) {
+    // A resumed bail is still a bail for the struct's budget: without the
+    // count a function whose guards keep failing would be retried forever.
+    Proto *proto = ((Closure *)cl)->proto;
+    if (isKind(proto->jit, O_CD)) {
+        Jit *jit = (Jit *)((CData *)asObj(proto->jit))->data;
+        jit->bails++;
+    }
+    if (profEnabled) profBail();
+    JitResume f;
+    f.cl = (Closure *)cl;
+    f.regs = regs;
+    f.nregs = (int)nregs;
+    f.pc = (int)pc;
+    f.va = va;
+    f.nva = (int)nva;
+    f.top = (int)top;
+    f.open = open;
+    f.ret = ret;
+    f.nres = nres;
+    return runResume(&f);
 }
 
 // jitRtCall marshals small calls in its own frame; anything wider goes through

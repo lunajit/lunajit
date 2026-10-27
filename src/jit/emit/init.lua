@@ -3,12 +3,16 @@
 -- emit modules.  Emission stays here or in the sibling emit modules; analysis
 -- returns only proofs (UNITS.md U18).
 
+local rawmath = package.loaded and package.loaded["lj.rawmath"] or math
+local ceil = rawmath.ceil
+
 local asm = require("lj.asm")
 local opcode = require("lj.jit.opcode")
 local Op = opcode.Op
 local support = require("lj.jit.analysis.support")
 local QNAN = support.QNAN
 local slot = support.slot
+local BINARY, BITALU, BITSH, RT_OPS = support.BINARY, support.BITALU, support.BITSH, support.RT_OPS
 local guards = require("lj.jit.emit.guards")
 local upvalues = require("lj.jit.emit.upvalues")
 local tables = require("lj.jit.emit.tables")
@@ -41,6 +45,124 @@ function M.compile(plan)
 	local clsOff, openOff = plan.clsOff, plan.openOff
 	local cacheUpvalueSlots = plan.cacheUpvalueSlots
 	local readsGlobals = plan.readsGlobals
+	-- A whole-function guard bail must resume the interpreter at the op that
+	-- failed, not replay the function: calls and stores it already performed
+	-- are observable.  The reverse map from expand.ops names the original
+	-- bytecode pc for every expanded pc; runResume (vm/interp.c) continues
+	-- there with the machine register file and adopts its open upvalues.
+	local bailRev = not region and proto.bailRev or nil
+	local resume = (bailRev ~= nil) and rt and rt.resume ~= nil or false
+
+	-- Compiled recursion is charged against the VM's stack budget; see
+	-- jitRtEnterFrame.  The cost is in Value slots and is deliberately
+	-- proportional to the machine frame's byte size, so the sum of the C stack
+	-- the machine frames can consume is bounded by the same budget.
+	local frameCost = nil
+	if not region and rt and rt.enter and rt.leave then
+		frameCost = ceil(frame / 2)
+		if frameCost < 1 then frameCost = 1 end
+	end
+
+	-- A region copies every interpreter register into its machine frame and
+	-- writes the copy back on exit.  Registers captured by an open upvalue are
+	-- the one place a callee (or a metamethod) can write the interpreter frame
+	-- behind the region's back, so:
+	--   * if the region itself touches a captured register and can run user
+	--     code, the private copy could be read or written out of order -- bail
+	--     to the interpreter at entry;
+	--   * otherwise captured registers the region does not touch are refreshed
+	--     from the interpreter frame just before the write-back, so a callee's
+	--     write survives instead of being overwritten by the stale copy.
+	-- The touched mask (one bit per register) is built here and lives in the
+	-- constant blob.  The captured set is dynamic (the same proto can be called
+	-- with a closure captured on one invocation and not another), so the
+	-- prologue asks the VM at every entry; a region cannot create an upvalue of
+	-- its own because CLOSURE is refused inside one.
+	local regionMask, maskOff, mayRunCode
+	if region then
+		local touched = {}
+		local function mark(r)
+			if type(r) == "number" and r >= 0 and r <= 255 then touched[r] = true end
+		end
+		local writeBase, writeCount = plan.writeBase, plan.writeCount
+		local runCode = false
+		for i = first, last do
+			local wb, wc = writeBase[i], writeCount[i]
+			if wc < 0 then
+				for r = 0, 255 do mark(r) end
+			elseif wc > 0 then
+				for r = wb, wb + wc - 1 do mark(r) end
+			end
+			local ins = ops[i]
+			local op, a, b, c = ins[1], ins[2], ins[3], ins[4]
+			if BINARY[op] or BITALU[op] or BITSH[op]
+			   or op == Op.IDIV or op == Op.MOD or op == Op.POW
+			   or op == Op.EQ or op == Op.LT or op == Op.LE then
+				mark(b) mark(c)
+			elseif op == Op.ADDK or op == Op.SUBK or op == Op.MULK or op == Op.MODK
+			    or op == Op.EQK or op == Op.LTK or op == Op.LEK
+			    or op == Op.MOVE or op == Op.UNM or op == Op.NOT or op == Op.BNOT then
+				mark(b)
+			elseif op == Op.FPREP or op == Op.FLOOP or op == Op.FFLOOP then
+				mark(a) mark(a + 1) mark(a + 2)
+			elseif op == Op.CALL then
+				mark(a)
+				if b > 1 then for r = a + 1, a + b - 1 do mark(r) end end
+			elseif op == Op.SELF then
+				mark(b)
+			elseif op == Op.GETTAB then
+				mark(b) mark(c)
+			elseif op == Op.SETTAB then
+				mark(a) mark(b) mark(c)
+			elseif op == Op.GETFIELD then
+				mark(b)
+			elseif op == Op.SETFIELD then
+				mark(a) mark(b)
+			elseif op == Op.LEN then
+				mark(b)
+			elseif op == Op.CONCAT then
+				mark(b) mark(c)
+			elseif op == Op.JF or op == Op.JT or op == Op.JNIL then
+				mark(a)
+			elseif op == Op.MOVE2 then
+				mark(b) mark(c)
+			elseif op == Op.NEWREC then
+				mark(a)
+				for r = a + 2, a + 1 + b do mark(r) end
+			elseif op == Op.SETLISTK then
+				mark(a)
+				for r = b, b + c - 1 do mark(r) end
+			end
+			if op == Op.CALL or RT_OPS[op] or op == Op.GETUPVSELF then runCode = true end
+		end
+		mayRunCode = runCode
+		local bytes, nstrs = {}, 0
+		for i = 1, #consts do
+			if not consts[i] and strs[i] then nstrs = nstrs + 1 end
+		end
+		for w = 0, 31 do
+			local v = 0
+			for bit = 0, 7 do
+				if touched[w * 8 + bit] then v = v + 2 ^ bit end
+			end
+			bytes[w + 1] = string.char(v)
+		end
+		regionMask = table.concat(bytes)
+		maskOff = (#consts + (tyVal and 7 or 0) + nstrs) * 8
+	end
+	local function emitRegionRefresh()
+		if not (region and mayRunCode and rt and rt.refresh) then return end
+		m:mov(rdi, r13)
+		m:mov(rsi, maxReg + 1)
+		m:mov(rdx, rbp)
+		m:add(rdx, slot(0))
+		m:mov(rcx, r12)
+		m:add(rcx, maskOff)
+		m:mov(r15, rax)
+		m:mov(rax, rt.refresh)
+		m:call(rax)
+		m:mov(rax, r15)
+	end
 
 	m:label("entry")
 	m:push(rbp)
@@ -56,17 +178,43 @@ function M.compile(plan)
 	m:mov(r13, rdi)      -- argument Values (region: the register array)
 	m:mov(r14, rsi)      -- nargs
 	m:mov(r15, QNAN)     -- the NaN-box tag, for every number guard
-	if zeroOff then
-		m:bxor(rax, rax)
-		m:cvtsi2sd(xmm0, rax)
-		m:storesd(rbp, zeroOff, xmm0)
+	-- Save the caller-saved ABI arguments a bail/resume can still need before
+	-- the first call clobbers them.  When the VM supplies no runtime helpers
+	-- (host unit tests, and the golden codegen corpus), this block keeps the
+	-- historical instruction order so the emitted bytes do not change.
+	if frameCost or resume then
+		if clsOff then m:store(rbp, clsOff, asm.r8) end   -- the compiled-from closure
+		if resume then m:store(rbp, plan.bailOff, asm.r8) end
+		if topOff then
+			m:bxor(rax, rax)
+			m:store(rbp, topOff, rax)     -- the frame top starts at 0
+			m:store(rbp, nresOff, asm.r9) -- for truncating dynamic returns
+		end
+		if plan.retNresOff then m:store(rbp, plan.retNresOff, asm.r9) end
+		if frameCost then
+			m:mov(rdi, frameCost)
+			m:mov(rax, rt.enter)
+			m:call(rax)
+		end
+		if zeroOff then
+			m:bxor(rax, rax)
+			m:cvtsi2sd(xmm0, rax)
+			m:storesd(rbp, zeroOff, xmm0)
+		end
+	else
+		if zeroOff then
+			m:bxor(rax, rax)
+			m:cvtsi2sd(xmm0, rax)
+			m:storesd(rbp, zeroOff, xmm0)
+		end
+		if topOff then
+			m:bxor(rax, rax)
+			m:store(rbp, topOff, rax)     -- the frame top starts at 0
+			m:store(rbp, nresOff, asm.r9) -- for truncating dynamic returns
+		end
+		if plan.retNresOff then m:store(rbp, plan.retNresOff, asm.r9) end
+		if clsOff then m:store(rbp, clsOff, asm.r8) end   -- the compiled-from closure
 	end
-	if topOff then
-		m:bxor(rax, rax)
-		m:store(rbp, topOff, rax)     -- the frame top starts at 0
-		m:store(rbp, nresOff, asm.r9) -- for truncating dynamic returns
-	end
-	if clsOff then m:store(rbp, clsOff, asm.r8) end   -- the compiled-from closure
 	if clsOff and cacheUpvalueSlots then
 		for k = 1, proto.numUpvals do
 			m:load(rax, rbp, clsOff)
@@ -114,11 +262,100 @@ function M.compile(plan)
 	end
 
 	guards.install(e)
+
+	if frameCost then
+		-- Every machine-code exit runs the epilogue; release the budgeted
+		-- stack slots there, preserving the result count returned in rax.
+		local rawEpilogue = e.epilogue
+		e.epilogue = function()
+			m:mov(rdi, rax)
+			m:mov(rsi, frameCost)
+			m:mov(rax, rt.leave)
+			m:call(rax)
+			rawEpilogue()
+		end
+	end
+
+	if resume then
+		-- Guard failures after an effect cannot restart at pc 1: they hand the
+		-- current register file to runResume, which continues the interpreter
+		-- at the original pc that owns the failing expanded op.
+		local seq = 0
+		local function label(prefix)
+			seq = seq + 1
+			return prefix .. seq
+		end
+		local function bailNow()
+			m:mov(rax, bailRev[e.curOp] or e.curOp)
+			m:jmp("bail")
+		end
+		e.bailAt, e.bailTo = bailNow, bailNow
+		e.bailIf = function(cc)
+			-- `cc` is the bail condition (as in guards.lua's non-region form):
+			-- true branches to the bail, false continues.
+			local bad, ok = label("sbad"), label("sok")
+			m[cc](m, bad)
+			m:jmp(ok)
+			m:label(bad)
+			bailNow()
+			m:label(ok)
+		end
+		e.guardNum = function(off)
+			local r = e.regOf(off)
+			if r >= 0 and plan.numericReg[r] then return end
+			m:load(rax, rbp, off)
+			m:mov(r10, rax)
+			m:band(r10, r15)
+			m:cmp(r10, r15)
+			local ok = label("gn")
+			m:jne(ok)
+			bailNow()
+			m:label(ok)
+			if r >= 0 then plan.numericReg[r] = true end
+		end
+		e.guardConstNum = function(c)
+			if plan.constNumOk[c] then return end
+			m:load(rax, r12, 8 * (c - 1))
+			m:mov(r10, rax)
+			m:band(r10, r15)
+			m:cmp(r10, r15)
+			local ok = label("gk")
+			m:jne(ok)
+			bailNow()
+			m:label(ok)
+		end
+	end
+
 	upvalues.install(e)
 	tables.install(e)
 	calls.install(e)
 	loops.install(e)
 	sinkEmit.install(e)
+
+	if region and mayRunCode and rt and rt.captured then
+		-- A region that can run user code must not hold a private copy of a
+		-- captured register it also reads or writes: a callee can change the
+		-- interpreter slot between the copy-in and the copy-back.  The touched
+		-- mask limits this to the registers the region actually uses, so a
+		-- merely captured (loop-invariant) local does not disable the region.
+		local ok = "capok"
+		m:mov(rdi, r13)
+		m:mov(rsi, maxReg + 1)
+		m:mov(rdx, r12)
+		m:add(rdx, maskOff)
+		m:mov(rax, rt.captured)
+		m:call(rax)
+		-- Reload before branching: a taken bail flushes the cache, so the
+		-- helper's XMM clobber must not reach the flush.
+		e.reloadSlotCache()
+		m:test(rax, rax)
+		m:je(ok)
+		local prevOp = e.curOp
+		e.curOp = first
+		e.bailAt()
+		e.curOp = prevOp
+		m:label(ok)
+	end
 
 	local constNumOk = plan.constNumOk
 	if region then
@@ -170,6 +407,28 @@ function M.compile(plan)
 		end
 
 	e.seal()
+	-- An unguarded inline foreign call drops its callee fetch chain and uses a
+	-- baked FFun.  A whole-function guard bail resumes the interpreter at the
+	-- original pc, and the interpreter's CALL reads the callee register, so put
+	-- the same baked Value there at the first skipped fetch op.  This replaces
+	-- the fetch with a constant store: it must not re-read the upvalue/global,
+	-- which the compiled call deliberately ignores and which may since have
+	-- been rebound or cleared (tests/jit_ffun_pin.test.lua).
+	if plan.inlineInfo then
+		local traceCall = require("lj.jit.reflect").traceCall
+		for site, info in pairs(plan.inlineInfo) do
+			if not info.guardv and not info.prologue and info.callee then
+				local t = traceCall(ops, strs, consts, site)
+				local first = t and t.skip and t.skip[1]
+				if first then
+					plan.fetchValue = plan.fetchValue or {}
+					plan.fetchReg = plan.fetchReg or {}
+					plan.fetchValue[first] = info.callee
+					plan.fetchReg[first] = ops[site][2]
+				end
+			end
+		end
+	end
 	opsEmit.emit(e)
 
 	if region then
@@ -180,6 +439,7 @@ function M.compile(plan)
 		e.flushSlots()
 		if e.emitLuaInlineMaterialize then e.emitLuaInlineMaterialize("x") end
 		e.emitSinkMaterialize("x")
+		emitRegionRefresh()
 		for r = 0, maxReg do
 			m:load(rax, rbp, slot(r))
 			m:store(r13, 8 * r, rax)
@@ -190,6 +450,7 @@ function M.compile(plan)
 		e.flushSlots()
 		if e.emitLuaInlineMaterialize then e.emitLuaInlineMaterialize("b") end
 		e.emitSinkMaterialize("b")
+		emitRegionRefresh()
 		for r = 0, maxReg do
 			m:load(r10, rbp, slot(r))
 			m:store(r13, 8 * r, r10)
@@ -197,8 +458,60 @@ function M.compile(plan)
 		e.epilogue()
 	else
 		m:label("bail")
-		e.closeAll()
-		m:mov(rax, -1)
+		if resume then
+			m:mov(r15, rax)
+			-- Flush the region-style shadow state before reading the frame:
+			-- the slot cache shadows numbers in XMM, and the inline/sink
+			-- materializers rebuild values whose registers the machine code
+			-- deliberately never wrote.  Both preserve rax (the resume pc) and
+			-- r15 (its stash); regions do the same on rexit/bail.
+			e.flushSlots()
+			if e.emitLuaInlineMaterialize then e.emitLuaInlineMaterialize("b") end
+			e.emitSinkMaterialize("b")
+			-- rax is the original bytecode pc set by bailAt/guardNum.  Copy the
+			-- machine register file (cold path), save the caller-saved ABI
+			-- state runResume needs, and continue the interpreter from that pc.
+			-- The machine frame's open upvalues are handed over, not closed:
+			-- locals the resumed code writes must stay visible to closures.
+			local nregs = plan.frameReg + 1
+			local bytes = nregs * 8
+			if bytes % 16 ~= 0 then bytes = bytes + 8 end
+			m:sub(rsp, bytes)
+			for r = 0, nregs - 1 do
+				m:load(r10, rbp, slot(r))
+				m:store(rsp, 8 * r, r10)
+			end
+			m:sub(rsp, 32)                -- stack arguments 7..10
+			if topOff then m:load(r10, rbp, nresOff) else m:mov(r10, -1) end
+			m:store(rsp, 24, r10)         -- nres
+			m:store(rsp, 16, rbx)         -- ret
+			if openOff then m:load(r10, rbp, openOff) else m:bxor(r10, r10) end
+			m:store(rsp, 8, r10)          -- open upvalue chain
+			if topOff then m:load(r10, rbp, topOff) else m:bxor(r10, r10) end
+			m:store(rsp, 0, r10)          -- top
+			m:load(rdi, rbp, plan.bailOff)
+			m:mov(rsi, rsp)
+			m:add(rsi, 32)
+			m:mov(rdx, nregs)
+			m:mov(rcx, r15)
+			m:mov(asm.r8, r13)
+			if proto.numParams > 0 then m:add(asm.r8, 8 * proto.numParams) end
+			m:mov(asm.r9, r14)
+			if proto.numParams > 0 then
+				m:sub(asm.r9, proto.numParams)
+				m:bxor(r10, r10)
+				m:cmp(asm.r9, r10)
+				m:jge("brva")
+				m:mov(asm.r9, r10)
+				m:label("brva")
+			end
+			m:mov(rax, rt.resume)
+			m:call(rax)
+			m:add(rsp, bytes + 32)
+		else
+			e.closeAll()
+			m:mov(rax, -1)
+		end
 		e.epilogue()
 	end
 
@@ -211,6 +524,9 @@ function M.compile(plan)
 	end
 	for i = 1, #consts do
 		if not consts[i] and strs[i] then blob[#blob + 1] = strs[i] end
+	end
+	if regionMask and rt and (rt.captured or rt.refresh) then
+		blob[#blob + 1] = regionMask
 	end
 	return m:bytes(), table.concat(blob)
 end

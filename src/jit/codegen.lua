@@ -21,6 +21,10 @@ local function runtime()
 	if not onLj or type(nativeRt) ~= "function" then runtimeHelpers = false return nil end
 	local t = nativeRt()
 	runtimeHelpers = {
+		-- frame budget / bail resume / region capture guard (vm/jitcall.c)
+		enter = ptrU64(t.enter), leave = ptrU64(t.leave),
+		captured = ptrU64(t.captured), refresh = ptrU64(t.refresh),
+		resume = ptrU64(t.resume),
 		gettab = ptrU64(t.gettab), settab = ptrU64(t.settab),
 		newtab = ptrU64(t.newtab), concat = ptrU64(t.concat),
 		len = ptrU64(t.len), pow = ptrU64(t.pow),

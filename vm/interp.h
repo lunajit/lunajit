@@ -48,6 +48,50 @@ typedef struct {
 extern Upval *openLists[MAXFRAMES];
 void gcMarkOpenLists(void);
 
+// Closes every open upvalue belonging to a frame at or above `stackOffset`,
+// including the lists suspended in inline-call states, and clears those
+// publication cells.  pcall uses it before restoring stackTop after an error:
+// the abandoned frames' slots are about to stop being marked (P0-5), so an
+// upvalue left pointing into them would dangle.  Called with the stackTop the
+// protected call started from, so frames below it keep their open lists.
+void closeUpvalsFrom(size_t stackOffset);
+
+// Compiled frames keep their open-upvalue list head in their machine frame
+// (src/jit/emit/init.lua), which a longjmp abandons.  jitRtClosure registers
+// every list it sees; a protected boundary takes a serial before running and
+// closes every list registered after it on error.  The serial orders frames by
+// entry, so lists belonging to frames below the boundary are untouched.
+uint64_t jitOpenMark(void);
+void jitOpenUnwind(uint64_t mark);
+// Retires the registry entry for a machine-frame chain whose ownership has
+// moved (runResume adopts it into the interpreter frame).  Does not close it.
+void jitOpenForgetList(Upval *open);
+
+// One whole-function JIT bail: continue `cl` in the interpreter from op `pc`
+// (1-based, the proto's original pc space) with the register file and open
+// upvalues the machine code was holding.  See runResume().
+typedef struct {
+    Closure *cl;
+    Value *regs;      // ascending: regs[r] is R[r], nregs entries; need not
+                      // alias stack[]
+    int nregs;        // plan.frameReg + 1 (<= REGS)
+    int pc;           // 1-based op in cl->proto->code to resume at
+    Value *va;        // varargs, points after numParams in the original args
+    int nva;
+    int top;          // the frame's `top` value at the bail
+    Upval *open;      // machine frame's open-upvalue chain (may be NULL)
+    Value *ret;       // result buffer, run()'s contract
+    long nres;        // -1 = keep all; otherwise run()'s nres
+} JitResume;
+
+// Resumes a bailed whole-function compile without replaying its completed
+// prefix: allocates a normal frame above stackTop, copies f->regs, adopts
+// f->open (rebinding slots into the new frame), and enters the dispatch loop at
+// f->pc.  Results follow run()'s RET contract.  The caller's JIT stack
+// reservation for the machine frame stays counted; a throw unwinds it through
+// pcall as usual.
+int runResume(const JitResume *f);
+
 // Executes `fn` with `nargs` arguments at `args`, writing at most `nres`
 // results into `ret` (nres < 0 means "all of them") and returning how many
 // results there were.

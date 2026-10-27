@@ -82,11 +82,23 @@ function M.install(e)
 		local rawLoad, rawStore = m.load, m.store
 		local rawLoadsd, rawStoresd = m.loadsd, m.storesd
 		cacheOff = {}
-		for k = 1, #cacheList do
-			local sl = cacheList[k]
-			cacheOff[sl.off] = sl.xmm
-			rawLoadsd(m, sl.xmm, rbp, sl.off)   -- the one prologue copy
+		do
+			for k = 1, #cacheList do
+				local sl = cacheList[k]
+				cacheOff[sl.off] = sl.xmm
+			end
 		end
+		local function loadCache()
+			for k = 1, #cacheList do
+				local sl = cacheList[k]
+				rawLoadsd(m, sl.xmm, rbp, sl.off)   -- the one prologue copy
+			end
+		end
+		loadCache()
+		-- A C helper in the prologue (the region capture guard) may clobber
+		-- XMM9-15; the region then reloads the shadow copies from the slots,
+		-- which still hold the same values.
+		e.reloadSlotCache = loadCache
 		local function rnum(r) return type(r) == "table" and r.n or r end
 		-- Every access below answers bit for bit what the slot would have
 		-- held: a double read moves the double, a boxed read or write moves
@@ -144,6 +156,7 @@ function M.install(e)
 		e.numDest = function(off, temp) return cacheOff[off or 0] or temp end
 	else
 		e.flushSlots = function() end
+		e.reloadSlotCache = function() end
 		e.numDest = function(_, temp) return temp end
 	end
 

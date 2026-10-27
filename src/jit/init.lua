@@ -233,10 +233,15 @@ function M.compile(src)
 		if not bc then error(err, 0) end
 	end
 	local proto = readChunk(bc)
-	proto.ops = expand.ops(proto.ops, proto)
-	proto.opCount = #proto.ops
+	local ops, _, rev = expand.ops(proto.ops, proto)
+	proto.ops, proto.opCount, proto.bailRev = ops, #ops, rev
 	local fallback = assert(load(bc, "=(jit)"))
-	return exec.newMachine(proto, fallback, nil)
+	local f = exec.newMachine(proto, fallback, nil)
+	-- Publish the struct like the hot trigger does: the bail-resume path finds
+	-- its bail counter through the closure's proto, and jit.iscompiled(fallback)
+	-- must agree with a compiled closure either way.
+	exec.publish(peekPtr(ffi.addr(fallback), 16), JIT_SLOT, f)
+	return f
 end
 
 --- The VM's hot-call trigger (see jitHot in vm/interp.c): compiles the hot
@@ -264,8 +269,11 @@ function M._hot(closure, fromLoop, regs, nregs)
 		exec.setup()
 		protoAddr = peekPtr(ffi.addr(closure), 16)
 		local proto = reflectProto(protoAddr)
-		proto.ops = expand.ops(proto.ops, proto)
-		proto.opCount = #proto.ops
+		-- The reverse map lets a whole-function guard bail return the original
+		-- bytecode pc: the interpreter resumes at the owning op instead of
+		-- replaying the function (see runResume).
+		local ops, _, rev = expand.ops(proto.ops, proto)
+		proto.ops, proto.opCount, proto.bailRev = ops, #ops, rev
 		if M.debug then
 			io.stderr:write("jit: hot fromLoop=", tostring(fromLoop), " params=", proto.numParams, " upvals=", proto.numUpvals, " ops=", #proto.ops, "\n")
 			for i = 1, #proto.ops do

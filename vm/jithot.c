@@ -103,6 +103,12 @@ void jitHot(Closure *cl, int fromLoop, Value *regs, int nregs) {
 
 void jitHotLoop(Closure *cl, int floopPc, Value *regs, int nregs) {
     Proto *proto = cl->proto;
+    if (jitCompiling) { proto->calls = 0; return; }
+    const char *name = proto->srcName;
+    if (name && (!strcmp(name, "<jit>") || !strcmp(name, "<compiler>"))) {
+        proto->calls = 0;
+        return;
+    }
     // Pick the slot before the blacklist checks, so a failure only blacklists
     // the slot this loop would have used.  Two regions per proto: the two most
     // common hot loops each get one, and a third stays interpreted.
@@ -111,12 +117,6 @@ void jitHotLoop(Closure *cl, int floopPc, Value *regs, int nregs) {
     if (isNil(proto->region)) { slot = &proto->region; slotPc = &proto->regionPc; }
     else if (isNil(proto->region2)) { slot = &proto->region2; slotPc = &proto->regionPc2; }
     else { proto->calls = 0; return; }
-    if (jitCompiling) { proto->calls = 0; return; }
-    const char *name = proto->srcName;
-    if (name && (!strcmp(name, "<jit>") || !strcmp(name, "<compiler>"))) {
-        *slot = FALSE;
-        return;
-    }
     Value jitLib = tabGet(asObj(globals), str("jit"));
     Value hot = isKind(jitLib, O_TAB) ? tabGet(asObj(jitLib), str("_hotloop")) : NIL;
     if (!isKind(hot, O_CLO)) {

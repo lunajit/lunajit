@@ -108,10 +108,33 @@ static void gcMarkCallStates(void) {
     }
 }
 
+// See interp.h.  A frame publishes its head in openLists[] while it is the
+// running frame, and the head moves into its CallState while it waits for an
+// inline callee, so both arrays have to be walked.  Closing moves the value out
+// of the stack slot before pcall lowers stackTop over it.
+static void closeUpvalList(Upval *upval) {
+    while (upval) {
+        upval->closed = *upval->slot;
+        upval->slot = &upval->closed;
+        upval = upval->next;
+    }
+}
+
+void closeUpvalsFrom(size_t stackOffset) {
+    size_t first = stackOffset / REGS;
+    if (first >= MAXFRAMES) return;
+    for (size_t i = first; i < MAXFRAMES; i++) {
+        Upval *upval = openLists[i];
+        openLists[i] = NULL;
+        closeUpvalList(upval);
+        upval = callStates[i].open;
+        callStates[i].open = NULL;
+        closeUpvalList(upval);
+    }
+}
+
 // Registers the interpreter's mark hooks once, on the first run().
 static int rootsHooked;
-
-
 // What runRegion found for a loop back edge.  `jit` is NULL when the slot was
 // just blacklisted; otherwise `cont` is jitRunCode's continuation, and the
 // caller applies its own completion test (the two callers differ on purpose).
@@ -385,7 +408,8 @@ static Value typeEqSlow(Value arg) {
 // inside it, and the fib benchmark changes by several percent when it does.
 static Value fieldLookup(Value t, Value k, uint32_t pc, const uint8_t *code);
 
-int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
+static int runEngine(Closure *cl, Value *args, int nargs, Value *ret, int nres,
+                     const JitResume *resume) {
     Proto *p = cl->proto;
     if (stackTop + REGS > STACK) fail("stack overflow");
 
@@ -402,14 +426,36 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     // Only the registers the compiler says the chunk can touch need clearing;
     // numRegs == 0 means an image without the field.
     int nregs = p->numRegs ? p->numRegs : REGS;
-    for (int i = 0; i < nregs; i++) R[i] = NIL;
-    R[0] = globals;
-    int numParams = p->numParams;
-    for (int i = 0; i < numParams && i < nargs; i++) R[i + 1] = args[i];
-
-    // Extra arguments stay in the caller's frame, which outlives this one.
-    Value *va = args + numParams;
-    int nva = nargs > numParams ? nargs - numParams : 0;
+    Value *va;
+    int nva, top;
+    if (!resume) {
+        for (int i = 0; i < nregs; i++) R[i] = NIL;
+        R[0] = globals;
+        int numParams = p->numParams;
+        for (int i = 0; i < numParams && i < nargs; i++) R[i + 1] = args[i];
+        // Extra arguments stay in the caller's frame, which outlives this one.
+        va = args + numParams;
+        nva = nargs > numParams ? nargs - numParams : 0;
+        top = 0;
+    } else {
+        // Resume from a whole-function JIT bail: the machine frame's registers
+        // are the authoritative state, including the completed prefix's side
+        // effects in its locals.  Copy them into the fresh frame instead of
+        // replaying the prefix.
+        if (resume->pc < 1 || resume->pc > p->numOps)
+            fail("invalid resume pc");
+        int copy = resume->nregs;
+        if (copy < 0 || copy > REGS || (copy && !resume->regs))
+            fail("invalid resume registers");
+        for (int i = 0; i < copy; i++) R[i] = resume->regs[i];
+        // Slots the compiled frame never wrote are dead; clear them as a
+        // normal frame entry would.
+        for (int i = copy; i < nregs; i++) R[i] = NIL;
+        R[0] = globals;
+        va = resume->va;
+        nva = resume->nva;
+        top = resume->top;
+    }
 
     // The open-upvalue list head lives in this frame's slice of the global
     // openLists array, not in a local: an Upval on the list is reachable from
@@ -417,7 +463,31 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     // find a local, whose failure mode is silent.
     Upval **openCell = &openLists[frame / REGS];
     *openCell = NULL;
+    // A CallState slot is only written when its frame pushes an inline callee;
+    // one left behind by an earlier frame at this offset must not be read by
+    // closeUpvalsFrom after an unwind (its Upvals may already be swept).
+    callStates[frame / REGS].open = NULL;
     Upval *open = NULL;
+    if (resume && resume->open) {
+        // Ownership of the machine frame's chain moves to this interpreter
+        // frame: rebind each slot that points into the copied register buffer
+        // and publish the chain here, so CLOSE/RET and the collector see it.
+        // The machine head must stop being a registered JIT-owned list.
+        jitOpenForgetList(resume->open);
+        uintptr_t base = (uintptr_t)resume->regs;
+        uintptr_t limit = base + (uintptr_t)resume->nregs * sizeof(Value);
+        for (Upval *upval = resume->open; upval; ) {
+            Upval *next = upval->next;
+            uintptr_t slot = (uintptr_t)upval->slot;
+            if (resume->regs && slot >= base && slot < limit &&
+                (slot - base) % sizeof(Value) == 0)
+                upval->slot = &R[(slot - base) / sizeof(Value)];
+            upval->next = open;
+            open = upval;
+            upval = next;
+        }
+        *openCell = open;
+    }
     if (!rootsHooked) {
         rootsHooked = 1;
         gcAtMark(gcMarkOpenLists);
@@ -427,13 +497,13 @@ int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     const uint8_t *code = p->code;
     // ip points at the next instruction; jumps advance it by offset*4, and the
     // targets are validated when the bytecode is read.
-    const uint8_t *ip = code;
-    int top = 0, nout = 0;
+    const uint8_t *ip = resume ? code + (size_t)(resume->pc - 1) * 4 : code;
+    int nout = 0;
 
     // This frame's traceback record is a local, and only this frame's: an inline
     // call keeps its record in the CallState slot it pushes, and `curEf` is the
     // one that is running.
-    ErrFrame ef = { errTop, cl, NULL };
+    ErrFrame ef = { errTop, cl, resume ? ip : NULL };
     ErrFrame *curEf = &ef;
     errTop = &ef;
 
@@ -728,9 +798,14 @@ L_CALL: {
                     Value jitValue = calleeProto->jit;
                     if (jitValue != NIL && isKind(jitValue, O_CD)) {
                         Jit *jit = NULL;
-                        got = jitTryRun(fn, &R[a + 1], callArgs, &R[a], want, &jit);
+                        // "All results" still has to stop at the frame end: the
+                        // machine code writes into R[a..], so bound the count it
+                        // may place there.  `want` keeps its meaning below (a
+                        // negative value updates the frame top).
+                        int jitWant = want >= 0 ? want : REGS - a;
+                        got = jitTryRun(fn, &R[a + 1], callArgs, &R[a], jitWant, &jit);
                         if (got >= 0) {
-                            if (want >= 0 && got > want) got = want;
+                            if (got > jitWant) got = jitWant;
                             if (profEnabled) profJitCall();
                             goto callDone;
                         }
@@ -773,7 +848,11 @@ L_CALL: {
                     va = argp + calleeParams;
                     nva = callArgs > calleeParams ? callArgs - calleeParams : 0;
                     open = NULL;
-                    *openCell = NULL;   // the callee frame takes its own slot
+                    // The caller's list now lives only in s->open; the callee
+                    // frame gets its own publication cell, initially empty.
+                    *openCell = NULL;
+                    openCell = &openLists[frame / REGS];
+                    *openCell = NULL;
                     code = p->code;
                     ip = code;
                     top = 0;
@@ -782,17 +861,20 @@ L_CALL: {
                     errTop = curEf;
                     NEXT();
                 }
-            } else if (isKind(fn, O_NAT) && a + NRET <= REGS) {
+            } else if (isKind(fn, O_NAT) && a + 2 <= REGS) {
                 // Natives write straight into the caller's result slots.
                 // out[NRET] in call() is a per-call copy that made type() and
                 // string functions pay an extra stack buffer plus a result
-                // copy.  The frame has room for the full native result
-                // contract here; the generic path below remains for calls
-                // near the top of the frame.
+                // copy.  Fixed-result natives return at most two values, which
+                // this condition reserves; the variable-result ones honour
+                // nativeRetCap, set to the slots actually left in the frame.
+                nativeRetCap = REGS - a;
                 got = ((Native *)asObj(fn))->fn(&R[a + 1], callArgs, &R[a]);
                 if (want >= 0 && got > want) got = want;
             } else {
-                got = call(fn, &R[a + 1], callArgs, &R[a], want);
+                // The destination ends at R[REGS-1]; callBound checks both the
+                // bounded and the all-results shape against that (P0-16).
+                got = callBound(fn, &R[a + 1], callArgs, &R[a], want, REGS - a);
             }
 callDone:
             if (a + got > REGS) fail("too many results");
@@ -855,6 +937,8 @@ L_TFORCALL: {
                     nva = 2 > calleeParams ? 2 - calleeParams : 0;
                     open = NULL;
                     *openCell = NULL;
+                    openCell = &openLists[frame / REGS];
+                    *openCell = NULL;
                     code = p->code;
                     ip = code;
                     top = 0;
@@ -864,7 +948,7 @@ L_TFORCALL: {
                     NEXT();
                 }
             } else {
-                got = call(fn, &R[a + 1], 2, &R[b], want);
+                got = callBound(fn, &R[a + 1], 2, &R[b], want, REGS - b);
             }
 tforDone:
             for (int j = got; j < want; j++) R[b + j] = NIL;
@@ -939,12 +1023,17 @@ L_RET: {
                     open->slot = &open->closed;
                     open = open->next;
                 }
+                // The callee's publication cell is dead now; its list was just
+                // closed.  Clearing it keeps the cell from being read as a live
+                // list after an unwind at this offset.
+                openLists[frame / REGS] = NULL;
                 // `frame` is still the callee's base here, which is where the
                 // caller's stackTop sat before the frame was pushed.
                 stackTop = frame;
                 depth--;
                 cl = s->cl; p = s->p; code = p->code; ip = s->ip;
                 open = s->open; frame = s->frame; R = &stack[frame];
+                s->open = NULL;   // now published in the caller's cell below
                 openCell = &openLists[frame / REGS];
                 // Nothing to publish when the caller holds no open upvalue: the
                 // slot is either already NULL or holds a closed one that only
@@ -988,6 +1077,9 @@ L_CLOSURE: {
                 }
                 n->upvals[j] = upval;
             }
+            // Published for closeUpvalsFrom: the local `open` would be lost by
+            // the longjmp a pcall unwind uses (P0-5).
+            *openCell = open;
             R[a] = obj(n);
             NEXT();
         }
@@ -1007,6 +1099,7 @@ L_CLOSE: {
                 upval->slot = &upval->closed;
                 *link = upval->next;
             }
+            *openCell = open;
             NEXT();
         }
 L_VARARG: {
@@ -1599,6 +1692,16 @@ done:
     // mid-flight, so the callbacks may run arbitrary Lua.
     if (frame == 0) gcDrainFinalizers();
     return nout;
+}
+
+int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
+    return runEngine(cl, args, nargs, ret, nres, NULL);
+}
+
+int runResume(const JitResume *f) {
+    if (!f || !f->cl) fail("invalid resume frame");
+    if (f->nres < -1 || f->nres > REGS) fail("invalid resume result count");
+    return runEngine(f->cl, NULL, 0, f->ret, (int)f->nres, f);
 }
 
 // See the declaration above: the fused ops' field lookup, kept out of run().

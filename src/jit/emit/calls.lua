@@ -151,12 +151,13 @@ function M.install(e)
 			m:mov(r11, dv.proto)
 			m:cmp(r10, r11)
 			m:jne(slow)
-			-- Resolve the callee's machine code from the proto, never from
-			-- compile-time addresses: the method may be compiled after this
-			-- region is, and the same code must take the fast path then.  A
-			-- proto slot that is not a jit struct cdata is NIL/FALSE -- never
-			-- compiled, or jit.off -- and takes the generic path.
+			-- A proto slot that is not a jit struct cdata is NIL/FALSE -- never
+			-- compiled, or jit.off -- and takes the generic path.  Test the
+			-- NaN-box tag before dereferencing the payload: FALSE/NIL would
+			-- otherwise be read as object pointers 2/1.
 			m:load(r11, r10, 80)         -- proto->jit (a Value)
+			objTest(r11, r10)
+			m:jne(slow)
 			m:mov(r10, r11)
 			m:shl(r10, 16)
 			m:shr(r10, 16)               -- r10: the jit struct cdata

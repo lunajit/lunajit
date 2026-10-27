@@ -22,6 +22,7 @@ function M.install(e)
 	local strs, topOff = plan.strs, plan.topOff
 	local slot = support.slot
 	local guardNum, guardConstNum = e.guardNum, e.guardConstNum
+	local bailIf = e.bailIf
 	local loadKeyConst, keyHash = e.loadKeyConst, e.keyHash
 	local emitSelfLookup = e.emitSelfLookup
 	local emitFloop, emitFprep = e.emitFloop, e.emitFprep
@@ -141,7 +142,7 @@ function M.install(e)
 				else
 					m:cmp(r14, n)
 				end
-				m:jl("bail")
+				bailIf("jl")
 				for j = 0, n - 1 do
 					m:load(rax, r13, 8 * (proto.numParams + j))
 					m:store(rbp, slot(a + j), rax)

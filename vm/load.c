@@ -17,6 +17,20 @@ static int hasImageMagic(const Str *s) {
     return s->len >= 4 && (!memcmp(s->data, "ljb2", 4) || !memcmp(s->data, "ljb3", 4));
 }
 
+// True when the image-looking string is shaped like source text: printable
+// ASCII plus tab, newline and carriage return.  Every real .ljbc image carries
+// binary counts and opcodes outside that range, so a malformed image takes the
+// verifier path -- and reports its verifier error -- while a source chunk whose
+// first identifier happens to be `ljb2`/`ljb3` still reaches the compiler.
+static int looksLikeSource(const Str *s) {
+    for (uint32_t i = 0; i < s->len; i++) {
+        uint8_t b = (uint8_t)s->data[i];
+        if (b != '\t' && b != '\n' && b != '\r' && (b < 0x20 || b > 0x7E))
+            return 0;
+    }
+    return 1;
+}
+
 // Compiles source to a bytecode image.  Split out of toBytecode so a caller
 // that already knows the bytes are source can skip the magic test.
 static Value compileSource(Value src, Value name, Value *err) {
@@ -100,12 +114,10 @@ NAT_PUB(nativeLoad) {
     Value imageErr = NIL;
     Proto *proto = readImageSafe(asObj(bc), &imageErr);
     // A source chunk may itself start with the image magic (`ljb3 = 1` is
-    // valid source).  When the bytes are printable -- no NUL, which every
-    // binary image has -- and the reader rejected them, compile them as source.
-    // If that fails too the image's own error is the one reported, so a corrupt
-    // image still gets the verifier's message.
-    if (!proto && hasImageMagic(input) &&
-        !memchr(input->data, 0, input->len)) {
+    // valid source).  Only text-shaped bytes are retried as source, so a
+    // malformed image keeps the verifier's message; if compiling the text also
+    // fails, that image error is still the one reported.
+    if (!proto && hasImageMagic(input) && looksLikeSource(input)) {
         // The rejected image's bytes are not needed again, and the compiler is
         // the one callee here that can still unwind: drop the root first so a
         // longjmp out of it cannot leave the temporary-root stack dirty.

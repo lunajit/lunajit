@@ -13,7 +13,14 @@
 
 #define REGS   256              // registers per frame
 #define STACK  (REGS * 4096)    // total register slots
-#define NRET   64               // most results a native can return
+// Most results a native may return.  A native writes into the caller's result
+// slots, so the limit is the frame itself rather than a fixed 64-value budget:
+// `unpack(t, 1, 100)` and `pcall` must be able to fill the frame at the call
+// site.  Variable-result natives read the physical capacity from
+// nativeRetCap (vm/call.c) and raise "too many results" instead of writing past
+// it; fixed-result natives return at most two values and the call paths reserve
+// those two slots.
+#define NRET   REGS
 
 typedef uint64_t Value;
 
