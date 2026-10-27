@@ -24,9 +24,10 @@ function M.install(e)
 	local guardNum, regOf = e.guardNum, e.regOf
 	local loadBoxed, objTest, falsy = e.loadBoxed, e.objTest, e.falsy
 	local loadKeyConst, keyHash = e.loadKeyConst, e.keyHash
-	local emitFastGetByte, emitFastGetTab = e.emitFastGetByte, e.emitFastGetTab
+	local emitFastGetTab = e.emitFastGetTab
 	local emitFastGetField, emitFastSetTab = e.emitFastGetField, e.emitFastSetTab
 	local emitFastSetField = e.emitFastSetField
+	local emitFastCdataGet, emitFastCdataSet = e.emitFastCdataGet, e.emitFastCdataSet
 	local numDest = e.numDest
 	local ops, first = plan.ops, plan.first
 	local writeBase, writeCount = plan.writeBase, plan.writeCount
@@ -84,13 +85,12 @@ function M.install(e)
 			emitFastGetTab("gts" .. i, "gtd" .. i, slot(c),
 				shape[regOf(slot(b))] == true)
 			m:label("gts" .. i)
-			emitFastGetByte("gbs" .. i, "gbd" .. i, slot(c), slot(a))
-			m:label("gbs" .. i)
+			emitFastCdataGet("gcs" .. i, "gtd" .. i, slot(c), "g" .. i)
+			m:label("gcs" .. i)
 			m:mov(rax, rt.gettab)
 			m:call(rax)
 			m:label("gtd" .. i)
 			m:store(rbp, slot(a), rax)
-			m:label("gbd" .. i)
 		elseif op == Op.SETTAB then
 			m:load(rdi, rbp, slot(a))
 			m:load(rsi, rbp, slot(b))
@@ -98,6 +98,11 @@ function M.install(e)
 			emitFastSetTab("sts" .. i, "std" .. i, slot(b),
 				shape[regOf(slot(a))] == true)
 			m:label("sts" .. i)
+			emitFastCdataSet("scs" .. i, "std" .. i, slot(b), "s" .. i)
+			m:label("scs" .. i)
+			m:load(rdi, rbp, slot(a))
+			m:load(rsi, rbp, slot(b))
+			m:load(rdx, rbp, slot(c))
 			m:mov(rax, rt.settab)
 			m:call(rax)
 			m:label("std" .. i)

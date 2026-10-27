@@ -8,6 +8,7 @@
 
 #include "gc.h"
 #include "natives.h"
+#include "platform.h"
 #include "value.h"
 
 #define NAT(name) static int name(Value *args, int nargs, Value *ret)
@@ -37,6 +38,13 @@ NAT_PUB(nativeFfiSizeof);
 NAT_PUB(nativeFfiString);
 NAT_PUB(nativeFfiAddr);
 NAT_PUB(nativeNewCdata);
+
+// Compat-only VM introspection for the Lua front-end (LJ_FFI_COMPAT).
+#if LJ_FFI_COMPAT
+NAT_PUB(nativeFfiCTypeof);
+NAT_PUB(nativeFfiCTypeInfo);
+NAT_PUB(nativeFfiFieldOffset);
+#endif
 
 // jit_natives.c
 NAT_PUB(nativeJitOn);

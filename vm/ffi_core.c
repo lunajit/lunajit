@@ -60,7 +60,8 @@ int ffiTypeSpec(Value v) {
         case CT_F64: return F_DOUBLE;
         case CT_I64: return F_I64;
         case CT_U64: return F_U64;
-        case CT_PTR: case CT_STRUCT: case CT_FN: return F_PTR;
+        case CT_PTR: case CT_STRUCT: case CT_UNION: case CT_ARRAY:
+        case CT_FN: return F_PTR;
         case CT_VOID: return F_VOID;
         case CT_STR: return F_STR;
         case CT_BOOL: return F_BOOL;
@@ -176,7 +177,7 @@ static inline void ffiMarshal(Value v, int type, CallArgs *a, int index) {
     case F_STR:
         if (isKind(v, O_STR))
             a->arg[index] = (uint64_t)(uintptr_t)((Str *)asObj(v))->data;
-        else if (!isKind(v, O_CD))
+        else if (!isCdata(v))
             fail("ffi: a string argument expected");
         else
             a->arg[index] = (uint64_t)(uintptr_t)valueToPtr(v);
@@ -192,9 +193,18 @@ static inline void ffiMarshal(Value v, int type, CallArgs *a, int index) {
     case F_BOOL:
         a->arg[index] = isFalsy(v) ? 0 : 1;
         return;
+    case F_I64:
+        a->arg[index] = (uint64_t)cdataToI64(v, "ffi: a number argument expected");
+        return;
+    case F_U64:
+        a->arg[index] = cdataToU64(v, "ffi: a number argument expected");
+        return;
     default:
-        a->arg[index] = isNum(v) ? (uint64_t)(int64_t)asNum(v)
-                                 : (uint64_t)toInt(v, "ffi: a number argument expected");
+        // F_INT stays a 32-bit integer; cdata operands are read exactly before
+        // the truncation, never through a double.
+        a->arg[index] = isCdata(v) ? (uint64_t)cdataToI64(v, "ffi: a number argument expected")
+                       : isNum(v) ? (uint64_t)(int64_t)asNum(v)
+                                  : (uint64_t)toInt(v, "ffi: a number argument expected");
         return;
     }
 }
@@ -215,8 +225,8 @@ int callForeign(FFun *f, Value *args, int nargs, Value *ret, int nres) {
     switch (f->ret) {
     case F_BOOL:   ret[0] = boo(a.out[0] != 0); break;
     case F_INT:    ret[0] = num((double)(int32_t)(uint32_t)a.out[0]); break;
-    case F_I64:    ret[0] = num((double)(int64_t)a.out[0]); break;
-    case F_U64:    ret[0] = num((double)a.out[0]); break;
+    case F_I64:    ret[0] = newScalarCdataCached(CT_I64, a.out[0]); break;
+    case F_U64:    ret[0] = newScalarCdataCached(CT_U64, a.out[0]); break;
     case F_F32:    { uint32_t lo = (uint32_t)a.out[1]; float x; memcpy(&x, &lo, 4); ret[0] = num((double)x); break; }
     case F_DOUBLE: { union { uint64_t u; double d; } c = { a.out[1] }; ret[0] = num(c.d); break; }
     case F_STR:

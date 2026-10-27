@@ -468,26 +468,15 @@ function M.install(e)
 				m:cvtsi2sd(xmm0, rax)
 				m:storesd(rbp, dst, xmm0)
 			end
-		elseif r == F_I64 then
+		elseif r == F_I64 or r == F_U64 then
+			-- rax holds the exact 64-bit payload; a double cannot.  Box it
+			-- as the builtin i64/u64 cdata in the VM helper, matching what
+			-- callForeign returns for these signatures.
 			if info.store then
-				m:cvtsi2sd(xmm0, rax)
-				m:storesd(rbp, dst, xmm0)
-			end
-		elseif r == F_U64 then
-			if info.store then
-				m:test(rax, rax)
-				m:js("fu" .. i)
-				m:cvtsi2sd(xmm0, rax)
-				m:jmp("fud" .. i)
-				m:label("fu" .. i)
-				m:mov(r10, rax)
-				m:shr(r10, 1)
-				m:band(rax, 1)
-				m:bor(r10, rax)
-				m:cvtsi2sd(xmm0, r10)
-				m:addsd(xmm0, xmm0)
-				m:label("fud" .. i)
-				m:storesd(rbp, dst, xmm0)
+				m:mov(rdi, rax)
+				m:mov(rax, r == F_I64 and rt.boxi64 or rt.boxu64)
+				m:call(rax)
+				m:store(rbp, dst, rax)
 			end
 		elseif r == F_BOOL then
 			if info.store then

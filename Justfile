@@ -22,6 +22,13 @@ target_os := env_var_or_default("LJ_TARGET_OS", os())
 export LJ_TARGET_ARCH := target_arch
 export LJ_TARGET_OS := target_os
 
+# LuaJIT-shaped FFI front-end (ffi.cdef/new/typeof/...).  The same value must
+# reach the C build (which gates the compat introspection natives) and the
+# stdlib bundler (which decides whether to carry the ffi_cdef/ffi_compat Lua
+# modules), so it is both a cflag and an exported environment variable.
+compat := env_var_or_default("LJ_FFI_COMPAT", "1")
+export LJ_FFI_COMPAT := compat
+
 # Only x86-64 Linux/macOS have a JIT in this tree (PLAN.md §14).  Every other
 # target is interpreter-only, so the host `build`/`bootstrap` recipes follow the
 # same capability rather than linking the x86 JIT into a tree built on, or for,
@@ -97,7 +104,7 @@ vm_sources := if jit_target == "jit" {
 # The no-JIT build swaps the JIT units for the facade and embeds no jit image.
 vm_sources_nojit := vm_common + " " + vm_ffi + " vm/scratch.c vm/jit_stub.c"
 
-cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables"
+cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -DLJ_FFI_COMPAT=" + compat
 
 # -Wno-array-bounds: gcc false-positives on NaN-boxing's bit-masked pointers.
 # -O2, not -O3: for a single-hot-function interpreter, -O3's extra inlining
@@ -378,7 +385,7 @@ bootstrap: bootstrap-images
 debug: stdlib
     mkdir -p vm/target
     # -fno-sanitize=function: callJit calls raw machine code, which has no CFI cookie.
-    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -fno-sanitize=function -o {{vm}} {{vm_sources}} {{images}} -lm {{dl}}
+    clang -Wall -Wextra -std=c11 -g -O1 -DLJ_FFI_COMPAT={{compat}} -fsanitize=address,undefined -fno-sanitize=function -o {{vm}} {{vm_sources}} {{images}} -lm {{dl}}
 
 # Run the whole test suite (compiler tests + the C VM through lde-test).
 test: build
@@ -415,6 +422,21 @@ bench-list: build
 # Preview the generated interactive site locally.
 bench-serve:
     python3 -m http.server 8790 --bind 127.0.0.1 --directory benchmarks/web
+
+# --- FFI fixtures and validation --------------------------------------------
+# The FFI tests load this shared library with ffi.lib(); they skip cleanly when
+# it has not been built.  layout.c is the layout oracle the parser/layout tests
+# diff against.  Both are host-native; cross-target fixtures are built by the
+# target lanes.
+ffi-fixture:
+    mkdir -p tests/ffi/native
+    cc -O2 -fPIC {{ if os() == "macos" { "-dynamiclib" } else { "-shared" } }} -o tests/ffi/native/libffi_fixture.{{ if os() == "macos" { "dylib" } else { "so" } }} tests/ffi/native/ffi_fixture.c
+    cc -O2 -std=c11 -o tests/ffi/native/layout tests/ffi/native/layout.c
+
+# Build + test + the FFI benchmark regression gate.  The loop also builds the
+# fixture above before running the suite.
+ffi-validate:
+    lua tools/ffi_validate.lua
 
 clean:
     rm -rf vm/target benchmarks/target

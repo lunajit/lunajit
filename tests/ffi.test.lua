@@ -230,14 +230,14 @@ test.it("cdata converts between numeric types", function()
 end)
 
 test.it("ptr cdata from strings, numbers and nil", function()
-	test.equal(p("type(ffi.cast(ffi.ptr, 'hello')), type(ffi.cast(ffi.ptr, 0)), ffi.cast(ffi.ptr, nil) ~= nil"), "cdata\tcdata\ttrue")
+	test.equal(p("type(ffi.cast(ffi.ptr, 'hello')), type(ffi.cast(ffi.ptr, 0)), ffi.cast(ffi.ptr, nil) == nil"), "cdata\tcdata\ttrue")
 end)
 
 test.it("ffi type aliases are ctypes", function()
 	test.equal(p("type(ffi.u64), type(ffi.f64), type(ffi.ptr), type(ffi.void)"),
 		"cdata\tcdata\tcdata\tcdata")
 	test.equal(p("ffi.u32(5) + 0"), "5")
-	test.equal(p("ffi.u32(4294967295) + 1"), "0") -- wraps like C
+	test.equal(p("ffi.u32(4294967295) + 1"), "4294967296") -- promoted to 64-bit
 end)
 
 test.it("lib defs must be function types", function()

@@ -222,9 +222,11 @@ __attribute__((always_inline))
 static inline Value valueEq(Value x, Value y) {
     if (isNum(x) && isNum(y)) return boo(asNum(x) == asNum(y));
     if (x == y) return TRUE;
-    if (isKind(x, O_CD) || isKind(y, O_CD)) {
+    if (isCdata(x) || isCdata(y)) {
+        int r = cdataCompare(x, y, CDATA_CMP_EQ);
+        if (r >= 0) return boo(r != 0);
         double a, b;
-        return boo(coerce(x, &a) && coerce(y, &b) && a == b);
+        if (coerce(x, &a) && coerce(y, &b)) return boo(a == b);
     }
     if (isKind(x, O_TAB) && isKind(y, O_TAB) && !isNil(getmeta(x, MM_EQ)))
         return boo(!isFalsy(call1(getmeta(x, MM_EQ), x, y)));
@@ -245,6 +247,10 @@ static inline bool valueLt(Value lhs, Value y) {
         int d = memcmp(x->data, z->data, x->len < z->len ? x->len : z->len);
         return d ? d < 0 : x->len < z->len;
     }
+    if (isCdata(lhs) || isCdata(y)) {
+        int r = cdataCompare(lhs, y, CDATA_CMP_LT);
+        if (r >= 0) return r != 0;
+    }
     double a, b;
     if (coerce(lhs, &a) && coerce(y, &b)) return a < b;
     return !isFalsy(metaBin(MM_LT, lhs, y, "attempt to compare incompatible values"));
@@ -261,6 +267,10 @@ static inline bool valueLe(Value lhs, Value y) {
         Str *x = asObj(lhs), *z = asObj(y);
         int d = memcmp(x->data, z->data, x->len < z->len ? x->len : z->len);
         return d ? d < 0 : x->len <= z->len;
+    }
+    if (isCdata(lhs) || isCdata(y)) {
+        int r = cdataCompare(lhs, y, CDATA_CMP_LE);
+        if (r >= 0) return r != 0;
     }
     double a, b;
     if (coerce(lhs, &a) && coerce(y, &b)) return a <= b;
@@ -535,7 +545,7 @@ L_UNM: {
     	    }
 L_BNOT:
             curEf->ip = i;
-            R[a] = bitResult(R[b], R[b], ~toInt(R[b], "attempt to complement a non-number"));
+            R[a] = bitResult(R[b], R[b], ~cdataToI64(R[b], "attempt to complement a non-number"));
             NEXT();
 
 // Both operands plain numbers: no metamethod can apply, so only the slow path
@@ -552,8 +562,8 @@ L_BNOT:
     	                  } \
     	                  NEXT(); }
 #define BITOP(expr) { curEf->ip = i; \
-                      int64_t x = toInt(R[b], "attempt to perform bitwise op on a non-number"), \
-                              y = toInt(R[c], "attempt to perform bitwise op on a non-number"); \
+                      int64_t x = cdataToI64(R[b], "attempt to perform bitwise op on a non-number"), \
+                              y = cdataToI64(R[c], "attempt to perform bitwise op on a non-number"); \
                       R[a] = bitResult(R[b], R[c], (expr)); NEXT(); }
 // R[a] = R[b] == y, where y is R[c] or K[c].  Shared by EQ and EQK so the two
 // forms cannot drift: numbers compare as IEEE doubles (-0.0 == 0.0, NaN !=
@@ -564,9 +574,11 @@ L_BNOT:
                 R[a] = boo(asNum(R[b]) == asNum(rv)); \
             } \
             else if (R[b] == rv) R[a] = TRUE; \
-            else if ((isKind(R[b], O_CD) || isKind(rv, O_CD))) { \
-                double x, z; \
-                R[a] = boo(coerce(R[b], &x) && coerce(rv, &z) && x == z); \
+            else if (isCdata(R[b]) || isCdata(rv)) { \
+                int cr = cdataCompare(R[b], rv, CDATA_CMP_EQ); \
+                if (cr >= 0) R[a] = boo(cr != 0); \
+                else { double x, z; \
+                       R[a] = boo(coerce(R[b], &x) && coerce(rv, &z) && x == z); } \
             } \
             else if (isKind(R[b], O_TAB) && isKind(rv, O_TAB) && !isNil(getmeta(R[b], MM_EQ))) { \
                 curEf->ip = i; \
@@ -585,10 +597,13 @@ L_BNOT:
                 R[a] = boo(d ? d < 0 : x->len < z->len); \
             } else { \
                 curEf->ip = i; \
-                double x, z; \
+                int cr = (isCdata(R[b]) || isCdata(rv)) \
+                    ? cdataCompare(R[b], rv, CDATA_CMP_LT) : -1; \
+                if (cr >= 0) R[a] = boo(cr != 0); \
+                else { double x, z; \
                 if (coerce(R[b], &x) && coerce(rv, &z)) R[a] = boo(x < z); \
                 else R[a] = boo(!isFalsy(metaBin(MM_LT, R[b], rv, \
-                                                 "attempt to compare incompatible values"))); \
+                                                 "attempt to compare incompatible values"))); } \
             } \
             NEXT(); }
 // A native <=, not !(b < a): the latter would report NaN <= x as true.  The
@@ -602,7 +617,10 @@ L_BNOT:
                 R[a] = boo(d ? d < 0 : x->len <= z->len); \
             } else { \
                 curEf->ip = i; \
-                double x, z; \
+                int cr = (isCdata(R[b]) || isCdata(rv)) \
+                    ? cdataCompare(R[b], rv, CDATA_CMP_LE) : -1; \
+                if (cr >= 0) R[a] = boo(cr != 0); \
+                else { double x, z; \
                 if (coerce(R[b], &x) && coerce(rv, &z)) R[a] = boo(x <= z); \
                 else { \
                     Value h = getmeta(R[b], MM_LE); \
@@ -611,7 +629,7 @@ L_BNOT:
                         R[a] = boo(!isFalsy(metaBin(MM_LT, rv, R[b], \
                                                      "attempt to compare incompatible values"))); \
                     else R[a] = boo(!isFalsy(call1(h, R[b], rv))); \
-                } \
+                } } \
             } \
             NEXT(); }
 // R[a] = R[b] <op> K[c], where the constant follows the LOADK convention.

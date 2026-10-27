@@ -111,39 +111,256 @@ function M.install(e)
 		end
 	end
 
-	local function emitFastGetByte(slow, done, keySlot, dstSlot)
+	-- CType/cdata layout facts the aggregate fast paths read directly.
+	-- vm/value.h pins them: CData.ct and CDataRef.ct both sit at 16, and the
+	-- owned payload / reference pointer both at 32, so one kind test selects
+	-- the addressing form.
+	local CT_F32, CT_F64 = 0, 1
+	local CT_I8, CT_U8, CT_I16, CT_U16, CT_I32, CT_U32 = 2, 3, 4, 5, 6, 7
+	local CT_I64, CT_U64, CT_PTR = 8, 9, 10
+	local CT_BOOL, CT_ARRAY = 15, 16
+	local CT_SIZE, CT_BASE = 20, 40
+
+	-- rdi = the cdata Value.  On success rcx = the storage address (the
+	-- payload for an owned cdata, the reference's pointer otherwise) and rdx =
+	-- its CType; rax, r8, r10 and r11 are scratch, rdi/rsi stay intact so the
+	-- slow path can still call jitRtGettab.  Only a fixed array or a refined
+	-- pointer has an element type here; everything else falls back.
+	local function cdataBase(slow, tag, forWrite)
 		objTest(rdi, r11)
 		m:jne(slow)
 		payload(r10)
 		m:loadb(r11, r10, 0)
-		m:cmp(r11, 7)
+		m:cmp(r11, 7)                 -- O_CD: payload lives inline
+		m:je(tag .. "own")
+		m:cmp(r11, 8)                 -- O_CDV: ptr at the same offset
 		m:jne(slow)
-		m:load(r11, r10, 16)
-		m:loadb(r11, r11, 16)
-		m:cmp(r11, 10)
+		m:load(rcx, r10, 32)
+		if forWrite then
+			-- CDREF_READONLY: writing through a const view is an error, so
+			-- let cdataSet raise it on the generic path.
+			m:loadb(r11, r10, 40)
+			m:test(r11, 1)
+			m:jne(slow)
+		end
+		m:jmp(tag .. "cat")
+		m:label(tag .. "own")
+		m:mov(rcx, r10)
+		m:add(rcx, 32)
+		m:label(tag .. "cat")
+		m:load(rdx, r10, 16)          -- CType*
+		m:loadb(r11, rdx, 16)         -- ct->ct
+		m:cmp(r11, CT_ARRAY)
+		m:je(tag .. "arr")
+		m:cmp(r11, CT_PTR)
 		m:jne(slow)
-		m:load(r11, r10, 16)
-		m:load(r11, r11, 40)
-		m:loadb(r11, r11, 16)
-		m:cmp(r11, 3)   -- CT_U8
-		m:jne(slow)
-		m:mov(r11, rsi)
-		m:band(r11, r15)
-		m:cmp(r11, r15)
+		m:load(rax, rcx, 0)           -- the pointer payload
+		m:mov(rcx, rax)
+		m:load(rdx, rdx, CT_BASE)
+		m:test(rdx, rdx)
+		m:je(slow)                    -- a generic pointer has no element type
+		m:loadl(r11, rdx, CT_SIZE)
+		m:test(r11, r11)
+		m:je(slow)                    -- pointer arith on a sizeless type errors
+		m:jmp(tag .. "elem")
+		m:label(tag .. "arr")
+		m:load(rdx, rdx, CT_BASE)
+		m:test(rdx, rdx)
 		m:je(slow)
+		m:loadl(r11, rdx, CT_SIZE)    -- element stride, zero-extended
+		m:label(tag .. "elem")
+	end
+
+	-- rdi/rsi as cdataBase left them, r11 = the element stride.  On success
+	-- rax = the index and the element count has been folded into rcx.  A
+	-- numeric key must be integral; an integer cdata key is loaded exactly.
+	-- Anything else (including a cdata reference) goes to the generic helper.
+	local function cdataIndex(keySlot, slow, tag)
+		local num, done = tag .. "num", tag .. "idx"
+		m:mov(rax, rsi)
+		m:band(rax, r15)
+		m:cmp(rax, r15)
+		m:jne(num)
+		m:mov(rax, rsi)
+		m:sar(rax, 48)
+		m:cmp(rax, -4)
+		m:jne(slow)
+		m:mov(rax, PAYL)
+		m:mov(r8, rsi)
+		m:band(r8, rax)
+		m:loadb(rax, r8, 0)
+		m:cmp(rax, 7)
+		m:jne(slow)                   -- references and other kinds go generic
+		m:load(rax, r8, 16)
+		m:loadb(rax, rax, 16)         -- the key cdata's ct
+		m:cmp(rax, CT_I8)
+		m:jl(slow)
+		m:cmp(rax, CT_U64)
+		m:jg(slow)
+		local function ci(label, body)
+			m:cmp(rax, label)
+			m:je(tag .. body)
+		end
+		ci(CT_I8, "ci8") ci(CT_U8, "cu8") ci(CT_I16, "ci16") ci(CT_U16, "cu16")
+		ci(CT_I32, "ci32") ci(CT_U32, "cu32")
+		ci(CT_I64, "ci64") ci(CT_U64, "cu64")
+		local function loadByte(hi)
+			m:loadb(rax, r8, 32)
+			if hi then
+				m:loadb(r10, r8, 33)
+				m:shl(r10, 8)
+				m:bor(rax, r10)
+			end
+		end
+		m:label(tag .. "ci8")
+		m:loadb(rax, r8, 32) m:shl(rax, 56) m:sar(rax, 56) m:jmp(done)
+		m:label(tag .. "cu8")
+		loadByte(false) m:jmp(done)
+		m:label(tag .. "ci16")
+		loadByte(true) m:shl(rax, 48) m:sar(rax, 48) m:jmp(done)
+		m:label(tag .. "cu16")
+		loadByte(true) m:jmp(done)
+		m:label(tag .. "ci32")
+		m:loadl(rax, r8, 32) m:movsxd(rax, rax) m:jmp(done)
+		m:label(tag .. "cu32")
+		m:loadl(rax, r8, 32) m:jmp(done)
+		m:label(tag .. "ci64")
+		m:load(rax, r8, 32) m:jmp(done)
+		m:label(tag .. "cu64")
+		m:load(rax, r8, 32) m:jmp(done)
+		m:label(num)
 		m:loadsd(xmm0, rbp, keySlot)
 		m:cvttsd2si(rax, xmm0)
-		m:test(rax, rax)
-		m:js(slow)
 		m:cvtsi2sd(xmm1, rax)
 		m:ucomisd(xmm1, xmm0)
-		m:jne(slow)
-		m:load(r11, r10, 32)
-		m:add(r11, rax)
-		m:loadb(rax, r11, 0)
-		m:cvtsi2sd(xmm0, rax)
-		m:storesd(rbp, dstSlot, xmm0)
+		m:jne(slow)                   -- fractional, NaN or out of int64 range
+		m:label(done)
+		m:imul(rax, r11)
+		m:add(rcx, rax)
+		m:loadb(rax, rdx, 16)         -- the element type, for the scalar dispatch
+	end
+
+	-- Reads an element into rax and jumps to `done`, the same convention the
+	-- inline GETTAB paths use.  Scalars only; an aggregate element goes back
+	-- to the helper, which materializes the reference.
+	local function cdataScalarGet(slow, done, tag)
+		local function numOut()
+			m:cvtsi2sd(xmm0, r10)
+			m:movqXmmGpr(rax, xmm0)
+		end
+		local function word()
+			m:loadb(r10, rcx, 0)
+			m:loadb(r11, rcx, 1)
+			m:shl(r11, 8)
+			m:bor(r10, r11)
+		end
+		local function choose(ct, label)
+			m:cmp(rax, ct)
+			m:je(tag .. label)
+		end
+		choose(CT_I32, "i32") choose(CT_U32, "u32")
+		choose(CT_F64, "f64") choose(CT_F32, "f32")
+		choose(CT_I64, "i64") choose(CT_U64, "u64")
+		choose(CT_PTR, "ptr") choose(CT_BOOL, "bool")
+		choose(CT_I8, "i8") choose(CT_U8, "u8")
+		choose(CT_I16, "i16") choose(CT_U16, "u16")
+		m:jmp(slow)
+		m:label(tag .. "i32")
+		m:loadl(r10, rcx, 0) m:movsxd(r10, r10) numOut() m:jmp(done)
+		m:label(tag .. "u32")
+		m:loadl(r10, rcx, 0) numOut() m:jmp(done)
+		m:label(tag .. "f64")
+		m:load(rax, rcx, 0) m:jmp(done)
+		m:label(tag .. "f32")
+		m:loadl(r10, rcx, 0)
+		m:movqGprXmm(xmm0, r10)
+		m:cvtss2sd(xmm0, xmm0)
+		m:movqXmmGpr(rax, xmm0)
 		m:jmp(done)
+		m:label(tag .. "i64")
+		m:load(rdi, rcx, 0)
+		m:mov(rax, rt.boxi64) m:call(rax) m:jmp(done)
+		m:label(tag .. "u64")
+		m:load(rdi, rcx, 0)
+		m:mov(rax, rt.boxu64) m:call(rax) m:jmp(done)
+		m:label(tag .. "ptr")
+		m:mov(rdi, rdx)
+		m:load(rsi, rcx, 0)
+		m:mov(rax, rt.ptrboxof) m:call(rax) m:jmp(done)
+		m:label(tag .. "bool")
+		m:loadb(r10, rcx, 0)
+		m:test(r10, r10)
+		m:je(tag .. "bfalse")
+		loadBoxed(rax, 3)
+		m:jmp(done)
+		m:label(tag .. "bfalse")
+		loadBoxed(rax, 2)
+		m:jmp(done)
+		m:label(tag .. "i8")
+		m:loadb(r10, rcx, 0) m:shl(r10, 56) m:sar(r10, 56) numOut() m:jmp(done)
+		m:label(tag .. "u8")
+		m:loadb(r10, rcx, 0) numOut() m:jmp(done)
+		m:label(tag .. "i16")
+		word() m:shl(r10, 48) m:sar(r10, 48) numOut() m:jmp(done)
+		m:label(tag .. "u16")
+		word() numOut() m:jmp(done)
+	end
+
+	-- GETTAB on a fixed array or a pointer with scalar elements.
+	local function emitFastCdataGet(slow, done, keySlot, tag)
+		cdataBase(slow, tag)
+		cdataIndex(keySlot, slow, tag)
+		cdataScalarGet(slow, done, tag)
+	end
+
+	-- SETTAB on the same shapes.  Only a plain Lua number is stored inline:
+	-- cdata values and the unsigned-at-2^63 corner go back to the interpreter
+	-- helper, which owns those exact conversions.
+	local function emitFastCdataSet(slow, done, keySlot, tag)
+		m:mov(r9, rdx)                -- preserve the value across the prologue
+		cdataBase(slow, tag, true)
+		cdataIndex(keySlot, slow, tag)
+		m:mov(r10, r9)
+		m:band(r10, r15)
+		m:cmp(r10, r15)
+		m:je(slow)                    -- not a number: jitRtSettab converts
+		local function utf64(reg)
+			m:mov(r11, 1)
+			m:shl(r11, 63)
+			m:cmp(reg, r11)
+			m:je(slow)                -- >= 2^63 needs ffiNumToU64's wrap
+		end
+		local function conv()
+			m:movqGprXmm(xmm0, r9)
+			m:cvttsd2si(r10, xmm0)
+		end
+		local function choose(ct, label)
+			m:cmp(rax, ct)
+			m:je(tag .. label)
+		end
+		choose(CT_I32, "i32") choose(CT_U32, "u32")
+		choose(CT_F64, "f64") choose(CT_F32, "f32")
+		choose(CT_I64, "i64") choose(CT_U64, "u64")
+		choose(CT_PTR, "ptr")
+		m:jmp(slow)
+		m:label(tag .. "i32")
+		conv() m:storel(rcx, 0, r10) m:jmp(done)
+		m:label(tag .. "u32")
+		conv() utf64(r10) m:storel(rcx, 0, r10) m:jmp(done)
+		m:label(tag .. "f64")
+		m:movqGprXmm(xmm0, r9) m:storesd(rcx, 0, xmm0) m:jmp(done)
+		m:label(tag .. "f32")
+		m:movqGprXmm(xmm0, r9)
+		m:cvtsd2ss(xmm0, xmm0)
+		m:movqXmmGpr(r10, xmm0)
+		m:storel(rcx, 0, r10)
+		m:jmp(done)
+		m:label(tag .. "i64")
+		conv() m:store(rcx, 0, r10) m:jmp(done)
+		m:label(tag .. "u64")
+		conv() utf64(r10) m:store(rcx, 0, r10) m:jmp(done)
+		m:label(tag .. "ptr")
+		conv() utf64(r10) m:store(rcx, 0, r10) m:jmp(done)
 	end
 
 	local function emitFastGetTab(slow, done, keySlot, proven)
@@ -345,7 +562,8 @@ function M.install(e)
 	end
 
 	e.keyHash, e.loadKeyConst = keyHash, loadKeyConst
-	e.emitFastGetByte, e.emitFastGetTab = emitFastGetByte, emitFastGetTab
+	e.emitFastGetTab = emitFastGetTab
+	e.emitFastCdataGet, e.emitFastCdataSet = emitFastCdataGet, emitFastCdataSet
 	e.emitFastGetField, e.emitSelfLookup = emitFastGetField, emitSelfLookup
 	e.emitFastSetTab, e.emitFastSetField = emitFastSetTab, emitFastSetField
 end

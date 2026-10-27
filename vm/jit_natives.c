@@ -63,6 +63,9 @@ static const PtrEntry JIT_RT[] = {
     { "close", (void *)jitRtClose },
     { "ptrbox", (void *)jitRtPtrbox },
     { "strbox", (void *)jitRtStrbox },
+    { "boxi64", (void *)jitRtBoxI64 },
+    { "boxu64", (void *)jitRtBoxU64 },
+    { "ptrboxof", (void *)jitRtPtrBoxOf },
 };
 
 static void registerPtrs(Table *table, const PtrEntry *entries, size_t count) {

@@ -37,6 +37,7 @@ void ctInitBuiltins(void) {
         ctBuiltins[i].size = CT_DEFS[i].size;
         ctBuiltins[i].align = CT_DEFS[i].align;
         ctBuiltins[i].fields = NULL;
+        ctBuiltins[i].n = 0;
     }
 }
 
@@ -51,6 +52,8 @@ const char *ctKindName(int ct) {
     for (int i = 0; i < NCT; i++)
         if (CT_DEFS[i].ct == ct) return CT_DEFS[i].name;
     if (ct == CT_STRUCT) return "struct";
+    if (ct == CT_UNION) return "union";
+    if (ct == CT_ARRAY) return "array";
     if (ct == CT_FN) return "function";
     return "?";
 }

@@ -45,7 +45,7 @@ Value tableIndex(Value t, Value k) {
         if (isKind(t, O_TAB)) {
             Value v = tabGet(asObj(t), k);
             if (!isNil(v)) return v;
-        } else if (isKind(t, O_CD)) {
+        } else if (isKind(t, O_CD) || isKind(t, O_CDV)) {
             Value v;
             if (!cdataGet(asObj(t), k, &v)) fail("cdata has no such field");
             return v;
@@ -65,7 +65,7 @@ void newindex(Value t, Value k, Value v) {
     if (profEnabled) profSlow(SLOW_NEWINDEX);
     for (int depth = 0; depth < 64; depth++) {
         if (!isKind(t, O_TAB)) {
-            if (isKind(t, O_CD)) {
+            if (isKind(t, O_CD) || isKind(t, O_CDV)) {
                 if (!cdataSet(asObj(t), k, v)) fail("cdata has no such field");
                 return;
             }

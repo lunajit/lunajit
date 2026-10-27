@@ -20,6 +20,11 @@
 #include "tables.h"
 #include "value.h"
 
+// vm/natives_internal.h normally declares the public ffi natives, but these
+// two are registered only here, so their prototypes live next to the table.
+int nativeFfiArrayType(Value *args, int nargs, Value *ret);
+int nativeFfiUnion(Value *args, int nargs, Value *ret);
+
 // The seven result strings, interned once in openLibs and rooted there: the
 // intern table is weak, so a static Value that the collector cannot see would
 // be swept and the cached name would dangle.  Initialising them at start-up
@@ -456,10 +461,17 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "jitbind", nativeJitBind },
     { "ffi", "fn", nativeFfiFn },
     { "ffi", "struct", nativeFfiStruct },
+    { "ffi", "union", nativeFfiUnion },
+    { "ffi", "arraytype", nativeFfiArrayType },
     { "ffi", "gc", nativeFfiGc },
     { "ffi", "sizeof", nativeFfiSizeof },
     { "ffi", "string", nativeFfiString },
     { "ffi", "addr", nativeFfiAddr },
+#if LJ_FFI_COMPAT
+    { "ffi", "_ctypeof", nativeFfiCTypeof },
+    { "ffi", "_ctypeinfo", nativeFfiCTypeInfo },
+    { "ffi", "_fieldoffset", nativeFfiFieldOffset },
+#endif
 };
 
 Value openLibs(void) {
@@ -478,6 +490,7 @@ Value openLibs(void) {
     ljObjTypeName[O_STR] = ljTypeStrs[3];
     ljObjTypeName[O_TAB] = ljTypeStrs[4];
     ljObjTypeName[O_CD] = ljTypeStrs[5];
+    ljObjTypeName[O_CDV] = ljTypeStrs[5];
     ljObjTypeName[O_CT] = ljTypeStrs[5];
 
     Table *ctypeMeta = newTable();
@@ -551,6 +564,9 @@ Value openLibs(void) {
     Value arch = str("wasm32");
 #endif
     tabSet(asObj(ffiLib), str("arch"), arch);
+    // The build's compatibility gate, so the Lua front-end loads its modules
+    // only when the VM carries the matching introspection natives.
+    tabSet(asObj(ffiLib), str("_compat_enabled"), boo(LJ_FFI_COMPAT));
     gcPopRoot();
     return obj(prims);
 }

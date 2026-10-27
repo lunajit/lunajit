@@ -48,7 +48,8 @@ enum {
     O_PRO,   // compiled prototype
     O_FFN,   // bound foreign function
     O_CT,    // ctype
-    O_CD,    // cdata
+    O_CD,    // cdata (owned payload inline)
+    O_CDV,   // cdata reference: a typed view of someone else's memory
     O_UPV,   // upvalue (never stored in a Value)
 };
 
@@ -154,22 +155,27 @@ typedef struct {
 } FFun;
 
 // Ctypes describe a C layout; cdata is a value of one.  Built-in ctypes are
-// immortal statics, so pointer equality is type identity; struct types are
-// created per ffi.struct() call.  A cdata carries its payload inline.
+// immortal statics, so pointer equality is type identity; struct, union and
+// array types are created per constructor call.  A cdata carries its payload
+// inline.
 
+// The two aggregate kinds are appended so every existing kind keeps its
+// numeric value: the JIT compares CT_PTR/CT_U8 by number (see src/jit/emit).
 enum { CT_F32, CT_F64, CT_I8, CT_U8, CT_I16, CT_U16, CT_I32, CT_U32,
-       CT_I64, CT_U64, CT_PTR, CT_STRUCT, CT_VOID, CT_FN, CT_STR, CT_BOOL };
+       CT_I64, CT_U64, CT_PTR, CT_STRUCT, CT_VOID, CT_FN, CT_STR, CT_BOOL,
+       CT_ARRAY, CT_UNION };
 
 typedef struct CType CType;
 typedef struct { Str *name; uint32_t offset; const CType *type; } CField;
 struct CType {
     OBJ_HEADER;
     uint8_t ct;        // CT_*
-    uint16_t nfields;  // struct fields, or fn arguments
+    uint16_t nfields;  // aggregate fields, or fn arguments
     uint32_t size, align;
-    CField *fields;    // structs only
-    const CType *base; // refined pointers only: the pointed-to type
+    CField *fields;    // struct/union fields
+    const CType *base; // pointers: pointed-to type; arrays: element type
     uint8_t *sig;      // CT_FN only: sig[0] is the return F_*, sig[1..] the args
+    uint32_t n;        // CT_ARRAY only: fixed element count (never runtime data)
 };
 
 typedef struct {
@@ -178,3 +184,27 @@ typedef struct {
     Value fin;       // ffi.gc finalizer: a callable, or NIL
     uint8_t data[];
 } CData;
+
+// A reference into another object's storage: an aggregate field, a pointer or
+// array element.  It owns no payload; `ptr` addresses memory kept alive by
+// `owner`.  A reference is a Value like any other cdata (type() == "cdata"),
+// and every get/set/sizeof/cast path dispatches on the object kind.
+enum {
+    CDREF_READONLY = 1,     // const field or global
+    CDREF_EXTERNAL = 2,     // memory not owned by `owner`
+    CDREF_ARRAY     = 4,    // an array element
+    CDREF_FIELD     = 8     // a struct/union field
+};
+
+typedef struct {
+    OBJ_HEADER;
+    const CType *ct;
+    Value owner;     // the object whose storage `ptr` points into, or NIL
+    uint8_t *ptr;    // start of the referenced object
+    uint8_t flags;
+} CDataRef;
+
+static inline bool isCdata(Value v) {
+    return isObj(v) && (((Obj *)asObj(v))->kind == O_CD ||
+                        ((Obj *)asObj(v))->kind == O_CDV);
+}

@@ -5,3 +5,7 @@ Cargo.lock
 .s*/
 .lye
 benchmarks/web/data
+tests/ffi/native/*.so
+tests/ffi/native/*.dylib
+tests/ffi/native/*.dll
+tests/ffi/native/layout
