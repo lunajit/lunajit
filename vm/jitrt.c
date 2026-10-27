@@ -131,3 +131,7 @@ Value jitRtStrbox(const char *p) { PROF_RT(RT_STRBOX); return boxStr(p); }
 // conversion) loses every bit above 2^53.
 Value jitRtBoxI64(uint64_t bits) { return newScalarCdataCached(CT_I64, bits); }
 Value jitRtBoxU64(uint64_t bits) { return newScalarCdataCached(CT_U64, bits); }
+
+// A pointer field/element read keeps its refined pointee type, unlike the
+// generic F_PTR return box (jitRtPtrbox).
+Value jitRtPtrBoxOf(const CType *ct, void *p) { return newPtrCdataOf(ct, p); }

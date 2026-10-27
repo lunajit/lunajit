@@ -13,6 +13,7 @@ local NUMERIC_RESULT, NUMERIC_RET = support.NUMERIC_RESULT, support.NUMERIC_RET
 local reflect = require("lj.jit.reflect")
 local F_PTR, F_STR = reflect.F_PTR, reflect.F_STR
 local traceCall = reflect.traceCall
+local liveRegister = reflect.liveRegister
 
 local M = {}
 
@@ -246,13 +247,34 @@ function M.analyze(plan)
 			end
 		end
 		if not os.getenv("LJ_NOSHAPE") then
+			-- `shape` is a deoptimization hint, not a proof: the prologue
+			-- verifies O_TAB and bails to the interpreter otherwise, which
+			-- is why the table emitters may then skip their own kind check.
+			-- That would also bail on every cdata array/pointer GETTAB, so
+			-- when the hot-trigger feedback shows the operand is not a
+			-- table, leave it unshaped: the generic emitters then take the
+			-- cdata fast path (or the helper) with their own guards.  No
+			-- feedback keeps the historical table assumption.
+			local regs, nregs = nil, nil
+			local live = plan.live
+			if live and type(live.regs) == "number" then
+				regs, nregs = live.regs, live.nregs
+			end
+			local function maybeShape(r)
+				if r < 1 or unsafe[r] then return end
+				if regs then
+					local d = liveRegister(regs, r, nregs)
+					if d and d.kind ~= "table" then return end
+				end
+				shape[r] = true
+			end
 			for i = first, last do
 				local ins = ops[i]
 				local op, a, b = ins[1], ins[2], ins[3]
 				if op == Op.SETTAB then
-					if a >= 1 and not unsafe[a] then shape[a] = true end
+					maybeShape(a)
 				elseif op == Op.GETTAB then
-					if b >= 1 and not unsafe[b] then shape[b] = true end
+					maybeShape(b)
 				end
 			end
 		end

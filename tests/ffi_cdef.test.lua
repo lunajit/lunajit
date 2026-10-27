@@ -3,8 +3,9 @@
 -- lazy library binding.
 --
 -- The front-end is deliberately scoped: unsupported constructs must fail with
--- a located error rather than produce a wrong layout.  ffi.cdef stays absent
--- so feature detection in src/compiler/serialize.lua keeps its Lua fallback.
+-- a located error rather than produce a wrong layout.  When LJ_FFI_COMPAT is
+-- enabled the LuaJIT spellings are installed on `ffi` too; `ffi.cdef` is a
+-- capability, not a lj-vs-LuaJIT runtime marker (use `type(lj) == "table"`).
 
 local test    = require("lde-test")
 local lex     = require("lj.compiler.lexer")
@@ -33,6 +34,12 @@ local function p(expr, prelude)
 	return out((prelude or "") .. " print(" .. expr .. ")")
 end
 
+-- The front-end is optional (LJ_FFI_COMPAT=0): skip this whole file rather
+-- than failing its cases on a build that deliberately omits it.
+local okCompat, compatFlag = pcall(out, "local ffi = require('ffi') print(ffi._compat_enabled)")
+local compatEnabled = okCompat and compatFlag == "true"
+local it = test.skipIf(not compatEnabled)
+
 -- The declarations most cases share.  P is 16/8, S is 24/8 (i at 4, p at 8),
 -- U is 8/8, I4 is 16/4.
 local BASE = [=[
@@ -56,9 +63,9 @@ size_t strlen(const char *s);
 -- Installation and feature detection
 -- ============================================================================
 
-test.it("ffi.compat is installed and ffi.cdef stays absent", function()
-	test.equal(p("type(ffi.compat), type(ffi.compat.cdef), ffi.cdef, ffi.new",
-		"local ffi = require('ffi') "), "table\tfunction\tnil\tnil")
+it("ffi.compat is installed and the LuaJIT names are aliases", function()
+	test.equal(p("type(ffi.compat), type(ffi.compat.cdef), type(ffi.cdef), type(ffi.new)",
+		"local ffi = require('ffi') "), "table\tfunction\tfunction\tfunction")
 	test.equal(p("type(ffi.compat.new), type(ffi.compat.typeof), type(ffi.compat.C)",
 		"local ffi = require('ffi') "), "function\tfunction\ttable")
 end)
@@ -67,7 +74,7 @@ end)
 -- Declarations, layout and canonical types
 -- ============================================================================
 
-test.it("typedefs, structs, unions and fixed arrays lay out like C", function()
+it("typedefs, structs, unions and fixed arrays lay out like C", function()
 	test.equal(out(BASE .. [[
 		print(compat.sizeof('P'), compat.alignof('P'), compat.offsetof('P', 'y'))
 		print(compat.sizeof('struct S'), compat.offsetof('struct S', 'i'),
@@ -78,7 +85,7 @@ test.it("typedefs, structs, unions and fixed arrays lay out like C", function()
 	]]), "16\t8\t8\n24\t4\t8\n8\t8\t0\n16\t4\n8\t8")
 end)
 
-test.it("multiple declarations, comments and integer specifiers parse", function()
+it("multiple declarations, comments and integer specifiers parse", function()
 	test.equal(p([=[
 		compat.cdef[[
 			/* block comment */
@@ -93,7 +100,7 @@ test.it("multiple declarations, comments and integer specifiers parse", function
 		"2\t8\t8\ttrue")
 end)
 
-test.it("typeof returns canonical ctypes for names, typedefs and declarations", function()
+it("typeof returns canonical ctypes for names, typedefs and declarations", function()
 	test.equal(out(BASE .. [[
 		print(compat.typeof('int') == ffi.i32, compat.typeof('unsigned int') == ffi.u32,
 			compat.typeof('long') == ffi.i64, compat.typeof('size_t') == ffi.u64)
@@ -106,7 +113,7 @@ test.it("typeof returns canonical ctypes for names, typedefs and declarations", 
 	]]), "true\ttrue\ttrue\ttrue\ntrue\ttrue\ttrue\ttrue\ntrue\tcdata\tctype<")
 end)
 
-test.it("sizeof/alignof support arrays, pointers and function types", function()
+it("sizeof/alignof support arrays, pointers and function types", function()
 	test.equal(out(BASE .. [[
 		print(compat.sizeof('void'), compat.sizeof('fn_t'), compat.sizeof('binop'))
 		print(compat.sizeof('int'), compat.sizeof('char'), compat.sizeof('double'))
@@ -118,7 +125,7 @@ end)
 -- Construction, casts and identity
 -- ============================================================================
 
-test.it("new constructs scalars, structs, unions, arrays and byte strings", function()
+it("new constructs scalars, structs, unions, arrays and byte strings", function()
 	test.equal(out(BASE .. [[
 		local P = compat.typeof('P')
 		local p = compat.new(P, { x = 3, y = 2.5 })
@@ -149,7 +156,7 @@ test.it("new constructs scalars, structs, unions, arrays and byte strings", func
 		.. "65\t7\t4\t0\n2.5\t8\t0\n42\t0")
 end)
 
-test.it("cast converts scalars, pointers and aggregate values", function()
+it("cast converts scalars, pointers and aggregate values", function()
 	test.equal(out(BASE .. [[
 		print(compat.cast('int', 3.9), compat.cast('unsigned char', 258))
 		local c = compat.new('struct S')
@@ -165,7 +172,7 @@ end)
 -- Lazy binding through ffi.compat.load / ffi.compat.C
 -- ============================================================================
 
-test.it("declared functions bind lazily through ffi.compat.C and load", function()
+it("declared functions bind lazily through ffi.compat.C and load", function()
 	test.equal(out(BASE .. [[
 		local C = ffi.compat.C
 		print(type(C.strlen), C.strlen('hello'))
@@ -175,7 +182,7 @@ test.it("declared functions bind lazily through ffi.compat.C and load", function
 	]]), "function\t5\n5\ntrue\t3\t4\t16")
 end)
 
-test.it("missing, undeclared and data symbols fail clearly", function()
+it("missing, undeclared and data symbols fail clearly", function()
 	test.equal(out([=[
 		local ffi = require('ffi')
 		local compat = ffi.compat
@@ -196,7 +203,7 @@ end)
 -- Re-declaration rules
 -- ============================================================================
 
-test.it("identical redefinitions are idempotent and conflicts are located", function()
+it("identical redefinitions are idempotent and conflicts are located", function()
 	test.equal(out([=[
 		local ffi = require('ffi')
 		local compat = ffi.compat
@@ -217,7 +224,7 @@ end)
 -- Rejected constructs: a located error, never a silent layout
 -- ============================================================================
 
-test.it("bitfields, VLA, attributes and other unsupported syntax fail clearly", function()
+it("bitfields, VLA, attributes and other unsupported syntax fail clearly", function()
 	test.equal(out([[
 		local ffi = require('ffi')
 		local compat = ffi.compat
@@ -242,7 +249,7 @@ test.it("bitfields, VLA, attributes and other unsupported syntax fail clearly", 
 		.. "true:true\ntrue:true\ntrue:true\ntrue:true\ntrue:true")
 end)
 
-test.it("forward declarations parse; using an opaque pointer is an explicit error", function()
+it("forward declarations parse; using an opaque pointer is an explicit error", function()
 	test.equal(out([[
 		local ffi = require('ffi')
 		local compat = ffi.compat
@@ -258,7 +265,7 @@ end)
 -- offsetof error paths
 -- ============================================================================
 
-test.it("offsetof rejects unknown fields and non-aggregate types", function()
+it("offsetof rejects unknown fields and non-aggregate types", function()
 	test.equal(out(BASE .. [[
 		local ok, err = pcall(compat.offsetof, 'P', 'nope')
 		print(ok, err:find("has no field", 1, true) ~= nil)

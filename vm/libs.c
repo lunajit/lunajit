@@ -467,6 +467,11 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "sizeof", nativeFfiSizeof },
     { "ffi", "string", nativeFfiString },
     { "ffi", "addr", nativeFfiAddr },
+#if LJ_FFI_COMPAT
+    { "ffi", "_ctypeof", nativeFfiCTypeof },
+    { "ffi", "_ctypeinfo", nativeFfiCTypeInfo },
+    { "ffi", "_fieldoffset", nativeFfiFieldOffset },
+#endif
 };
 
 Value openLibs(void) {
@@ -559,6 +564,9 @@ Value openLibs(void) {
     Value arch = str("wasm32");
 #endif
     tabSet(asObj(ffiLib), str("arch"), arch);
+    // The build's compatibility gate, so the Lua front-end loads its modules
+    // only when the VM carries the matching introspection natives.
+    tabSet(asObj(ffiLib), str("_compat_enabled"), boo(LJ_FFI_COMPAT));
     gcPopRoot();
     return obj(prims);
 }

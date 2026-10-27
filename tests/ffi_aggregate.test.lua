@@ -58,6 +58,11 @@ local function runJit(src)
 	return (run(src, { LJ_JIT_HOT = "1" }))
 end
 
+local compatEnabled = (function()
+	local ok, value = pcall(runInterp, "local ffi = require('ffi') print(ffi._compat_enabled)")
+	return ok and value == "true"
+end)()
+
 -- Arbitrary user errors raised from the interpreter/FFI come back with no
 -- source-position prefix (they are not `error()` calls), so the second pcall
 -- result is a stable, exact message.  `p` prints it like any other value.
@@ -302,11 +307,13 @@ test.it("a VLA is unsupported and says so; a fixed count is required", function(
 	-- The compat front-end has the actual C spelling and must reject it with a
 	-- location, rather than silently treating `[?]` as a zero- or one-element
 	-- array.  Column numbers are the parser's business; assert the stable parts.
-	test.equal(p([[
-		local ok, err = pcall(ffi.compat.typeof, 'int[?]')
-		print(ok, err:find('variable-length array', 1, true) ~= nil,
-			err:find('line 1', 1, true) ~= nil)
-	]], FFI), "false\ttrue\ttrue")
+	if compatEnabled then
+		test.equal(p([[
+			local ok, err = pcall(ffi.compat.typeof, 'int[?]')
+			print(ok, err:find('variable-length array', 1, true) ~= nil,
+				err:find('line 1', 1, true) ~= nil)
+		]], FFI), "false\ttrue\ttrue")
+	end
 end)
 
 test.it("an array or union constructor rejects a bare scalar", function()

@@ -138,9 +138,13 @@ function M.source()
 	lines[#lines + 1] = "report('library.collectgarbage', type(collectgarbage) == 'function')"
 	lines[#lines + 1] = "report('library.bit', type(bit) == 'table')"
 	lines[#lines + 1] = "report('ffi', type(ffi) == 'table')"
-	lines[#lines + 1] = "report('ffi.cdef', type(ffi) == 'table' and type(ffi.cdef) == 'function')"
-	lines[#lines + 1] = "report('ffi.callback', type(ffi) == 'table' and type(ffi.cdef) == 'function' and type(ffi.cast) == 'function')"
-	lines[#lines + 1] = "report('ffi.vararg', type(ffi) == 'table' and type(ffi.cdef) == 'function')"
+	-- These probes gate LuaJIT-*only* benchmark variants (ffi.C process
+	-- namespace, callbacks, by-value aggregates), not the cdef spelling that
+	-- lj's compat layer also provides.  `lj` is the explicit runtime marker;
+	-- ffi.cdef exists on both runtimes now.
+	lines[#lines + 1] = "report('ffi.cdef', type(lj) ~= 'table' and type(ffi) == 'table' and type(ffi.cdef) == 'function')"
+	lines[#lines + 1] = "report('ffi.callback', type(lj) ~= 'table' and type(ffi) == 'table' and type(ffi.cdef) == 'function' and type(ffi.cast) == 'function')"
+	lines[#lines + 1] = "report('ffi.vararg', type(lj) ~= 'table' and type(ffi) == 'table' and type(ffi.cdef) == 'function')"
 	lines[#lines + 1] = "report('jit', type(jit) == 'table')"
 	lines[#lines + 1] = "report('jit.region', type(lj) == 'table' and type(jit) == 'table' and type(jit._compileProto) == 'function')"
 	lines[#lines + 1] = "report('jit.trace', jit_util_ok == true)"

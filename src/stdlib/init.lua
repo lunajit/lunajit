@@ -22,12 +22,23 @@ loadbc = raw.loadbc     -- like load, but returns the ljbc image (the JIT's inpu
 setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.tonumber
 rawget, rawset, rawlen, rawequal = raw.rawget, raw.rawset, raw.rawlen, raw.rawequal
 ffi = raw.ffi
+-- The explicit "this is the lj VM" marker.  LuaJIT has no `lj` global, and
+-- unlike `ffi.cdef`/`jit.version` it does not change with the FFI compat gate
+-- or the JIT bundle: runtime detection is `type(lj) == "table"`.
+lj = { version = "0.1.0", ffi = true }
 jit = raw.jit   -- the natives; the jit bundle replaces this table with its own
 
 local libc = loadModule("ffi")
-local cdef = loadModule("ffi_cdef", ffi).new(ffi)
-loadModule("ffi_compat")(libc, cdef)
+if ffi._compat_enabled then
+	-- The compat natives and the Lua modules are gated together by the build;
+	-- a VM without them also has no bundled modules to load.
+	local cdef = loadModule("ffi_cdef", ffi).new(ffi)
+	loadModule("ffi_compat")(libc, cdef)
+end
 loadModule("base", raw.rawtostring)
+-- src/stdlib/base.lua also publishes the `lj` marker table; keep the FFI
+-- capability flag on the same table after that assignment.
+lj.ffi = true
 local bufferNew, bufferReserve = loadModule("buffer", libc)
 loadModule("table", raw, libc, bufferNew, bufferReserve)
 loadModule("math", libc)

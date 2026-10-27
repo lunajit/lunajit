@@ -7,7 +7,10 @@ local bit = require("bit")
 local Proto = require("lj.compiler.opcodes")
 local WIDE = Proto.WIDE
 
--- Only LuaJIT's ffi has cdef; the pure-Lua float encoder covers lj's own ffi.
+-- This is a capability test for the cdef fast path, not a runtime marker:
+-- lj's compat front-end exposes ffi.cdef too (when LJ_FFI_COMPAT is enabled,
+-- the default), so both runtimes normally take this path.  Runtime detection
+-- is `type(lj) == "table"` (the lj-only global).
 local hasFfi, ffi = pcall(require, "ffi")
 hasFfi = hasFfi and type(ffi.cdef) == "function"
 if hasFfi then

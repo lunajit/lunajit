@@ -129,6 +129,14 @@ ret)` makes a function-pointer type, which is how JIT-compiled machine code
 becomes callable. Signatures are parsed once at bind time, so calls do no
 parsing.
 
+With the default `LJ_FFI_COMPAT` build, LuaJIT's declaration API is available
+too: `ffi.cdef`, `ffi.new`, `ffi.typeof`, `ffi.cast`, `ffi.sizeof`,
+`ffi.alignof`, `ffi.offsetof`, `ffi.istype`, `ffi.load` and `ffi.C` alias the
+`ffi.compat` front-end over the same VM ctypes/cdata. The low-level API remains
+the primitive surface; `LJ_FFI_COMPAT=0` builds a VM without the parser and
+those aliases. Callbacks, varargs, bitfields, packing and data symbols are not
+implemented yet.
+
 ## JIT
 
 `jit.compile(src)` returns a callable struct cdata; the VM recognises it and

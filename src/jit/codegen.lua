@@ -34,6 +34,7 @@ local function runtime()
 		closure = ptrU64(t.closure), close = ptrU64(t.close),
 		ptrbox = ptrU64(t.ptrbox), strbox = ptrU64(t.strbox),
 		boxi64 = ptrU64(t.boxi64), boxu64 = ptrU64(t.boxu64),
+		ptrboxof = ptrU64(t.ptrboxof),
 	}
 	return runtimeHelpers
 end

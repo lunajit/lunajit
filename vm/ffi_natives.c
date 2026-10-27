@@ -418,6 +418,77 @@ NAT_PUB(nativeFfiSizeof) {
     return 0;
 }
 
+#if LJ_FFI_COMPAT
+// ffi._ctypeof(v): the VM CType behind a ctype, cdata, cdata reference or
+// bound foreign function.  A bound function's signature bytes are the only
+// description it carries, so the compat front-end gets a fresh CT_FN ctype
+// (the low-level + side buffer is owned and freed by the collector).
+NAT_PUB(nativeFfiCTypeof) {
+    Value v = ARG(0);
+    if (isKind(v, O_CT)) { RET(0, v); return 1; }
+    const CType *t = cdataType(v);
+    if (t) { RET(0, obj((void *)t)); return 1; }
+    if (isKind(v, O_FFN)) {
+        FFun *f = asObj(v);
+        uint8_t retType = f->ret;
+        uint16_t nparams = f->nargs;
+        CType *ct = gcAllocZeroed(sizeof(CType), O_CT);
+        ct->ct = CT_FN;
+        ct->nfields = nparams;
+        ct->size = sizeof(void *);
+        ct->align = sizeof(void *);
+        ct->fields = NULL;
+        ct->base = NULL;
+        ct->n = 0;
+        ct->sig = malloc((size_t)nparams + 1);
+        if (!ct->sig) fail("out of memory");
+        ct->sig[0] = retType;
+        if (nparams) memcpy(ct->sig + 1, f->args, nparams);
+        RET(0, obj(ct));
+        return 1;
+    }
+    fail("ffi._ctypeof expects a ctype, cdata or bound function");
+    return 0;
+}
+
+// ffi._ctypeinfo(ct): a Lua table view of a ctype.  `kind` is the CT_* number
+// from vm/value.h, `base` a ctype or nil, `n` the fixed array count, and
+// `nfields` the struct/union field or function-argument count.
+NAT_PUB(nativeFfiCTypeInfo) {
+    const CType *t = ctypeOf(ARG(0));
+    uint8_t kind = t->ct;
+    double size = t->size, align = t->align, n = t->n, nfields = t->nfields;
+    const CType *base = t->base;
+    Table *out = newTable();
+    tabSet(out, str("kind"), num(kind));
+    tabSet(out, str("size"), num(size));
+    tabSet(out, str("align"), num(align));
+    tabSet(out, str("base"), base ? obj((void *)base) : NIL);
+    tabSet(out, str("n"), num(n));
+    tabSet(out, str("nfields"), num(nfields));
+    RET(0, obj(out));
+    return 1;
+}
+
+// ffi._fieldoffset(ct, name): a struct/union field's byte offset, or nil when
+// the field does not exist.  Field-name strings are interned, so identity is
+// the lookup.
+NAT_PUB(nativeFfiFieldOffset) {
+    const CType *t = ctypeOf(ARG(0));
+    if (t->ct != CT_STRUCT && t->ct != CT_UNION)
+        fail("ffi._fieldoffset expects a struct or union ctype");
+    Str *name = checkStr(ARG(1), "ffi._fieldoffset expects a field name");
+    for (uint16_t i = 0; i < t->nfields; i++) {
+        if (t->fields[i].name == name) {
+            RET(0, num(t->fields[i].offset));
+            return 1;
+        }
+    }
+    RET(0, NIL);
+    return 1;
+}
+#endif
+
 // ffi.string(ptr, len?): raw memory as an lj string; without len, up to the
 // first NUL.
 NAT_PUB(nativeFfiString) {

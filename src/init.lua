@@ -283,11 +283,22 @@ local function writeImage(name, image, out, target)
 end
 
 --- The modules that make up the standard library, in dependency order.
-local STDLIB_MODULES = {
-	"ffi", "ffi_cdef", "ffi_compat", "base", "buffer", "table", "math", "os",
+---
+--- The LuaJIT-shaped FFI front-end is build-gated: with LJ_FFI_COMPAT=0 the
+--- `ffi_cdef`/`ffi_compat` modules are not bundled, and the VM's low-level
+--- `ffi.lib`/`ffi.fn`/`ffi.struct` API is the whole FFI surface.
+local STDLIB_MODULES = { "ffi" }
+if os.getenv("LJ_FFI_COMPAT") ~= "0" then
+	STDLIB_MODULES[#STDLIB_MODULES + 1] = "ffi_cdef"
+	STDLIB_MODULES[#STDLIB_MODULES + 1] = "ffi_compat"
+end
+for _, mod in ipairs({
+	"base", "buffer", "table", "math", "os",
 	"pattern", "matcher", "string", "match", "format", "bit",
 	"stream", "io", "package",
-}
+}) do
+	STDLIB_MODULES[#STDLIB_MODULES + 1] = mod
+end
 
 --- Bundles the standard library into a single chunk that, when run on the lj
 --- VM, installs every global: each module goes into package.preload, and

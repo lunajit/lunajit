@@ -171,3 +171,6 @@ Value jitRtStrbox(const char *p);
 // a builtin i64/u64 cdata, never a double.
 Value jitRtBoxI64(uint64_t bits);
 Value jitRtBoxU64(uint64_t bits);
+// A pointer field/element read keeps its refined pointee type, unlike the
+// generic F_PTR return box (jitRtPtrbox).
+Value jitRtPtrBoxOf(const CType *ct, void *p);
