@@ -386,7 +386,9 @@ NAT_PUB(nativeFfiGc) {
 #define MAX_FFI_LENGTH ((double)0x7fffffffu)
 
 static size_t lengthArg(Value v, const char *what) {
-    double d = toNum(v, what);
+    // The plain-number case is the hot path for ffi.copy/ffi.fill: avoid the
+    // generic coercion dispatch unless the value actually needs it.
+    double d = isNum(v) ? asNum(v) : toNum(v, what);
     if (!(d >= 0 && d <= MAX_FFI_LENGTH) || (double)(uint32_t)d != d) fail(what);
     return (size_t)d;
 }
@@ -395,7 +397,7 @@ static size_t lengthArg(Value v, const char *what) {
 // double is undefined, so reject those and keep the historical truncation of
 // representable values.
 static int byteArg(Value v, const char *what) {
-    double d = toNum(v, what);
+    double d = isNum(v) ? asNum(v) : toNum(v, what);
     if (!(d >= -2147483648.0 && d <= 2147483647.0)) fail(what);
     return (int)d;
 }

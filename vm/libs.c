@@ -217,6 +217,7 @@ NAT(nativePcall) {
     // registered after this point (P0-5/P0-9).
     int savedDepth = callDepth;
     uint64_t savedJitOpens = jitOpenMark();
+    uint64_t savedJitFrames = jitFrameMark();
     errJmp = &jb;
     if (setjmp(jb)) {
         errJmp = prev;
@@ -227,6 +228,9 @@ NAT(nativePcall) {
         // stops scanning; leaving them open is the UAF P0-5 describes.
         closeUpvalsFrom(savedStack);
         jitOpenUnwind(savedJitOpens);
+        // Machine frames entered after the boundary are abandoned; their
+        // register ranges must stop being treated as live roots.
+        jitFrameUnwind(savedJitFrames);
         stackTop = savedStack;
         scratchDepthRestore(savedScratch);
         callDepth = savedDepth;
@@ -234,7 +238,9 @@ NAT(nativePcall) {
         RET(1, errValue);
         return 2;
     }
+    callDepthEnter();
     int got = call(fn, callArgs, callNargs, ret + 1, innerCap);
+    callDepthLeave();
     errJmp = prev;
     scratchDepthRestore(savedScratch);
     RET(0, TRUE);
@@ -618,6 +624,9 @@ Value openLibs(void) {
     gcPushRoot(prims);
     for (size_t i = 0; i < sizeof NATIVES / sizeof *NATIVES; i++) {
         Native *fn = newNative(NATIVES[i].fn);
+        if (!strcmp(NATIVES[i].name, "pcall") || !strcmp(NATIVES[i].name, "unpack") ||
+            !strcmp(NATIVES[i].name, "byte"))
+            fn->flags |= NAT_RESULT_CAP;
         Table *dst = prims;
         Value key;
         if (NATIVES[i].lib) {

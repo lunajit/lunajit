@@ -24,13 +24,18 @@ int callDispatch(Value fn, Value *args, int nargs, Value *out, int want);
 // at the frame boundary and passes that capacity.
 int callBound(Value fn, Value *args, int nargs, Value *ret, int nres, int cap);
 
-// Nested call() invocations, including compiled code that re-enters through a
-// C helper.  This is the C-stack guard for call chains that do not consume an
+// Nested C-mediated call() work: interpreted entries, natives, foreign calls
+// and __call hops.  This is the C-stack guard for chains that do not consume an
 // interpreter frame per level (metamethod recursion, pcall nesting): the
-// interpreter's frame budget (STACK/REGS) plus one C frame per level would
-// otherwise exhaust the native stack, where no Lua error can be raised.  It is
-// larger than the deepest recursion the frame budget admits through the
-// interpreter itself, so it only fires for C-mediated chains.  pcall restores
-// the depth it saw on entry, since a longjmp skips the matching decrements.
+// interpreter's frame budget (STACK/REGS) alone would let them exhaust the
+// native stack, where no Lua error can be raised.  A successful compiled
+// dispatch is *not* charged -- its machine frame reserves stackTop slots via
+// jitRtEnterFrame (P0-7), which is the budget that also keeps legitimate
+// compiled recursion independent of this limit.  Release builds stop at
+// LJ_MAX_CCALL; ASan builds use a lower compile-time cap because every C frame
+// is several times larger (see call.c).  pcall restores the depth it saw on
+// entry, since a longjmp skips the matching decrements.
 #define LJ_MAX_CCALL 4000
 extern int callDepth;
+void callDepthEnter(void);
+void callDepthLeave(void);

@@ -14,6 +14,14 @@ local process = require("process")
 
 local VM = os.getenv("LJ_VM") or "vm/target/lj"
 
+-- Graph sizes.  A stress build (-DLJ_GC_STRESS) collects before every
+-- allocation, which makes marking a 100k-node graph O(n^2); the stress recipe
+-- therefore runs this file with
+--   LJ_GC_TEST_N=300 LJ_GC_TEST_TABLES=300
+-- and exercises the same code paths on small graphs.
+local NODES  = tonumber(os.getenv("LJ_GC_TEST_N")) or 100000
+local TABLES = tonumber(os.getenv("LJ_GC_TEST_TABLES")) or 20000
+
 --- Runs a chunk on the lj VM.
 ---@param src string
 ---@return number? code, string stdout, string stderr
@@ -46,7 +54,7 @@ test.it("a 100k-node table chain is marked without recursing", function()
 	-- from the root is ~100k tables deep.  The recursive marker this replaces
 	-- overflowed the C stack there and died with SIGSEGV, which no Lua error
 	-- can catch; the explicit worklist makes depth irrelevant.
-	test.equal(out([==[
+	test.equal(out(([==[
 		local function chain(n)
 			local head = {}
 			local cur = head
@@ -67,32 +75,32 @@ test.it("a 100k-node table chain is marked without recursing", function()
 			return n
 		end
 
-		local head = chain(100000)
+		local head = chain(%d)
 		collectgarbage("collect")            -- explicit walk of the live chain
-		assert(length(head) == 100000, "the live chain lost nodes")
+		assert(length(head) == %d, "the live chain lost nodes")
 		head = nil
 
 		-- The old chain is garbage; the next collection has to trace a fresh
 		-- deep chain to its end while the old one is unreachable.
-		local second = chain(100000)
+		local second = chain(%d)
 		collectgarbage("collect")
-		assert(length(second) == 100000, "the second chain lost nodes")
+		assert(length(second) == %d, "the second chain lost nodes")
 		print("ok")
-	]==]), "ok")
+	]==]):format(NODES, NODES, NODES, NODES)), "ok")
 end)
 
 test.it("a wide table grows the worklist and keeps every child", function()
 	-- A chain leaves one pending object at a time; a table with 100k children
 	-- queues all of them before draining, which is the other shape the marking
 	-- stack has to handle.
-	test.equal(out([==[
+	test.equal(out(([==[
 		local wide = {}
-		for i = 1, 100000 do wide[i] = { i } end
+		for i = 1, %d do wide[i] = { i } end
 		collectgarbage("collect")
-		assert(#wide == 100000, "array length changed: " .. #wide)
-		for i = 1, 100000 do assert(wide[i][1] == i, "bad node at " .. i) end
+		assert(#wide == %d, "array length changed: " .. #wide)
+		for i = 1, %d do assert(wide[i][1] == i, "bad node at " .. i) end
 		print("ok")
-	]==]), "ok")
+	]==]):format(NODES, NODES, NODES)), "ok")
 end)
 
 test.it("repeated collection never loses a reachable value", function()
@@ -115,16 +123,19 @@ end)
 -- ============================================================================
 
 test.it("collectgarbage count and gcinfo track live data", function()
-	test.equal(out([==[
+	test.equal(out(([==[
 		collectgarbage("collect")
-		local base = collectgarbage("count")
-		assert(type(base) == "number" and base >= 0, "count is not a byte count")
+		assert(type(collectgarbage("count")) == "number", "count is not a number")
 		assert(type(gcinfo()) == "number" and gcinfo() >= 0, "gcinfo is not a number")
 
+		-- Two batches: the second measure is strictly more live data, so the
+		-- growth check does not depend on the baseline heap's size.
 		local keep = {}
-		for i = 1, 20000 do keep[i] = { i } end
+		for i = 1, %d do keep[i] = { i } end
+		local mid = collectgarbage("count")
+		for i = 1, %d do keep[%d + i] = { i } end
 		local grown = collectgarbage("count")
-		assert(grown > base, "count did not grow with live tables")
+		assert(grown > mid, "count did not grow with live tables")
 
 		keep = nil
 		collectgarbage("collect")
@@ -132,7 +143,7 @@ test.it("collectgarbage count and gcinfo track live data", function()
 		local after = collectgarbage("count")
 		assert(after < grown, "count did not shrink after the tables died")
 		print("ok")
-	]==]), "ok")
+	]==]):format(TABLES, TABLES, TABLES)), "ok")
 end)
 
 test.it("collectgarbage options match the collector's capabilities", function()
@@ -225,8 +236,8 @@ test.it("cdata reachable only through a closed upvalue survives collection", fun
 			local p = ffi.gc(cdata, function() print('BAD') end)
 			return function() return p end
 		end
-		local ptr = mk(ffi.cast('int*', 777))    -- class-sized cdata
-		local big = mk(ffi.new('char[512]'))     -- oversized: the gcDirect path
+		local ptr = mk(ffi.cast(ffi.ptr(ffi.i32), 777))    -- class-sized cdata
+		local big = mk(ffi.arraytype(ffi.u8, 512)())  -- oversized: the gcDirect path
 		collectgarbage('collect')
 		collectgarbage('collect')
 		ffi.gc(ptr(), nil)

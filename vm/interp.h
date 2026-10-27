@@ -67,6 +67,30 @@ void jitOpenUnwind(uint64_t mark);
 // moved (runResume adopts it into the interpreter frame).  Does not close it.
 void jitOpenForgetList(Upval *open);
 
+// Live compiled-frame register roots.  Generated code registers the contiguous
+// range of Value slots its machine frame keeps live; the collector marks them
+// explicitly, so a sanitizer/optimized layout that hides them from the
+// conservative C-stack scan cannot free a live table or closure.
+//
+// Slot layout expected by the API: `regs` points at the lowest-addressed Value
+// of a contiguous run and `nregs` is its length; the call only ever reads
+// regs[0..nregs-1].  Emit's slots descend from slot0 (R[r] at slot0[-r]), so
+// `regs = slot0 - (nregs - 1)` with `nregs = last-register + 2` covers R[0..n]
+// when n is the highest register the frame can hold; passing the machine
+// frame's whole Value-slot area is fine, and non-Value spilt words are ignored
+// by the marker.
+//
+// jitFrameMark() returns the current serial; a protected boundary saves it
+// before entering code and calls jitFrameUnwind(mark) on error to drop frames
+// entered after the boundary.  jitFrameLeave(regs) retires one frame on the
+// normal path and must be called with the same `regs` pointer in the epilogue
+// (before rbp/rsp are restored).  Registration may allocate (catchable
+// "out of memory"); marking never does.
+uint64_t jitFrameMark(void);
+void jitFrameEnter(Value *regs, int nregs);
+void jitFrameLeave(Value *regs);
+void jitFrameUnwind(uint64_t mark);
+
 // One whole-function JIT bail: continue `cl` in the interpreter from op `pc`
 // (1-based, the proto's original pc space) with the register file and open
 // upvalues the machine code was holding.  See runResume().

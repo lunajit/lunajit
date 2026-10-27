@@ -42,6 +42,8 @@ typedef struct { const char *name; void *address; } PtrEntry;
 
 // Defined in vm/jitcall.c, next to the machine-code entry points.  Declared
 // here rather than in a shared header: only the address table needs them.
+extern const size_t jitStackLimit;
+void jitRtStackOverflow(void);
 void jitRtEnterFrame(long cost);
 uint64_t jitRtLeaveFrame(uint64_t ret, long cost);
 int jitRtRegionCaptured(Value *regs, long nregs, const uint8_t *mask);
@@ -49,7 +51,26 @@ void jitRtRegionRefresh(Value *regs, long nregs, Value *slot0, const uint8_t *ma
 int jitRtResume(void *cl, Value *regs, long nregs, long pc, Value *va, long nva,
                 long top, Upval *open, Value *ret, long nres);
 
+// Sanitizer builds register every compiled frame's Value slots as explicit GC
+// roots (vm/closure.c): the conservative C-stack scan can miss a Value held
+// only in a register under a sanitizer stack layout.  Release keeps the two
+// helper calls out of the prologue/epilogue entirely.
+#if defined(__SANITIZE_ADDRESS__)
+# define LJ_JIT_ROOT_FRAMES 1
+#elif defined(__has_feature)
+# if __has_feature(address_sanitizer)
+#  define LJ_JIT_ROOT_FRAMES 1
+# endif
+#endif
+
 static const PtrEntry JIT_RT[] = {
+#ifdef LJ_JIT_ROOT_FRAMES
+    { "frameenter", (void *)jitFrameEnter },
+    { "frameleave", (void *)jitFrameLeave },
+#endif
+    { "stacktop", (void *)&stackTop },
+    { "stacklimit", (void *)&jitStackLimit },
+    { "overflow", (void *)jitRtStackOverflow },
     { "enter", (void *)jitRtEnterFrame },
     { "leave", (void *)jitRtLeaveFrame },
     { "captured", (void *)jitRtRegionCaptured },

@@ -12,6 +12,7 @@ local Op = opcode.Op
 local support = require("lj.jit.analysis.support")
 local QNAN = support.QNAN
 local slot = support.slot
+local SAVED = support.SAVED
 local BINARY, BITALU, BITSH, RT_OPS = support.BINARY, support.BITALU, support.BITSH, support.RT_OPS
 local guards = require("lj.jit.emit.guards")
 local upvalues = require("lj.jit.emit.upvalues")
@@ -62,6 +63,26 @@ function M.compile(plan)
 		frameCost = ceil(frame / 2)
 		if frameCost < 1 then frameCost = 1 end
 	end
+	-- Sanitizer-only explicit GC roots for this machine frame: the conservative
+	-- C-stack scan can miss a Value held only in a register under a sanitizer
+	-- stack layout.  Register the whole local Value area (registers and the
+	-- extra Value slots); the marker ignores non-Value words.  Release builds
+	-- do not get the helper addresses, so no code is emitted.
+	local frameRoot = rt and rt.frameenter and rt.frameleave
+	-- Release charges the budget inline (two helper calls per compiled call is
+	-- measurable for tiny whole functions); sanitizer builds keep the helpers,
+	-- which apply JIT_STACK_SCALE and coexist with the frame-root registry.
+	-- The charge and its release stay in the VM helper on every path: an
+	-- inlined copy measured no faster than the call and exposed a
+	-- layout-sensitive pre-existing JIT miscompile; the helper is also what
+	-- applies JIT_STACK_SCALE under ASan.
+	local inlineCost = false
+	local inlineCharge = false
+	local inlineRelease = false
+	local helperCost = frameCost
+	local frameReg = plan.frameReg
+	local frameDisp = slot(frameReg)          -- R[frameReg], the low address
+	local frameNregs = frameReg + 1           -- R[0..frameReg], ascending
 
 	-- A region copies every interpreter register into its machine frame and
 	-- writes the copy back on exit.  Registers captured by an open upvalue are
@@ -191,11 +212,29 @@ function M.compile(plan)
 			m:store(rbp, nresOff, asm.r9) -- for truncating dynamic returns
 		end
 		if plan.retNresOff then m:store(rbp, plan.retNresOff, asm.r9) end
-		if frameCost then
+		if helperCost or inlineRelease then
 			m:mov(rdi, frameCost)
 			m:mov(rax, rt.enter)
 			m:call(rax)
 		end
+	if inlineCharge then
+		-- stackTop += frameCost, with the cold overflow path in the VM.  Use
+		-- rdi/rsi (already saved to r13/r14) rather than r10/r11 so no emitter
+		-- can observe a leftover pointer in its scratch registers.
+		m:mov(rdi, rt.stacktop)
+		m:load(rax, rdi, 0)
+		m:add(rax, frameCost)
+		m:mov(rsi, rt.stacklimit)
+		m:load(rsi, rsi, 0)
+		m:cmp(rax, rsi)
+		m:ja("stov")
+		m:store(rdi, 0, rax)
+		m:jmp("stok")
+		m:label("stov")
+		m:mov(rax, rt.overflow)
+		m:call(rax)
+		m:label("stok")
+	end
 		if zeroOff then
 			m:bxor(rax, rax)
 			m:cvtsi2sd(xmm0, rax)
@@ -214,6 +253,16 @@ function M.compile(plan)
 		end
 		if plan.retNresOff then m:store(rbp, plan.retNresOff, asm.r9) end
 		if clsOff then m:store(rbp, clsOff, asm.r8) end   -- the compiled-from closure
+	end
+	if frameRoot then
+		-- R[0..frameReg] only: saved GPRs sit above slot(0) and the extra
+		-- slots below slot(frameReg); the registry contract covers the
+		-- register range, which is what compiled code can hold across calls.
+		m:mov(rdi, rbp)
+		m:add(rdi, frameDisp)
+		m:mov(rsi, frameNregs)
+		m:mov(rax, rt.frameenter)
+		m:call(rax)
 	end
 	if clsOff and cacheUpvalueSlots then
 		for k = 1, proto.numUpvals do
@@ -263,15 +312,31 @@ function M.compile(plan)
 
 	guards.install(e)
 
-	if frameCost then
-		-- Every machine-code exit runs the epilogue; release the budgeted
-		-- stack slots there, preserving the result count returned in rax.
+	if inlineCharge or inlineRelease or helperCost or frameRoot then
+		-- Every machine-code exit runs the epilogue: retire the explicit GC
+		-- roots and release the budgeted stack slots there, preserving the
+		-- result count/continuation pc returned in rax.
 		local rawEpilogue = e.epilogue
 		e.epilogue = function()
-			m:mov(rdi, rax)
-			m:mov(rsi, frameCost)
-			m:mov(rax, rt.leave)
-			m:call(rax)
+			if frameRoot then
+				m:mov(r15, rax)
+				m:mov(rdi, rbp)
+				m:add(rdi, frameDisp)
+				m:mov(rax, rt.frameleave)
+				m:call(rax)
+				m:mov(rax, r15)
+			end
+			if inlineRelease then
+				m:mov(rdi, rt.stacktop)
+				m:load(rsi, rdi, 0)
+				m:sub(rsi, frameCost)
+				m:store(rdi, 0, rsi)
+			elseif helperCost then
+				m:mov(rdi, rax)
+				m:mov(rsi, frameCost)
+				m:mov(rax, rt.leave)
+				m:call(rax)
+			end
 			rawEpilogue()
 		end
 	end
@@ -423,8 +488,10 @@ function M.compile(plan)
 				if first then
 					plan.fetchValue = plan.fetchValue or {}
 					plan.fetchReg = plan.fetchReg or {}
+					plan.fetchSite = plan.fetchSite or {}
 					plan.fetchValue[first] = info.callee
 					plan.fetchReg[first] = ops[site][2]
+					plan.fetchSite[first] = site
 				end
 			end
 		end
@@ -468,6 +535,38 @@ function M.compile(plan)
 			e.flushSlots()
 			if e.emitLuaInlineMaterialize then e.emitLuaInlineMaterialize("b") end
 			e.emitSinkMaterialize("b")
+			if frameRoot then
+				-- Ownership of the register file moves to the interpreter frame
+				-- runResume allocates in stack[]; stop rooting the machine copy
+				-- while it is resumed (the epilogue's leave is then a no-op).
+				m:mov(rdi, rbp)
+				m:add(rdi, frameDisp)
+				m:mov(rax, rt.frameleave)
+				m:call(rax)
+			end
+			-- A skipped unguarded inline-FFun fetch left R[a] stale.  The
+			-- interpreter resumes at r15; when that pc is at or after the fetch
+			-- and not past its CALL, the callee register is still live.  Put the
+			-- baked FFun there now -- the cold bail path only -- so the normal
+			-- path pays nothing and the register copy below carries it.
+			if bailRev and plan.fetchValue then
+				local keys = {}
+				for first in pairs(plan.fetchValue) do keys[#keys + 1] = first end
+				table.sort(keys)
+				for _, first in ipairs(keys) do
+					local site = plan.fetchSite[first]
+					local lo = bailRev[first] or first
+					local hi = site and (bailRev[site] or site) or lo
+					local skip = "fm" .. first
+					m:cmp(r15, lo)
+					m:jl(skip)
+					m:cmp(r15, hi)
+					m:jg(skip)
+					m:mov(r11, plan.fetchValue[first])
+					m:store(rbp, slot(plan.fetchReg[first]), r11)
+					m:label(skip)
+				end
+			end
 			-- rax is the original bytecode pc set by bailAt/guardNum.  Copy the
 			-- machine register file (cold path), save the caller-saved ABI
 			-- state runResume needs, and continue the interpreter from that pc.

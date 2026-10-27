@@ -34,6 +34,9 @@ bool jitOn(void);   // jit.on()/jit.off(), as a live flag
 // when there was nothing to run (no code, the JIT is off, or the slot is spent).
 // `*outJit` receives the Jit whenever the closure has compiled code, so the
 // caller can charge a bail to its budget.  The caller owns the fallback.
+#if defined(__clang__)
+__attribute__((no_sanitize("function")))
+#endif
 static inline int jitTryRun(Value fn, Value *args, int nargs, Value *ret,
                             long nres, Jit **outJit) {
     Closure *cl = asObj(fn);

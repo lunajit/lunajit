@@ -2,6 +2,7 @@ set shell := ["sh", "-c"]
 
 vm := "vm/target/lj"
 vm_nojit := "vm/target/lj-nojit"
+vm_gcstress := "vm/target/lj-gcstress"
 luajit := "luajit"
 # Bootstrap needs the lj module tree and the lde-managed process dependency on
 # package.path.  `lde sync` creates target/process; the workflow runs it first.
@@ -380,6 +381,23 @@ bootstrap-images: bootstrap-prepare
 bootstrap: bootstrap-images
     mkdir -p vm/target
     gcc {{cflags}} -o {{vm}} {{vm_sources}} {{images}} -lm {{dl}}
+
+# Collect before every allocation (PLAN §7.4), so a value reachable only from a
+# C local, or an object still under construction, is exercised at every step.
+# Native targets only (wasm has no C-stack scan); GC_MIN_THRESHOLD=1 is not a
+# substitute, it misses allocations below the threshold (P1-34).
+# Build the collect-on-every-allocation GC-stress VM.
+build-gcstress: stdlib
+    mkdir -p vm/target
+    gcc {{cflags}} -DLJ_GC_STRESS=1 -o {{vm_gcstress}} {{vm_sources}} {{images}} -lm {{dl}}
+
+# The stress collector is slow by design (a full collection per allocation: a
+# 100k-node graph becomes O(n^2)), so this corpus is small on purpose.  The
+# deep-graph cases in security/gc.test.lua run here with LJ_GC_TEST_N, and the
+# rest of the suite is left to `just test`.
+# Run the GC corpus on the stress build (small graphs: stress is O(n^2)).
+test-gcstress: build-gcstress
+    LJ_VM="$PWD/{{vm_gcstress}}" LJ_GC_TEST_N=300 LJ_GC_TEST_TABLES=300 lde test -- tests/security/gc.test.lua tests/security/gc_stress.test.lua
 
 # Compile with sanitizers, for debugging the interpreter.
 debug: stdlib

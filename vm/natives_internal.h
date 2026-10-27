@@ -20,6 +20,7 @@
 static inline Native *newNative(NativeFn fn) {
     Native *native = gcAlloc(sizeof(Native), O_NAT);
     native->fn = fn;
+    native->flags = 0;
     return native;
 }
 

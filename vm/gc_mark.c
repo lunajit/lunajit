@@ -244,7 +244,11 @@ static void markChildren(GcLink *o) {
     }
     case O_PRO: {
         Proto *proto = (Proto *)o;
-        for (int i = 0; i <= proto->numConsts; i++) gcMark(proto->consts[i]);
+        // `consts` may still be NULL: readProto stores numConsts before it
+        // allocates the array, and a truncated image can fail (and therefore
+        // collect) in between while the proto is only a temporary root.
+        if (proto->consts)
+            for (int i = 0; i <= proto->numConsts; i++) gcMark(proto->consts[i]);
         // The machine code keeps its consts blob and fallback closure alive.
         gcMark(proto->jit);
         gcMark(proto->region);

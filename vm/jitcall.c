@@ -11,6 +11,7 @@
 
 #include "call.h"
 #include "cdata.h"
+#include "gc.h"
 #include "error.h"
 #include "interp.h"
 #include "jitruntime.h"
@@ -44,6 +45,12 @@ int callJit(CData *jitData, Closure *cl, Value *args, int nargs, Value *ret, int
     return run(use, args, nargs, ret, nres);
 }
 
+// no_sanitize("function"): the target is raw machine code on an mmap'd page,
+// which has no CFI cookie for UBSan's function-type check (same reason callJit
+// has it).
+#if defined(__clang__)
+__attribute__((no_sanitize("function")))
+#endif
 int jitRunCode(Jit *jit, Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     if (!jitEnabled || jit->bails > JIT_MAX_BAILS) return -1;
     jit->calls++;
@@ -62,16 +69,45 @@ int jitRunCode(Jit *jit, Closure *cl, Value *args, int nargs, Value *ret, int nr
 // compiled recursion can consume and run()'s ordinary nested calls see the same
 // pressure.  A throw unwinds the reservation through pcall's stackTop restore;
 // a normal return releases it in the epilogue.
+// Instrumented builds give every C frame a redzone and much more stack usage
+// per compiled call (the machine frame itself is not instrumented, but the
+// jitRtCall/jitTryRun helpers on the recursion path are).  Charge more Value
+// slots per frame so the budget trips before the sanitizer's stack guard, while
+// staying above the interpreter's own 4096-frame depth: scale 3 keeps the
+// depth for the smallest frames around 6000, so valid recursion such as 3000
+// still matches the interpreter.  Release builds compile this to 1 and keep the
+// previous accounting exactly.
+#if defined(__SANITIZE_ADDRESS__)
+# define JIT_STACK_SCALE 3
+#elif defined(__has_feature)
+# if __has_feature(address_sanitizer)
+#  define JIT_STACK_SCALE 3
+# endif
+#endif
+#ifndef JIT_STACK_SCALE
+# define JIT_STACK_SCALE 1
+#endif
+
 void jitRtEnterFrame(long cost) {
     if (cost < 1) cost = 1;
-    if ((size_t)cost > STACK - stackTop) fail("stack overflow");
-    stackTop += (size_t)cost;
+    size_t slots = (size_t)cost * JIT_STACK_SCALE;
+    if (slots > STACK - stackTop) fail("stack overflow");
+    stackTop += slots;
 }
 
 uint64_t jitRtLeaveFrame(uint64_t ret, long cost) {
-    if (cost > 0) stackTop -= (size_t)cost;
+    if (cost > 0) stackTop -= (size_t)cost * JIT_STACK_SCALE;
     return ret;
 }
+
+// Release builds charge/release the stack budget inline in the emitted
+// prologue/epilogue: two C calls per compiled call is measurable for tiny
+// functions.  Only the overflow path is a call, so the hot path is a few
+// instructions.  ASan builds keep the helpers above (they apply
+// JIT_STACK_SCALE), and codegen picks the inline path only when the frame-root
+// registry is absent, i.e. exactly outside sanitizer builds.
+const size_t jitStackLimit = STACK;
+void jitRtStackOverflow(void) { fail("stack overflow"); }
 
 // P0-6: true when an open upvalue aliases one of the region's interpreter
 // registers *and* the region itself touches that register (the compile-time

@@ -131,6 +131,83 @@ void jitOpenUnwind(uint64_t mark) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live compiled-frame register roots
+//
+// Generated code holds interpreter Values in its machine frame.  The collector
+// normally finds those through the conservative C-stack scan, but a sanitizer
+// layout (or a value held only in a register the scan cannot spill) let it miss
+// a live table, which was then swept while compiled code still used it.  The
+// emit prologue registers the frame's contiguous Value slots here; the mark
+// hook below marks them explicitly.  A frame's serial orders registrations, so
+// a protected boundary can drop exactly the frames entered after it (their
+// machine frames are abandoned by the longjmp).  Entries are retired in the
+// epilogue (jitFrameLeave) or by jitFrameUnwind.
+//
+// The registry only allocates when a frame is entered (never during marking)
+// and grows by doubling; an allocation failure is a catchable "out of memory".
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    Value *regs;     // first Value of the frame's registered slot range
+    int nregs;       // Values in that range
+    uint64_t serial;
+    bool live;
+} JitFrameRoot;
+
+static JitFrameRoot *jitFrames;
+static size_t jitFramesCount, jitFramesCap;
+static uint64_t jitFrameSerial;
+static int jitFramesHooked;
+
+// Conservative: every registered slot is a Value the compiled frame may still
+// need.  `gcMark` ignores non-object shapes, so spilling a non-Value word into
+// the registered range cannot forge a reference.
+static void jitMarkFrames(void) {
+    for (size_t i = 0; i < jitFramesCount; i++) {
+        JitFrameRoot *frame = &jitFrames[i];
+        if (!frame->live) continue;
+        for (int j = 0; j < frame->nregs; j++) gcMark(frame->regs[j]);
+    }
+}
+
+uint64_t jitFrameMark(void) { return jitFrameSerial; }
+
+void jitFrameEnter(Value *regs, int nregs) {
+    if (!regs || nregs <= 0) return;
+    size_t slot;
+    for (slot = 0; slot < jitFramesCount; slot++)
+        if (!jitFrames[slot].live) break;
+    if (slot == jitFramesCount) {
+        if (jitFramesCount == jitFramesCap) {
+            size_t cap = jitFramesCap ? jitFramesCap * 2 : 64;
+            JitFrameRoot *grown = realloc(jitFrames, cap * sizeof *grown);
+            if (!grown) fail("out of memory");
+            jitFrames = grown;
+            jitFramesCap = cap;
+        }
+        jitFramesCount++;
+    }
+    jitFrames[slot] = (JitFrameRoot){ regs, nregs, jitFrameSerial++, true };
+    if (!jitFramesHooked) {
+        jitFramesHooked = 1;
+        gcAtMark(jitMarkFrames);
+    }
+}
+
+void jitFrameLeave(Value *regs) {
+    if (!regs) return;
+    for (size_t i = jitFramesCount; i-- > 0;)
+        if (jitFrames[i].live && jitFrames[i].regs == regs) jitFrames[i].live = false;
+}
+
+void jitFrameUnwind(uint64_t mark) {
+    for (size_t i = 0; i < jitFramesCount; i++) {
+        JitFrameRoot *frame = &jitFrames[i];
+        if (frame->live && frame->serial >= mark) frame->live = false;
+    }
+}
+
 Value jitRtClosure(Value proto, Closure *parent, Value *slot0, Upval **open) {
     Proto *sub = asObj(proto);
     // Rooted across the allocation: generated code passes the proto in a

@@ -205,7 +205,10 @@ typedef struct {
 } Closure;
 
 typedef int (*NativeFn)(Value *args, int nargs, Value *ret);
-typedef struct { OBJ_HEADER; NativeFn fn; } Native;
+// Variables-result natives read nativeRetCap (vm/call.h); the flag lets the
+// dispatch fast path skip the global store for the fixed-result majority.
+enum { NAT_RESULT_CAP = 1 };
+typedef struct { OBJ_HEADER; NativeFn fn; uint8_t flags; } Native;
 
 // A bound foreign function: the symbol and its types are resolved at bind time,
 // so a call does no parsing.  args[] holds one F_* type per parameter.

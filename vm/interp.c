@@ -133,6 +133,16 @@ void closeUpvalsFrom(size_t stackOffset) {
     }
 }
 
+// The running closure of every interpreted frame (the run() caller and each
+// inline callee) is reachable only from the ErrFrame chain and, at best, from a
+// conservative C-stack scan.  Sanitizers move the closure to a register or an
+// ASan-poisoned slot the scan does not recognise, which freed a live Proto
+// under ASan (P0-5/GC).  Mark the chain explicitly; no allocation, no ordering
+// assumptions.
+static void gcMarkErrFrames(void) {
+    for (ErrFrame *f = errTop; f; f = f->prev) gcMarkObj(f->cl);
+}
+
 // Registers the interpreter's mark hooks once, on the first run().
 static int rootsHooked;
 // What runRegion found for a loop back edge.  `jit` is NULL when the slot was
@@ -492,6 +502,7 @@ static int runEngine(Closure *cl, Value *args, int nargs, Value *ret, int nres,
         rootsHooked = 1;
         gcAtMark(gcMarkOpenLists);
         gcAtMark(gcMarkCallStates);
+        gcAtMark(gcMarkErrFrames);
     }
     if (fieldICEnabled < 0) fieldICEnabled = getenv("LJ_NOIC") == NULL;
     const uint8_t *code = p->code;
@@ -868,7 +879,8 @@ L_CALL: {
                 // copy.  Fixed-result natives return at most two values, which
                 // this condition reserves; the variable-result ones honour
                 // nativeRetCap, set to the slots actually left in the frame.
-                nativeRetCap = REGS - a;
+                if (((Native *)asObj(fn))->flags & NAT_RESULT_CAP)
+                    nativeRetCap = REGS - a;
                 got = ((Native *)asObj(fn))->fn(&R[a + 1], callArgs, &R[a]);
                 if (want >= 0 && got > want) got = want;
             } else {

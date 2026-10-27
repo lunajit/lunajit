@@ -16,9 +16,18 @@ static const char *MM_NAMES[] = {
 Value mmName[NMM + 1];
 
 void initMeta(void) {
-    for (int i = 0; i < NMM; i++) mmName[i] = str(MM_NAMES[i]);
+    // Each name is rooted as soon as it exists.  Rooting the array after the
+    // loop would leave every earlier name reachable only from this static
+    // array, which neither the mark roots nor the C stack scan cover: a
+    // collection during the next str() would sweep it and its slot could be
+    // reused (LJ_GC_STRESS collected on every allocation and found exactly
+    // that: mmName[MM_INDEX] ended up holding "string").
+    for (int i = 0; i < NMM; i++) {
+        mmName[i] = str(MM_NAMES[i]);
+        gcRoot(&mmName[i]);
+    }
     mmName[NMM] = str("string");
-    for (int i = 0; i <= NMM; i++) gcRoot(&mmName[i]);
+    gcRoot(&mmName[NMM]);
 }
 
 Value getmeta(Value v, int mm) {

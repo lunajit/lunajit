@@ -22,9 +22,16 @@ local function runtime()
 	local t = nativeRt()
 	runtimeHelpers = {
 		-- frame budget / bail resume / region capture guard (vm/jitcall.c)
+		-- Release fast path: the stack charge is inlined in the emitted
+		-- prologue/epilogue; only the overflow path calls the VM.
+		stacktop = ptrU64(t.stacktop), stacklimit = ptrU64(t.stacklimit),
+		overflow = ptrU64(t.overflow),
 		enter = ptrU64(t.enter), leave = ptrU64(t.leave),
 		captured = ptrU64(t.captured), refresh = ptrU64(t.refresh),
 		resume = ptrU64(t.resume),
+		-- Present only in sanitizer builds (see vm/jit_natives.c).
+		frameenter = t.frameenter and ptrU64(t.frameenter) or nil,
+		frameleave = t.frameleave and ptrU64(t.frameleave) or nil,
 		gettab = ptrU64(t.gettab), settab = ptrU64(t.settab),
 		newtab = ptrU64(t.newtab), concat = ptrU64(t.concat),
 		len = ptrU64(t.len), pow = ptrU64(t.pow),
