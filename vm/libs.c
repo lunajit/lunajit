@@ -25,6 +25,22 @@
 int nativeFfiArrayType(Value *args, int nargs, Value *ret);
 int nativeFfiUnion(Value *args, int nargs, Value *ret);
 
+// The collector's live-byte total (vm/gc_mark.c), for collectgarbage("count")
+// and gcinfo.  Declared here rather than in gc.h: only these two natives need
+// it.
+size_t gcTotalBytes(void);
+
+// vm/strings.c: interns the out-of-memory message early, so fail() can raise it
+// without allocating.
+void strInternOOM(void);
+
+// The marshalling pool's nesting depth (vm/scratch_impl.h).  A throw out of a
+// call longjmps past every scratchLeave it should have run, so pcall restores
+// the depth it saw on entry; without that the pool's spill levels ratchet up on
+// every caught error.
+size_t scratchDepthSave(void);
+void scratchDepthRestore(size_t depth);
+
 // The seven result strings, interned once in openLibs and rooted there: the
 // intern table is weak, so a static Value that the collector cannot see would
 // be swept and the cached name would dangle.  Initialising them at start-up
@@ -165,6 +181,10 @@ NAT(nativePcall) {
     jmp_buf jb, *prev = errJmp;
     size_t savedStack = stackTop;
     ErrFrame *savedFrames = errTop;
+    // Every scratchEnter between here and the throw is skipped by the longjmp,
+    // so its scratchLeave never runs; the pool's depth is restored explicitly
+    // on both paths.
+    size_t savedScratch = scratchDepthSave();
     errJmp = &jb;
     if (setjmp(jb)) {
         errJmp = prev;
@@ -174,12 +194,14 @@ NAT(nativePcall) {
         // upvalues may still point into those slots, and a leak beats a
         // dangling pointer.
         stackTop = savedStack;
+        scratchDepthRestore(savedScratch);
         RET(0, FALSE);
         RET(1, errValue);
         return 2;
     }
     int got = call(fn, callArgs, callNargs, ret + 1, NRET - 1);
     errJmp = prev;
+    scratchDepthRestore(savedScratch);
     RET(0, TRUE);
     return got + 1;
 }
@@ -425,6 +447,40 @@ NAT(nativeTableFreeze) {
     return 1;
 }
 
+// collectgarbage(opt?): the collector's public control.  This collector is a
+// stop-the-world mark-sweep without an incremental mode, so "step" performs one
+// full collection and reports that a cycle finished; the reference
+// implementation's "stop", "restart" and pause knobs have no equivalent and are
+// rejected rather than silently ignored.  "count" is the live heap in
+// kilobytes, the same number gcinfo reports.
+NAT(nativeCollectGarbage) {
+    Value opt = ARG(0);
+    const char *what = "collect";
+    if (!isNil(opt)) what = checkStr(opt, "collectgarbage expects a string")->data;
+    if (strcmp(what, "collect") == 0) {
+        gcCollect();
+        RET(0, num(0));
+        return 1;
+    }
+    if (strcmp(what, "count") == 0) {
+        RET(0, num((double)gcTotalBytes() / 1024.0));
+        return 1;
+    }
+    if (strcmp(what, "step") == 0) {
+        gcCollect();
+        RET(0, TRUE);
+        return 1;
+    }
+    fail("collectgarbage: invalid option");
+}
+
+// gcinfo(): deprecated in Lua 5.1 but still present, in whole kilobytes.
+NAT(nativeGcInfo) {
+    (void)args; (void)nargs;
+    RET(0, num((double)(gcTotalBytes() / 1024)));
+    return 1;
+}
+
 static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { NULL, "type", nativeType },
     { NULL, "rawget", nativeRawget },
@@ -450,6 +506,8 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "table", "clone", nativeTableClone },
     { "table", "seal", nativeTableSeal },
     { "table", "freeze", nativeTableFreeze },
+    { NULL, "collectgarbage", nativeCollectGarbage },
+    { NULL, "gcinfo", nativeGcInfo },
     { NULL, "load", nativeLoad },
     { NULL, "loadbc", nativeLoadBc },
     { "ffi", "lib", nativeFfiLib },
@@ -476,6 +534,9 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
 
 Value openLibs(void) {
     initMeta();
+    // The collector's own out-of-memory error must be interned before the heap
+    // can run out; after this, fail("out of memory") needs no allocation.
+    strInternOOM();
 
     // The type() names, interned and rooted once: see typeStrs.
     static const struct { const char *name; uint8_t len; } typeNames[7] = {
@@ -521,7 +582,6 @@ Value openLibs(void) {
         key = str(NATIVES[i].name);
         tabSet(dst, key, obj(fn));
     }
-
     // The jit table is a native table (on/off/rt) that the bundle adds to when
     // it loads; __index pulls it in, so `jit.iscompiled(f)` works whether or not
     // f ever compiled.

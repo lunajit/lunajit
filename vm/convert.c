@@ -41,19 +41,20 @@ static bool cdataParts(Value v, const CType **ct, uint8_t **p) {
 }
 
 bool coerce(Value v, double *out) {
-    if (isNum(v)) { *out = asNum(v); return true; }
+    if (isNum(v)) { *out = numCanonicalDouble(asNum(v)); return true; }
     if (isKind(v, O_STR)) {
         Str *s = asObj(v);
         char *end;
         double d = strtod(s->data, &end);
-        if (end != s->data && *end == 0) { *out = d; return true; }
+        // strtod accepts nan(payload): the payload must not reach a Value.
+        if (end != s->data && *end == 0) { *out = numCanonicalDouble(d); return true; }
     }
     if (isKind(v, O_CD)) {
         CData *c = asObj(v);
         if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION ||
             c->ct->ct == CT_ARRAY || c->ct->ct == CT_VOID) return false;
         // Pointers coerce to their address, which gives pointer arithmetic.
-        *out = scalarLoad(c->data, c->ct->ct);
+        *out = numCanonicalDouble(scalarLoad(c->data, c->ct->ct));
         return true;
     }
     const CType *t;
@@ -61,7 +62,7 @@ bool coerce(Value v, double *out) {
     if (cdataParts(v, &t, &p)) {
         if (t->ct == CT_STRUCT || t->ct == CT_UNION ||
             t->ct == CT_ARRAY || t->ct == CT_VOID) return false;
-        *out = scalarLoad(p, t->ct);
+        *out = numCanonicalDouble(scalarLoad(p, t->ct));
         return true;
     }
     return false;
@@ -110,9 +111,12 @@ const char *toStr(Value v, char *buf, uint32_t *len) {
         double d = asNum(v);
         // %.14g prints an integral double below 1e14 as plain digits; format
         // those directly and let the common integer case skip glibc's slow %g.
-        int64_t x = (int64_t)d;
-        if ((double)x == d && !(d == 0 && signbit(d)) && d > -1e14 && d < 1e14) {
-            n = fmtInt(buf, x);
+        // The range test also excludes NaN and infinities, whose int64 cast
+        // would be undefined.
+        if (d > -1e14 && d < 1e14) {
+            int64_t x = (int64_t)d;
+            if ((double)x == d && !(d == 0 && signbit(d))) n = fmtInt(buf, x);
+            else n = snprintf(buf, 32, "%.14g", d);
         } else {
             n = snprintf(buf, 32, "%.14g", d);
         }

@@ -564,7 +564,7 @@ test.it("a superinstruction works as a jump target", function()
 		{ Op.LTK, 4, 1, 4 },           -- R4 = R1 < 3
 		{ Op.JT, 4, -4, 0 },           -- while R4: back to the GETUPVFIELD
 		{ Op.RET, 2, 2, 0 },
-	}, { 0, "x", 1, 3 }, { numRegs = 4, upvalues = { 1 } })
+	}, { 0, "x", 1, 3 }, { numRegs = 5, upvalues = { 1 } })
 	local proto = chunk({
 		{ Op.NEWTAB, 1, 0, 2 },        -- R1 = {}
 		{ Op.LOADK, 2, 1, 0 },         -- R2 = 42
@@ -1326,7 +1326,7 @@ test.it("TYPEEQ follows an __index type on the globals table", function()
 		{ Op.LOADK, 1, 8, 0 },
 		{ Op.RET, 1, 2, 0 },
 	}, { 7, "number", fake, "type", "__index", "setmetatable", "custom", 111 },
-		{ numRegs = 9 })
+		{ numRegs = 10 })
 	test.equal(protoOut(proto), "111")
 end)
 
@@ -1334,7 +1334,7 @@ test.it("TYPEEQ reports a removed global type", function()
 	local proto = chunk({
 		{ Op.LOADK, 2, 1, 0 },         -- R2 = 7
 		{ Op.SETFIELD, 0, 2, 2 },      -- _G[K[2] = "type"] = R2 = 7 (not a function)
-		{ Op.TYPEEQ, 1, 2, 3 + 1 * 16 },
+		{ Op.TYPEEQ, 1, 2, 3 + 0 * 16 },   -- false lands on the RET (in range)
 		{ Op.RET, 1, 2, 0 },
 	}, { 7, "type", "number" }, { numRegs = 4 })
 	test.includes(protoError(proto), "attempt to call a non-function value")

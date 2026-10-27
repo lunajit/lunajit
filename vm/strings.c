@@ -14,21 +14,23 @@ static uint32_t internCap, internCount;
 // capacity is sized for the *peak* set of distinct strings ever interned and
 // never grows back down by much, so on a churn workload the table sits at 131k
 // slots while holding ~20k live strings: scanning the slots to count the live
-// ones cost more than everything else the pass did.  Entries removed from the
-// table become NULL holes here and are compacted during a rehash.
+// ones cost more than everything else the pass did.  Dead entries leave NULL
+// holes here and are compacted away by the next drop or rehash.
 static Str **internList;
 static uint32_t internListLen, internListCap;
 
-static void internListAdd(Str *e) {
-    if (internListLen == internListCap) {
-        uint32_t cap = internListCap ? internListCap * 2 : 1024;
-        Str **nl = realloc(internList, cap * sizeof(Str *));
-        if (!nl) fail("out of memory");
-        internList = nl;
-        internListCap = cap;
-    }
-    internList[internListLen++] = e;
+static bool internListReserve(void) {
+    if (internListLen < internListCap) return true;
+    uint32_t cap = internListCap ? internListCap * 2 : 1024;
+    Str **nl = realloc(internList, cap * sizeof(Str *));
+    if (!nl) return false;
+    internList = nl;
+    internListCap = cap;
+    return true;
 }
+
+// Appends an entry whose slot internListReserve already made room for.
+static void internListAdd(Str *e) { internList[internListLen++] = e; }
 
 static void freeInternTable(void) {
     free(interned); interned = NULL; internCap = internCount = 0;
@@ -42,14 +44,6 @@ static inline uint32_t probeEmpty(Str **tbl, uint32_t cap, uint32_t h) {
     uint32_t mask = cap - 1;
     uint32_t j = h & mask;
     while (tbl[j]) j = (j + 1) & mask;
-    return j;
-}
-
-// The slot `e` occupies.  Entries never move without a rebuild.
-static inline uint32_t probeEntry(Str **tbl, uint32_t cap, Str *e) {
-    uint32_t mask = cap - 1;
-    uint32_t j = e->hash & mask;
-    while (tbl[j] != e) j = (j + 1) & mask;
     return j;
 }
 
@@ -93,21 +87,31 @@ static Str *findInterned(Str **tbl, uint32_t cap, uint32_t h, const char *s, uin
     return NULL;
 }
 
-// Clears the entries of dead strings in place, compacting the dense list and
-// leaving tombstones in the probe chains.  Used when the table keeps its
-// capacity, and when a rebuild allocation fails during a collection.
+// Clears the entries of dead strings, compacting the dense list, without
+// allocating.  Used when the table keeps its capacity, and when a rebuild
+// allocation fails during a collection.
+//
+// The survivors are re-inserted into a cleared table rather than the dead slots
+// merely being set to NULL: findInterned stops at the first NULL, so an entry
+// behind a hole would be invisible, newStr would intern a second copy of it and
+// equal strings would compare unequal.  Clearing first also drops every hole an
+// earlier failed rebuild left behind.
 static void dropDeadInPlace(void) {
+    if (!internCap) return;
+    memset(interned, 0, (size_t)internCap * sizeof *interned);
     uint32_t w = 0;
     for (uint32_t k = 0; k < internListLen; k++) {
         Str *e = internList[k];
-        if (e && !e->gcMark) {
-            interned[probeEntry(interned, internCap, e)] = NULL;
+        if (!e) continue;
+        if (!e->gcMark) {
             internCount--;
             continue;            // drop it from the list
         }
         internList[w++] = e;     // keep, compacting away the holes
     }
     internListLen = w;
+    for (uint32_t k = 0; k < w; k++)
+        interned[probeEmpty(interned, internCap, internList[k]->hash)] = internList[k];
 }
 
 // The intern table does NOT keep every string alive.  It is a weak table: a
@@ -138,8 +142,11 @@ static void rehashInterned(void) {
     // The mark bit is cleared by the sweep that follows, so read it here and
     // nowhere else.  gcMarkObj sets it for anything marking reached.
     if (live * 2 >= internCap) {
-        // Keep the capacity, just clear the garbage.
-        dropDeadInPlace();
+        // Keep the capacity, just clear the garbage.  A table whose entries are
+        // all live (the usual case when the collection only just marked a
+        // fully-live heap) needs no rewrite at all; dropDeadInPlace has to
+        // clear the whole table, which is not something to do per collection.
+        if (live != internListLen) dropDeadInPlace();
         return;
     }
 
@@ -152,8 +159,8 @@ static void rehashInterned(void) {
     if (!tbl) {
         // Out of memory during a collection.  The dead entries must still go,
         // or the next allocation would hand out a pointer into a string the
-        // sweep is about to free: clear them in place and accept the tombstones.
-        dropDeadInPlace();
+        // sweep is about to free: drop them without allocating.
+        if (live != internListLen) dropDeadInPlace();
         return;
     }
     uint32_t n = 0, w = 0;
@@ -235,6 +242,28 @@ static uint32_t hashStr(const char *s, uint32_t len) {
     return (h ^ (h >> 16)) | 1u;
 }
 
+// An out-of-memory error that allocates nothing.  newStr is the last place that
+// can fail while an error is being raised, so its own allocation failures must
+// not go through fail(): fail() interns the message with newStr, and with the
+// heap exhausted that recurses through newStr -> fail -> newStr until the C
+// stack dies, instead of raising a Lua error.
+//
+// The message is a Str in static storage.  It lies outside the collector's
+// blocks and oversized set, so marking it is rejected without a dereference and
+// no sweep ever frees it; Lua sees an ordinary string value (uninterned, so
+// equal-content strings do not share it -- acceptable when the heap is gone).
+static char oomText[] = "out of memory";
+__attribute__((aligned(16)))
+static Str oomString = {
+    .kind = O_STR,
+    .len = sizeof(oomText) - 1,
+    .data = oomText,
+};
+
+__attribute__((noreturn)) static void strOOM(void) {
+    throwValue(obj(&oomString));
+}
+
 Value newStr(const char *s, uint32_t len) {
     if (!internCap && !interned) {
         gcAtShutdown(freeInternTable);
@@ -245,7 +274,7 @@ Value newStr(const char *s, uint32_t len) {
     if (internCount * 2 >= internCap) {
         uint32_t cap = internCap ? internCap * 2 : 256;
         Str **tbl = calloc(cap, sizeof(Str *));
-        if (!tbl) fail("out of memory");
+        if (!tbl) strOOM();
         for (uint32_t i = 0; i < internCap; i++) {
             if (!interned[i]) continue;
             tbl[probeEmpty(tbl, cap, interned[i]->hash)] = interned[i];
@@ -257,6 +286,12 @@ Value newStr(const char *s, uint32_t len) {
 
     Str *found = findInterned(interned, internCap, h, s, len);
     if (found) return obj(found);
+
+    // Room for the dense entry before anything is inserted: a failure after the
+    // table update would leave a live string out of internList, and a later
+    // rehash would drop it from the table without freeing it, so a second copy
+    // could be interned.
+    if (!internListReserve()) strOOM();
 
     // gcAlloc, not gcAllocZeroed: every field below is written before the next
     // allocation can collect, and the only field the collector follows is
@@ -275,7 +310,7 @@ Value newStr(const char *s, uint32_t len) {
     if (len >= sizeof(s2->small)) {
         // Long strings malloc; short ones already point at `small`.
         s2->data = malloc(len + 1);
-        if (!s2->data) fail("out of memory");
+        if (!s2->data) strOOM();
         gcSideAlloc(len + 1);
     }
     memcpy(s2->data, s, len);
@@ -287,3 +322,17 @@ Value newStr(const char *s, uint32_t len) {
 }
 
 Value str(const char *s) { return newStr(s, (uint32_t)strlen(s)); }
+
+// Interns the message fail() raises when the heap is exhausted, while memory is
+// still plentiful, and roots it.  From then on fail("out of memory") finds the
+// entry without allocating, which is the only way it can raise a Lua error
+// instead of recursing through newStr until the C stack dies.  Called once from
+// openLibs; before that (or if this cannot run), newStr's own failures throw
+// oomString directly.
+static Value oomMessage = NIL;
+
+void strInternOOM(void) {
+    if (!isNil(oomMessage)) return;
+    oomMessage = newStr(oomText, sizeof(oomText) - 1);
+    gcRoot(&oomMessage);
+}

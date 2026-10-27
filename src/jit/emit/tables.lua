@@ -16,6 +16,10 @@ local M = {}
 
 local PAYL = 2 ^ 48 - 1   -- the object-pointer mask
 
+-- The canonical quiet NaN for doubles from outside the Value domain
+-- (vm/value.h NUM_CANON_NAN).
+local CANON_NAN = 0x7FF8000000000000
+
 -- FNV-1a of a key string, memoized for the process: a key hash is a pure
 -- function of the string and the same literals recur in every compile (J3).
 local keyHashCache = {}
@@ -233,7 +237,8 @@ function M.install(e)
 		m:cvttsd2si(rax, xmm0)
 		m:cvtsi2sd(xmm1, rax)
 		m:ucomisd(xmm1, xmm0)
-		m:jne(slow)                   -- fractional, NaN or out of int64 range
+		m:jp(slow)                    -- unordered (NaN): cvttsd2si made INT64_MIN
+		m:jne(slow)                   -- fractional or out of int64 range
 		m:label(done)
 		m:imul(rax, r11)
 		m:add(rcx, rax)
@@ -270,11 +275,26 @@ function M.install(e)
 		m:label(tag .. "u32")
 		m:loadl(r10, rcx, 0) numOut() m:jmp(done)
 		m:label(tag .. "f64")
-		m:load(rax, rcx, 0) m:jmp(done)
+		-- Element memory is outside the Value domain: a NaN payload stored
+		-- there could read back as an object tag (vm/value.h NUM_CANON_NAN).
+		-- Replace every NaN with the canonical quiet NaN; the numeric path adds
+		-- one register move, one compare and one not-taken branch.
+		m:load(rax, rcx, 0)
+		m:movqGprXmm(xmm0, rax)
+		m:ucomisd(xmm0, xmm0)
+		m:jnp(tag .. "f64n")
+		m:mov(rax, CANON_NAN)
+		m:label(tag .. "f64n")
+		m:jmp(done)
 		m:label(tag .. "f32")
 		m:loadl(r10, rcx, 0)
 		m:movqGprXmm(xmm0, r10)
 		m:cvtss2sd(xmm0, xmm0)
+		m:ucomisd(xmm0, xmm0)
+		m:jnp(tag .. "f32n")
+		m:mov(r10, CANON_NAN)
+		m:movqGprXmm(xmm0, r10)
+		m:label(tag .. "f32n")
 		m:movqXmmGpr(rax, xmm0)
 		m:jmp(done)
 		m:label(tag .. "i64")

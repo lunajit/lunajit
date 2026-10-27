@@ -40,6 +40,62 @@ __attribute__((returns_nonnull))
 static inline void *asObj(Value v)  { return (void *)(uintptr_t)(v & PAYL); }
 static inline Value  obj(void *p)    { return SIGN | QNAN | (uint64_t)(uintptr_t)p; }
 
+// The tag space and the NaN space overlap: a quiet NaN whose mantissa top bits
+// are QNAN's is a tag, and the same NaN with SIGN set is an object pointer.
+// No double carrying those bits may enter the Value domain, so every double
+// from outside it (strtod, a foreign return, a cdata load) is canonicalised to
+// this positive quiet NaN first.  It is an ordinary number: isNum() is true,
+// type() says "number", tostring() says "nan", and it stays unordered under
+// every comparison.
+#define NUM_CANON_NAN 0x7FF8000000000000ULL
+
+// A bit test, not `d != d`: comparing a signalling NaN raises FE_INVALID.
+static inline bool ljIsNaN(double d) {
+    union { double d; Value u; } c = { d };
+    return (c.u & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL
+        && (c.u & 0x000FFFFFFFFFFFFFULL) != 0;
+}
+
+// Every external double goes through one of these before num().  Non-NaNs keep
+// their exact bits, so -0.0, infinities and finite values are untouched.
+static inline double numCanonicalDouble(double d) {
+    return ljIsNaN(d) ? asNum(NUM_CANON_NAN) : d;
+}
+
+// Boundary assertions are opt-in (-DLJ_VALUE_ASSERTS=1).  The release build
+// does not define NDEBUG, so gating them on NDEBUG would put the check in
+// every shipped binary; and every checked site is a conversion boundary, where
+// a missed canonicalisation would otherwise be silent until type() dereferenced
+// the forged pointer.
+#ifndef LJ_VALUE_ASSERTS
+#define LJ_VALUE_ASSERTS 0
+#endif
+
+// The shapes a canonicalised boundary value can have: a tag, an ordinary
+// double (a NaN only in canonical form), or a non-null object pointer.  This is
+// a boundary check, not a general Value validator: an arithmetic NaN may be any
+// quiet NaN with a safe pattern (`0/0` is 0xFFF8... on x86).  It cannot tell a
+// forged object pointer from a real one -- that is the representation's
+// inherent limit; the point is to catch the shapes canonicalisation controls.
+static inline bool ljValueValid(Value v) {
+    if (isNum(v)) return !ljIsNaN(asNum(v)) || v == NUM_CANON_NAN;
+    if (v == NIL || v == FALSE || v == TRUE) return true;
+    return isObj(v) && asObj(v) != NULL;
+}
+
+#if LJ_VALUE_ASSERTS
+#include <assert.h>
+#define LJ_VALUE_ASSERT(v) assert(ljValueValid(v))
+#else
+#define LJ_VALUE_ASSERT(v) ((void)0)
+#endif
+
+static inline Value numCanonical(double d) {
+    Value v = num(numCanonicalDouble(d));
+    LJ_VALUE_ASSERT(v);
+    return v;
+}
+
 enum {
     O_STR,   // interned string
     O_TAB,   // table

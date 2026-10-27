@@ -7,6 +7,11 @@
 
 --- Register holding the environment table.
 local ENV_REG = 0
+--- Registers per frame.  The VM's REGS is 256 and the register operand is one
+--- byte, so the compiler caps the count below both: a frame may use R[0..249]
+--- (250 registers).  Every temporary must come through allocReg/reserveRegs so
+--- a register index can never wrap or alias R[0] (globals).
+local MAX_REGISTERS = 250
 --- A wanted value count of "as many as there are".
 local MULTI = -1
 --- A wanted vararg count of "pack them into a table".
@@ -97,9 +102,9 @@ end
 
 local function allocReg(ctx)
 	local reg = ctx.regCount
+	if reg >= MAX_REGISTERS then error("codegen: too many registers") end
 	ctx.regCount = reg + 1
 	if ctx.regCount > ctx.maxReg then ctx.maxReg = ctx.regCount end
-	if reg > 250 then error("codegen: out of registers") end
 	return reg
 end
 
@@ -109,8 +114,21 @@ local function allocRegs(ctx, count)
 	return base
 end
 
---- After a direct regCount assignment: keep the high-water mark in sync.
+--- Reserve registers up to the exclusive bound `top` (the first free register
+--- after the reservation).  Code paths that lay out a call window or a record
+--- directly used to bump regCount with math.max, which let R[>=250] reach the
+--- serializer and wrap.  This is the single checked form for those paths.
+---@param top number
+local function reserveRegs(ctx, top)
+	if top > MAX_REGISTERS then error("codegen: too many registers") end
+	if top > ctx.regCount then ctx.regCount = top end
+	if ctx.regCount > ctx.maxReg then ctx.maxReg = ctx.regCount end
+end
+
+--- After a direct regCount assignment: keep the high-water mark in sync and
+--- reject any path that bypassed the allocator.
 local function markReg(ctx)
+	if ctx.regCount > MAX_REGISTERS then error("codegen: too many registers") end
 	if ctx.regCount > ctx.maxReg then ctx.maxReg = ctx.regCount end
 end
 
@@ -342,6 +360,7 @@ end
 
 return {
 	ENV_REG = ENV_REG,
+	MAX_REGISTERS = MAX_REGISTERS,
 	MULTI = MULTI,
 	PACK = PACK,
 	makeContext = makeContext,
@@ -350,6 +369,7 @@ return {
 	exitScope = exitScope,
 	allocReg = allocReg,
 	allocRegs = allocRegs,
+	reserveRegs = reserveRegs,
 	markReg = markReg,
 	scratchReg = scratchReg,
 	bindLocals = bindLocals,

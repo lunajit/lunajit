@@ -3,6 +3,13 @@ local byte, substring = string.byte, string.sub
 
 local IO_UNBUFFERED = 2   -- _IONBF on every supported libc
 
+--- Largest byte count one read(n) accepts.  The count becomes a size_t and
+--- sizes the shared buffer before fread; NaN/negative/infinite values do not
+--- survive that conversion, and a multi-gigabyte request from untrusted input
+--- is a denial of service.  64 MiB covers whole-file reads of ordinary inputs
+--- while keeping the allocation bounded.
+local MAX_READ_BYTES = 0x4000000
+
 -- One shared growable read buffer, handed back to libc when it is collected.
 local bufferSize = 4096
 local readBuffer = ffi.gc(libc.malloc(bufferSize), libc.free)
@@ -10,8 +17,16 @@ local readBuffer = ffi.gc(libc.malloc(bufferSize), libc.free)
 --- Grows the shared read buffer to at least `size` bytes.
 local function ensureBuffer(size)
 	if size > bufferSize then
+		-- Disarm first: realloc may free the old block, and the old gc handler
+		-- must not free it again.  On failure the old block is still live, so
+		-- rearm it before raising and leave the shared state usable.
 		ffi.gc(readBuffer, nil)
-		readBuffer = ffi.gc(libc.realloc(readBuffer, size), libc.free)
+		local grown = libc.realloc(readBuffer, size)
+		if grown == nil then
+			ffi.gc(readBuffer, libc.free)
+			error("io.read: out of memory", 3)
+		end
+		readBuffer = ffi.gc(grown, libc.free)
 		bufferSize = size
 	end
 end
@@ -48,11 +63,17 @@ end
 local function readAll(stream)
 	local capacity = bufferSize
 	local out = libc.malloc(capacity)
+	if out == nil then error("io.read: out of memory", 3) end
 	local length = 0
 	while true do
 		if length + bufferSize > capacity then
 			capacity = capacity * 2
-			out = libc.realloc(out, capacity)
+			local grown = libc.realloc(out, capacity)
+			if grown == nil then
+				libc.free(out)
+				error("io.read: out of memory", 3)
+			end
+			out = grown
 		end
 		local read = tonumber(libc.fread(out + length, 1, bufferSize, stream))
 		length = length + read
@@ -123,9 +144,19 @@ end
 --- or a byte count.
 local function readOne(stream, format)
 	if type(format) == "number" then
-		if format <= 0 then return "" end
-		ensureBuffer(format)
-		local read = tonumber(libc.fread(readBuffer, 1, format, stream))
+		-- The C path takes the count as a size_t.  NaN, infinities and
+		-- negative values do not survive that conversion, and an unbounded
+		-- count would size the shared buffer (and the fread) from user input.
+		-- Normalise finite integers and reject the rest before allocating.
+		if format ~= format or format == math.huge or format == -math.huge then
+			error("invalid read count", 2)
+		end
+		local count = math.floor(format)
+		if count < 0 then error("invalid read count", 2) end
+		if count > MAX_READ_BYTES then error("read count too large", 2) end
+		if count == 0 then return "" end
+		ensureBuffer(count)
+		local read = tonumber(libc.fread(readBuffer, 1, count, stream))
 		return read > 0 and ffi.string(readBuffer, read) or nil
 	end
 

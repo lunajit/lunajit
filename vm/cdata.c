@@ -329,7 +329,9 @@ static Value elemLoad(Value owner, const CType *t, const uint8_t *p) {
     case CT_BOOL:
         return boo(*(const uint8_t *)p != 0);
     default:
-        return num(scalarLoad(p, t->ct));
+        // A cdata float field can hold any NaN payload; canonicalise it before
+        // it becomes a Value.
+        return numCanonical(scalarLoad(p, t->ct));
     }
 }
 
@@ -453,7 +455,14 @@ static const CType *structField(const CType *st, Value k, uint8_t *base, uint8_t
 // A pointer/array index accepts a Lua number or an integer cdata, like LuaJIT.
 static bool integerIndex(Value k, int64_t *out) {
     if (isNum(k)) {
-        *out = ffiNumToI64(asNum(k));
+        double d = asNum(k);
+        // A NaN or an infinity is not an address, and no double outside the
+        // int64 range may be turned into one either: ffiNumToI64 maps all of
+        // them to INT64_MIN, so a pointer index would walk to a wild address.
+        // Finite in-range indexes keep the historical truncation.
+        if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+            return false;
+        *out = (int64_t)d;
         return true;
     }
     if (isCdata(k)) {

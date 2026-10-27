@@ -19,7 +19,13 @@
 #include "gc.h"
 #include "gc_internal.h"
 
+#ifdef LJ_GC_STRESS
+// Every allocation collects (see gc_internal.h).  gcReserve tests
+// `heapCount >= gcThreshold`, so zero makes the test always true.
+size_t heapCount, gcThreshold = 0;
+#else
 size_t heapCount, gcThreshold = GC_MIN_THRESHOLD;
+#endif
 void *stackBottom;
 
 // Bytes held by malloc'd side buffers (a table's array or hash part, a long
@@ -28,8 +34,9 @@ void *stackBottom;
 size_t gcSideBytes, gcSideThreshold = (1u << 25);
 
 // A request rounds up to the next class, so a recycled object of a class is
-// always at least the size of any request that class serves.
-static const uint16_t gcClassSize[GC_NCLASS] = { 32, 48, 64, 96, 128, 192, 256 };
+// always at least the size of any request that class serves.  Not static: the
+// live-byte total (gcTotalBytes) sums a class size per live object.
+const uint16_t gcClassSize[GC_NCLASS] = { 32, 48, 64, 96, 128, 192, 256 };
 
 GcBlock *gcClassBlocks[GC_NCLASS];
 void *gcBump, *gcBumpEnd;
@@ -37,6 +44,9 @@ GcBlock *gcBlocks, *gcBumpBlock, *gcFreeBlocks, **gcBlockMap, *gcBlockCache;
 size_t gcBlockMapMask;
 
 GcLink **gcDirect;
+// The requested size of each gcDirect entry, parallel to it: an oversized
+// object's cost is not derivable from its class byte.
+size_t *gcDirectSize;
 size_t gcDirectCount, gcDirectCap;
 
 GcLink **gcCdata;
@@ -187,14 +197,20 @@ void *gcAlloc(size_t size, uint8_t kind) {
         o = malloc(size);
         if (!o) fail("out of memory");
         // Oversized objects live outside the blocks, so record them for the
-        // per-collection direct hash and the sweep.
+        // per-collection direct hash and the sweep.  Their requested size sits
+        // in a parallel array: collectgarbage("count") adds it, and the class
+        // byte cannot supply it.
         if (gcDirectCount == gcDirectCap) {
             size_t cap = gcDirectCap ? gcDirectCap * 2 : 32;
             GcLink **grown = realloc(gcDirect, cap * sizeof *grown);
             if (!grown) fail("out of memory");
             gcDirect = grown;
+            size_t *sizes = realloc(gcDirectSize, cap * sizeof *sizes);
+            if (!sizes) fail("out of memory");
+            gcDirectSize = sizes;
             gcDirectCap = cap;
         }
+        gcDirectSize[gcDirectCount] = size;
         gcDirect[gcDirectCount++] = o;
     }
     o->kind = kind;

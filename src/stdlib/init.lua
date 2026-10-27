@@ -21,6 +21,7 @@ loadstring = raw.load   -- the C load accepts both ljbc images and source
 loadbc = raw.loadbc     -- like load, but returns the ljbc image (the JIT's input)
 setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.tonumber
 rawget, rawset, rawlen, rawequal = raw.rawget, raw.rawset, raw.rawlen, raw.rawequal
+collectgarbage, gcinfo = raw.collectgarbage, raw.gcinfo
 ffi = raw.ffi
 -- The explicit "this is the lj VM" marker.  LuaJIT has no `lj` global, and
 -- unlike `ffi.cdef`/`jit.version` it does not change with the FFI compat gate

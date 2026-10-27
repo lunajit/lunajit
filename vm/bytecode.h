@@ -143,6 +143,10 @@ typedef struct {
     const uint8_t *pool, *poolEnd;
     uint16_t poolCount;
     int hasDebug;
+    // Current proto nesting depth.  readProto recurses per nested proto, and an
+    // image controls that count, so the reader caps it instead of letting a
+    // 65k-deep constant tree exhaust the C stack.
+    uint32_t depth;
 } Reader;
 
 // Reads a complete image: parses the ljb2/ljb3 header and string table, then

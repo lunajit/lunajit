@@ -9,7 +9,7 @@ local constants = require("lj.compiler.constants")
 
 local MULTI = context.MULTI
 local allocReg = context.allocReg
-local markReg = context.markReg
+local reserveRegs = context.reserveRegs
 
 local constIdx = constants.constIdx
 local getField = constants.getField
@@ -40,8 +40,7 @@ end
 
 --- Emit a value at `reg`, keeping the high-water mark in sync.
 local function compileInto(ctx, node, reg, nres)
-	ctx.regCount = math.max(ctx.regCount, reg + 1)
-	markReg(ctx)
+	reserveRegs(ctx, reg + 1)
 	compileExpr(ctx, node, reg, nres)
 end
 
@@ -62,8 +61,7 @@ local function emitCall(ctx, args, base, argBase, nres)
 				compileInto(ctx, fields[i].value, base + 1 + i, 1)
 			end
 			ctx.chunk:newRecord(base, fieldCount, firstIndex)
-			ctx.regCount = math.max(ctx.regCount, base + 2)
-			markReg(ctx)
+			reserveRegs(ctx, base + 2)
 			ctx.chunk:call(base, 1, nres)
 			return
 		end
@@ -71,8 +69,7 @@ local function emitCall(ctx, args, base, argBase, nres)
 	local nargs = (argBase - base - 1) + argCount
 	for i, arg in ipairs(args) do
 		local reg = argBase + i - 1
-		ctx.regCount = math.max(ctx.regCount, reg + 1)
-		markReg(ctx)
+		reserveRegs(ctx, reg + 1)
 		if i == argCount and isMultiValue(arg) then
 			compileExpr(ctx, arg, reg, MULTI)
 			nargs = MULTI
@@ -80,8 +77,7 @@ local function emitCall(ctx, args, base, argBase, nres)
 			compileExpr(ctx, arg, reg, 1)
 		end
 	end
-	ctx.regCount = math.max(ctx.regCount, base + 1)
-	markReg(ctx)
+	reserveRegs(ctx, base + 1)
 	ctx.chunk:call(base, nargs, nres)
 end
 
@@ -93,8 +89,7 @@ local function emitCallOn(ctx, node, base, recv, nres)
 		-- SELF is both halves of a method lookup: the method into the call's
 		-- base register and the receiver into the argument slot after it.
 		local index = constIdx(ctx, node.method)
-		ctx.regCount = math.max(ctx.regCount, base + 2)
-		markReg(ctx)
+		reserveRegs(ctx, base + 2)
 		if index <= 255 then
 			ctx.chunk:selfGet(base, recv, index)
 		else
@@ -112,8 +107,7 @@ end
 
 --- Emit a call.  Arguments are laid out at base+1..; results land at base..
 local function compileCallAt(ctx, node, base, nres)
-	ctx.regCount = math.max(ctx.regCount, base + 1)
-	markReg(ctx)
+	reserveRegs(ctx, base + 1)
 	if node.method then
 		-- t:m(...) evaluates t once.  A local stays in its own register: SELF
 		-- reads it and writes base and base+1, so copying it first would add

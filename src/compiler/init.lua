@@ -17,7 +17,7 @@ local optimize = require("lj.compiler.optimize")
 local PACK = context.PACK
 local makeContext = context.makeContext
 local allocReg = context.allocReg
-local markReg = context.markReg
+local reserveRegs = context.reserveRegs
 local applyPatches = context.applyPatches
 
 ---@param node Node
@@ -48,8 +48,7 @@ local function compileChunk(node, params, vararg, outerCtx, varargName)
 		for i, name in ipairs(params) do
 			ctx.locals[name] = i
 		end
-		ctx.regCount = #params + 1
-		markReg(ctx)
+		reserveRegs(ctx, #params + 1)
 		ctx.liveTop = ctx.regCount
 		if varargName then
 			local varargReg = allocReg(ctx)

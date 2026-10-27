@@ -24,8 +24,11 @@ bool getByteCdata(Value t, Value k, Value *out) {
     CData *cdata = asObj(t);
     if (cdata->ct->ct != CT_PTR || !cdata->ct->base || cdata->ct->base->ct != CT_U8) return false;
     double d = asNum(k);
+    // Reject NaN, negative and out-of-range keys before the cast: the cast is
+    // undefined for them, and no byte index can reach that far.
+    if (!(d >= 0 && d < 9007199254740992.0)) return false;
     int64_t i = (int64_t)d;
-    if (i < 0 || (double)i != d) return false;
+    if ((double)i != d) return false;
     void *p;
     memcpy(&p, cdata->data, sizeof p);   // 4 bytes on wasm32, 8 on LP64
     *out = num((double)((uint8_t *)p)[i]);

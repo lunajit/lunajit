@@ -21,6 +21,11 @@ local XMM = { [0] = asm.rax, asm.rcx, asm.rdx, asm.rbx, asm.rsp, asm.rbp, asm.rs
 
 local M = {}
 
+-- The canonical quiet NaN every double from outside the Value domain is
+-- reduced to (vm/value.h NUM_CANON_NAN).  A NaN payload can collide with the
+-- object tag, so it must never be stored as-is.
+local CANON_NAN = 0x7FF8000000000000
+
 ---@param e table
 function M.install(e)
 	local m, plan = e.m, e.plan
@@ -456,12 +461,32 @@ function M.install(e)
 		m:call(r11)
 		local r = plan.ret
 		local dst = slot(a)
+		-- A foreign double is outside the Value domain: a NaN it returns can
+		-- carry a payload that reads back as an object tag (vm/value.h), so
+		-- replace every NaN with the canonical quiet NaN before it reaches the
+		-- slot.  ucomisd sets PF on any NaN, so the usual numeric path costs
+		-- one compare and one not-taken branch.
+		local function canonicalXmm0(tag)
+			local ok = tag .. "num"
+			m:ucomisd(xmm0, xmm0)
+			m:jnp(ok)
+			m:mov(rax, CANON_NAN)
+			m:movqGprXmm(xmm0, rax)
+			m:label(ok)
+		end
 		if r == F_VOID then
 			if info.store then loadBoxed(rax, 1) m:store(rbp, dst, rax) end
 		elseif r == F_DOUBLE then
-			if info.store then m:storesd(rbp, dst, xmm0) end
+			if info.store then
+				canonicalXmm0("fd" .. i)
+				m:storesd(rbp, dst, xmm0)
+			end
 		elseif r == F_F32 then
-			if info.store then m:cvtss2sd(xmm0, xmm0) m:storesd(rbp, dst, xmm0) end
+			if info.store then
+				m:cvtss2sd(xmm0, xmm0)
+				canonicalXmm0("ff" .. i)
+				m:storesd(rbp, dst, xmm0)
+			end
 		elseif r == F_INT then
 			if info.store then
 				m:movsxd(rax, rax)

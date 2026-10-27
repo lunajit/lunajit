@@ -227,8 +227,8 @@ int callForeign(FFun *f, Value *args, int nargs, Value *ret, int nres) {
     case F_INT:    ret[0] = num((double)(int32_t)(uint32_t)a.out[0]); break;
     case F_I64:    ret[0] = newScalarCdataCached(CT_I64, a.out[0]); break;
     case F_U64:    ret[0] = newScalarCdataCached(CT_U64, a.out[0]); break;
-    case F_F32:    { uint32_t lo = (uint32_t)a.out[1]; float x; memcpy(&x, &lo, 4); ret[0] = num((double)x); break; }
-    case F_DOUBLE: { union { uint64_t u; double d; } c = { a.out[1] }; ret[0] = num(c.d); break; }
+    case F_F32:    { uint32_t lo = (uint32_t)a.out[1]; float x; memcpy(&x, &lo, 4); ret[0] = numCanonical((double)x); break; }
+    case F_DOUBLE: { union { uint64_t u; double d; } c = { a.out[1] }; ret[0] = numCanonical(c.d); break; }
     case F_STR:
         ret[0] = boxStr((const char *)(uintptr_t)a.out[0]);
         break;

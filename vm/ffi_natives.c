@@ -378,11 +378,33 @@ NAT_PUB(nativeFfiGc) {
     return 1;
 }
 
+// Byte lengths from Lua are exact integers in [0, MAX_FFI_LENGTH].  A plain
+// cast of a negative, NaN or fractional double to size_t/uint32_t is
+// undefined or implementation-defined and can turn -1 into SIZE_MAX; fail
+// closed before the conversion.  2^31-1 keeps the length exactly representable
+// and inside ffi.string's uint32_t result size on every target.
+#define MAX_FFI_LENGTH ((double)0x7fffffffu)
+
+static size_t lengthArg(Value v, const char *what) {
+    double d = toNum(v, what);
+    if (!(d >= 0 && d <= MAX_FFI_LENGTH) || (double)(uint32_t)d != d) fail(what);
+    return (size_t)d;
+}
+
+// The byte for ffi.fill's memset: converting NaN, infinity or an out-of-int
+// double is undefined, so reject those and keep the historical truncation of
+// representable values.
+static int byteArg(Value v, const char *what) {
+    double d = toNum(v, what);
+    if (!(d >= -2147483648.0 && d <= 2147483647.0)) fail(what);
+    return (int)d;
+}
+
 // ffi.copy(dst, src, len): a raw memcpy through pointers.
 NAT_PUB(nativeFfiCopy) {
     void *dst = valueToPtr(ARG(0));
     void *src = valueToPtr(ARG(1));
-    size_t len = (size_t)toNum(ARG(2), "ffi.copy expects a length");
+    size_t len = lengthArg(ARG(2), "ffi.copy expects a length");
     if (!dst || !src) fail("ffi.copy cannot use a null pointer");
     memcpy(dst, src, len);
     RET(0, ARG(0));
@@ -392,8 +414,8 @@ NAT_PUB(nativeFfiCopy) {
 // ffi.fill(dst, len, byte?): a raw memset through a pointer.
 NAT_PUB(nativeFfiFill) {
     void *dst = valueToPtr(ARG(0));
-    size_t len = (size_t)toNum(ARG(1), "ffi.fill expects a length");
-    int byte = isNil(ARG(2)) ? 0 : (int)toNum(ARG(2), "ffi.fill expects a byte");
+    size_t len = lengthArg(ARG(1), "ffi.fill expects a length");
+    int byte = isNil(ARG(2)) ? 0 : byteArg(ARG(2), "ffi.fill expects a byte");
     if (!dst) fail("ffi.fill cannot use a null pointer");
     memset(dst, byte, len);
     RET(0, ARG(0));
@@ -498,7 +520,7 @@ NAT_PUB(nativeFfiString) {
     if (!p) { RET(0, NIL); return 1; }
     uint32_t len = isNil(ARG(1))
         ? (uint32_t)strlen(p)
-        : (uint32_t)toNum(ARG(1), "ffi.string expects a length");
+        : (uint32_t)lengthArg(ARG(1), "ffi.string expects a length");
     RET(0, newStr(p, len));
     return 1;
 }

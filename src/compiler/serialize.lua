@@ -5,7 +5,15 @@
 
 local bit = require("bit")
 local Proto = require("lj.compiler.opcodes")
+local MAX_REGISTERS = require("lj.compiler.context").MAX_REGISTERS
 local WIDE = Proto.WIDE
+
+-- The wire format stores these counts in fixed-width fields.  Check before
+-- writing so an oversized chunk fails with a compiler limit error instead of
+-- emitting a truncated image that the loader (or a register operand) then
+-- misreads.
+local MAX_U8 = 0xFF
+local MAX_U16 = 0xFFFF
 
 -- This is a capability test for the cdef fast path, not a runtime marker:
 -- lj's compat front-end exposes ffi.cdef too (when LJ_FFI_COMPAT is enabled,
@@ -116,13 +124,39 @@ end
 --- image-wide string table and tag 4 is then a u16 index into it, so repeated
 --- field names and module names are stored once.  `opts` is nil for the
 --- legacy body, else { pool = string->index, debug = boolean }.
+---
+--- Every fixed-width field is range-checked before it is written: a string
+--- constant or count that does not fit its u16 (or numParams/numRegs in a u8)
+--- raises a `serialize:` limit error, so an oversized chunk can never produce
+--- a truncated image that the loader misreads.
 local function writeProto(out, proto, opts)
-	writeByte(out, proto.numParams or 0)
+	local numParams = proto.numParams or 0
+	local numRegs = proto.numRegs or 0
+	local upvalueCount = #(proto.upvalues or {})
+	local constantCount = #(proto.constants or {})
+	local opCount = proto.opCount or 0
+	-- numParams/numRegs are u8 and a register operand is a byte.  The compiler
+	-- caps frames at MAX_REGISTERS; a hand-built proto may not, so reject it
+	-- here too rather than wrap R[256] onto R[0].
+	if numParams > MAX_U8 then error("serialize: too many parameters (" .. numParams .. ")", 0) end
+	if numRegs > MAX_REGISTERS then
+		error("serialize: too many registers (" .. numRegs .. " > " .. MAX_REGISTERS .. ")", 0)
+	end
+	if upvalueCount > MAX_U16 then
+		error("serialize: too many upvalues (" .. upvalueCount .. ")", 0)
+	end
+	if constantCount > MAX_U16 then
+		error("serialize: too many constants (" .. constantCount .. ")", 0)
+	end
+	if opCount > MAX_U16 then
+		error("serialize: too many instructions (" .. opCount .. ")", 0)
+	end
+	writeByte(out, numParams)
 	writeByte(out, proto.hasVararg and 1 or 0)
-	writeByte(out, proto.numRegs or 0)
-	writeU16(out, #(proto.upvalues or {}))
-	writeU16(out, #(proto.constants or {}))
-	writeU16(out, proto.opCount or 0)
+	writeByte(out, numRegs)
+	writeU16(out, upvalueCount)
+	writeU16(out, constantCount)
+	writeU16(out, opCount)
 
 	for _, upvalue in ipairs(proto.upvalues or {}) do
 		writeU16(out, upvalue)
@@ -140,8 +174,12 @@ local function writeProto(out, proto, opts)
 			if opts then
 				local index = opts.pool[constant]
 				if not index then error("serialize: string missing from pool", 0) end
+				if index < 1 or index > MAX_U16 then error("serialize: string pool index out of range", 0) end
 				writeU16(out, index)
 			else
+				if #constant > MAX_U16 then
+					error("serialize: string constant too long (" .. #constant .. " bytes)", 0)
+				end
 				writeU16(out, #constant)
 				out[#out + 1] = constant
 			end
@@ -241,6 +279,9 @@ local function attach(ProtoClass)
 			string.char(#list % 256, floor(#list / 256) % 256),
 		}
 		for _, s in ipairs(list) do
+			if #s > MAX_U16 then
+				error("serialize: string constant too long (" .. #s .. " bytes)", 0)
+			end
 			writeU16(out, #s)
 			out[#out + 1] = s
 		end

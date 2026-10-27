@@ -13,7 +13,7 @@ local ENV_REG = context.ENV_REG
 local MULTI = context.MULTI
 local allocReg = context.allocReg
 local allocRegs = context.allocRegs
-local markReg = context.markReg
+local reserveRegs = context.reserveRegs
 local scratchReg = context.scratchReg
 local resolveLocal = context.resolveLocal
 local resolveName = context.resolveName
@@ -407,8 +407,7 @@ end
 --- A trailing call or `...` expands to fill whatever slots are left over.
 local function compileExprList(ctx, exprs, base, want)
 	local exprCount = #exprs
-	ctx.regCount = math.max(ctx.regCount, base + want)
-	markReg(ctx)
+	reserveRegs(ctx, base + want)
 	for i, expr in ipairs(exprs) do
 		if i > want then
 			-- Surplus expression: evaluate for its side effects only.

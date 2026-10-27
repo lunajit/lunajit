@@ -53,3 +53,15 @@ void scratchLeave(Scratch *scratch) {
     scratchDepth--;
     (void)scratch;
 }
+
+// Checkpoint and restore for a longjmp boundary.  An error thrown out of a
+// call skips every scratchLeave between it and pcall, so the depth would stay
+// raised for the rest of the process -- and each level above SCRATCH_INLINE is a
+// 4 KiB slab, with the depth ratcheting up on every caught error.  nativePcall
+// saves the depth before the protected call and restores it on both paths.
+//
+// Not static: vm/libs.c links to them, and exactly one translation unit per
+// build includes this file.
+size_t scratchDepthSave(void) { return scratchDepth; }
+
+void scratchDepthRestore(size_t depth) { scratchDepth = depth; }

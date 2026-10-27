@@ -111,16 +111,21 @@ static FinNode *finQueue;
 // Oversized objects live outside the block bitmap, so membership probes this
 // hash set, built at the start of each collection.  `directSetMask == 0` means
 // there are none, the common case.
+//
+// False on allocation failure.  The caller must then skip the collection
+// entirely: without this set no oversized object could be recognised, so live
+// long strings and big cdata would look unreachable.  Failing here, before any
+// mark bit is touched, leaves the heap exactly as the last sweep left it.
 static GcLink **directSet;
 static size_t directSetAlloc, directSetMask;
 
-static void directSetBuild(void) {
-    if (!gcDirectCount) { directSetMask = 0; return; }
+static bool directSetBuild(void) {
+    if (!gcDirectCount) { directSetMask = 0; return true; }
     size_t want = 64;
     while (want < gcDirectCount * 2) want *= 2;
     if (want > directSetAlloc) {
         GcLink **grown = realloc(directSet, want * sizeof *grown);
-        if (!grown) fail("out of memory");
+        if (!grown) return false;
         directSet = grown;
         directSetAlloc = want;
     }
@@ -132,6 +137,7 @@ static void directSetBuild(void) {
         while (directSet[i]) i = (i + 1) & directSetMask;
         directSet[i] = o;
     }
+    return true;
 }
 
 static bool directHas(const void *p) {
@@ -142,6 +148,45 @@ static bool directHas(const void *p) {
         i = (i + 1) & directSetMask;
     }
     return false;
+}
+
+// The gray worklist: objects whose mark bit is set but whose children have not
+// been scanned.  Marking used to recurse through children, so a table chain
+// built by an ordinary cache (a normal linked structure, ~100k nodes) ran the
+// collector off the C stack during an allocation, where no Lua error can be
+// raised.  With an explicit worklist the walk depth is bounded by the heap, not
+// by the C stack.
+//
+// The inline slots are enough for the common case and, because a chain leaves
+// one entry pending at a time, for deep chains too; only wide tables grow it.
+#define GRAY_INLINE 1024
+static GcLink *grayInline[GRAY_INLINE];
+static GcLink **gray = grayInline;
+static size_t grayLen, grayCap = GRAY_INLINE;
+// Set when the worklist cannot grow.  Marking must still complete (see
+// gcMarkDrain): unwinding here would leave a half-marked heap, and the next
+// collection's sweep would treat reachable objects as garbage.
+static bool grayOverflow;
+// Objects marked in this collection.  The fallback scan uses it to tell whether
+// a pass over the heap made progress.
+static size_t markCount;
+
+static bool grayPush(GcLink *o) {
+    if (grayLen < grayCap) {
+        gray[grayLen++] = o;
+        return true;
+    }
+    size_t cap = grayCap * 2;
+    GcLink **grown = realloc(gray == grayInline ? NULL : gray, cap * sizeof *grown);
+    if (!grown) {
+        grayOverflow = true;
+        return false;
+    }
+    if (gray == grayInline) memcpy(grown, grayInline, grayLen * sizeof *grown);
+    gray = grown;
+    grayCap = cap;
+    gray[grayLen++] = o;
+    return true;
 }
 
 void gcMarkObj(void *p) {
@@ -158,6 +203,17 @@ void gcMarkObj(void *p) {
     if (o->gcMark) return;
     o->gcMark = 1;
     if (block) block->live++;
+    markCount++;
+    // Queue the object for its children to be scanned.  A failed grow only
+    // loses the queue entry, never the mark: grayOverflow makes gcMarkDrain
+    // finish with its allocation-free scan.
+    if (!grayPush(o)) grayOverflow = true;
+}
+
+// Queues everything an object keeps alive.  Iterative by construction: this
+// never calls itself, so a chain or tree of any depth costs one worklist entry
+// rather than one C stack frame.
+static void markChildren(GcLink *o) {
     switch (o->kind) {
     case O_STR:
     case O_NAT:
@@ -221,6 +277,38 @@ void gcMarkObj(void *p) {
         gcMark(ref->owner);
         break;
     }
+    }
+}
+
+// Completes the mark phase.  The worklist covers everything that could be
+// queued; if growing it failed, the allocation-free pass below scans the
+// already-marked objects, repeatedly, until a pass marks nothing new.  Each
+// extra pass therefore marks at least one more object, and marking always
+// completes: a longjmp out of a half-marked heap is what makes the *next*
+// collection's sweep free reachable objects, so no failure here may unwind.
+static void gcMarkDrain(void) {
+    for (;;) {
+        while (grayLen) markChildren(gray[--grayLen]);
+        if (!grayOverflow) return;
+        size_t before = markCount;
+        // Marked objects are alive, so reading their children is safe; a dead
+        // object is not marked and is not visited (its pointers may be stale).
+        for (GcBlock *block = gcBlocks; block; block = block->next) {
+            for (GcLink *o = block->objects; o; o = o->next) {
+                if (!o->gcMark) continue;
+                markChildren(o);
+                // Drain as we go: the queue entry that failed to push is then
+                // reconsidered in this same pass instead of one object per pass.
+                while (grayLen) markChildren(gray[--grayLen]);
+            }
+        }
+        for (size_t i = 0; i < gcDirectCount; i++) {
+            GcLink *o = gcDirect[i];
+            if (!o->gcMark) continue;
+            markChildren(o);
+            while (grayLen) markChildren(gray[--grayLen]);
+        }
+        if (markCount == before) return;
     }
 }
 
@@ -298,15 +386,19 @@ static void gcFinalize(GcLink *o) {
 }
 #endif
 
-// Disarms a dead cdata's finalizer and queues it.
-static void queueFinalizer(GcLink *o) {
+// Disarms a dead cdata's finalizer and queues it.  False when the queue node
+// cannot be allocated: the caller keeps the finalizer armed and the object
+// marked, so the next collection retries instead of a longjmp unwinding out of
+// a heap whose marking has already begun.
+static bool queueFinalizer(GcLink *o) {
     FinNode *node = malloc(sizeof(FinNode));
-    if (!node) fail("out of memory");
+    if (!node) return false;
     node->fin = ((CData *)o)->fin;
     ((CData *)o)->fin = NIL;
     node->target = obj(o);
     node->next = finQueue;
     finQueue = node;
+    return true;
 }
 
 void gcDrainFinalizers(void) {
@@ -395,15 +487,52 @@ static void gcSweepBlock(GcBlock *block, size_t *live, size_t *cdataKeep) {
     block->objects = keep;
 }
 
+// Live object bytes plus side buffers: what collectgarbage("count") and gcinfo
+// report.  Computed from the live lists on demand rather than kept as a running
+// counter -- a diagnostic API may be O(live), while a counter would have to be
+// updated by every allocation, free and abort path.
+//
+// A dead object that has not been swept yet is still in its block's list, and
+// its memory is still held, so counting it is the honest answer.
+size_t gcTotalBytes(void) {
+    size_t bytes = gcSideBytes;
+    for (GcBlock *block = gcBlocks; block; block = block->next)
+        for (GcLink *o = block->objects; o; o = o->next)
+            bytes += gcClassSize[o->gcClass];
+    for (size_t i = 0; i < gcDirectCount; i++)
+        bytes += gcDirectSize[i];
+    return bytes;
+}
+
+// A collection runs to completion: every failure inside it is handled in place.
+// A longjmp out of here would leave mark bits and block live counts from a
+// partial walk, and after a nested collection resets those counts the outer
+// sweep can free reachable objects (P1-28).
+static bool collecting;
+
 void gcCollect(void) {
-    if (!stackBottom) return;   // before gcInit: nothing to do yet
+    // Before gcInit there is nothing to do yet.  The reentrancy guard is a
+    // backstop: nothing in the mark or sweep path allocates GC memory, and a
+    // nested collection would destroy the outer walk's mark state.
+    if (!stackBottom || collecting) return;
+    collecting = true;
 
     size_t heapBefore = heapCount;
 
     for (GcBlock *block = gcBlocks; block; block = block->next) block->live = 0;
     // Only the oversized objects need a side set: class-sized ones are covered
     // by their block's bitmap, which costs nothing to consult here.
-    directSetBuild();
+    if (!directSetBuild()) {
+        // Out of memory before a single mark bit was touched.  Leave the heap
+        // as the last sweep left it; the allocation that triggered this
+        // collection will report the failure itself.
+        collecting = false;
+        return;
+    }
+
+    grayLen = 0;
+    grayOverflow = false;
+    markCount = 0;
 
     for (int i = 0; i < rootCount; i++) gcMark(*roots[i]);
     for (size_t i = 0; i < pinnedCount; i++) gcMarkObj(pinned[i]);
@@ -415,13 +544,15 @@ void gcCollect(void) {
         gcMark(node->target);
     }
     markCStack();
-    // Structures outside the heap drop their dead members now, while the mark
-    // bits are still valid and before anything is freed.
-    for (int i = 0; i < sweepHookCount; i++) sweepHooks[i]();
+    gcMarkDrain();
 
     // A dead cdata with an armed finalizer stays alive (disarmed and queued)
     // until gcDrainFinalizers runs the callback.  Only cdata can carry a
     // finalizer, and the side array lists them all.
+    //
+    // This pass runs before the sweep hooks: the string intern table drops
+    // entries that marking did not reach, and a string reachable only from a
+    // finalizer must still be interned after the sweep (P1-32).
     for (size_t i = 0; i < gcCdataCount; i++) {
         GcLink *o = gcCdata[i];
         if (!o->gcMark && !isNil(((CData *)o)->fin)) {
@@ -430,10 +561,15 @@ void gcCollect(void) {
             // it can observe must survive the sweep; marking the header alone
             // would free the ctype out from under it.
             gcMarkObj(o);
-            queueFinalizer(o);
-            gcMark(fin);
+            if (queueFinalizer(o)) gcMark(fin);
         }
     }
+    // The finalizer pass marks the callable and everything under it.
+    gcMarkDrain();
+
+    // Structures outside the heap drop their dead members now, while the mark
+    // bits are still valid and before anything is freed.
+    for (int i = 0; i < sweepHookCount; i++) sweepHooks[i]();
 
     size_t live = 0, cdataKeep = 0;
     for (GcBlock *block = gcBlocks; block; block = block->next)
@@ -446,7 +582,9 @@ void gcCollect(void) {
         if (o->gcMark) {
             o->gcMark = 0;
             live++;
-            gcDirect[directKeep++] = o;
+            gcDirect[directKeep] = o;
+            gcDirectSize[directKeep] = gcDirectSize[i];
+            directKeep++;
             if (o->kind == O_CD) gcCdata[cdataKeep++] = o;
             continue;
         }
@@ -469,6 +607,12 @@ void gcCollect(void) {
         size_t keep = live * 2;
         gcThreshold = keep > GC_MIN_THRESHOLD ? keep : GC_MIN_THRESHOLD;
     }
+#ifdef LJ_GC_STRESS
+    // Back to one collection per allocation (gcReserve tests >=).
+    gcThreshold = 0;
+    gcSideThreshold = 0;
+#endif
+    collecting = false;
 }
 
 static void (*shutdownFns[16])(void);
@@ -512,7 +656,14 @@ void gcShutdown(void) {
 #endif
     free(gcDirect);
     gcDirect = NULL;
+    free(gcDirectSize);
+    gcDirectSize = NULL;
     gcDirectCount = gcDirectCap = 0;
+    if (gray != grayInline) free(gray);
+    gray = grayInline;
+    grayLen = 0;
+    grayCap = GRAY_INLINE;
+    grayOverflow = false;
     free(gcCdata);
     gcCdata = NULL;
     gcCdataCount = gcCdataCap = 0;

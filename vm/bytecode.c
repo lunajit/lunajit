@@ -65,6 +65,395 @@ static const uint8_t *poolStr(Reader *r, uint16_t index, uint16_t *outLen, size_
     readFail(base, "bad string index");
 }
 
+// ---------------------------------------------------------------------------
+// Image verification
+//
+// A .ljbc image is untrusted input: load()/loadstring() reach the reader
+// through any string that starts with the magic.  The interpreter's hot
+// handlers rely on the reader for the bounds they do not repeat per dispatch,
+// so every operand used by an opcode -- registers, register spans, constants
+// (including the fused and nibble-packed forms), upvalue indexes, CLOSURE
+// descriptors and branch targets -- is checked here, once.  The rules are the
+// compiler's own invariants: an image from Proto:bytecode, including the
+// fusion passes the embedded bundles run, must still load.
+// ---------------------------------------------------------------------------
+
+// The deepest constant-proto nesting an image may declare.  Normal compiler
+// output nests a handful of levels; the cap exists so a crafted image cannot
+// turn readProto's recursion into a C-stack overflow.
+#define MAX_PROTO_DEPTH 128
+
+// One register index.
+static void needReg(size_t base, int regs, uint32_t r) {
+    if (r >= (uint32_t)regs) readFail(base, "register span out of range");
+}
+
+// `count` registers starting at `first` (count 0 checks `first` alone).
+static void needSpan(size_t base, int regs, uint32_t first, uint32_t count) {
+    if (count == 0) { needReg(base, regs, first); return; }
+    if ((uint64_t)first + count > (uint64_t)regs)
+        readFail(base, "register span out of range");
+}
+
+// A constant index.  0 is the always-nil constant, so it is always valid.
+static void needConst(size_t base, uint32_t k, uint32_t numConsts) {
+    if (k > numConsts) readFail(base, "constant index out of range");
+}
+
+// An upvalue index: the interpreter does `cl->upvals[i - 1]`.
+static void needUp(size_t base, uint32_t up, uint32_t numUpvals) {
+    if (up < 1 || up > numUpvals) readFail(base, "bad upvalue index");
+}
+
+// A pc-relative branch target.  Offsets are relative to the next instruction,
+// and a target of numOps would fetch past the code array.
+static void needBranch(size_t base, uint32_t pc, int32_t off, uint32_t numOps) {
+    int64_t target = (int64_t)pc + 1 + off;
+    if (target < 0 || target >= (int64_t)numOps)
+        readFail(base, "branch target out of range");
+}
+
+// Every fall-through path has to end in RET.  Reachability, not a scan for a
+// final RET, is what matters: a `while true do end` chunk legitimately has
+// dead instructions after its only loop.  Unreachable instructions are still
+// verified above, so dead bytes cannot smuggle in an unvalidated operand.
+static void verifyTermination(Proto *p, size_t rootBase) {
+    uint32_t n = p->numOps;
+    uint8_t *seen = calloc(n, 1);
+    uint32_t *work = malloc((size_t)n * sizeof *work);
+    if (!seen || !work) {
+        free(seen);
+        free(work);
+        readFail(rootBase, "out of memory");
+    }
+    uint32_t sp = 0;
+    seen[0] = 1;
+    work[sp++] = 0;
+    while (sp) {
+        uint32_t pc = work[--sp];
+        const uint8_t *ins = p->code + (size_t)pc * 4;
+        int32_t target = INT32_MIN;
+        int term = 0;
+        switch (ins[0]) {
+        case RET: term = 1; break;
+        case JMP:
+            target = (int32_t)pc + 1 + (int16_t)((uint16_t)ins[2] | ((uint16_t)ins[3] << 8));
+            term = 2;
+            break;
+        case JF: case JNIL: case JT: case FPREP: case FLOOP: case FFLOOP:
+            target = (int32_t)pc + 1 + (int16_t)((uint16_t)ins[2] | ((uint16_t)ins[3] << 8));
+            break;
+        case EQKJF: case LTKJF: case LEKJF: case ADDLOOP:
+            target = (int32_t)pc + 1 + (int8_t)ins[3];
+            break;
+        case TYPEEQ:
+            target = (int32_t)pc + 1 + (ins[3] >> 4);
+            break;
+        case MULSETTABLOOP: case TABADDLOOP:
+            target = (int32_t)pc + 1 + ((int)ins[3] >> 4) - 8;
+            break;
+        case MULKMODADDLOOP:
+            target = (int32_t)pc + 1 + ((int)ins[1] >> 4) - 8;
+            break;
+        default: break;
+        }
+        if (target != INT32_MIN && target >= 0 && (uint32_t)target < n &&
+            !seen[target]) {
+            seen[target] = 1;
+            work[sp++] = (uint32_t)target;
+        }
+        if (term) continue;
+        if (pc + 1 >= n) {
+            free(seen);
+            free(work);
+            readFail(rootBase, "code falls off the end");
+        }
+        if (!seen[pc + 1]) {
+            seen[pc + 1] = 1;
+            work[sp++] = pc + 1;
+        }
+    }
+    free(seen);
+    free(work);
+}
+
+static void verifyProto(Proto *p, size_t rootBase) {
+    uint32_t n = p->numOps;
+    if (n == 0) readFail(rootBase, "empty code");
+    // numRegs == 0 means an image without the field: the frame clears and the
+    // verifier allows every slot, the same fallback the interpreter uses.
+    int regs = p->numRegs ? p->numRegs : REGS;
+    // The caller clears numRegs slots and then copies numParams arguments into
+    // R[1..].  More parameters than registers means the extra parameter slots
+    // are neither cleared nor written: they keep the previous frame's values.
+    // Equality is allowed: a hand-built image that declares exactly its
+    // parameter registers (the compiler itself always reserves one more) still
+    // has every parameter written by the caller.
+    if (p->numRegs && p->numParams > p->numRegs)
+        readFail(rootBase, "register/parameter count inconsistent");
+    uint32_t nk = p->numConsts, nup = p->numUpvals;
+
+    for (uint32_t pc = 0; pc < n; pc++) {
+        const uint8_t *ins = p->code + (size_t)pc * 4;
+        uint32_t op = ins[0], a = ins[1], b = ins[2], c = ins[3];
+        uint32_t bc = b | (c << 8);
+        // Packed operands: a low/high nibble is a register or a constant.
+        uint32_t lo = c & 0x0F, hi = c >> 4;
+        switch (op) {
+        case MOVE: needReg(rootBase, regs, a); needReg(rootBase, regs, b); break;
+        case LOADK: needReg(rootBase, regs, a); needConst(rootBase, bc, nk); break;
+        case GETTAB: case SETTAB:
+        case ADD: case SUB: case MUL: case DIV: case IDIV: case MOD: case POW:
+        case BAND: case BOR: case BXOR: case SHL: case SHR: case SAR:
+        case CONCAT: case EQ: case LT: case LE:
+        case TABADD:
+            needReg(rootBase, regs, a);
+            needReg(rootBase, regs, b);
+            needReg(rootBase, regs, c);
+            break;
+        case GETFIELD: case SETFIELD:
+        case ADDK: case SUBK: case MULK: case MODK:
+        case EQK: case LTK: case LEK:
+        case MULSETTAB:
+            needReg(rootBase, regs, a);
+            needReg(rootBase, regs, b);
+            needConst(rootBase, c, nk);
+            break;
+        case NEWTAB: case CLOSE:
+            needReg(rootBase, regs, a);
+            break;
+        case LEN: case NOT: case UNM: case BNOT:
+            needReg(rootBase, regs, a);
+            needReg(rootBase, regs, b);
+            break;
+        case JMP:
+            needBranch(rootBase, pc, (int16_t)bc, n);
+            break;
+        case JF:
+            needReg(rootBase, regs, a);
+            needBranch(rootBase, pc, (int16_t)bc, n);
+            break;
+        case CALL:
+        case CALL0:
+        case CALL1:
+            // For CALL, b is one past the last argument and 0 means "up to the
+            // stack top"; for the fused forms b is the register holding the
+            // callee copy or the argument.  c is one past the last result in
+            // every form, and 0 means "as many as the callee returns".
+            needReg(rootBase, regs, a);
+            if (op == CALL) {
+                if (b) needSpan(rootBase, regs, a, b);
+            } else {
+                needReg(rootBase, regs, b);
+                if (op == CALL1) needSpan(rootBase, regs, a, 2);
+            }
+            if (c) needSpan(rootBase, regs, a, c - 1);
+            break;
+        case RET:
+            needReg(rootBase, regs, a);
+            if (b > 1) needSpan(rootBase, regs, a, b - 1);
+            break;
+        case CLOSURE: {
+            needReg(rootBase, regs, a);
+            needConst(rootBase, bc, nk);
+            if (bc < 1 || !isKind(p->consts[bc], O_PRO))
+                readFail(rootBase, "closure constant out of range");
+            // The descriptor list is instantiated against *this* frame: a
+            // negative entry indexes the parent's upvalue array, a
+            // non-negative one this frame's registers.
+            Proto *sub = asObj(p->consts[bc]);
+            for (int j = 0; j < sub->numUpvals; j++) {
+                int16_t d = sub->upvals[j];
+                if (d < 0) {
+                    if ((uint32_t)(-d) > nup)
+                        readFail(rootBase, "bad upvalue descriptor");
+                } else if ((uint32_t)d >= (uint32_t)regs) {
+                    readFail(rootBase, "bad upvalue descriptor");
+                }
+            }
+            break;
+        }
+        case GETUPV:
+            needReg(rootBase, regs, a);
+            needUp(rootBase, b, nup);
+            break;
+        case SETUPV:
+            needUp(rootBase, a, nup);
+            needReg(rootBase, regs, b);
+            break;
+        case VARARG:
+            needReg(rootBase, regs, a);
+            if (b > 1) needSpan(rootBase, regs, a, b - 1);
+            break;
+        case SETLIST:
+            // R[a][R[c] + i] = R[b + i] for i up to the runtime stack top;
+            // top is bounded by the frame, so only the base needs checking.
+            needReg(rootBase, regs, a);
+            needReg(rootBase, regs, b);
+            needReg(rootBase, regs, c);
+            break;
+        case FPREP: case FLOOP: case FFLOOP:
+            needSpan(rootBase, regs, a, 3);
+            needBranch(rootBase, pc, (int16_t)bc, n);
+            break;
+        case SELF:
+            needSpan(rootBase, regs, a, 2);
+            needReg(rootBase, regs, b);
+            needConst(rootBase, c, nk);
+            break;
+        case SETLISTK:
+            needReg(rootBase, regs, a);
+            needSpan(rootBase, regs, b, c);
+            break;
+        case NEWREC: {
+            // R[a+1] = record(R[a], R[a+2..a+1+b], K[c..c+b-1]).
+            needSpan(rootBase, regs, a, (uint32_t)b + 2);
+            uint32_t first = c, nf = b;
+            if (first < 1 || nf < 1 || first + nf - 1 > nk)
+                readFail(rootBase, "record field list out of range");
+            for (uint32_t i = 0; i < nf; i++)
+                if (!isKind(p->consts[first + i], O_STR))
+                    readFail(rootBase, "record field name is not a string");
+            break;
+        }
+        case TFORCALL:
+            // R[a], R[a+1], R[a+2] are the iterator, state and control;
+            // R[b..b+c-1] receive the results and c >= 1 keeps JNIL meaningful.
+            needSpan(rootBase, regs, a, 3);
+            if (c < 1) readFail(rootBase, "register span out of range");
+            needSpan(rootBase, regs, b, c);
+            break;
+        case JNIL:
+            needReg(rootBase, regs, a);
+            needBranch(rootBase, pc, (int16_t)bc, n);
+            break;
+        case GETUPVSELF:
+            needSpan(rootBase, regs, a, 2);
+            needUp(rootBase, b, nup);
+            needConst(rootBase, c, nk);
+            break;
+        case GETUPV2:
+            needSpan(rootBase, regs, a, 2);
+            needUp(rootBase, b, nup);
+            needUp(rootBase, c, nup);
+            break;
+        case JT:
+            needReg(rootBase, regs, a);
+            needBranch(rootBase, pc, (int16_t)bc, n);
+            break;
+        case MOVE2:
+            needSpan(rootBase, regs, a, 2);
+            needReg(rootBase, regs, b);
+            needReg(rootBase, regs, c);
+            break;
+        case CALLG: case CALLU: {
+            // shape = (nargs+1) | ((nresult+1) << 4).
+            needReg(rootBase, regs, a);
+            if (op == CALLG) needConst(rootBase, b, nk);
+            else needUp(rootBase, b, nup);
+            uint32_t nargs = lo, nres = hi;
+            if (nargs) needSpan(rootBase, regs, a, nargs);
+            if (nres) needSpan(rootBase, regs, a, nres - 1);
+            break;
+        }
+        case GETUPVFIELD:
+            needReg(rootBase, regs, a);
+            needUp(rootBase, b, nup);
+            needConst(rootBase, c, nk);
+            break;
+        case CALLG1:
+            needSpan(rootBase, regs, a, 2);
+            needConst(rootBase, b, nk);
+            needReg(rootBase, regs, c);
+            break;
+        case CALLU1SUB:
+            needSpan(rootBase, regs, a, 2);
+            needUp(rootBase, b, nup);
+            needReg(rootBase, regs, lo);
+            needConst(rootBase, hi, nk);
+            break;
+        case SELFCALL1:
+            needSpan(rootBase, regs, a, 3);
+            needReg(rootBase, regs, b);
+            needConst(rootBase, lo, nk);
+            needReg(rootBase, regs, hi);
+            break;
+        case MODKADDK: case MULKMODK:
+            needReg(rootBase, regs, a);
+            needReg(rootBase, regs, b);
+            needConst(rootBase, lo, nk);
+            needConst(rootBase, hi, nk);
+            break;
+        case EQKJF: case LTKJF: case LEKJF:
+            needReg(rootBase, regs, a);
+            needConst(rootBase, b, nk);
+            needBranch(rootBase, pc, (int8_t)c, n);
+            break;
+        case ADDLOOP:
+            // ADD a,a,b, then the numeric-for control at a+1..a+3.
+            needReg(rootBase, regs, b);
+            needSpan(rootBase, regs, a, 4);
+            needBranch(rootBase, pc, (int8_t)c, n);
+            break;
+        case TYPEEQ:
+            needReg(rootBase, regs, a);
+            needReg(rootBase, regs, b);
+            needConst(rootBase, lo, nk);
+            needBranch(rootBase, pc, (int32_t)hi, n);
+            break;
+        case GETFIELD2: case FIELDADD: case FIELDMUL:
+            // K[c>>4] is the key; c&15 is the second table's register.
+            needSpan(rootBase, regs, a, 2);
+            needReg(rootBase, regs, b);
+            needConst(rootBase, hi, nk);
+            needReg(rootBase, regs, lo);
+            break;
+        case MULSETTABLOOP:
+            // MULSETTAB a,b,K[c&15], then the loop control based at b.
+            needReg(rootBase, regs, a);
+            needConst(rootBase, lo, nk);
+            needSpan(rootBase, regs, b, 3);
+            needBranch(rootBase, pc, (int32_t)hi - 8, n);
+            break;
+        case TABADDLOOP:
+            // R[a] += R[b][R[c&15]], then the control based at a+1.
+            needReg(rootBase, regs, b);
+            needReg(rootBase, regs, lo);
+            needSpan(rootBase, regs, a, 4);
+            needBranch(rootBase, pc, (int32_t)hi - 8, n);
+            break;
+        case MULKMODADDLOOP: {
+            // sum = a&15, src = b&15, K[b>>4] and K[c&15]; control at sum+1.
+            uint32_t sum = a & 0x0F, src = b & 0x0F;
+            needConst(rootBase, b >> 4, nk);
+            needConst(rootBase, lo, nk);
+            needSpan(rootBase, regs, sum, 4);
+            needReg(rootBase, regs, src);
+            needBranch(rootBase, pc, (int32_t)(a >> 4) - 8, n);
+            break;
+        }
+        case UPVADD:
+            needReg(rootBase, regs, a);
+            needUp(rootBase, b, nup);
+            needConst(rootBase, c, nk);
+            break;
+        case NEWTAB2:
+            // (value register | key constant << 4) in each of b and c.
+            needReg(rootBase, regs, a);
+            needConst(rootBase, b >> 4, nk);
+            needReg(rootBase, regs, b & 0x0F);
+            needConst(rootBase, hi, nk);
+            needReg(rootBase, regs, lo);
+            break;
+        default:
+            // Reached for any byte >= OP_COUNT; the dispatch table has a
+            // handler for every byte, but none of them is this opcode.
+            readFail(rootBase, "bad opcode");
+        }
+    }
+    verifyTermination(p, rootBase);
+}
+
 Proto *readImage(const uint8_t *data, size_t size) {
     Reader r = {0};
     r.end = data + size;
@@ -89,7 +478,15 @@ Proto *readImage(const uint8_t *data, size_t size) {
     } else {
         fail("not an ljbc image");
     }
-    return readProto(&r);
+    Proto *p = readProto(&r);
+    // The root proto is the whole body: bytes left over mean the image was
+    // padded, truncated in a way the run-length debug data hid, or spliced.
+    if (r.p != r.end) fail("trailing bytes");
+    // The chunk's closure is built without a parent, so it has no upvalue
+    // cells to point at: a root that declares one could only load a null
+    // Upval*.  No compiler output does this.
+    if (p->numUpvals != 0) fail("bad upvalue index");
+    return p;
 }
 
 Proto *readProto(Reader *r) {
@@ -97,6 +494,12 @@ Proto *readProto(Reader *r) {
     // makes this function throw part-way through: the temporary roots below
     // are a stack and an unwinding caller would otherwise leave it dirty.
     size_t rootBase = gcRootDepth();
+    // A constant tree can nest as deep as the image says.  Recursion is the
+    // simplest reader, so cap the depth rather than letting a 65535-deep
+    // image overflow the C stack.
+    if (r->depth >= MAX_PROTO_DEPTH)
+        readFail(rootBase, "proto nesting too deep");
+    r->depth++;
 
     // Zeroed: the fields below are filled in across several further
     // allocations (the upvalue array, then the constants, which may recurse
@@ -116,6 +519,10 @@ Proto *readProto(Reader *r) {
     p->numUpvals = r16(r);
     p->numConsts = r16(r);
     p->numOps = r16(r);
+    // A proto with no ops would make run() fetch past its code array.  Check
+    // it before any allocation, both for speed and so the message is the same
+    // for every zero-op image.
+    if (p->numOps == 0) readFail(rootBase, "empty code");
 
     p->upvals = malloc(p->numUpvals * sizeof(int16_t) + 1);
     if (!p->upvals) readFail(rootBase, "out of memory");
@@ -170,67 +577,15 @@ Proto *readProto(Reader *r) {
 
     size_t len = (size_t)p->numOps * 4;
     if (r->p + len > r->end) readFail(rootBase, "truncated bytecode");
-    p->code = malloc(len + 1);
+    p->code = malloc(len);
     if (!p->code) readFail(rootBase, "out of memory");
     memcpy(p->code, r->p, len);
     r->p += len;
 
-    // Validate every jump target once, here at load time, so the interpreter's
-    // hot jump handlers (JMP/JF/FPREP/FLOOP/FFLOOP) need no per-jump bounds
-    // check.  A jump's offset is pc-relative to the *next* instruction.
-    for (uint32_t i = 0; i < p->numOps; i++) {
-        const uint8_t *op = p->code + (size_t)i * 4;
-        switch (op[0]) {
-        case JMP: case JF: case FPREP: case FLOOP: case FFLOOP: case JNIL: case JT: {
-            uint16_t bc = (uint16_t)op[2] | ((uint16_t)op[3] << 8);
-            int32_t t = (int32_t)i + 1 + (int16_t)bc;
-            if (t < 0 || t >= (int32_t)p->numOps) readFail(rootBase, "pc out of range");
-            break;
-        }
-        // Constant indexes are validated here too, so the hot LOADK,
-        // GETFIELD/SETFIELD, and CLOSURE handlers skip their bounds checks.
-        // 0 is the nil constant (see readProto); CLOSURE additionally needs a
-        // real proto there.  LOADK/CLOSURE carry a 16-bit index; the field
-        // ops a single byte.
-        case LOADK: case CLOSURE: {
-            uint16_t bc = (uint16_t)op[2] | ((uint16_t)op[3] << 8);
-            if (bc > p->numConsts) readFail(rootBase, "constant index out of range");
-            if (op[0] == CLOSURE && (bc < 1 || !isKind(p->consts[bc], O_PRO)))
-                readFail(rootBase, "closure constant out of range");
-            break;
-        }
-        case GETFIELD: case SETFIELD: case SELF: case GETUPVSELF:
-        case ADDK: case SUBK: case MULK: case MODK:
-        case EQK: case LTK: case LEK: {
-            if (op[3] > p->numConsts) readFail(rootBase, "constant index out of range");
-            break;
-        }
-        case TFORCALL: {
-            // a..a+2 hold the iterator, its state and the control value; the
-            // handler writes results to b..b+c-1 and pads with nil, so both
-            // spans must be inside the frame.  c >= 1 keeps the nil test in
-            // the following JNIL meaningful.
-            uint32_t base = op[2], vars = op[3], n = op[4];
-            if (base + 2 >= REGS || n < 1 || vars + n > REGS)
-                readFail(rootBase, "generic-for register span out of range");
-            break;
-        }
-        // NEWREC's constant is the field-name list, so it has to be a string:
-        // the handler splits it on NUL and has no length of its own to check.
-        case NEWREC: {
-            // The field names are `op[2]` consecutive string constants
-            // starting at op[3]; the handler indexes them without bounds.
-            uint32_t first = op[3], nf = op[2];
-            if (first < 1 || nf < 1 || first + nf - 1 > p->numConsts)
-                readFail(rootBase, "record field list out of range");
-            for (uint32_t i = 0; i < nf; i++)
-                if (!isKind(p->consts[first + i], O_STR))
-                    readFail(rootBase, "record field name is not a string");
-            break;
-        }
-        default: break;
-        }
-    }
+    // Every operand is verified once here, so the interpreter's hot
+    // handlers can index registers, constants and upvalues without repeating
+    // the check (see verifyProto).
+    verifyProto(p, rootBase);
 
     // Debug info: the source position of each op, for error tracebacks (see
     // Proto:serialize).  Run-length encoded -- one run per stretch of ops
@@ -263,5 +618,6 @@ Proto *readProto(Reader *r) {
         }
     }
     gcPopRoot();
+    r->depth--;
     return p;
 }

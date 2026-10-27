@@ -22,8 +22,23 @@ typedef struct GcLink {
 #define GC_MIN_THRESHOLD (1 << 16)
 #endif
 
+// LJ_GC_STRESS: collect before every object allocation instead of on the heap
+// threshold.  A build passes -DLJ_GC_STRESS; gc.c then starts the threshold at
+// zero (gcReserve's `heapCount >= gcThreshold` is always true) and restores it
+// after each collection.  A root that exists only in a C local, or that is
+// written after a further allocation, is exercised on every step instead of
+// only when the threshold happens to trip.  The conservative C-stack scan is
+// what makes this safe on the native targets; a wasm build has no stack scan
+// and must not use it.  Expect a large slowdown: this is an invariant build,
+// not a benchmark build.
+
 #define GC_NCLASS 7
 #define GC_DIRECT 0xFF   // gcClass value for oversized malloc'd objects
+
+// The rounded byte size of each size class: what an object of that class costs,
+// for the collector's live-byte accounting (collectgarbage("count")).  Defined
+// in gc.c.
+extern const uint16_t gcClassSize[GC_NCLASS];
 
 // One megabyte of 16-byte-aligned slots, reached by a bump pointer, with a
 // bitmap that marks the slots where an allocated object starts.  The bitmap is
@@ -59,6 +74,10 @@ typedef struct GcBlock {
 } GcBlock;
 
 extern size_t heapCount, gcThreshold;
+// Live object bytes plus side buffers: what collectgarbage("count") reports.
+// Computed from the live lists on demand (gc_mark.c), so there is no counter to
+// drift when an allocation or a sweep fails halfway.
+size_t gcTotalBytes(void);
 extern GcBlock *gcClassBlocks[GC_NCLASS];
 extern GcBlock *gcBlocks, *gcBumpBlock, *gcFreeBlocks;
 extern void *gcBump, *gcBumpEnd;
@@ -73,8 +92,10 @@ extern size_t gcBlockMapMask;
 extern GcBlock *gcBlockCache;
 
 // Oversized objects are malloc'd outside the blocks; the array lists the
-// allocated ones and the hash covers them during a collection.
+// allocated ones and the hash covers them during a collection.  `gcDirectSize`
+// holds each entry's requested size, which the class byte cannot supply.
 extern GcLink **gcDirect;
+extern size_t *gcDirectSize;
 extern size_t gcDirectCount, gcDirectCap;
 
 // Live cdata objects: the finalizer pass visits only these instead of the heap.
