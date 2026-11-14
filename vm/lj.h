@@ -168,6 +168,20 @@ typedef struct Proto {
 
 enum { PF_NOOPT = 1, PF_HASFNEW = 2 };
 
+// An installed RBO program.  Owned by its Proto: retired versions stay on
+// `prev`/Proto.rboOld while frames may still run them, and are freed with the Proto.
+struct Rbo {
+    uint32_t *code, *map, *hint;
+    uint32_t ncode;            // code words, including wide payload words
+    Value *xk;
+    uint32_t nxk;              // XK[0] is NIL
+    uint32_t *osr;             // flat baseline-body-start, rbo-entry pairs
+    uint32_t nosr;
+    uint32_t framesize;
+    uint32_t deopts;
+    struct Rbo *prev;
+};
+
 typedef struct Upval {
     OBJ_HEADER;
     Value *v;         // stack slot while open, &closed after
@@ -251,6 +265,8 @@ typedef struct Frame {
     Value *func;
     int32_t nres;      // requested results; -1 = all
     uint8_t inrbo;
+    struct Rbo *rbo;   // the RBO this frame executes while inrbo; may be retired
+    const uint32_t *resume;  // RBO pc just past the pending call
 } Frame;
 
 typedef struct GState {
@@ -264,11 +280,16 @@ typedef struct GState {
     Upval *openupval;            // sorted by stack address, descending
     Value nextFn, ipairsAux, compilerFn;
 
+    Value vmTable, optHook, optLog;  // private optimizer interface
+    Value intrFns[10];               // native identity per INTR id
+    int optState;                    // 0 unloaded, 1 loaded, 2 disabled
+
     jmp_buf *errJmp;
     Value errValue;
 
     int callDepth;
-    int nativeRetCap;            // result capacity at the current native call
+    int nativeRetCap;                // result capacity at the current native call
+    int tierPaused;                  // no tier-up while an image initializes
     int tier, hot, hot2, jitLog;
     int tierBusy;
 } GState;
@@ -417,6 +438,12 @@ int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres);
 int interpLoop(int baseFrames);
 void interpMarkRoots(void);
 void tierUp(Proto *p, const uint32_t *pc);
+int verifyRbo(Proto *p, Rbo *r, char *msg, size_t cap);
+Value ljOpenVmTable(void);
+void ljBuildNatives(Value vm);
+int ljRboIntrinsic(int id, Value *args, int nargs, Value *ret);
+// main.c: loads the RBO bundle on first tier-up; sets G.optState.
+void loadOptBundle(void);
 
 int call(Value fn, Value *args, int nargs, Value *ret, int nres);
 int callBound(Value fn, Value *args, int nargs, Value *ret, int nres, int cap);

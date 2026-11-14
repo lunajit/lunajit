@@ -115,10 +115,11 @@
 --   Success is a no-op; failure deopts (frame.pc = map[pc], inrbo = 0) and increments
 --   rbo.deopts.  GNUM: R[a] is a number.  GNUM2: all three are numbers (b = c = a allowed).
 --   GSTR: interned string.  GTAB: table.  GNOMT: table whose meta is NULL.  GVAL: R[a] is
---   bit-for-bit identical to XK[d] (nil/boolean/number/string).  GFUN: R[a] is a closure whose
+--   bit-for-bit identical to XK[d] (any value: scalar, closure, native, FFun).  GFUN: R[a] is a closure whose
 --   proto equals the closure XK[d]'s proto.  GCT: R[a] is cdata whose ctype equals XK[d].
 -- XK: extra constants, 0-based 0..nxk-1; XK[0] is always nil and vm.install's `xk` array supplies
---   XK[1..].  Kinds: scalar for GVAL, closure for GFUN, ctype for GCT, and a Lua table
+--   XK[1..].  Kinds: any immutable identity for GVAL (scalars, closures, Native/FFun
+--   values for intrinsic callees), closure for GFUN, ctype for GCT, and a Lua table
 --   { offset = <u32>, ct = <ctype> } for CDGET/CDSET.
 -- F-ops (unchecked numeric; operands must satisfy the dominating guards, else behavior is
 --   undefined): FADD FSUB FMUL FDIV FMOD FPOW a b c; FADDK FSUBK FMULK FDIVK FMODK a b c (R[b] op
@@ -132,7 +133,8 @@
 --   Rbo.hint[pc]); CDGET/CDSET a b c (phase 7 only; c = field descriptor XK[c]).
 -- Calls: CALLL a b c = CALL semantics with R[a] proven a closure (a non-closure deopts);
 --   INTR a b c: c = intrinsic id, arguments as CALL (b-1 from R[a+1], b = 0 to top), exactly one
---   result in R[a]; an intrinsic precondition failure deopts.  Ids: 0 string.byte(s,i),
+--   result in R[a]; an intrinsic precondition failure deopts.  R[a] must be bit-identical to the
+--   value vm.natives mapped to that id, else INTR deopts.  Ids: 0 string.byte(s,i),
 --   1 math.floor, 2 math.ceil, 3 math.sqrt, 4 math.abs, 5 math.min(x,y), 6 math.max(x,y),
 --   7 type(v), 8 string.sub(s,i,j), 9 select('#',...).  RBO call ops never collect cfb.
 -- Fused (flag wide; the next u32 is a payload word, not an instruction): GCALL a b c stores

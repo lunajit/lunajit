@@ -242,6 +242,50 @@ end
 	return table.concat(parts)
 end
 
+--- The optimizer bundle: `lj.ops` plus every src/opt module that currently
+--- exists, ending in src/opt/init.lua, which receives `vm` as its argument.
+--- Missing modules are skipped so phase 5 can land incrementally; without an
+--- init.lua the image is a stub that simply leaves tiering disabled.
+local OPT_MODULES = {
+	"decode", "types", "hoist", "lower", "inline", "fuse", "emit", "init",
+}
+
+---@param path string
+---@return boolean
+local function fileExists(path)
+	local f = io.open(path, "r")
+	if not f then return false end
+	f:close()
+	return true
+end
+
+---@return string source of the optimizer bundle
+local function optBundle()
+	local parts = { "-- The lj RBO optimizer, bundled into one chunk; generated, do not edit.\n" }
+	parts[#parts + 1] = "package = package or { preload = {} }\n"
+	parts[#parts + 1] = "package.preload['lj.ops'] = function()\n" .. readFile("src/ops.lua") .. "\nend\n"
+	for _, mod in ipairs(OPT_MODULES) do
+		local path = "src/opt/" .. mod .. ".lua"
+		if fileExists(path) then
+			parts[#parts + 1] = "package.preload['lj.opt." .. mod .. "'] = function()\n"
+			parts[#parts + 1] = readFile(path)
+			parts[#parts + 1] = "\nend\n"
+		end
+	end
+	if fileExists("src/opt/init.lua") then
+		parts[#parts + 1] = [=[
+local vm = ...
+require("lj.opt.init")(vm)
+]=]
+	else
+		parts[#parts + 1] = [=[
+local vm = ...
+vm.log("opt unavailable")
+]=]
+	end
+	return table.concat(parts)
+end
+
 --- Compiles the standard library bundle (run before the user's chunk) and the
 --- compiler bundle (loaded on demand for load()/loadstring()) into the images
 --- the VM embeds.
@@ -250,6 +294,7 @@ local function embed(out)
 	writeImages({
 		{ name = "STDLIB", bytes = compileSource(stdlibBundle(), "<stdlib>"):bytecode({ debug = false }) },
 		{ name = "COMPILER", bytes = compileSource(compilerBundle(), "<compiler>"):bytecode({ debug = false }) },
+		{ name = "OPT", bytes = compileSource(optBundle(), "<opt>"):bytecode({ debug = false }) },
 	}, out)
 end
 

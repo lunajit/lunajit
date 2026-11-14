@@ -149,6 +149,14 @@ static void releaseFields(GCHead *o) {
         Proto *p = (Proto *)o;
         free(p->uvdesc); free(p->k); free(p->code); free(p->hint);
         free(p->lines); free(p->cols); free(p->cfb);
+        Rbo *r = p->rbo;
+        while (r || (r = p->rboOld)) {
+            Rbo *next = r->prev;
+            free(r->code); free(r->map); free(r->hint);
+            free(r->xk); free(r->osr); free(r);
+            if (r == p->rboOld) p->rboOld = NULL;
+            r = next;
+        }
         break;
     }
     case O_CT: free(((CType *)o)->fields); free(((CType *)o)->sig); break;
@@ -314,6 +322,10 @@ static void markChildren(GCHead *o) {
         if (p->name) gcMarkObj(p->name);
         for (uint32_t i = 0; i <= p->nk; i++) gcMarkValue(p->k[i]);
         if (p->cfb) for (uint32_t i = 0; i < p->ncallsites; i++) gcMarkValue(p->cfb[i]);
+        for (Rbo *r = p->rbo; r; r = r->prev)
+            for (uint32_t i = 0; i < r->nxk; i++) gcMarkValue(r->xk[i]);
+        for (Rbo *r = p->rboOld; r; r = r->prev)
+            for (uint32_t i = 0; i < r->nxk; i++) gcMarkValue(r->xk[i]);
         break;
     }
     case O_UPV: {

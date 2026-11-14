@@ -346,6 +346,191 @@ static void verifyProto(Reader *r, Proto *p) {
         readFail(r, "code does not end in a terminator");
 }
 
+// Validate an RBO program against the proto it belongs to.  Unlike the image
+// verifier this allows the runtime-only ops; it returns 0 or -1 with a message.
+int verifyRbo(Proto *p, Rbo *r, char *msg, size_t cap) {
+    uint32_t n = r->ncode, fs = r->framesize;
+    if (n == 0) { snprintf(msg, cap, "empty RBO code"); return -1; }
+    if (fs > 250) { snprintf(msg, cap, "RBO frame too large"); return -1; }
+    if (fs < p->framesize) { snprintf(msg, cap, "RBO frame smaller than proto frame"); return -1; }
+    uint8_t *payload = calloc(n, 1);
+    if (!payload) { snprintf(msg, cap, "out of memory"); return -1; }
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t ins = r->code[i], op = ins & 0xFF;
+        if (op >= OP_COUNT) { snprintf(msg, cap, "bad RBO opcode %u at %u", op, i); goto bad; }
+        if (opInfo[op].flags & LJ_OPF_WIDE) {
+            if (i + 1 >= n) { snprintf(msg, cap, "truncated wide op at %u", i); goto bad; }
+            payload[i + 1] = 1;
+            i++;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (payload[i]) continue;
+        uint32_t ins = r->code[i], op = ins & 0xFF;
+        const OpInfo *oi = &opInfo[op];
+        uint32_t a = (ins >> 8) & 0xFF, b = (ins >> 16) & 0xFF, c = (ins >> 24) & 0xFF;
+        uint32_t d = ins >> 16;
+        int hasd = (oi->b == LJ_MODE_NONE && oi->c != LJ_MODE_NONE);
+        uint32_t mapv = r->map[i];
+        if (mapv & 0x80000000u) { snprintf(msg, cap, "inline map unsupported at %u", i); goto bad; }
+        if (mapv >= p->ncode) { snprintf(msg, cap, "map out of range at %u", i); goto bad; }
+        if (r->hint[i] && 0) {}
+#define REGOK(x) ((x) < fs)
+#define KOK(x) ((x) <= p->nk)
+#define KNN(x) ((x) >= 1 && (x) <= p->nk)
+#define FAILAT(...) do { snprintf(msg, cap, __VA_ARGS__); goto bad; } while (0)
+        if (oi->a == LJ_MODE_NONE) { if (a) FAILAT("unused A at %u", i); }
+        else if (oi->a == LJ_MODE_DST || oi->a == LJ_MODE_REG) { if (!REGOK(a)) FAILAT("A out of range at %u", i); }
+        else if (oi->a == LJ_MODE_BASE) {
+            int wide = (op == OP_JMP || op == OP_UCLO || op == OP_LOOP);
+            if (wide ? a > fs : a >= fs) FAILAT("A base out of range at %u", i);
+        } else if (oi->a != LJ_MODE_NONE) FAILAT("bad A mode at %u", i);
+        if (hasd) {
+            switch (oi->c) {
+            case LJ_MODE_REG: if (!REGOK(d)) FAILAT("D reg out of range at %u", i); break;
+            case LJ_MODE_BASE: if (d > fs) FAILAT("D base out of range at %u", i); break;
+            case LJ_MODE_K: if (!KOK(d)) FAILAT("D K out of range at %u", i); break;
+            case LJ_MODE_KN: if (!KNN(d) || !isNum(p->k[d])) FAILAT("D not a number at %u", i); break;
+            case LJ_MODE_KS: if (!KNN(d) || !isKind(p->k[d], O_STR)) FAILAT("D not a string at %u", i); break;
+            case LJ_MODE_KP: if (d > 2) FAILAT("bad primitive at %u", i); break;
+            case LJ_MODE_UV: if (d >= p->nupvals) FAILAT("D uv out of range at %u", i); break;
+            case LJ_MODE_PROTO: if (!KNN(d) || !isKind(p->k[d], O_PRO)) FAILAT("D not a proto at %u", i); break;
+            case LJ_MODE_JMP: {
+                int64_t t = (int64_t)i + 1 + ((int32_t)d - 0x8000);
+                if (t < 0 || t >= (int64_t)n) FAILAT("D branch out of range at %u", i);
+                if (payload[t]) FAILAT("D branch into payload at %u", i);
+                break;
+            }
+            case LJ_MODE_XK: if (d >= r->nxk) FAILAT("D xk out of range at %u", i); break;
+            default: break;
+            }
+            if (oi->b != LJ_MODE_NONE) FAILAT("bad AD shape at %u", i);
+        } else {
+            if (oi->b == LJ_MODE_NONE) { if (b) FAILAT("unused B at %u", i); }
+            else switch (oi->b) {
+            case LJ_MODE_REG: if (!REGOK(b)) FAILAT("B reg out of range at %u", i); break;
+            case LJ_MODE_BASE: if (b > fs) FAILAT("B base out of range at %u", i); break;
+            case LJ_MODE_K: if (!KOK(b)) FAILAT("B K out of range at %u", i); break;
+            case LJ_MODE_KN: if (!KNN(b) || !isNum(p->k[b])) FAILAT("B not a number at %u", i); break;
+            case LJ_MODE_KS: if (!KNN(b) || !isKind(p->k[b], O_STR)) FAILAT("B not a string at %u", i); break;
+            case LJ_MODE_XK: if (b >= r->nxk) FAILAT("B xk out of range at %u", i); break;
+            default: break;
+            }
+            if (oi->c == LJ_MODE_NONE) { if (c) FAILAT("unused C at %u", i); }
+            else switch (oi->c) {
+            case LJ_MODE_REG: if (!REGOK(c)) FAILAT("C reg out of range at %u", i); break;
+            case LJ_MODE_BASE: if (c > fs) FAILAT("C base out of range at %u", i); break;
+            case LJ_MODE_K: if (!KOK(c)) FAILAT("C K out of range at %u", i); break;
+            case LJ_MODE_KN: if (!KNN(c) || !isNum(p->k[c])) FAILAT("C not a number at %u", i); break;
+            case LJ_MODE_KS: if (!KNN(c) || !isKind(p->k[c], O_STR)) FAILAT("C not a string at %u", i); break;
+            case LJ_MODE_KP: if (c > 2) FAILAT("bad primitive at %u", i); break;
+            case LJ_MODE_UV: if (c >= p->nupvals) FAILAT("C uv out of range at %u", i); break;
+            case LJ_MODE_PROTO: if (!KNN(c) || !isKind(p->k[c], O_PRO)) FAILAT("C not a proto at %u", i); break;
+            case LJ_MODE_JMP: {
+                int64_t t = (int64_t)i + 1 + ((int32_t)c - 0x8000);
+                if (t < 0 || t >= (int64_t)n) FAILAT("C branch out of range at %u", i);
+                if (payload[t]) FAILAT("C branch into payload at %u", i);
+                break;
+            }
+            case LJ_MODE_XK: if (c >= r->nxk) FAILAT("C xk out of range at %u", i); break;
+            default: break;
+            }
+        }
+        if (oi->flags & LJ_OPF_PAIRJMP) {
+            if (i + 2 > n || payload[i + 1] || (r->code[i + 1] & 0xFF) != OP_JMP)
+                FAILAT("compare not followed by JMP at %u", i);
+        }
+        if (oi->flags & LJ_OPF_WIDE) {
+            uint32_t w = r->code[i + 1];
+            if (w < 1 || w > p->nk || !isKind(p->k[w], O_STR))
+                FAILAT("bad payload K at %u", i);
+            if (r->map[i + 1] != mapv)
+                FAILAT("payload map mismatch at %u", i);
+        }
+        switch (op) {
+        case OP_KNIL: if (d < a || d >= fs) FAILAT("KNIL range at %u", i); break;
+        case OP_CAT: if (b > c || c >= fs) FAILAT("CAT range at %u", i); break;
+        case OP_CALL: case OP_CALLT: case OP_CALLL: case OP_GCALL:
+            if (a >= fs) FAILAT("call base at %u", i);
+            if (b && a + b > fs) FAILAT("call args at %u", i);
+            if (op != OP_CALLT && c > 1 && a + c - 2 >= fs) FAILAT("call results at %u", i);
+            break;
+        case OP_RET:
+            if (a > fs) FAILAT("RET base at %u", i);
+            if (d && a + d - 1 > fs) FAILAT("RET results at %u", i);
+            break;
+        case OP_RET1: if (a >= fs) FAILAT("RET1 register at %u", i); break;
+        case OP_VARG: if (a >= fs || (b && a + b - 1 > fs)) FAILAT("VARG range at %u", i); break;
+        case OP_SETLIST: {
+            if (a >= fs || (b && a + b > fs)) FAILAT("SETLIST range at %u", i);
+            double st = isNum(p->k[c]) ? asNum(p->k[c]) : 0;
+            if (!(st >= 1.0 && st <= 4294967295.0) || (double)(uint32_t)st != st)
+                FAILAT("SETLIST start at %u", i);
+            break;
+        }
+        case OP_ITERC:
+            if (a < 3 || a >= fs || b < 2 || a + b - 2 >= fs || c != 3)
+                FAILAT("ITERC range at %u", i);
+            break;
+        case OP_ITERN: case OP_ITERI:
+            if (a < 3 || a >= fs) FAILAT("iterator base at %u", i);
+            break;
+        case OP_SELF: if (a + 1 >= fs || b >= fs) FAILAT("SELF range at %u", i); break;
+        case OP_TNEW: if (c > 20) FAILAT("TNEW hint at %u", i); break;
+        case OP_ISEQP: case OP_ISNEP: if (d > 2) FAILAT("bad primitive at %u", i); break;
+        case OP_ISEQK: case OP_ISNEK:
+            if (d < 1 || d > p->nk || !(isNum(p->k[d]) || isKind(p->k[d], O_STR)))
+                FAILAT("comparison K at %u", i);
+            break;
+        case OP_KGET:
+            if (d <= p->nk && isKind(p->k[d], O_PRO)) FAILAT("KGET proto at %u", i);
+            break;
+        case OP_MOV2:
+            if (a + 1 >= fs || d + 1 >= fs) FAILAT("MOV2 range at %u", i);
+            break;
+        case OP_INTR:
+            if (a >= fs || (b && a + b > fs) || c > 9) FAILAT("INTR range/id at %u", i);
+            break;
+        case OP_GVAL:
+            if (d >= r->nxk) FAILAT("GVAL xk at %u", i);
+            break;
+        case OP_GFUN:
+            if (d < 1 || d >= r->nxk || !isKind(r->xk[d], O_CLO)) FAILAT("GFUN xk at %u", i);
+            break;
+        case OP_GCT:
+            if (d < 1 || d >= r->nxk || !isKind(r->xk[d], O_CT)) FAILAT("GCT xk at %u", i);
+            break;
+        case OP_CDGET: case OP_CDSET: {
+            if (c >= r->nxk || !isKind(r->xk[c], O_TAB)) FAILAT("CD descriptor at %u", i);
+            Table *dt = (Table *)asObj(r->xk[c]);
+            Value off = tabGet(dt, str("offset")), ct = tabGet(dt, str("ct"));
+            if (!isNum(off) || !isKind(ct, O_CT)) FAILAT("CD descriptor shape at %u", i);
+            break;
+        }
+        default: break;
+        }
+#undef REGOK
+#undef KOK
+#undef KNN
+#undef FAILAT
+    }
+    for (uint32_t i = 0; i < r->nosr; i++)
+        if (r->osr[i * 2 + 1] < n && payload[r->osr[i * 2 + 1]]) {
+            snprintf(msg, cap, "osr entry is a payload word");
+            goto bad;
+        }
+    if (payload[n - 1]) { snprintf(msg, cap, "code ends in payload"); goto bad; }
+    if (!(opInfo[r->code[n - 1] & 0xFF].flags & LJ_OPF_TERM)) {
+        snprintf(msg, cap, "RBO does not end in a terminator");
+        goto bad;
+    }
+    free(payload);
+    return 0;
+bad:
+    free(payload);
+    return -1;
+}
+
 static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, int isRoot) {
     if (++r->depth > MAX_PROTO_DEPTH) readFail(r, "proto nesting too deep");
 
