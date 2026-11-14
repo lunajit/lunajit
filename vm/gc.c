@@ -1,5 +1,4 @@
-// lj — generational non-moving mark/sweep: 64 KiB pages, sticky marks, lazy
-// per-page sweep, conservative C-stack scan plus precise interpreter roots.
+// lj — generational mark/sweep: 64 KiB pages, sticky marks, lazy sweep, conservative C stack.
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdlib.h>

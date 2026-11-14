@@ -1,14 +1,28 @@
-// lj — the C natives behind the standard library.  openLibs builds the
-// primitive table; src/stdlib/init.lua decides what becomes public.
-
+// lj — the C natives; openLibs builds the primitive table, the stdlib publishes what is public.
+//
+// Phase-5 RBO vm table (private to the opt image; src/opt owns the optimizer, this file its
+// natives).  The opt image (LJ_IMG_OPT, entry src/opt/init.lua) is loaded lazily on the first
+// tierUp with LJ_TIER >= 1, receives vm as its chunk argument and calls vm.onhot(handler).
+//   code/hints(fn)->u32[] 1-based; k(fn)->K[1..nk]; cfb(fn)->Value[1..ncallsites]
+//   proto(fn|proto)->{numparams,isvararg,framesize,nupvals,uvdesc,nested,lines,cols,name,chunk,ncode,nk,recompiles}
+//   rbo(fn)->nil|{code,map,hint,xk,osr,framesize,deopts,prev}
+//   install(fn,code,map,xk,osr,framesize)->true|false,err
+//   natives=[native Value -> id 0..9]; jit=false; onhot(fn); log(s) writes s+"\n" to stderr;
+//   layout and rt are empty until phase 6; mcode is absent until phase 6.
+// XK is 0-based (XK[0]=nil; the Lua xk array supplies XK[1..]); map/osr/xk/framesize encoding is
+// in src/ops.lua.  install validates modes/ranges (RBO ops allowed), map length==code length,
+// normal map entries<ncode, XK kinds per op, framesize>=Proto.framesize and <=250, then moves the
+// old Rbo to rboOld.  tierUp calls handler(fn,pc) under pcall with G.tierBusy=1 and sets PF_NOOPT
+// on error; LJ_JITLOG logs "rbo ok/fail <chunk>:<line> [reason]" and
+// "deopt <chunk>:<line> rbopc=<n>"; 32 deopts clear p->rbo, bump recompiles and set
+// p->hot = threshold << recompiles; 3 recompiles set PF_NOOPT.
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "lj.h"
 
-// The old fixed native result bound; retained as a local buffer size, not a
-// result limit (nativeRetCap states the real capacity at each call).
+// Old fixed native result bound; now only a local buffer size (nativeRetCap is authoritative).
 #define LJ_NRET 256
 
 Value ljTypeStrs[7];

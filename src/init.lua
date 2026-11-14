@@ -133,10 +133,10 @@ local function genops(out)
 		["_"] = "LJ_MODE_NONE", dst = "LJ_MODE_DST", reg = "LJ_MODE_REG", base = "LJ_MODE_BASE",
 		k = "LJ_MODE_K", kn = "LJ_MODE_KN", ks = "LJ_MODE_KS", kp = "LJ_MODE_KP",
 		lit = "LJ_MODE_LIT", jmp = "LJ_MODE_JMP", uv = "LJ_MODE_UV", proto = "LJ_MODE_PROTO",
-		cnt = "LJ_MODE_CNT",
+		cnt = "LJ_MODE_CNT", xk = "LJ_MODE_XK",
 	}
 	local flagOrder = { { "pairjmp", "LJ_OPF_PAIRJMP" }, { "rbo", "LJ_OPF_RBO" },
-		{ "term", "LJ_OPF_TERM" }, { "call", "LJ_OPF_CALL" } }
+		{ "term", "LJ_OPF_TERM" }, { "call", "LJ_OPF_CALL" }, { "wide", "LJ_OPF_WIDE" } }
 	local rows = {}
 	for i, op in ipairs(ops) do
 		local flags = {}
@@ -159,12 +159,14 @@ local function genops(out)
 // Operand modes; src/ops.lua is the normative description.
 typedef enum {
 	LJ_MODE_NONE = 0, LJ_MODE_DST, LJ_MODE_REG, LJ_MODE_BASE, LJ_MODE_K, LJ_MODE_KN,
-	LJ_MODE_KS, LJ_MODE_KP, LJ_MODE_LIT, LJ_MODE_JMP, LJ_MODE_UV, LJ_MODE_PROTO, LJ_MODE_CNT
+	LJ_MODE_KS, LJ_MODE_KP, LJ_MODE_LIT, LJ_MODE_JMP, LJ_MODE_UV, LJ_MODE_PROTO, LJ_MODE_CNT,
+	LJ_MODE_XK
 } LjOpMode;
 #define LJ_OPF_PAIRJMP 0x01u  // must be followed by JMP
 #define LJ_OPF_RBO     0x02u  // runtime-only micro-op; images reject it
 #define LJ_OPF_TERM    0x04u  // never falls through
 #define LJ_OPF_CALL    0x08u  // call site: the loader assigns a cfb index
+#define LJ_OPF_WIDE    0x10u  // RBO only: the next u32 word is a payload
 #define LJ_OPS(OP) \
 ]])
 	f:write(table.concat(rows, " \\\n"))

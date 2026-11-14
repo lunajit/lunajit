@@ -1,5 +1,4 @@
-// lj — the T0 bytecode interpreter: computed-goto dispatch over 32-bit words.
-// Lua frames live in G.stack; hint words hold operand payloads and type masks.
+// lj — the T0 interpreter: computed-goto dispatch; frames in G.stack; hint ICs in Proto.hint.
 
 #include <math.h>
 #include <stdlib.h>
@@ -273,8 +272,7 @@ static Value lenValue(Value x) {
     return NIL;
 }
 
-// A `ffi.ptr(ffi.u8)` indexed by an integer reads one byte: one load, no
-// per-byte CDataRef allocation.
+// A `ffi.ptr(ffi.u8)` indexed by an integer reads one byte with no CDataRef allocation.
 static inline bool getByteCdata(Value t, Value k, Value *out) {
     if (!isKind(t, O_CD) || !isNum(k)) return false;
     CData *cdata = (CData *)asObj(t);
@@ -526,8 +524,7 @@ int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
     return interpLoop(baseFrames);
 }
 
-// The open-upvalue list is sorted by descending stack address; one compare
-// decides whether anything closes at this level on every return.
+// One sorted list, descending by stack address; one compare decides whether anything closes.
 static inline void closeAt(Value *level) {
     if (G.openupval && G.openupval->v >= level) closeUpvals(level);
 }
