@@ -363,12 +363,6 @@ void gcDrainFinalizers(void);
 void gcShutdown(void);
 void interpMarkRoots(void);
 
-// Temporary roots for the loader/boot path, between collections only.
-void gcPushRoot(void *obj);
-void gcPopRoot(void);
-size_t gcRootDepth(void);
-void gcRootSetDepth(size_t depth);
-
 // Table stores funnel through this so the barrier has one home.
 static inline void tableStore(Table *t, Value *slot, Value v) {
     gcSet(&t->head, slot, v);

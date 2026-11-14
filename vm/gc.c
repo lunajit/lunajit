@@ -4,7 +4,6 @@
 // pages, a minor marks roots plus the remembered set and queues young pages.
 // Sweep is lazy per page.  The C stack is scanned conservatively (registers via
 // setjmp); interpMarkRoots() supplies the interpreter's precise roots.
-// The API in gc.h is stable for the phase 2/4 cutovers.
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -394,22 +393,8 @@ void gcAtMark(void (*fn)(void)) { if (markHookCount == 16) fail("gc: too many ma
 void gcAtSweep(void (*fn)(void)) { if (sweepHookCount == 8) fail("gc: too many sweep hooks"); sweepHooks[sweepHookCount++] = fn; }
 void gcAtShutdown(void (*fn)(void)) { if (shutdownFnCount == 16) fail("gc: too many shutdown hooks"); shutdownFns[shutdownFnCount++] = fn; }
 
-// Loader/boot temporary roots: objects under construction that a precise root
-// slot does not name yet.  The conservative stack scan cannot see a value that
-// lives only in a malloc'd parse tree, so the loader brackets those phases.
-static GCHead **tempRoots; static size_t tempCount, tempCap;
-void gcPushRoot(void *obj) {
-    if (tempCount == tempCap) {
-        size_t cap = tempCap ? tempCap * 2 : 64;
-        GCHead **grown = realloc(tempRoots, cap * sizeof *grown);
-        if (!grown) fail("out of memory");
-        tempRoots = grown; tempCap = cap;
-    }
-    tempRoots[tempCount++] = obj;
-}
-void gcPopRoot(void) { if (tempCount) tempCount--; }
-size_t gcRootDepth(void) { return tempCount; }
-void gcRootSetDepth(size_t depth) { if (depth < tempCount) tempCount = depth; }
+// Loader/boot temporary roots were removed with the conservative stack scan:
+// a live Value or object pointer in a C local is found by markCStack.
 typedef struct FinNode { Value fin, target; struct FinNode *next; } FinNode;
 static FinNode *finQueue;
 static bool queueFinalizer(GCHead *o) {
@@ -485,7 +470,6 @@ static void collect(bool forceMajor) {
     if (major) gcEpoch ^= 3;
     grayLen = 0; grayOverflow = false; markCount = markedBytes = 0;
     for (int i = 0; i < rootCount; i++) gcMarkValue(*roots[i]);
-    for (size_t i = 0; i < tempCount; i++) gcMarkObj(tempRoots[i]);
     for (FinNode *node = finQueue; node; node = node->next)
         gcMarkValue(node->fin), gcMarkValue(node->target);
     for (int i = 0; i < markHookCount; i++) markHooks[i]();
@@ -567,7 +551,7 @@ void gcShutdown(void) {
     for (size_t i = 0; i < largeCount; i++) {
         releaseFields(large[i].o); free(large[i].o);
     }
-    free(large); free(remembered); free(pageTab); free(finList); free(tempRoots);
+    free(large); free(remembered); free(pageTab); free(finList);
     if (gray != grayInline) free(gray);
     for (int c = 0; c < NCLASS; c++) sweepHead[c] = curPage[c] = freePages[c] = NULL;
     large = NULL; largeCount = largeCap = 0;

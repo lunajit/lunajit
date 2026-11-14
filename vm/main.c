@@ -60,15 +60,14 @@ static int runImage(const uint8_t *data, size_t size, const char *name,
         data = (const uint8_t *)s->data;
         size = s->len;
     }
-    size_t base = gcRootDepth();
-    if (isObj(bc)) gcPushRoot(asObj(bc));
+    // A compiled source image is a GC string; keep the tagged Value live while
+    // readImage allocates the proto tree.
+    volatile Value keepBc = bc;
     Proto *proto = readImage(data, size);
-    gcPushRoot(proto);
     tagProto(proto, name);
     Closure *cl = newClosure(proto);
-    gcPushRoot(cl);
     int n = call(obj(cl), args, nargs, ret, 1);
-    gcRootSetDepth(base);
+    (void)keepBc;
     return n;
 }
 

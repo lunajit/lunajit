@@ -21,7 +21,6 @@ typedef struct Reader {
     uint16_t poolCount;
     int debug;
     uint32_t depth;
-    size_t roots;
 } Reader;
 
 // Operand modes and flags, straight from the generated table.
@@ -34,7 +33,7 @@ static const OpInfo opInfo[] = {
 
 static void readFail(Reader *r, const char *msg) __attribute__((noreturn));
 static void readFail(Reader *r, const char *msg) {
-    gcRootSetDepth(r->roots);
+    (void)r;
     fail(msg);
 }
 
@@ -374,7 +373,6 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
     if (ncode == 0 || ncode > MAX_IMAGE_CODE) readFail(r, "bad code length");
 
     Proto *p = gcAllocZeroed(sizeof(Proto), O_PRO);
-    gcPushRoot(p);
     p->numparams = numparams;
     p->isvararg = isvararg;
     p->framesize = framesize;
@@ -475,7 +473,6 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
     for (uint32_t i = 0; i < ncode; i++)
         if ((p->code[i] & 0xFF) == OP_FNEW) p->pflags |= PF_HASFNEW;
 
-    gcPopRoot();
     r->depth--;
     return p;
 }
@@ -485,7 +482,6 @@ Proto *readImage(const uint8_t *data, size_t size) {
     memset(&r, 0, sizeof r);
     r.p = data;
     r.end = data + size;
-    r.roots = gcRootDepth();
     if (size < 6 || memcmp(data, "ljb4", 4) != 0) readFail(&r, "not an ljb4 image");
     r.p += 4;
     uint8_t flags = r8(&r);
@@ -552,33 +548,33 @@ Value toBytecode(Value src, Value name, Value *err) {
 
 static Proto *readImageSafe(Str *bytes, Value *err) {
     jmp_buf jb, *prev = G.errJmp;
-    size_t base = gcRootDepth();
     G.errJmp = &jb;
     if (setjmp(jb)) {
         G.errJmp = prev;
-        gcRootSetDepth(base);
         *err = G.errValue;
         return NULL;
     }
+    // The result's constants point into this string; the tagged Value keeps
+    // the image alive if the compiler does not keep the argument live.
+    volatile Value keep = obj(bytes);
     Proto *proto = readImage((const uint8_t *)bytes->data, bytes->len);
+    (void)keep;
     G.errJmp = prev;
     return proto;
 }
 
 static Closure *closureFromProto(Proto *proto, Value *err) {
     jmp_buf jb, *prev = G.errJmp;
-    size_t base = gcRootDepth();
-    gcPushRoot(proto);
     G.errJmp = &jb;
     if (setjmp(jb)) {
         G.errJmp = prev;
-        gcRootSetDepth(base);
         *err = G.errValue;
         return NULL;
     }
+    volatile Proto *keep = proto;
     Closure *cl = newClosure(proto);
     tagProto(proto, "=(load)");
-    gcPopRoot();
+    (void)keep;
     G.errJmp = prev;
     return cl;
 }
@@ -590,34 +586,30 @@ int nativeLoad(Value *args, int nargs, Value *ret) {
     Value bc = toBytecode(ARG(0), ARG(1), &err);
     if (isNil(bc)) { RET(0, NIL); RET(1, err); return 2; }
 
-    size_t base = gcRootDepth();
-    gcPushRoot(asObj(bc));
+    volatile Value keepBc = bc;
     Value imageErr = NIL;
     Proto *proto = readImageSafe((Str *)asObj(bc), &imageErr);
     if (!proto && hasImageMagic(input) && looksLikeSource(input)) {
-        gcPopRoot();
         Value sourceErr = NIL;
         Value recompiled = compileSource(ARG(0), ARG(1), &sourceErr);
         if (!isNil(recompiled)) {
             bc = recompiled;
-            gcPushRoot(asObj(bc));
+            keepBc = bc;
             proto = readImageSafe((Str *)asObj(bc), &imageErr);
         }
     }
     if (!proto) {
-        gcRootSetDepth(base);
         RET(0, NIL);
         RET(1, imageErr);
         return 2;
     }
     Closure *cl = closureFromProto(proto, &err);
     if (!cl) {
-        gcRootSetDepth(base);
         RET(0, NIL);
         RET(1, err);
         return 2;
     }
-    gcRootSetDepth(base);
+    (void)keepBc;
     RET(0, obj(cl));
     return 1;
 }

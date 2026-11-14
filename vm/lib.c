@@ -503,7 +503,6 @@ Value openLibs(void) {
     ctInitBuiltins();
 
     Table *prims = newTable();
-    gcPushRoot(prims);
     for (size_t i = 0; i < sizeof NATIVES / sizeof *NATIVES; i++) {
         Native *fn = newNative(NATIVES[i].fn);
         Table *dst = prims;
@@ -545,6 +544,5 @@ Value openLibs(void) {
     Value arch = str("wasm32");
 #endif
     tabSet((Table *)asObj(ffiLib), str("arch"), arch);
-    gcPopRoot();
     return obj(prims);
 }
