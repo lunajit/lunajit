@@ -3,7 +3,7 @@
 #include <string.h>
 
 #include "bytecode.h"
-#include "cdata.h"
+#include "ffi.h"
 #include "call.h"
 #include "convert.h"
 #include "error.h"
@@ -502,7 +502,7 @@ static int runEngine(Closure *cl, Value *args, int nargs, Value *ret, int nres) 
         [MOVE] = &&L_MOVE, [LOADK] = &&L_LOADK,
         [GETTAB] = &&L_GETTAB, [SETTAB] = &&L_SETTAB,
         [GETFIELD] = &&L_GETFIELD, [SETFIELD] = &&L_SETFIELD,
-        [SELF] = &&L_SELF, [SETLISTK] = &&L_SETLISTK, [NEWREC] = &&L_NEWREC,
+        [SELF] = &&L_SELF, [SETLISTK] = &&L_SETLISTK,
         [NEWTAB] = &&L_NEWTAB, [LEN] = &&L_LEN,
         [NOT] = &&L_NOT, [UNM] = &&L_UNM, [BNOT] = &&L_BNOT,
         [ADD] = &&L_ADD, [SUB] = &&L_SUB, [MUL] = &&L_MUL,
@@ -1331,13 +1331,6 @@ L_SETLISTK: {
             curEf->ip = i;
             if (!isKind(R[a], O_TAB)) fail("attempt to index a non-table value");
             tabSetListPrefix(asObj(R[a]), &R[b], c, 1);
-            NEXT();
-        }
-L_NEWREC: {
-            curEf->ip = i;
-            // The values live in the frame, which is a GC root, so no extra
-            // rooting is needed across the allocations inside.
-            R[a + 1] = newRecord(R[a], &R[a + 2], 1, b, &p->consts[c]);
             NEXT();
         }
 // GETFIELD/SELF sit at the end of the handler list on purpose.  run() is one

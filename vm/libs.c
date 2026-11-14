@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "cdata.h"
+#include "ffi.h"
 #include "call.h"
 #include "convert.h"
 #include "error.h"
@@ -562,16 +562,16 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "fn", nativeFfiFn },
     { "ffi", "struct", nativeFfiStruct },
     { "ffi", "union", nativeFfiUnion },
-    { "ffi", "arraytype", nativeFfiArrayType },
+    { "ffi", "array", nativeFfiArray },
     { "ffi", "gc", nativeFfiGc },
     { "ffi", "sizeof", nativeFfiSizeof },
+    { "ffi", "alignof", nativeFfiAlignof },
+    { "ffi", "offsetof", nativeFfiOffsetof },
+    { "ffi", "istype", nativeFfiIsType },
+    { "ffi", "typeof", nativeFfiTypeof },
+    { "ffi", "cast", nativeFfiCast },
     { "ffi", "string", nativeFfiString },
     { "ffi", "addr", nativeFfiAddr },
-#if LJ_FFI_COMPAT
-    { "ffi", "_ctypeof", nativeFfiCTypeof },
-    { "ffi", "_ctypeinfo", nativeFfiCTypeInfo },
-    { "ffi", "_fieldoffset", nativeFfiFieldOffset },
-#endif
 };
 
 Value openLibs(void) {
@@ -658,9 +658,6 @@ Value openLibs(void) {
     Value arch = str("wasm32");
 #endif
     tabSet(asObj(ffiLib), str("arch"), arch);
-    // The build's compatibility gate, so the Lua front-end loads its modules
-    // only when the VM carries the matching introspection natives.
-    tabSet(asObj(ffiLib), str("_compat_enabled"), boo(LJ_FFI_COMPAT));
     gcPopRoot();
     return obj(prims);
 }

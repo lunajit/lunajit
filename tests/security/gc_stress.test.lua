@@ -147,7 +147,7 @@ test.it("a cdata reachable only through a closed upvalue is not finalized", func
 			return function() return p end
 		end
 		local ptr = mk(ffi.cast(ffi.ptr(ffi.i32), 777))
-		local big = mk(ffi.arraytype(ffi.u8, 512)())
+		local big = mk(ffi.array(ffi.u8, 512)())
 		collectgarbage('collect')
 		collectgarbage('collect')
 		ffi.gc(ptr(), nil)

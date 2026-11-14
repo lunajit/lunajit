@@ -1,6 +1,5 @@
 #include "call.h"
 
-#include "cdata.h"
 #include "error.h"
 #include "ffi.h"
 #include "interp.h"
@@ -80,9 +79,9 @@ static int callCore(Value fn, Value *args, int nargs, Value *ret, int nres, int 
     }
     if (isKind(fn, O_FFN)) {
         chargeCall();
-        int got = callForeign(asObj(fn), args, nargs, ret, nres);
+        int got = ffiCall(asObj(fn), args, nargs, ret);
         callDepth--;
-        return got;
+        return nres == 0 ? 0 : got;
     }
     if (isKind(fn, O_NAT)) {
         Native *native = asObj(fn);

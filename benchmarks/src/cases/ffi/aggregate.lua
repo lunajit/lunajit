@@ -20,9 +20,9 @@ return {
         local ffi = require("ffi")
 
         local N = 256
-        local I32Arr = ffi.arraytype(ffi.i32, N)
+        local I32Arr = ffi.array(ffi.i32, N)
         local Pair = ffi.struct({ { "x", ffi.i32 }, { "y", ffi.i32 } })
-        local PairArr = ffi.arraytype(Pair, N)
+        local PairArr = ffi.array(Pair, N)
         local U = ffi.union({ { "i", ffi.u32 }, { "f", ffi.f32 } })
 
         local ints = I32Arr()

@@ -736,7 +736,6 @@ local function regReadWrite(ins, reg)
 		return reg == b, reg == a
 	elseif op == Op.SELF then return reg == b, reg == a or reg == a + 1
 	elseif op == Op.SETLISTK then return reg == a or inRange(b, b + c - 1), false
-	elseif op == Op.NEWREC then return reg == a or inRange(a + 2, a + 1 + b), reg == a + 1
 	elseif op == Op.SETLIST then
 		return reg == a or reg >= b, false
 	elseif op == Op.JMP then return false, false

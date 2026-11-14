@@ -237,7 +237,7 @@ test.it("cdata reachable only through a closed upvalue survives collection", fun
 			return function() return p end
 		end
 		local ptr = mk(ffi.cast(ffi.ptr(ffi.i32), 777))    -- class-sized cdata
-		local big = mk(ffi.arraytype(ffi.u8, 512)())  -- oversized: the gcDirect path
+		local big = mk(ffi.array(ffi.u8, 512)())  -- oversized: the gcDirect path
 		collectgarbage('collect')
 		collectgarbage('collect')
 		ffi.gc(ptr(), nil)

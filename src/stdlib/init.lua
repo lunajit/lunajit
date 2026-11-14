@@ -1,9 +1,9 @@
 -- The parts of the standard library that do not need to be in C.  src/init.lua's
 -- stdlibBundle puts src/stdlib/*.lua into package.preload and appends this file
 -- as the chunk the VM runs before the user's, with the C primitives as its
--- argument; the modules below publish the globals.
+-- first argument and the LJ_COMPAT switch (true for `luajit`) as its second.
 
-local raw = ...
+local raw, compatSwitch = ...
 
 --- Loads the bundled module `name`, passing `...` on to it.  The preload entry
 --- is consumed, so a module is loaded once.
@@ -23,17 +23,14 @@ setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.t
 rawget, rawset, rawlen, rawequal = raw.rawget, raw.rawset, raw.rawlen, raw.rawequal
 collectgarbage, gcinfo = raw.collectgarbage, raw.gcinfo
 ffi = raw.ffi
--- The explicit "this is the lj VM" marker: unlike `ffi.cdef` it does not change
--- with the FFI compat gate, so runtime detection is `type(lj) == "table"`.
+-- The native API is the default.  The LuaJIT front-end is always loadable as
+-- require("ffi.luajit"); LJ_COMPAT=luajit (read once in vm/vm.c) additionally
+-- makes require("ffi") and the global resolve to it.
 lj = { version = "0.1.0", ffi = true }
 
 local libc = loadModule("ffi")
-if ffi._compat_enabled then
-	-- The compat natives and the Lua modules are gated together by the build;
-	-- a VM without them also has no bundled modules to load.
-	local cdef = loadModule("ffi_cdef", ffi).new(ffi)
-	loadModule("ffi_compat")(libc, cdef)
-end
+local luajitFfi = loadModule("luajit.ffi").new(raw.ffi, loadModule("luajit.cdef").new(raw.ffi))
+if compatSwitch then ffi = luajitFfi end
 loadModule("base", raw.rawtostring)
 -- src/stdlib/base.lua also publishes the `lj` marker table; keep the FFI
 -- capability flag on the same table after that assignment.
@@ -50,7 +47,8 @@ loadModule("format")
 loadModule("bit")
 local stream = loadModule("stream", libc)
 loadModule("io", libc, stream)
-loadModule("package")
+loadModule("package", ffi)
+package.preload["ffi.luajit"] = function() return luajitFfi end
 
 -- The compiler bundle is loaded lazily, possibly after user code has shadowed
 -- math.floor/math.ceil, so stash the unshadowed libc functions where those

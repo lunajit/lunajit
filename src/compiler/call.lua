@@ -17,27 +17,6 @@ local isMultiValue = constants.isMultiValue
 
 local compileExpr
 
---- The field names of a table constructor a call can build in place, as a run
---- of `count` consecutive string constants starting at one index, or nil when
---- the shape does not qualify.  The run is appended rather than interned
---- through constIdx because the runtime reads the names from that index up.
----@return number? firstIndex, number? count
-local function recordNames(ctx, node)
-	if node.type ~= "table" then return nil end
-	local fields = node.fields
-	local count = #fields
-	if count == 0 or count > 255 then return nil end
-	for i = 1, count do
-		if not fields[i].name then return nil end
-	end
-	if #ctx.chunk.constants + count > 255 then return nil end
-	local firstIndex = #ctx.chunk.constants + 1
-	for i = 1, count do
-		ctx.chunk.constants[firstIndex + i - 1] = fields[i].name
-	end
-	return firstIndex, count
-end
-
 --- Emit a value at `reg`, keeping the high-water mark in sync.
 local function compileInto(ctx, node, reg, nres)
 	reserveRegs(ctx, reg + 1)
@@ -50,22 +29,6 @@ end
 ---@param nres number  wanted result count, or MULTI
 local function emitCall(ctx, args, base, argBase, nres)
 	local argCount = #args
-	-- `X { foo = 5 }`: NEWREC hands the field values to the callee, which fills
-	-- a struct in place when it is one.  A callee that is not a struct ctype
-	-- gets exactly the table it would always have got.
-	if argCount == 1 and argBase == base + 1 then
-		local firstIndex, fieldCount = recordNames(ctx, args[1])
-		if firstIndex then
-			local fields = args[1].fields
-			for i = 1, fieldCount do
-				compileInto(ctx, fields[i].value, base + 1 + i, 1)
-			end
-			ctx.chunk:newRecord(base, fieldCount, firstIndex)
-			reserveRegs(ctx, base + 2)
-			ctx.chunk:call(base, 1, nres)
-			return
-		end
-	end
 	local nargs = (argBase - base - 1) + argCount
 	for i, arg in ipairs(args) do
 		local reg = argBase + i - 1

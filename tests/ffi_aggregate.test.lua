@@ -4,7 +4,7 @@
 --
 -- These cases run chunks in the VM (compiled from source here) and pin the
 -- observable behavior.  An array's element count is part of its C type
--- (`ffi.arraytype(base, n)`), never part of the cdata object: `ffi.sizeof`
+-- (`ffi.array(base, n)`), never part of the cdata object: `ffi.sizeof`
 -- recovers the whole size, `ffi.sizeof(a) / ffi.sizeof(base)` recovers the
 -- count, and `#a` is not a predefined operation.
 --
@@ -69,10 +69,10 @@ test.it("a fixed array ctype has C size and element alignment", function()
 	-- sizeof(i32[4]) == 16 and align == 4.  Alignment is observable through a
 	-- struct: u8 followed by the array pads to the array alignment.
 	test.equal(p([[
-		local A = ffi.arraytype(ffi.i32, 4)
-		print(ffi.sizeof(A), ffi.sizeof(A()), ffi.sizeof(ffi.arraytype(ffi.u8, 0)))
+		local A = ffi.array(ffi.i32, 4)
+		print(ffi.sizeof(A), ffi.sizeof(A()), ffi.sizeof(ffi.array(ffi.u8, 0)))
 		print(ffi.sizeof(ffi.struct({ { 'c', ffi.u8 }, { 'a', A } })))
-		print(ffi.sizeof(ffi.struct({ { 'c', ffi.u8 }, { 'a', ffi.arraytype(ffi.f64, 2) } })))
+		print(ffi.sizeof(ffi.struct({ { 'c', ffi.u8 }, { 'a', ffi.array(ffi.f64, 2) } })))
 	]], FFI), "16\t16\t0\n20\n24")
 end)
 
@@ -81,8 +81,8 @@ test.it("the element count lives in the type, not the cdata", function()
 	-- with different sizes.  A cdata never carries a count that could
 	-- disagree: `ffi.sizeof` is the only source, and `#a` is not defined.
 	test.equal(p([[
-		local A3 = ffi.arraytype(ffi.i32, 3)
-		local A5 = ffi.arraytype(ffi.i32, 5)
+		local A3 = ffi.array(ffi.i32, 3)
+		local A5 = ffi.array(ffi.i32, 5)
 		local a = A3()
 		print(ffi.sizeof(a), ffi.sizeof(A3), ffi.sizeof(A5))
 		print(ffi.sizeof(a) / ffi.sizeof(ffi.i32))
@@ -94,7 +94,7 @@ end)
 test.it("type() and ffi.sizeof agree for array and union ctypes", function()
 	test.equal(p([[
 		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
-		local A = ffi.arraytype(P, 3)
+		local A = ffi.array(P, 3)
 		local a = A()
 		local U = ffi.union({ { 'i', ffi.u32 }, { 'f', ffi.f32 } })
 		local u = U()
@@ -111,7 +111,7 @@ end)
 
 test.it("a fixed array zero-initializes and takes a 1-based table", function()
 	test.equal(p([[
-		local A = ffi.arraytype(ffi.i32, 4)
+		local A = ffi.array(ffi.i32, 4)
 		local z = A()
 		print(z[0], z[1], z[2], z[3])
 		local a = A({ 10, 20 })
@@ -124,7 +124,7 @@ end)
 
 test.it("a byte array copies a string, zero-fills and truncates", function()
 	test.equal(p([[
-		local B = ffi.arraytype(ffi.u8, 8)
+		local B = ffi.array(ffi.u8, 8)
 		local b = B("abc")
 		print(b[0], b[1], b[2], b[3])
 		print(ffi.string(b, 3))
@@ -150,7 +150,7 @@ end)
 test.it("array-of-struct field writes reach the array storage", function()
 	test.equal(p([[
 		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
-		local A = ffi.arraytype(P, 2)
+		local A = ffi.array(P, 2)
 		local a = A()
 		a[0].x = 7
 		a[1].y = 8
@@ -164,7 +164,7 @@ end)
 test.it("a whole-element store copies; a reference write-through does not", function()
 	test.equal(p([[
 		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
-		local A = ffi.arraytype(P, 2)
+		local A = ffi.array(P, 2)
 		local a = A()
 		a[0].x, a[0].y = 5, 6
 		local b = A()
@@ -186,7 +186,7 @@ end)
 
 test.it("a struct array field indexes in place and copies on assignment", function()
 	test.equal(p([[
-		local Vec = ffi.arraytype(ffi.i32, 4)
+		local Vec = ffi.array(ffi.i32, 4)
 		local S = ffi.struct({ { 'tag', ffi.u8 }, { 'a', Vec } })
 		local s = S()
 		s.tag = 5
@@ -225,7 +225,7 @@ end)
 
 test.it("a union as a struct field views its array member in place", function()
 	test.equal(p([[
-		local U = ffi.union({ { 'i', ffi.i32 }, { 'b', ffi.arraytype(ffi.u8, 4) } })
+		local U = ffi.union({ { 'i', ffi.i32 }, { 'b', ffi.array(ffi.u8, 4) } })
 		local S = ffi.struct({ { 'tag', ffi.u8 }, { 'u', U } })
 		print(ffi.sizeof(U), ffi.sizeof(S))
 		local s = S()
@@ -257,29 +257,29 @@ end)
 
 test.it("an array index must be an integer or a number", function()
 	test.equal(p("select(2, pcall(function() return a[1.5] end))",
-		FFI .. "local a = ffi.arraytype(ffi.i32, 4)()"),
+		FFI .. "local a = ffi.array(ffi.i32, 4)()"),
 		"ffi: an array index must be an integer")
 	test.equal(p("select(2, pcall(function() return a['x'] end))",
-		FFI .. "local a = ffi.arraytype(ffi.i32, 4)()"),
+		FFI .. "local a = ffi.array(ffi.i32, 4)()"),
 		"ffi: an array index must be a number")
 end)
 
-test.it("ffi.arraytype rejects a bad base type", function()
-	test.equal(p("select(2, pcall(ffi.arraytype, 4, 4))", FFI),
+test.it("ffi.array rejects a bad base type", function()
+	test.equal(p("select(2, pcall(ffi.array, 4, 4))", FFI),
 		"ffi: a type must be a ctype (ffi.u64, ffi.ptr, ...)")
-	test.equal(p("select(2, pcall(ffi.arraytype, ffi.void, 4))", FFI),
-		"ffi.arraytype: an array element type must be a C object type")
+	test.equal(p("select(2, pcall(ffi.array, ffi.void, 4))", FFI),
+		"ffi.array: an array element type must be a C object type")
 end)
 
 test.it("a VLA is unsupported and says so; a fixed count is required", function()
 	-- The deferred VLA/VLS support is spelled by omitting the element count.
 	-- It must be a clear error, never a silently unbounded array.
-	test.equal(p("select(2, pcall(ffi.arraytype, ffi.i32))", FFI),
-		"ffi.arraytype expects an element count")
-	test.equal(p("select(2, pcall(ffi.arraytype, ffi.i32, -1))", FFI),
-		"ffi.arraytype: a negative element count")
-	test.equal(p("select(2, pcall(ffi.arraytype, ffi.i32, 1.5))", FFI),
-		"ffi.arraytype expects an integer element count")
+	test.equal(p("select(2, pcall(ffi.array, ffi.i32))", FFI),
+		"ffi.array expects an element count")
+	test.equal(p("select(2, pcall(ffi.array, ffi.i32, -1))", FFI),
+		"ffi.array: a negative element count")
+	test.equal(p("select(2, pcall(ffi.array, ffi.i32, 1.5))", FFI),
+		"ffi.array expects an integer element count")
 	-- The compat front-end has the actual C spelling and must reject it with a
 	-- location, rather than silently treating `[?]` as a zero- or one-element
 	-- array.  Column numbers are the parser's business; assert the stable parts.
@@ -294,7 +294,7 @@ end)
 
 test.it("an array or union constructor rejects a bare scalar", function()
 	test.equal(p("select(2, pcall(A, 5))",
-		FFI .. "local A = ffi.arraytype(ffi.i32, 4)"),
+		FFI .. "local A = ffi.array(ffi.i32, 4)"),
 		"ffi: an array constructor expects a table, string or cdata")
 	test.equal(p("select(2, pcall(U, 5))",
 		FFI .. "local U = ffi.union({ { 'i', ffi.u32 } })"),
@@ -312,10 +312,10 @@ end)
 local AGGREGATE_SRC = [[
 	local ffi = require('ffi')
 	local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
-	local A = ffi.arraytype(ffi.i32, 8)
-	local S = ffi.arraytype(P, 4)
+	local A = ffi.array(ffi.i32, 8)
+	local S = ffi.array(P, 4)
 	local U = ffi.union({ { 'i', ffi.u32 }, { 'f', ffi.f32 } })
-	local Vec = ffi.arraytype(ffi.u8, 4)
+	local Vec = ffi.array(ffi.u8, 4)
 	local H = ffi.struct({ { 'tag', ffi.u8 }, { 'a', Vec } })
 
 	local function spin(n)

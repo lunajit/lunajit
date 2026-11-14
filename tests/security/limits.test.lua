@@ -105,23 +105,6 @@ test.it("a 200-field record constructor still works within budget", function()
 	test.equal(runImage(compileSource(source):bytecode()), "198")
 end)
 
-test.it("99 locals plus a 200-field record constructor fails cleanly", function()
-	local locals, values, fields = {}, {}, {}
-	for i = 1, 99 do
-		locals[i] = "a" .. i
-		values[i] = "1"
-	end
-	for i = 1, 200 do fields[i] = "n" .. i .. " = a1" end
-	local source = "local " .. table.concat(locals, ",") .. " = " .. table.concat(values, ",")
-		.. " local function f(t) return t.n1 end"
-		.. " local r = f{" .. table.concat(fields, ",") .. "}"
-	local err = compileError(source)
-	test.includes(err, "too many registers")
-
-	local code, stderr = runSourceFile("record", source)
-	assertCleanFailure(code, stderr, "200-field record")
-end)
-
 test.it("260 parameters fail with a compiler limit, not a wrapped field", function()
 	local params = {}
 	for i = 1, 260 do params[i] = "p" .. i end

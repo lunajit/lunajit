@@ -305,17 +305,6 @@ static void verifyProto(Proto *p, size_t rootBase) {
             needReg(rootBase, regs, a);
             needSpan(rootBase, regs, b, c);
             break;
-        case NEWREC: {
-            // R[a+1] = record(R[a], R[a+2..a+1+b], K[c..c+b-1]).
-            needSpan(rootBase, regs, a, (uint32_t)b + 2);
-            uint32_t first = c, nf = b;
-            if (first < 1 || nf < 1 || first + nf - 1 > nk)
-                readFail(rootBase, "record field list out of range");
-            for (uint32_t i = 0; i < nf; i++)
-                if (!isKind(p->consts[first + i], O_STR))
-                    readFail(rootBase, "record field name is not a string");
-            break;
-        }
         case TFORCALL:
             // R[a], R[a+1], R[a+2] are the iterator, state and control;
             // R[b..b+c-1] receive the results and c >= 1 keeps JNIL meaningful.

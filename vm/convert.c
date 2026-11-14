@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "cdata.h"
+#include "ffi.h"
 #include "convert.h"
 #include "error.h"
 

@@ -34,15 +34,15 @@ NAT_PUB(nativeFfiCopy);
 NAT_PUB(nativeFfiFill);
 NAT_PUB(nativeFfiFn);
 NAT_PUB(nativeFfiStruct);
+NAT_PUB(nativeFfiUnion);
+NAT_PUB(nativeFfiArray);
 NAT_PUB(nativeFfiGc);
 NAT_PUB(nativeFfiSizeof);
+NAT_PUB(nativeFfiAlignof);
+NAT_PUB(nativeFfiOffsetof);
+NAT_PUB(nativeFfiIsType);
+NAT_PUB(nativeFfiTypeof);
+NAT_PUB(nativeFfiCast);
 NAT_PUB(nativeFfiString);
 NAT_PUB(nativeFfiAddr);
 NAT_PUB(nativeNewCdata);
-
-// Compat-only VM introspection for the Lua front-end (LJ_FFI_COMPAT).
-#if LJ_FFI_COMPAT
-NAT_PUB(nativeFfiCTypeof);
-NAT_PUB(nativeFfiCTypeInfo);
-NAT_PUB(nativeFfiFieldOffset);
-#endif

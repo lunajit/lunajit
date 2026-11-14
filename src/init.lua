@@ -129,15 +129,10 @@ local function writeImages(images, out)
 end
 
 --- The modules that make up the standard library, in dependency order.
----
---- The compatibility FFI front-end is build-gated: with LJ_FFI_COMPAT=0 the
---- `ffi_cdef`/`ffi_compat` modules are not bundled, and the VM's low-level
---- `ffi.lib`/`ffi.fn`/`ffi.struct` API is the whole FFI surface.
-local STDLIB_MODULES = { "ffi" }
-if os.getenv("LJ_FFI_COMPAT") ~= "0" then
-	STDLIB_MODULES[#STDLIB_MODULES + 1] = "ffi_cdef"
-	STDLIB_MODULES[#STDLIB_MODULES + 1] = "ffi_compat"
-end
+--- `luajit.cdef`/`luajit.ffi` are the LuaJIT-shaped front-end; it is always
+--- bundled and reachable as require("ffi.luajit"), and the VM's LJ_COMPAT
+--- switch decides whether require("ffi") resolves to it.
+local STDLIB_MODULES = { "ffi", "luajit.cdef", "luajit.ffi" }
 for _, mod in ipairs({
 	"base", "buffer", "table", "math", "os",
 	"pattern", "matcher", "string", "match", "format", "bit",
@@ -155,7 +150,7 @@ local function stdlibBundle()
 	parts[#parts + 1] = "package = { preload = {} }\n"
 	for _, mod in ipairs(STDLIB_MODULES) do
 		parts[#parts + 1] = "package.preload['lj.stdlib." .. mod .. "'] = function(...)\n"
-		parts[#parts + 1] = readFile("src/stdlib/" .. mod .. ".lua")
+		parts[#parts + 1] = readFile("src/stdlib/" .. (mod:gsub("%.", "/")) .. ".lua")
 		parts[#parts + 1] = "\nend\n"
 	end
 	parts[#parts + 1] = readFile("src/stdlib/init.lua")

@@ -76,8 +76,6 @@ local function opWritesReg(ins, reg)
 		return reg >= a + 2 and reg <= a + 1 + ins[4]
 	end
 	if op == Op.FPREP then return reg >= a and reg <= a + 2 end
-	-- NEWREC leaves the callee in R[a] and writes the record to R[a + 1].
-	if op == Op.NEWREC then return reg == a + 1 end
 	-- SELF also writes the slot after its destination, so it is not `a` alone.
 	if op == Op.SELF then return reg == a or reg == a + 1 end
 	return WRITES_A[op] and a == reg
