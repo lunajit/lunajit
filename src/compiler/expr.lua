@@ -207,11 +207,18 @@ toReg = function(f, e, reg)
 end
 
 --- The register holding `e`, reusing an existing one when safe.  A captured
---- local is copied: an intervening call may write it through the upvalue.
+--- local is copied: an intervening call may write it through the upvalue.  A
+--- call or `...` already at the top of the register stack is materialized in
+--- place (one result) instead of copying its result down.
 toTemp = function(f, e)
 	local k = e.k
 	if k == E.NONRELOC then return e.reg end
 	if k == E.LOCAL and not f.captured[e.reg] then return e.reg end
+	if (k == E.CALL or k == E.VARARG) and e.base + 1 == f.reg then
+		if k == E.CALL then f.p:patchC(e.pc, 2) else f.p:patchB(e.pc, 2) end
+		e.k, e.reg = E.NONRELOC, e.base
+		return e.base
+	end
 	local reg = f:alloc()
 	toReg(f, e, reg)
 	return reg
@@ -251,14 +258,25 @@ local function compileArith(f, node, binop)
 	return { k = E.RELOC, pc = pc }
 end
 
---- Compiles `a .. b`.  CAT concatenates a register range, so both operands are
---- laid out consecutively; nested concatenations keep their own grouping.
+--- Compiles `a .. b .. ...`.  CAT folds one register range right-to-left,
+--- which is exactly the operator's associativity, so the right spine becomes
+--- one CAT over consecutive operand registers.  A parenthesized left operand
+--- keeps its own grouping: it is one value in the outer range.
 local function compileConcat(f, node)
+	local operands = { node.lhs }
+	local rhs = node.rhs
+	while rhs.type == ".." do
+		operands[#operands + 1] = rhs.lhs
+		rhs = rhs.rhs
+	end
+	operands[#operands + 1] = rhs
+
 	local save = f.reg
-	local base = f:allocN(2)
-	compileInto(f, node.lhs, base, 1)
-	compileInto(f, node.rhs, base + 1, 1)
-	local pc = f.p:emit("CAT", 0, base, base + 1)
+	local base = f:allocN(#operands)
+	for i = 1, #operands do
+		compileInto(f, operands[i], base + i - 1, 1)
+	end
+	local pc = f.p:emit("CAT", 0, base, base + #operands - 1)
 	f.reg = save
 	return { k = E.RELOC, pc = pc }
 end
@@ -541,8 +559,8 @@ local function compileCallAt(f, node, base, nres, tail)
 		if receiver.k == E.LOCAL and not f.captured[receiver.reg] and receiver.reg < base then
 			recv = receiver.reg
 		else
-			recv = f:alloc()
-			toReg(f, receiver, recv)
+			recv = base
+			toReg(f, receiver, base)
 		end
 		emitSelf(f, base, recv, node.method)
 		argBase = base + 2

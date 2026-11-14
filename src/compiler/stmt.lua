@@ -185,6 +185,15 @@ local function compileAssign(f, stmt)
 		end
 	end
 
+	-- A single table store keeps its value in the register that already holds
+	-- it: a local or a call result needs no copy into a scratch slot.  The
+	-- right side is still evaluated before the target, like the general path.
+	if varCount == 1 and #stmt.exprs == 1 and stmt.vars[1].type ~= "ident" then
+		compileStore(f, stmt.vars[1], expr.toTemp(f, expr.compileExpr(f, stmt.exprs[1])))
+		f.reg = save
+		return
+	end
+
 	local base = f:allocN(varCount)
 	expr.compileExprList(f, stmt.exprs, base, varCount)
 	for i, target in ipairs(stmt.vars) do
@@ -355,6 +364,13 @@ local function compileReturn(f, stmt)
 	end
 	if count == 1 and exprs[1].type == "call" and not exprs[1].paren then
 		expr.compileTailCall(f, exprs[1])
+		return
+	end
+	-- One value needs no result slot of its own: return it in whatever
+	-- register already holds it (a local, or a call at the stack top).
+	if count == 1 then
+		local value = expr.compileExpr(f, exprs[1])
+		f.p:emit("RET1", expr.toTemp(f, value), 0, 0)
 		return
 	end
 	local base = f:allocN(count)
