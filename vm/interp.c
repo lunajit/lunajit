@@ -661,6 +661,20 @@ int interpLoop(int baseFrames) {
         else { SAVEPC(); cond_ = cmpSlow(op, x_, y_); } \
         if (!cond_) pc++; \
         NEXT(); } while (0)
+#define CMP_NOT_REG(op, expr) do { \
+        Value x_ = R(a), y_ = R(d_); \
+        int skip_; \
+        if (isNum(x_) && isNum(y_)) skip_ = (expr); \
+        else { SAVEPC(); skip_ = cmpSlow(op, x_, y_); } \
+        if (skip_) pc++; \
+        NEXT(); } while (0)
+#define CMP_NOT_K(op, expr) do { \
+        Value x_ = R(a), y_ = p->k[d_]; \
+        int skip_; \
+        if (isNum(x_) && isNum(y_)) skip_ = (expr); \
+        else { SAVEPC(); skip_ = cmpSlow(op, x_, y_); } \
+        if (skip_) pc++; \
+        NEXT(); } while (0)
 
     ins = *pc++;
     a = (ins >> 8) & 0xFF;
@@ -742,9 +756,9 @@ L_CAT: {
 }
 
 L_ISLT: CMP_REG(0, asNum(x_) < asNum(y_));
-L_ISGE: CMP_REG(1, !(asNum(x_) < asNum(y_)));
+L_ISGE: CMP_NOT_REG(0, asNum(x_) < asNum(y_));
 L_ISLE: CMP_REG(2, asNum(x_) <= asNum(y_));
-L_ISGT: CMP_REG(3, !(asNum(x_) <= asNum(y_)));
+L_ISGT: CMP_NOT_REG(2, asNum(x_) <= asNum(y_));
 L_ISEQV: CMP_REG(4, asNum(x_) == asNum(y_));
 L_ISNEV: CMP_REG(5, asNum(x_) != asNum(y_));
 L_ISEQK: {
@@ -778,9 +792,9 @@ L_ISNEP: {
     NEXT();
 }
 L_ISLTK: CMP_K(0, asNum(x_) < asNum(y_));
-L_ISGEK: CMP_K(1, !(asNum(x_) < asNum(y_)));
+L_ISGEK: CMP_NOT_K(0, asNum(x_) < asNum(y_));
 L_ISLEK: CMP_K(2, asNum(x_) <= asNum(y_));
-L_ISGTK: CMP_K(3, !(asNum(x_) <= asNum(y_)));
+L_ISGTK: CMP_NOT_K(2, asNum(x_) <= asNum(y_));
 L_IST: if (isFalsy(R(d_))) pc++; NEXT();
 L_ISF: if (!isFalsy(R(d_))) pc++; NEXT();
 L_ISTC: R(a) = R(d_); if (isFalsy(R(d_))) pc++; NEXT();
