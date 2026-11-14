@@ -51,10 +51,20 @@ static uint16_t frameUsed[MAXFRAMES];
 static TabFieldIC fieldIC[TABFIELD_IC_SIZE];
 static int fieldICEnabled = -1;   // lazy: LJ_NOIC=1 disables the cache
 
-void gcMarkOpenLists(void) {
-    for (size_t i = 0; i < MAXFRAMES; i++)
-        for (Upval *upval = openLists[i]; upval; upval = upval->next)
-            gcMarkObj(upval);
+// Closes an open upvalue: the value moves out of the stack slot into the cell,
+// which becomes a GC edge the collector must see (the stack root is going away
+// only when the slot's frame returns; while the Upval survives, so does it).
+static inline void upvalClose(Upval *u) {
+    u->closed = *u->slot;
+    u->slot = &u->closed;
+    gcBarrier(&u->gc, u->closed);
+}
+
+// Stores through an upvalue.  An open cell lives in the stack, already a root;
+// a closed cell is an edge from the Upval object and needs the barrier.
+static inline void upvalStore(Upval *u, Value v) {
+    *u->slot = v;
+    if (u->slot == &u->closed) gcBarrier(&u->gc, v);
 }
 
 // Records that the running frame wrote R[0..end).  `end` only ever grows while
@@ -103,27 +113,8 @@ typedef struct {
 // run() invocations own disjoint frame slices -- a nested run starts at its own
 // stackTop, above every frame of its caller -- so one array serves them all.
 // Slots outside the C stack are outside the conservative scan, so whatever a
-// live slot references has to be marked explicitly; gcMarkCallStates does that.
+// live slot references has to be marked explicitly (interpMarkRoots below).
 static CallState callStates[MAXFRAMES];
-
-static void gcMarkCallStates(void) {
-    // Slots are frame-indexed and a push fills in the frame below the one it
-    // creates, so everything written is below stackTop/REGS.  Stale slots above
-    // that are not marked: gcMarkObj rejects a pointer the sweep already freed,
-    // and the rest is at most one dead frame's retention.
-    size_t slots = (stackTop + REGS - 1) / REGS;   // round up: never miss a slot
-    if (slots > MAXFRAMES) slots = MAXFRAMES;
-    for (size_t i = 0; i < slots; i++) {
-        CallState *s = &callStates[i];
-        // ef.cl is the running frame's closure and differs from s->cl; the
-        // caller's closure is reachable from nothing else while it is saved
-        // here, and open is the caller's open-upvalue list (its openLists cell
-        // is cleared for the duration of the call).
-        gcMarkObj(s->cl);
-        gcMarkObj(s->ef.cl);
-        gcMarkObj(s->open);
-    }
-}
 
 // See interp.h.  A frame publishes its head in openLists[] while it is the
 // running frame, and the head moves into its CallState while it waits for an
@@ -131,9 +122,9 @@ static void gcMarkCallStates(void) {
 // of the stack slot before pcall lowers stackTop over it.
 static void closeUpvalList(Upval *upval) {
     while (upval) {
-        upval->closed = *upval->slot;
-        upval->slot = &upval->closed;
-        upval = upval->next;
+        Upval *next = upval->next;
+        upvalClose(upval);
+        upval = next;
     }
 }
 
@@ -150,18 +141,6 @@ void closeUpvalsFrom(size_t stackOffset) {
     }
 }
 
-// The running closure of every interpreted frame (the run() caller and each
-// inline callee) is reachable only from the ErrFrame chain and, at best, from a
-// conservative C-stack scan.  Sanitizers move the closure to a register or an
-// ASan-poisoned slot the scan does not recognise, which freed a live Proto
-// under ASan (P0-5/GC).  Mark the chain explicitly; no allocation, no ordering
-// assumptions.
-static void gcMarkErrFrames(void) {
-    for (ErrFrame *f = errTop; f; f = f->prev) gcMarkObj(f->cl);
-}
-
-// Registers the interpreter's mark hooks once, on the first run().
-static int rootsHooked;
 // One `x <op> K[k]` step as an expression, following ARITHK exactly: the
 // numeric fast path, then coerce (which also covers cdata operands, whose
 // result arithResult wraps), then the metamethod.  The metamethod index lines
@@ -320,12 +299,12 @@ static inline bool tabArraySet(Value t, Value k, Value v) {
         // An existing array slot: only a nil slot behind a metatable can need
         // __newindex, and setTabFast leaves that to the generic path too.
         if (tab->meta && isNil(tab->arr[i - 1])) return false;
-        gcSet(&tab->arr[i - 1], v);
+        gcSet(&tab->gc, &tab->arr[i - 1], v);
         return true;
     }
     // The append: metatable-free, room in the array part, non-nil value.
     if (!tab->meta && !isNil(v) && i <= tab->acap) {
-        gcSet(&tab->arr[i - 1], v);
+        gcSet(&tab->gc, &tab->arr[i - 1], v);
         tab->alen = i;
         return true;
     }
@@ -468,12 +447,6 @@ static int runEngine(Closure *cl, Value *args, int nargs, Value *ret, int nres) 
     // closeUpvalsFrom after an unwind (its Upvals may already be swept).
     callStates[frame / REGS].open = NULL;
     Upval *open = NULL;
-    if (!rootsHooked) {
-        rootsHooked = 1;
-        gcAtMark(gcMarkOpenLists);
-        gcAtMark(gcMarkCallStates);
-        gcAtMark(gcMarkErrFrames);
-    }
     if (fieldICEnabled < 0) fieldICEnabled = getenv("LJ_NOIC") == NULL;
     const uint8_t *code = p->code;
     // ip points at the next instruction; jumps advance it by offset*4, and the
@@ -948,9 +921,9 @@ L_RET: {
                 if (s->want < 0) s->top = s->retOff + nout;
                 else for (int j = nout; j < s->want; j++) dst[j] = NIL;
                 while (open) {
-                    open->closed = *open->slot;
-                    open->slot = &open->closed;
+                    Upval *u = open;
                     open = open->next;
+                    upvalClose(u);
                 }
                 // The callee's publication cell is dead now; its list was just
                 // closed.  Clearing it keeps the cell from being read as a live
@@ -988,11 +961,8 @@ L_CLOSURE: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
             curEf->ip = i;
             Proto *sub = asObj(p->consts[bc]);
-            // Rooted across the allocation: until newClosure returns, the only
-            // reference to `sub` is this local.
-            gcPushRoot(sub);
+            // `sub` stays reachable through this frame's proto constants.
             Closure *n = newClosure(sub);
-            gcPopRoot();
             for (int j = 0; j < sub->numUpvals; j++) {
                 int16_t d = sub->upvals[j];
                 if (d < 0) { n->upvals[j] = cl->upvals[-d - 1]; continue; }
@@ -1021,15 +991,14 @@ L_GETUPV2: {
             R[a + 1] = *cl->upvals[c - 1]->slot;
             NEXT();
         }
-L_SETUPV: *cl->upvals[a - 1]->slot = R[b]; NEXT();
+L_SETUPV: upvalStore(cl->upvals[a - 1], R[b]); NEXT();
 L_CLOSE: {
             Upval **link = &open;
             while (*link) {
                 Upval *upval = *link;
                 if (upval->slot < &R[a]) { link = &upval->next; continue; }
-                upval->closed = *upval->slot;
-                upval->slot = &upval->closed;
                 *link = upval->next;
+                upvalClose(upval);
             }
             *openCell = open;
             NEXT();
@@ -1478,10 +1447,11 @@ L_UPVADD: {
             // upvalue first) and the result is written back to the upvalue,
             // overwriting anything a metamethod did to it, exactly as SETUPV
             // would.
-            Value cell = *cl->upvals[b - 1]->slot;
+            Upval *u = cl->upvals[b - 1];
+            Value cell = *u->slot;
             curEf->ip = i;
             R[a] = arithKStep(cell, p->consts[c], ARITH_ADD);
-            *cl->upvals[b - 1]->slot = R[a];
+            upvalStore(u, R[a]);
             NEXT();
         }
 L_CALLU: {
@@ -1589,9 +1559,9 @@ done:
     errTop = curEf->prev;
     // Anything still open points into this frame, which is about to go away.
     while (open) {
-        open->closed = *open->slot;
-        open->slot = &open->closed;
+        Upval *u = open;
         open = open->next;
+        upvalClose(u);
     }
     stackTop = frame;
     openLists[frame / REGS] = NULL;
@@ -1638,4 +1608,32 @@ static Value tabIndexSlow(Value t, Value k) {
 
 static void tabSetSlow(Value t, Value k, Value v) {
     if (!setTabFast(t, k, v)) newindex(t, k, v);
+}
+
+// The interpreter's precise roots.  gc.c calls this once per collection; phase
+// 2 replaces this one body with its own frame layout.  Everything here is
+// non-allocating: the collector may call it in the middle of a mark.
+void interpMarkRoots(void) {
+    // Every live register slot.  frameUsed keeps dead tails cleared; a stale
+    // Value here would pin arbitrary objects for an extra cycle.
+    for (size_t i = 0; i < stackTop; i++) gcMarkValue(stack[i]);
+
+    // Running and suspended interpreted frames: their closures and the
+    // upvalue-list heads that live in the CallState slots rather than in the
+    // running frame's publication cell.
+    for (ErrFrame *f = errTop; f; f = f->prev) gcMarkObj(f->cl);
+    size_t slots = (stackTop + REGS - 1) / REGS;
+    if (slots > MAXFRAMES) slots = MAXFRAMES;
+    for (size_t i = 0; i < slots; i++) {
+        CallState *s = &callStates[i];
+        gcMarkObj(s->cl);
+        gcMarkObj(s->ef.cl);
+        gcMarkObj(s->open);
+    }
+
+    // Open upvalue lists of every frame.  An Upval on one is reachable from
+    // nothing else while it is open.
+    for (size_t i = 0; i < MAXFRAMES; i++)
+        for (Upval *u = openLists[i]; u; u = u->next)
+            gcMarkObj(u);
 }

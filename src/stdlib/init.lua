@@ -21,7 +21,7 @@ loadstring = raw.load   -- the C load accepts both ljbc images and source
 loadbc = raw.loadbc     -- like load, but returns the ljbc image
 setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.tonumber
 rawget, rawset, rawlen, rawequal = raw.rawget, raw.rawset, raw.rawlen, raw.rawequal
-collectgarbage, gcinfo = raw.collectgarbage, raw.gcinfo
+collectgarbage = raw.collectgarbage
 ffi = raw.ffi
 -- The explicit "this is the lj VM" marker: unlike `ffi.cdef` it does not change
 -- with the FFI compat gate, so runtime detection is `type(lj) == "table"`.

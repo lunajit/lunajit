@@ -31,7 +31,8 @@ void ctInitBuiltins(void) {
     if (ctInit) return;
     ctInit = true;
     for (int i = 0; i < NCT; i++) {
-        ctBuiltins[i].kind = O_CT;
+        ctBuiltins[i].gc.kind = O_CT;
+        ctBuiltins[i].gc.flags = GCF_STATIC;
         ctBuiltins[i].ct = CT_DEFS[i].ct;
         ctBuiltins[i].nfields = 0;
         ctBuiltins[i].size = CT_DEFS[i].size;

@@ -1,259 +1,550 @@
-// lj — the allocation half of the garbage collector.
-//
-// The heap is a set of 1 MiB blocks; gcAlloc bumps through the current block
-// instead of calling malloc per object, and dead objects are recycled through
-// size-classed free lists.  Objects never move: Values are raw SIGN|QNAN|ptr
-// and the conservative C-stack scan assumes stable addresses.  Marking and
-// sweeping live in gc_mark.c.
-//
-// Each block carries a slot bitmap, maintained by the allocation and sweep
-// paths: the conservative scan uses it to tell a heap address from a lookalike
-// word, and the sweep walks a block by extents to recycle a wholly dead one in
-// one step.
-
+// lj — the garbage collector.  Generational non-moving mark/sweep: 64 KiB
+// pages, one size class each, plus an address-sorted large-object array.
+// mark == gcEpoch is old/marked, 0 is young; a major flips 1<->2 and queues all
+// pages, a minor marks roots plus the remembered set and queues young pages.
+// Sweep is lazy per page.  The C stack is scanned conservatively (registers via
+// setjmp); interpMarkRoots() supplies the interpreter's precise roots.
+// The API in gc.h is stable for the phase 2/4 cutovers.
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-
+#include "call.h"
 #include "error.h"
 #include "gc.h"
-#include "gc_internal.h"
-
-#ifdef LJ_GC_STRESS
-// Every allocation collects (see gc_internal.h).  gcReserve tests
-// `heapCount >= gcThreshold`, so zero makes the test always true.
-size_t heapCount, gcThreshold = 0;
-#else
-size_t heapCount, gcThreshold = GC_MIN_THRESHOLD;
+#include "interp.h"
+size_t scratchDepthSave(void);
+void scratchDepthRestore(size_t depth);
+#define NCLASS 12
+#define PAGE_SHIFT 16
+#define PAGE_BYTES ((size_t)1 << PAGE_SHIFT)
+#define PAGE_BITS 512u
+#define SLOT_OFF (((sizeof(Page) + PAGE_BITS + 15) & ~(size_t)15))
+#define SLOT_BASE(p) ((uint8_t *)(p) + SLOT_OFF)
+#define SLOT_BITS(p) ((uint64_t *)((uint8_t *)(p) + sizeof(Page)))
+#define FOR_PAGES(p) for (size_t pi_ = 0; pageTab && pi_ <= pageMask; pi_++) \
+                         if (((p) = pageTab[pi_]))
+#define FOR_SLOTS(p, i, body) do { \
+    uint64_t *bw_ = SLOT_BITS(p); \
+    for (uint32_t w_ = 0; w_ < (uint32_t)(((p)->nslots + 63) >> 6); w_++) { \
+        uint64_t m_ = bw_[w_]; \
+        while (m_) { uint32_t bi_ = (uint32_t)__builtin_ctzll(m_); m_ &= m_ - 1; \
+            uint32_t i = (w_ << 6) + bi_; \
+            if (i >= (p)->nslots) break; \
+            body \
+        } \
+    } \
+} while (0)
+static const uint16_t classSize[NCLASS] = { 16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256 };
+static const uint8_t classOf16[17] = { 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11 };
+typedef struct Page {
+    uint8_t cls, young, queued, hasSide, majorSweep, pad2[3]; uint32_t nslots, nfree;
+    uint16_t slot, freeIdx, nmarked;
+    struct Page *nextSweep, *nextFree;
+} Page;
+typedef struct { GCHead *o; size_t size; } Large;
+static Page **pageTab;
+static size_t pageMask, pageCount;
+static Page *sweepHead[NCLASS], *curPage[NCLASS], *freePages[NCLASS];
+static Large *large;
+static size_t largeCount, largeCap;
+uint8_t gcEpoch = 1;
+size_t gcDebt, gcSideBytes;
+static size_t liveBytes, liveEstimate, liveAfterMajor;
+static void *stackBottom;
+static bool collecting;
+#ifndef LJ_GC_STRESS
+static size_t allocThreshold = (size_t)8 << 20;
 #endif
-void *stackBottom;
-
-// Bytes held by malloc'd side buffers (a table's array or hash part, a long
-// string's bytes).  The accounting functions are inline in gc.h: the sweep
-// calls them once per dead object.
-size_t gcSideBytes, gcSideThreshold = (1u << 25);
-
-// A request rounds up to the next class, so a recycled object of a class is
-// always at least the size of any request that class serves.  Not static: the
-// live-byte total (gcTotalBytes) sums a class size per live object.
-const uint16_t gcClassSize[GC_NCLASS] = { 32, 48, 64, 96, 128, 192, 256 };
-
-GcBlock *gcClassBlocks[GC_NCLASS];
-void *gcBump, *gcBumpEnd;
-GcBlock *gcBlocks, *gcBumpBlock, *gcFreeBlocks, **gcBlockMap, *gcBlockCache;
-size_t gcBlockMapMask;
-
-GcLink **gcDirect;
-// The requested size of each gcDirect entry, parallel to it: an oversized
-// object's cost is not derivable from its class byte.
-size_t *gcDirectSize;
-size_t gcDirectCount, gcDirectCap;
-
-GcLink **gcCdata;
-size_t gcCdataCount, gcCdataCap;
-
-// Maps ceil(size / 16) -- sizes grouped in 16-byte buckets -- to a class in
-// gcClassSize.  A 17-entry table rather than a compare chain on the allocation
-// path: 32/48/64/96/128/192/256 are classes 0..6, and anything a request rounds
-// up to within the arena lands in the same bucket as before.  Index 0 is the
-// size==0 case, which is class 0 like every other request up to 32 bytes.
-// Alignment is unchanged: gcClassSize stays 16-byte aligned and gcBumpAlloc
-// still hands out class-sized (pre-rounded) requests.
-static const uint8_t gcClassOf16[17] = {
-    0,0,0, 1, 2, 3,3, 4,4, 5,5,5,5, 6,6,6,6
-};
-
-// The size class of a request, or GC_DIRECT when it exceeds the arena.
-static int gcClassOf(size_t size) {
-    return size > 256 ? GC_DIRECT : gcClassOf16[(size + 15) >> 4];
+static inline bool bitTest(Page *p, uint32_t i) { return (SLOT_BITS(p)[i >> 6] >> (i & 63)) & 1; }
+static inline void bitSet(Page *p, uint32_t i) { SLOT_BITS(p)[i >> 6] |= (uint64_t)1 << (i & 63); }
+static GCHead *largeFind(uintptr_t a, size_t *size) {
+    size_t lo = 0, hi = largeCount;
+    while (lo < hi) { size_t mid = (lo + hi) / 2;
+        if ((uintptr_t)large[mid].o <= a) lo = mid + 1; else hi = mid; }
+    if (!lo) return NULL;
+    Large *l = &large[lo - 1];
+    if (a - (uintptr_t)l->o >= l->size) return NULL;
+    if (size) *size = l->size;
+    return l->o;
 }
-
-#ifndef NDEBUG
-// One-time check of the table against every class boundary, plus the point
-// where requests leave the arena.  Called from gcInit only, so it is never on
-// the allocation path; a build defining NDEBUG compiles it out.
-static void gcCheckClassOf(void) {
-    static const struct { size_t size; int cls; } cases[] = {
-        { 0, 0 },   { 1, 0 },   { 32, 0 },  { 33, 1 },   { 48, 1 },   { 49, 2 },
-        { 64, 2 },  { 65, 3 },  { 96, 3 },  { 97, 4 },   { 128, 4 },  { 129, 5 },
-        { 192, 5 }, { 193, 6 }, { 256, 6 }, { 257, GC_DIRECT }
-    };
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
-        if (gcClassOf(cases[i].size) != cases[i].cls)
-            fail("gc: size class table is wrong at a class boundary");
+static Page *pageFind(uintptr_t a) {
+    if (!pageTab) return NULL;
+    uintptr_t key = a >> PAGE_SHIFT;
+    size_t i = (key * 2654435761u) & pageMask;
+    while (pageTab[i] && ((uintptr_t)pageTab[i] >> PAGE_SHIFT) != key) i = (i + 1) & pageMask;
+    return pageTab[i];
 }
-#endif
-
-// Adds a block to the index.  Blocks arrive once per megabyte of fresh arena,
-// so rebuilding the small table here is off the allocation path's hot part.
-static void gcBlockIndex(GcBlock *block) {
-    size_t blocks = 0;
-    if (gcBlockMap)
-        for (size_t i = 0; i <= gcBlockMapMask; i++)
-            if (gcBlockMap[i]) blocks++;
-    size_t have = gcBlockMap ? gcBlockMapMask + 1 : 0;
-    size_t need = have;
-    while (need < (blocks + 1) * 2) need = need ? need * 2 : 64;
-    if (need > have) {
-        GcBlock **map = calloc(need, sizeof *map);
-        if (!map) fail("out of memory");
-        if (gcBlockMap) {
-            for (size_t i = 0; i <= gcBlockMapMask; i++) {
-                GcBlock *b = gcBlockMap[i];
-                if (!b) continue;
-                size_t j = ((uintptr_t)b->data >> 20) * 2654435761u & (need - 1);
-                while (map[j]) j = (j + 1) & (need - 1);
-                map[j] = b;
-            }
-            free(gcBlockMap);
-        }
-        gcBlockMap = map;
-        gcBlockMapMask = need - 1;
+static GCHead *canonical(uintptr_t a, size_t *size) {
+    Page *p = pageFind(a);
+    if (p) {
+        uint8_t *base = SLOT_BASE(p);
+        if (a < (uintptr_t)base) return NULL;
+        uint32_t i = (uint32_t)((a - (uintptr_t)base) / p->slot);
+        if (i >= p->nslots || !bitTest(p, i)) return NULL;
+        if (size) *size = p->slot;
+        return (GCHead *)(base + (size_t)i * p->slot);
     }
-    size_t i = ((uintptr_t)block->data >> 20) * 2654435761u & gcBlockMapMask;
-    while (gcBlockMap[i]) i = (i + 1) & gcBlockMapMask;
-    gcBlockMap[i] = block;
+    return largeFind(a, size);
 }
-
-// Allocates and registers a fresh block.  `data` is aligned to the block size
-// so an address in the heap maps to exactly one block by its high bits; the
-// untouched alignment padding costs address space, not resident pages.
-static GcBlock *gcNewBlock(void) {
-    size_t bytes = sizeof(GcBlock) + GC_BLOCK_CAP - 1 + GC_BLOCK_CAP
-                 + GC_BLOCK_BITS * sizeof(uint64_t);
-    GcBlock *block = malloc(bytes);
-    if (!block) fail("out of memory");
-    block->next = gcBlocks;
-    block->freeNext = NULL;
-    block->raw = block;
-    block->data = (uint8_t *)(((uintptr_t)(block + 1) + GC_BLOCK_CAP - 1)
-                              & ~(uintptr_t)(GC_BLOCK_CAP - 1));
-    block->bits = (uint64_t *)(block->data + GC_BLOCK_CAP);
-    memset(block->bits, 0, GC_BLOCK_BITS * sizeof(uint64_t));
-    block->objects = NULL;
-    block->live = 0;
-    block->sideBufs = block->keepWalk = 0;
-    for (int c = 0; c < GC_NCLASS; c++) {
-        block->freeHead[c] = NULL;
-        block->classPrev[c] = block->classNext[c] = NULL;
+static void pageTabGrow(void) {
+    size_t cap = pageMask ? (pageMask + 1) * 2 : 256;
+    Page **tab = calloc(cap, sizeof *tab);
+    if (!tab) fail("out of memory");
+    for (size_t i = 0; pageTab && i <= pageMask; i++) {
+        Page *p = pageTab[i];
+        if (!p) continue;
+        size_t j = (((uintptr_t)p >> PAGE_SHIFT) * 2654435761u) & (cap - 1);
+        while (tab[j]) j = (j + 1) & (cap - 1);
+        tab[j] = p;
     }
-    gcBlocks = block;
-    gcBlockIndex(block);
-    return block;
+    free(pageTab); pageTab = tab; pageMask = cap - 1;
 }
-
-// Bump-allocates an object `size` bytes long (pre-rounded to its class).
-static void *gcBumpAlloc(size_t size) {
-    GcBlock *block = gcBumpBlock;
-    if (!block || (uintptr_t)gcBump + size > (uintptr_t)gcBumpEnd) {
-        GcBlock *next = gcFreeBlocks;
-        if (next) {
-            // Recycled blocks were reset by the sweep: empty bitmap.
-            gcFreeBlocks = next->freeNext;
-            next->freeNext = NULL;
-        } else {
-            next = gcNewBlock();
-        }
-        block = gcBumpBlock = next;
-        gcBump = block->data;
-        gcBumpEnd = block->data + GC_BLOCK_CAP;
+static void pageRegister(Page *p) {
+    if ((pageCount + 1) * 4 >= (pageMask + 1) * 3) pageTabGrow();
+    size_t i = (((uintptr_t)p >> PAGE_SHIFT) * 2654435761u) & pageMask;
+    while (pageTab[i]) i = (i + 1) & pageMask;
+    pageTab[i] = p; pageCount++;
+}
+static Page *newPage(int cls) {
+    Page *p = aligned_alloc(PAGE_BYTES, PAGE_BYTES);
+    if (!p) fail("out of memory");
+    memset(p, 0, sizeof *p);
+    p->cls = (uint8_t)cls; p->slot = classSize[cls]; p->young = 1;
+    p->nslots = (uint32_t)((PAGE_BYTES - SLOT_OFF) / p->slot);
+    if (!p->nslots) fail("out of memory");
+    memset(SLOT_BITS(p), 0, PAGE_BITS);
+    uint8_t *base = SLOT_BASE(p);
+    for (uint32_t i = p->nslots; i-- > 0;) {
+        GCHead *o = (GCHead *)(base + (size_t)i * p->slot);
+        o->kind = O_FREE; o->aux = i + 1 < p->nslots ? i + 2 : 0;
     }
-    void *p = gcBump;
-    gcBump = (uint8_t *)p + size;
-    gcSlotMark(block, p);
+    p->freeIdx = 0; p->nfree = p->nslots;
+    pageRegister(p);
     return p;
 }
-
-void gcInit(void *bottom) {
-#ifndef NDEBUG
-    gcCheckClassOf();
-#endif
-    // `bottom` is a live word in main's frame, so it bounds the portion of the
-    // downward-growing stack that can contain VM temporaries.
-    stackBottom = bottom;
+static void largeInsert(GCHead *o, size_t size) {
+    if (largeCount == largeCap) {
+        size_t cap = largeCap ? largeCap * 2 : 32;
+        Large *grown = realloc(large, cap * sizeof *grown);
+        if (!grown) free(o), fail("out of memory");
+        large = grown; largeCap = cap;
+    }
+    size_t lo = 0, hi = largeCount;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if ((uintptr_t)large[mid].o < (uintptr_t)o) lo = mid + 1; else hi = mid;
+    }
+    memmove(&large[lo + 1], &large[lo], (largeCount - lo) * sizeof *large);
+    large[lo] = (Large){ o, size };
+    largeCount++;
 }
-
-void *gcAlloc(size_t size, uint8_t kind) {
-    gcReserve();
-    // A recycled object of the right class when one is free, else a bump from
-    // the arena (class requests) or a bare malloc (oversized).  The constructors
-    // initialize every field, so only the mark bit needs clearing.
-    int c = gcClassOf(size);
-    GcLink *o;
-    GcBlock *block = NULL;
-    if (c != GC_DIRECT && (block = gcClassBlocks[c]) != NULL) {
-        // Reuse a freed slot from the block that freed one most recently, so
-        // a churning heap keeps its working set in the same megabyte.
-        o = block->freeHead[c];
-        block->freeHead[c] = o->next;
-        if (!block->freeHead[c]) gcClassUnlink(block, c);
-        // The sweep cleared this slot's bit when the object died; restate it
-        // so the conservative scan treats the recycled object as an object.
-        gcSlotMark(block, o);
-    } else if (c != GC_DIRECT) {
-        o = gcBumpAlloc(gcClassSize[c]);
-        block = gcBumpBlock;
-    } else {
-        o = malloc(size);
-        if (!o) fail("out of memory");
-        // Oversized objects live outside the blocks, so record them for the
-        // per-collection direct hash and the sweep.  Their requested size sits
-        // in a parallel array: collectgarbage("count") adds it, and the class
-        // byte cannot supply it.
-        if (gcDirectCount == gcDirectCap) {
-            size_t cap = gcDirectCap ? gcDirectCap * 2 : 32;
-            GcLink **grown = realloc(gcDirect, cap * sizeof *grown);
-            if (!grown) fail("out of memory");
-            gcDirect = grown;
-            size_t *sizes = realloc(gcDirectSize, cap * sizeof *sizes);
-            if (!sizes) fail("out of memory");
-            gcDirectSize = sizes;
-            gcDirectCap = cap;
+void gcSideOwnerAdd(void *obj) {
+    Page *p = pageFind((uintptr_t)obj);
+    if (p) p->hasSide = 1;
+}
+static void releaseFields(GCHead *o) {
+    switch (o->kind) {
+    case O_TAB: {
+        Table *t = (Table *)o;
+        if (t->arr) { gcSideFree((size_t)t->acap * sizeof(Value)); free(t->arr); }
+        if (t->slots && t->slots != t->small) { gcSideFree((size_t)t->cap * sizeof(Slot)); free(t->slots); }
+        break;
+    }
+    case O_STR: {
+        Str *str = (Str *)o;
+        if (str->data && str->data != str->small) { gcSideFree((size_t)str->len + 1); free(str->data); }
+        break;
+    }
+    case O_PRO:
+        free(((Proto *)o)->upvals); free(((Proto *)o)->consts); free(((Proto *)o)->code);
+        free(((Proto *)o)->lines); free(((Proto *)o)->cols);
+        break;
+    case O_CT: free(((CType *)o)->fields); free(((CType *)o)->sig); break;
+    default: break;   // O_CLO, O_NAT, O_UPV, O_FFN, O_CD, O_CDV
+    }
+}
+static void pageSweep(Page *p) {
+    uint8_t *base = SLOT_BASE(p);
+    uint64_t *bits = SLOT_BITS(p);
+    if (p->majorSweep && !p->nmarked && !p->hasSide) {
+        // A major queue member with no live object and no side buffer.
+        liveBytes -= (size_t)(p->nslots - p->nfree) * p->slot;
+        for (uint32_t i = p->nslots; i-- > 0;) {
+            GCHead *o = (GCHead *)(base + (size_t)i * p->slot);
+            o->kind = O_FREE; o->aux = i + 1 < p->nslots ? i + 2 : 0;
         }
-        gcDirectSize[gcDirectCount] = size;
-        gcDirect[gcDirectCount++] = o;
+        memset(bits, 0, PAGE_BITS);
+        p->freeIdx = 0; p->nfree = p->nslots;
+        p->young = p->queued = p->majorSweep = 0;
+        p->nextFree = freePages[p->cls]; freePages[p->cls] = p;
+        return;
     }
-    o->kind = kind;
-    o->gcMark = 0;
-    o->gcClass = (uint8_t)c;
-    if (block) {
-        o->next = block->objects;
-        block->objects = o;
+    for (uint32_t w = 0; w < (uint32_t)((p->nslots + 63) >> 6); w++) {
+        uint64_t live = 0, m = bits[w];
+        if (!m) continue;
+        uint32_t first = w << 6;
+        do {
+            uint32_t b = (uint32_t)__builtin_ctzll(m);
+            m &= m - 1;
+            uint32_t i = first + b;
+            if (i >= p->nslots) break;
+            GCHead *o = (GCHead *)(base + (size_t)i * p->slot);
+            if (o->mark == gcEpoch) { live |= (uint64_t)1 << b; continue; }
+            uint8_t k = o->kind;
+            if (k == O_PRO || k == O_CT ||
+                (k == O_TAB && (((Table *)o)->arr || ((Table *)o)->slots != ((Table *)o)->small)) ||
+                (k == O_STR && ((Str *)o)->data && ((Str *)o)->data != ((Str *)o)->small))
+                releaseFields(o);
+            liveBytes -= p->slot;
+            o->kind = O_FREE; o->mark = o->flags = 0;
+            o->aux = p->freeIdx == 0xFFFF ? 0 : p->freeIdx + 1;
+            p->freeIdx = (uint16_t)i; p->nfree++;
+        } while (m);
+        bits[w] = live;
     }
-    heapCount++;
-    if (kind == O_CD) {
-        // Oversized and class-sized alike: the finalizer pass needs every
-        // cdata, and this array is far shorter than the heap.
-        if (gcCdataCount == gcCdataCap) {
-            size_t cap = gcCdataCap ? gcCdataCap * 2 : 16;
-            GcLink **grown = realloc(gcCdata, cap * sizeof *grown);
-            if (!grown) fail("out of memory");
-            gcCdata = grown;
-            gcCdataCap = cap;
+    p->young = 0; p->queued = 0; p->majorSweep = 0;
+    if (p->nfree == p->nslots) p->hasSide = 0;
+    if (p->nfree) { p->nextFree = freePages[p->cls]; freePages[p->cls] = p; }
+}
+static void sweepAll(void) {
+    for (int c = 0; c < NCLASS; c++) {
+        Page *p = sweepHead[c]; sweepHead[c] = NULL;
+        while (p) {
+            Page *next = p->nextSweep;
+            p->nextSweep = NULL;
+            pageSweep(p); p = next;
         }
-        gcCdata[gcCdataCount++] = o;
     }
-    // Kinds that either come off a collector-owned list (O_CD) or own side
-    // buffers allocated outside tables.c (O_STR, O_PRO, O_CT) can only be
-    // cleaned up by visiting the object, so their blocks stay walkable.  Tables
-    // are the exception: gcSideOwnerAdd tracks their buffers per block.
-    if (c != GC_DIRECT && (kind == O_STR || kind == O_PRO || kind == O_CT || kind == O_CD))
-        gcBlockOf((uintptr_t)o)->keepWalk++;
+}
+static Page *pageFreeFor(int cls) {
+    for (;;) {
+        Page *p = curPage[cls];
+        if (p && p->nfree) return p;
+        while ((p = freePages[cls]) != NULL) {
+            freePages[cls] = p->nextFree; p->nextFree = NULL;
+            if (!p->queued && p->nfree) { curPage[cls] = p; p->young = 1; return p; }
+        }
+        p = sweepHead[cls];
+        if (p) { sweepHead[cls] = p->nextSweep; p->nextSweep = NULL; pageSweep(p); continue; }
+        p = newPage(cls); curPage[cls] = p; return p;
+    }
+}
+static inline GCHead *slotAlloc(int cls) {
+    Page *p = curPage[cls];
+    if (!p || !p->nfree) p = pageFreeFor(cls);
+    uint32_t i = p->freeIdx;
+    GCHead *o = (GCHead *)(SLOT_BASE(p) + (size_t)i * p->slot);
+    p->freeIdx = o->aux ? (uint16_t)(o->aux - 1) : 0xFFFF;
+    p->nfree--; bitSet(p, i);
     return o;
 }
-
-void gcSideOwnerAdd(void *obj) {
-    GcBlock *block = gcBlockOf((uintptr_t)obj);
-    if (block) block->sideBufs++;
+static GCHead **remembered; static size_t rememberCount, rememberCap; static bool rememberOverflow; static GCHead **finList; static size_t finCount, finCap;
+void gcBarrier(GCHead *parent, Value child) {
+    if (!parent || parent->mark != gcEpoch || !isObj(child)) return;
+    GCHead *o = asObj(child);
+    if ((o->flags & GCF_STATIC) || o->mark == gcEpoch || (parent->flags & GCF_REMEMBERED)) return;
+    parent->flags |= GCF_REMEMBERED;
+    if (rememberCount == rememberCap) {
+        size_t cap = rememberCap ? rememberCap * 2 : 64;
+        GCHead **grown = realloc(remembered, cap * sizeof *grown);
+        if (!grown) { rememberOverflow = true; return; }
+        remembered = grown; rememberCap = cap;
+    }
+    remembered[rememberCount++] = parent;
 }
-
+void gcFinalizerArm(CData *c, bool armed) {
+    GCHead *o = &c->gc;
+    if (armed) {
+        if (o->flags & GCF_FINLIST) return;
+        if (finCount == finCap) {
+            size_t cap = finCap ? finCap * 2 : 16;
+            GCHead **grown = realloc(finList, cap * sizeof *grown);
+            if (!grown) fail("out of memory");
+            finList = grown; finCap = cap;
+        }
+        o->flags |= GCF_FINLIST; finList[finCount++] = o;
+    } else if (o->flags & GCF_FINLIST) {
+        for (size_t i = 0; i < finCount; i++) if (finList[i] == o) { finList[i] = finList[--finCount]; break; }
+        o->flags &= ~GCF_FINLIST;
+    }
+}
+#define GRAY_INLINE 1024
+static GCHead *grayInline[GRAY_INLINE];
+static GCHead **gray = grayInline;
+static size_t grayLen, grayCap = GRAY_INLINE;
+static bool grayOverflow;
+static size_t markCount, markedBytes;
+static bool grayPush(GCHead *o) {
+    if (grayLen < grayCap) { gray[grayLen++] = o; return true; }
+    size_t cap = grayCap * 2;
+    GCHead **grown = realloc(gray == grayInline ? NULL : gray, cap * sizeof *grown);
+    if (!grown) return false;
+    if (gray == grayInline) memcpy(grown, grayInline, grayLen * sizeof *grown);
+    gray = grown; grayCap = cap; gray[grayLen++] = o;
+    return true;
+}
+void gcMarkObj(void *p) {
+    if (!p) return;
+    GCHead *o = p;
+    if ((o->flags & GCF_STATIC) || o->kind == O_FREE || o->mark == gcEpoch) return;
+    size_t size;
+    if (o->flags & GCF_LARGE) size = o->aux;
+    else {
+        Page *pg = (Page *)((uintptr_t)o & ~(PAGE_BYTES - 1));
+        size = pg->slot; pg->nmarked++;
+    }
+    o->mark = gcEpoch; o->flags &= ~GCF_REMEMBERED;
+    markCount++; markedBytes += size;
+    if (!grayPush(o)) grayOverflow = true;
+}
+void gcMarkValue(Value v) { if (isObj(v)) gcMarkObj(asObj(v)); }
+static void markChildren(GCHead *o) {
+    switch (o->kind) {
+    case O_STR: case O_NAT: case O_FFN: break;
+    case O_TAB: {
+        Table *t = (Table *)o;
+        if (t->meta) gcMarkObj(t->meta);
+        // Only slots below alen are written; the tail may hold garbage.
+        for (uint32_t i = 0; i < t->alen; i++) gcMarkValue(t->arr[i]);
+        for (uint32_t i = 0; i < t->cap; i++) { gcMarkValue(t->slots[i].key); gcMarkValue(t->slots[i].val); }
+        break;
+    }
+    case O_CLO: {
+        Closure *cl = (Closure *)o;
+        if (!cl->proto) break;
+        gcMarkObj(cl->proto);
+        for (int i = 0; i < cl->proto->numUpvals; i++) gcMarkObj(cl->upvals[i]);
+        break;
+    }
+    case O_PRO:
+        if (((Proto *)o)->consts)
+            for (int i = 0; i <= ((Proto *)o)->numConsts; i++) gcMarkValue(((Proto *)o)->consts[i]);
+        break;
+    case O_UPV: {
+        Upval *u = (Upval *)o;
+        if (u->slot == &u->closed) gcMarkValue(u->closed);
+        else if (u->next) gcMarkObj(u->next);
+        break;
+    }
+    case O_CT: {
+        CType *ct = (CType *)o;
+        if (ct->base) gcMarkObj((void *)ct->base);
+        for (int i = 0; ct->fields && i < ct->nfields; i++) {
+            gcMarkObj(ct->fields[i].name); gcMarkObj((void *)ct->fields[i].type);
+        }
+        break;
+    }
+    case O_CD: gcMarkObj((void *)((CData *)o)->ct); gcMarkValue(((CData *)o)->fin); break;
+    case O_CDV: gcMarkObj((void *)((CDataRef *)o)->ct); gcMarkValue(((CDataRef *)o)->owner); break;
+    default: break;
+    }
+}
+static void markFallback(void) {
+    for (;;) {
+        size_t before = markCount;
+        Page *p;
+        FOR_PAGES(p) {
+            uint8_t *base = SLOT_BASE(p);
+            FOR_SLOTS(p, i, {
+                GCHead *o = (GCHead *)(base + (size_t)i * p->slot);
+                if (o->mark == gcEpoch) {
+                    markChildren(o);
+                    while (grayLen) markChildren(gray[--grayLen]);
+                }
+            });
+        }
+        for (size_t i = 0; i < largeCount; i++) {
+            if (large[i].o->mark != gcEpoch) continue;
+            markChildren(large[i].o);
+            while (grayLen) markChildren(gray[--grayLen]);
+        }
+        if (markCount == before) { grayOverflow = false; return; }
+    }
+}
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((no_sanitize("address")))
+#endif
+static void markCStack(void) {
+    jmp_buf jb; memset(&jb, 0, sizeof jb); setjmp(jb);
+    uintptr_t top = (uintptr_t)&jb & ~(sizeof(void *) - 1);
+    for (uintptr_t p = top; p < (uintptr_t)stackBottom; p += sizeof(void *)) {
+        uintptr_t w = *(uintptr_t *)p;
+        if (isObj((Value)w)) w = (uintptr_t)asObj((Value)w);
+        size_t size = 0; GCHead *o = canonical(w, &size);
+        if (o && o->kind != O_FREE && o->mark != gcEpoch) {
+            o->mark = gcEpoch; o->flags &= ~GCF_REMEMBERED;
+            if (!(o->flags & GCF_LARGE)) ((Page *)((uintptr_t)o & ~(PAGE_BYTES - 1)))->nmarked++;
+            markCount++; markedBytes += size;
+            if (!grayPush(o)) grayOverflow = true;
+        }
+    }
+}
+#define MAX_ROOTS 64
+static Value *roots[MAX_ROOTS];
+static int rootCount;
+void gcRoot(Value *slot) {
+    if (rootCount == MAX_ROOTS) fail("gc: too many roots");
+    roots[rootCount++] = slot;
+}
+static void (*markHooks[16])(void); static int markHookCount;
+static void (*sweepHooks[8])(void); static int sweepHookCount;
+static void (*shutdownFns[16])(void); static int shutdownFnCount;
+void gcAtMark(void (*fn)(void)) { if (markHookCount == 16) fail("gc: too many mark hooks"); markHooks[markHookCount++] = fn; }
+void gcAtSweep(void (*fn)(void)) { if (sweepHookCount == 8) fail("gc: too many sweep hooks"); sweepHooks[sweepHookCount++] = fn; }
+void gcAtShutdown(void (*fn)(void)) { if (shutdownFnCount == 16) fail("gc: too many shutdown hooks"); shutdownFns[shutdownFnCount++] = fn; }
+typedef struct FinNode { Value fin, target; struct FinNode *next; } FinNode;
+static FinNode *finQueue;
+static bool queueFinalizer(GCHead *o) {
+    FinNode *node = malloc(sizeof *node);
+    if (!node) return false;
+    node->fin = ((CData *)o)->fin;
+    ((CData *)o)->fin = NIL;
+    node->target = obj(o); node->next = finQueue; finQueue = node;
+    return true;
+}
+static bool finalizerVisit(GCHead *o) {
+    if (o->kind != O_CD || isNil(((CData *)o)->fin)) return false;
+    if (o->mark == gcEpoch) return true;
+    Value fin = ((CData *)o)->fin;
+    gcMarkObj(o);
+    if (queueFinalizer(o)) { gcMarkValue(fin); return false; }
+    return true;
+}
+static void resurrectFinalizers(void) {
+    size_t w = 0;
+    for (size_t i = 0; i < finCount; i++) {
+        GCHead *o = finList[i];
+        if (finalizerVisit(o)) finList[w++] = o;
+        else o->flags &= ~GCF_FINLIST;
+    }
+    finCount = w;
+    while (grayLen) markChildren(gray[--grayLen]);
+}
+void gcDrainFinalizers(void) {
+    static bool draining;
+    if (draining) return;
+    draining = true;
+    while (finQueue) {
+        FinNode *node = finQueue;
+        Value arg = node->target, r = NIL;
+        jmp_buf jb, *prev = errJmp;
+        ErrFrame *savedFrames = errTop;
+        size_t savedTop = stackTop, savedScratch = scratchDepthSave();
+        int savedDepth = callDepth;
+        errJmp = &jb;
+        if (!setjmp(jb)) call(node->fin, &arg, 1, &r, 0);
+        else { errTop = savedFrames; closeUpvalsFrom(savedTop); stackTop = savedTop; }
+        errJmp = prev; callDepth = savedDepth; scratchDepthRestore(savedScratch);
+        FinNode **link = &finQueue;
+        while (*link != node) link = &(*link)->next;
+        *link = node->next; free(node);
+    }
+    draining = false;
+}
+#ifndef LJ_GC_STRESS
+static size_t minorLimit(void) {
+    size_t limit = liveEstimate / 4;
+    return limit < ((size_t)8 << 20) ? ((size_t)8 << 20) : limit;
+}
+#endif
+static void collect(bool forceMajor) {
+    if (!stackBottom || collecting) return;
+    collecting = true;
+    sweepAll();   // pending pages belong to the previous epoch
+    { Page *p; FOR_PAGES(p) p->nmarked = 0; }
+    bool major = forceMajor || rememberOverflow ||
+                 liveEstimate + gcSideBytes > 2 * liveAfterMajor;
+    if (major) gcEpoch ^= 3;
+    grayLen = 0; grayOverflow = false; markCount = markedBytes = 0;
+    for (int i = 0; i < rootCount; i++) gcMarkValue(*roots[i]);
+    for (FinNode *node = finQueue; node; node = node->next)
+        gcMarkValue(node->fin), gcMarkValue(node->target);
+    for (int i = 0; i < markHookCount; i++) markHooks[i]();
+    interpMarkRoots();
+    markCStack();
+    if (!major) for (size_t i = 0; i < rememberCount; i++) markChildren(remembered[i]);
+    while (grayLen) markChildren(gray[--grayLen]);
+    if (grayOverflow) markFallback();
+    if (finCount) resurrectFinalizers();
+    for (int i = 0; i < sweepHookCount; i++) sweepHooks[i]();
+    size_t keep = 0;
+    for (size_t i = 0; i < largeCount; i++) {
+        Large *l = &large[i];
+        if (l->o->mark == gcEpoch) { large[keep++] = *l; continue; }
+        liveBytes -= l->size; releaseFields(l->o); free(l->o);
+    }
+    largeCount = keep;
+    if (major) {
+        liveAfterMajor = liveEstimate = markedBytes + gcSideBytes;
+        rememberOverflow = false;
+    } else {
+        liveEstimate += markedBytes;   // old objects are not swept by a minor
+        for (size_t i = 0; i < rememberCount; i++) remembered[i]->flags &= ~GCF_REMEMBERED;
+    }
+    rememberCount = 0;
+    Page *p;
+    FOR_PAGES(p) {
+        if (!major && !p->young) continue;
+        p->queued = 1; p->majorSweep = major;
+        p->nextSweep = sweepHead[p->cls]; sweepHead[p->cls] = p;
+        if (curPage[p->cls] == p) curPage[p->cls] = NULL;
+    }
+    gcDebt = 0;
+#ifndef LJ_GC_STRESS
+    allocThreshold = minorLimit();
+#endif
+    collecting = false;
+}
+void gcCollect(void) { collect(true); }
+size_t gcTotalBytes(void) { if (!collecting) sweepAll(); return liveBytes + gcSideBytes; }
+void gcInit(void *bottom) { stackBottom = bottom; gcEpoch = 1; }
+void *gcAlloc(size_t size, uint8_t kind) {
+#ifdef LJ_GC_STRESS
+    collect(true);   // one full collection before every allocation
+#else
+    if (!collecting && gcDebt > allocThreshold) collect(false);
+#endif
+    GCHead *o;
+    int cls = size > 256 ? -1 : classOf16[(size + 15) >> 4];
+    if (cls < 0) {
+        o = malloc(size);
+        if (!o) fail("out of memory");
+        largeInsert(o, size); liveBytes += size; gcDebt += size;
+        o->kind = kind; o->mark = 0; o->flags = GCF_LARGE; o->extra = 0;
+        o->aux = size > UINT32_MAX ? UINT32_MAX : (uint32_t)size;
+    } else {
+        o = slotAlloc(cls); liveBytes += classSize[cls]; gcDebt += classSize[cls];
+        *(uint64_t *)o = kind;
+        if (kind == O_PRO || kind == O_CT)
+            ((Page *)((uintptr_t)o & ~(PAGE_BYTES - 1)))->hasSide = 1;
+    }
+    return o;
+}
 void *gcAllocZeroed(size_t size, uint8_t kind) {
-    // gcAlloc already reserves, so the caller's allocation point is the one that
-    // can collect.
-    void *p = gcAlloc(size, kind);
-    // From the first byte past the header, which carries the heap link and the
-    // mark bit.  These bytes are load-bearing: several constructors leave fields
-    // for the collector to read as nil before they get round to storing them.
-    memset((uint8_t *)p + sizeof(Obj), 0, size - sizeof(Obj));
+    void *p = gcAlloc(size, kind);   // gcAlloc is the single collection point
+    memset((uint8_t *)p + sizeof(GCHead), 0, size - sizeof(GCHead));
     return p;
+}
+void gcShutdown(void) {
+    for (size_t i = 0; i < finCount; i++) queueFinalizer(finList[i]);
+    gcDrainFinalizers();
+    for (int i = 0; i < shutdownFnCount; i++) shutdownFns[i]();
+    Page *p;
+    FOR_PAGES(p) {
+        uint8_t *base = SLOT_BASE(p);
+        FOR_SLOTS(p, i, { releaseFields((GCHead *)(base + (size_t)i * p->slot)); });
+        free(p);
+    }
+    for (size_t i = 0; i < largeCount; i++) {
+        releaseFields(large[i].o); free(large[i].o);
+    }
+    free(large); free(remembered); free(pageTab); free(finList);
+    if (gray != grayInline) free(gray);
+    for (int c = 0; c < NCLASS; c++) sweepHead[c] = curPage[c] = freePages[c] = NULL;
+    large = NULL; largeCount = largeCap = 0;
+    remembered = NULL; rememberCount = rememberCap = 0; finList = NULL; finCount = finCap = 0; pageTab = NULL; pageMask = pageCount = 0;
+    gray = grayInline; grayLen = 0; grayCap = GRAY_INLINE;
+    liveBytes = liveEstimate = liveAfterMajor = 0; gcDebt = gcSideBytes = 0;
+    rootCount = shutdownFnCount = 0;
 }

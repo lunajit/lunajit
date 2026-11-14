@@ -23,7 +23,7 @@ Value toBytecode(Value src, Value name, Value *err);
 // type() of an object is one load after its kind byte.  Only openLibs writes
 // either array.
 extern Value ljTypeStrs[7];
-extern Value ljObjTypeName[O_UPV + 1];
+extern Value ljObjTypeName[O_CDV + 1];
 
 // The registered type() native itself.  A folded call site may answer
 // `type(v)` with ljTypeName only when the global it resolved is exactly this
@@ -35,7 +35,7 @@ extern NativeFn ljTypeNativeFn;
 // directly; a number, nil or a boolean has no kind byte to read.  Nothing here
 // allocates or can fail, so it is valid anywhere the native call is.
 static inline Value ljTypeName(Value v) {
-    if (isObj(v)) return ljObjTypeName[((Obj *)asObj(v))->kind];
+    if (isObj(v)) return ljObjTypeName[((GCHead *)asObj(v))->kind];
     if (isNum(v)) return ljTypeStrs[1];
     if (v == NIL) return ljTypeStrs[0];
     return ljTypeStrs[2];   // TRUE and FALSE are the only remaining values
