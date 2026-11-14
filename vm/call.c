@@ -79,7 +79,7 @@ static int callCore(Value fn, Value *args, int nargs, Value *ret, int nres, int 
     }
     if (isKind(fn, O_FFN)) {
         chargeCall();
-        int got = ffiCall(asObj(fn), args, nargs, ret);
+        int got = ffiCall(asObj(fn), args, nargs, nres == 0 ? NULL : ret);
         callDepth--;
         return nres == 0 ? 0 : got;
     }

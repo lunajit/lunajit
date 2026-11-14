@@ -51,7 +51,8 @@ enum { F_VOID, F_BOOL, F_INT, F_I64, F_U64, F_F32, F_DOUBLE, F_STR, F_PTR };
 #define FFI_MAX_FIELDS 64
 
 // Calls a bound function: `args` holds f->nargs values, `ret` receives the
-// single result when the return type is not void.  Returns 0 or 1.
+// single result when the return type is not void (NULL discards it, so a
+// result the caller drops is never boxed).  Returns 0 or 1.
 int ffiCall(FFun *f, Value *args, int n, Value *ret);
 
 // --- ctypes and cdata -------------------------------------------------------

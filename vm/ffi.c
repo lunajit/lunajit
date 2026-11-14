@@ -1,6 +1,4 @@
-// lj — the foreign function interface: ctypes, cdata, the native API and
-// ffiCall().  See vm/ffi.h; derived ctypes are interned in `ctRegistry`, a
-// permanent GC root, so pointer equality is type identity.
+// lj — the foreign function interface; see vm/ffi.h.
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +36,6 @@ static const struct { const char *name; uint8_t ct; uint32_t size, align; } CT_D
 static CType ctBuiltins[NCT];
 static bool ctInit;
 Value ctypeMetaTab = NIL;
-// Every canonical ctype (and the field names it holds) stays alive here.
 static Value ctRegistry = NIL;
 void ctInitBuiltins(void) {
     if (ctInit) return;
@@ -183,7 +180,6 @@ static const CType *ctFn(const uint8_t *sig, int nargs) {
     memcpy(t->sig, sig, (size_t)nargs + 1);
     return intern(t);
 }
-// Payload shape per scalar ctype kind: byte width and integer signedness.
 static const uint8_t CT_SIZE[CT_UNION + 1] = {
     [CT_F32] = 4, [CT_F64] = 8, [CT_I8] = 1, [CT_U8] = 1,
     [CT_I16] = 2, [CT_U16] = 2, [CT_I32] = 4, [CT_U32] = 4,
@@ -380,7 +376,7 @@ Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr, uint8_t flags) {
     r->flags = flags;
     return obj(r);
 }
-static bool cdataParts(Value v, const CType **tp, uint8_t **pp, Value *owner) {
+static inline bool cdataParts(Value v, const CType **tp, uint8_t **pp, Value *owner) {
     switch (kindOf(v)) {
     case O_CD: { CData *c = asObj(v); *tp = c->ct, *pp = c->data, *owner = v; return true; }
     case O_CDV: { CDataRef *r = asObj(v); *tp = r->ct, *pp = r->ptr, *owner = r->owner; return true; }
@@ -417,7 +413,7 @@ void *valueToPtr(Value v) {
     return (void *)(uintptr_t)ffiNumToU64(toNum(
         v, "ffi: a pointer must be a string, cdata, number or nil"));
 }
-static Value elemLoad(Value owner, const CType *t, const uint8_t *p) {
+static inline Value elemLoad(Value owner, const CType *t, const uint8_t *p) {
     switch (t->ct) {
     case CT_STRUCT: case CT_UNION:
         return newCdataRef(t, owner, (uint8_t *)p, CDREF_FIELD);
@@ -456,7 +452,7 @@ static const uint8_t *cdataBytes(Value v, const CType *ct) {
     if (cdataType(v) == ct) return cdataPtr(v);
     return NULL;
 }
-static void elemStore(const CType *t, uint8_t *p, Value v) {
+static inline void elemStore(const CType *t, uint8_t *p, Value v) {
     switch (t->ct) {
     case CT_STRUCT: case CT_UNION: case CT_ARRAY: {
         const uint8_t *src = cdataBytes(v, t);
@@ -505,7 +501,7 @@ static void elemStore(const CType *t, uint8_t *p, Value v) {
         return;
     }
 }
-static const CType *structField(const CType *st, Value k, uint8_t *base, uint8_t **out) {
+static inline const CType *structField(const CType *st, Value k, uint8_t *base, uint8_t **out) {
     if (!isKind(k, O_STR)) return NULL;
     Str *name = asObj(k);
     for (int i = 0; i < st->nfields; i++) {
@@ -516,7 +512,7 @@ static const CType *structField(const CType *st, Value k, uint8_t *base, uint8_t
     }
     return NULL;
 }
-static bool indexValue(Value k, int64_t *out) {
+static inline bool indexValue(Value k, int64_t *out) {
     if (isNum(k)) {
         double d = asNum(k);
         if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) return false;
@@ -541,14 +537,14 @@ static int64_t arrayIndex(Value k) {
     fail("ffi: an array index must be a number");
     return 0;
 }
-static const CType *arrayElement(const CType *at, const uint8_t *data,
+static inline const CType *arrayElement(const CType *at, const uint8_t *data,
                                  int64_t index, uint8_t **out) {
     const CType *base = at->base;
     if (!base) fail("ffi: malformed array type");
     *out = (uint8_t *)data + index * (int64_t)base->size;
     return base;
 }
-static const CType *pointerElement(const CType *pt, const uint8_t *payload,
+static inline const CType *pointerElement(const CType *pt, const uint8_t *payload,
                                    int64_t index, uint8_t **out) {
     const CType *base = pt->base;
     if (!base) return NULL;
@@ -558,7 +554,7 @@ static const CType *pointerElement(const CType *pt, const uint8_t *payload,
     *out = (uint8_t *)ptr + index * (int64_t)base->size;
     return base;
 }
-static const CType *cdataTarget(const CType *ct, uint8_t *data, Value k, uint8_t **out) {
+static inline const CType *cdataTarget(const CType *ct, uint8_t *data, Value k, uint8_t **out) {
     if (ct->ct == CT_ARRAY) return arrayElement(ct, data, arrayIndex(k), out);
     if (ct->ct == CT_PTR) {
         int64_t index;
@@ -574,37 +570,45 @@ static const CType *cdataTarget(const CType *ct, uint8_t *data, Value k, uint8_t
     if (ct->ct == CT_STRUCT || ct->ct == CT_UNION) return structField(ct, k, data, out);
     return NULL;
 }
-static const CType *directField(CData *c, Value k, uint8_t **p) {
-    if (((Obj *)c)->kind != O_CD || !isKind(k, O_STR)) return NULL;
-    if (c->ct->ct != CT_STRUCT && c->ct->ct != CT_UNION) return NULL;
-    return structField(c->ct, k, c->data, p);
-}
 bool cdataGet(CData *c, Value k, Value *out) {
+    Obj *o = (Obj *)c;
     uint8_t *p;
-    const CType *t = directField(c, k, &p);
-    if (t) { *out = elemLoad(obj(c), t, p); return true; }
+    if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
+        isKind(k, O_STR)) {
+        const CType *t = structField(c->ct, k, c->data, &p);
+        if (!t) return false;
+        *out = elemLoad(obj(c), t, p);
+        return true;
+    }
+    const CType *ct;
     Value owner;
-    if (!cdataParts(obj(c), &t, &p, &owner)) return false;
-    const CType *field = cdataTarget(t, p, k, &p);
-    if (!field) return false;
-    *out = elemLoad(owner, field, p);
+    if (!cdataParts(obj(c), &ct, &p, &owner)) return false;
+    const CType *t = cdataTarget(ct, p, k, &p);
+    if (!t) return false;
+    *out = elemLoad(owner, t, p);
     return true;
 }
 bool cdataSet(CData *c, Value k, Value v) {
+    Obj *o = (Obj *)c;
     uint8_t *p;
-    const CType *t = directField(c, k, &p);
-    if (t) { elemStore(t, p, v); return true; }
+    if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
+        isKind(k, O_STR)) {
+        const CType *t = structField(c->ct, k, c->data, &p);
+        if (!t) return false;
+        elemStore(t, p, v);
+        return true;
+    }
+    const CType *ct;
     Value owner;
-    if (!cdataParts(obj(c), &t, &p, &owner)) return false;
-    const CType *field = cdataTarget(t, p, k, &p);
-    if (!field) return false;
-    elemStore(field, p, v);
+    if (!cdataParts(obj(c), &ct, &p, &owner)) return false;
+    const CType *t = cdataTarget(ct, p, k, &p);
+    if (!t) return false;
+    elemStore(t, p, v);
     return true;
 }
 void cdataInit(CData *c, Value v) {
     const CType *t = c->ct;
     if (t->ct == CT_STRUCT) fail("ffi: cannot convert this cdata to a struct");
-    // Integer strings are parsed exactly; a double would lose bits above 2^53.
     if (ctIsInt(t->ct) && isKind(v, O_STR)) {
         Str *s = asObj(v);
         char *end;
@@ -687,7 +691,6 @@ int cdataCompare(Value x, Value y, int mode) {
         if (xp && yp) return pointerAddress(x) == pointerAddress(y);
         return 0;
     }
-    // Two references name the same object when their addresses match.
     if (mode == CDATA_CMP_EQ && isKind(x, O_CDV) && isKind(y, O_CDV)) {
         CDataRef *rx = asObj(x), *ry = asObj(y);
         return rx->ct == ry->ct && rx->ptr == ry->ptr;
@@ -910,32 +913,21 @@ NAT_PUB(nativeFfiArray) {
     RET(0, obj((void *)ctArrayOf(ctypeOf(ARG(0)), arrayCount(ARG(1)))));
     return 1;
 }
-// Initializer walker; the three table constructors differ in one key conversion.
-typedef bool (*EntryFn)(CData *c, Value k, Value v);
-static void initFromTable(CData *c, Table *t, EntryFn fn) {
-    for (uint32_t i = 0; i < t->alen; i++)
-        if (!isNil(t->arr[i])) fn(c, num((double)i + 1), t->arr[i]);
-    for (uint32_t i = 0; i < t->cap; i++) {
-        Value k = t->slots[i].key, v = t->slots[i].val;
-        if (!isNil(k) && !isNil(v)) fn(c, k, v);
-    }
-}
-static bool structEntry(CData *c, Value k, Value v) {
-    if (!cdataSet(c, k, v)) fail("ffi: unknown struct field in constructor");
-    return true;
-}
-static bool unionEntry(CData *c, Value k, Value v) {
-    if (!cdataSet(c, k, v)) fail("ffi: unknown union field in constructor");
-    return true;
-}
-static bool arrayEntry(CData *c, Value k, Value v) {
-    if (!isNum(k)) return true;               // non-numeric keys are not elements
+static void initArrayEntry(CData *c, Value k, Value v) {
+    if (!isNum(k)) return;
     double d = asNum(k);
     if (d != d || d < 1 || d > 4294967295.0 || (double)(uint32_t)d != d)
         fail("ffi: an array initializer index must be a positive integer");
     if (d > (double)c->ct->n) fail("ffi: too many array initializers");
     if (!cdataSet(c, num(d - 1), v)) fail("ffi: incompatible array element initializer");
-    return true;
+}
+static void initArrayFromTable(CData *c, Table *t) {
+    for (uint32_t i = 0; i < t->alen; i++)
+        if (!isNil(t->arr[i])) initArrayEntry(c, num((double)i + 1), t->arr[i]);
+    for (uint32_t i = 0; i < t->cap; i++) {
+        Value k = t->slots[i].key, v = t->slots[i].val;
+        if (!isNil(k) && !isNil(v)) initArrayEntry(c, k, v);
+    }
 }
 static Value constructCdata(const CType *ctype, Value init, int hasInit) {
     if (ctype->ct == CT_FN) {
@@ -962,9 +954,22 @@ static Value constructCdata(const CType *ctype, Value init, int hasInit) {
             return cdataValue;
         }
         if (isKind(init, O_TAB)) {
-            EntryFn fn = ctype->ct == CT_ARRAY ? arrayEntry
-                       : ctype->ct == CT_UNION ? unionEntry : structEntry;
-            initFromTable(cdata, asObj(init), fn);
+            Table *t = asObj(init);
+            if (ctype->ct == CT_ARRAY) initArrayFromTable(cdata, t);
+            else {
+                const char *unknown = ctype->ct == CT_UNION
+                    ? "ffi: unknown union field in constructor"
+                    : "ffi: unknown struct field in constructor";
+                for (uint32_t i = 0; i < t->alen; i++) {
+                    if (isNil(t->arr[i])) continue;
+                    if (!cdataSet(cdata, num((double)i + 1), t->arr[i])) fail(unknown);
+                }
+                for (uint32_t i = 0; i < t->cap; i++) {
+                    Value k = t->slots[i].key, v = t->slots[i].val;
+                    if (isNil(k) || isNil(v)) continue;
+                    if (!cdataSet(cdata, k, v)) fail(unknown);
+                }
+            }
             return cdataValue;
         }
         fail(ctype->ct == CT_ARRAY ? "ffi: an array constructor expects a table, string or cdata"
@@ -980,7 +985,7 @@ NAT_PUB(nativeNewCdata) {
     Value init = ARG(1);
     if (ctype->ct == CT_VOID || ctype->ct == CT_STR || ctype->ct == CT_BOOL)
         fail("ffi: this type is only valid in function signatures");
-    if (ctype == builtinType(CT_PTR)) {
+    if (ctype->ct == CT_PTR && !ctype->base) {
         if (nargs == 1) { RET(0, ARG(0)); return 1; }
         if (isKind(init, O_CT)) {
             RET(0, obj((void *)ctPtrTo(ctypeOf(init))));
@@ -1046,7 +1051,6 @@ NAT_PUB(nativeFfiGc) {
     RET(0, ARG(0));
     return 1;
 }
-// 2^31-1 keeps every length exactly representable and inside a Str's uint32_t.
 #define MAX_FFI_LENGTH ((double)0x7fffffffu)
 static size_t lengthArg(Value v, const char *what) {
     double d = isNum(v) ? asNum(v) : toNum(v, what);
@@ -1126,9 +1130,6 @@ NAT(nativeFfiBind) {
     RET(0, fn);
     return 1;
 }
-// One prototype for every call: six integer registers and eight FP registers,
-// exactly SysV/AAPCS64/LP64D argument placement.  A double or float return is
-// read through the matching prototype (the value comes back in xmm0).
 #define FFI_PARAMS uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, \
                    double, double, double, double, double, double, double, double
 #define FFI_ARGS ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], \
@@ -1183,7 +1184,7 @@ int ffiCall(FFun *f, Value *args, int n, Value *ret) {
     case F_F32: r.f = ((float (*)(FFI_PARAMS))f->fn)(FFI_ARGS); break;
     default: r.i = ((uint64_t (*)(FFI_PARAMS))f->fn)(FFI_ARGS); break;
     }
-    if (f->ret == F_VOID) return 0;
+    if (f->ret == F_VOID || !ret) return 0;
     switch (f->ret) {
     case F_BOOL: ret[0] = boo(r.i != 0); break;
     case F_INT: ret[0] = num((double)(int32_t)(uint32_t)r.i); break;
