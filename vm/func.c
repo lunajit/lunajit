@@ -27,11 +27,6 @@
 
 GState G;
 
-#ifdef LJ_OPCOUNT
-#include <stdio.h>
-uint64_t ljOpCount[256];
-#endif
-
 void callDepthEnter(void) {
     if (++G.callDepth > LJ_CCALL_LIMIT) fail("stack overflow");
 }

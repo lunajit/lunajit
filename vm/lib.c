@@ -6,8 +6,8 @@
 //   code/hints(fn)->u32[] 1-based; k(fn)->K[1..nk]; cfb(fn)->Value[1..ncallsites]
 //   proto(fn|proto)->{numparams,isvararg,framesize,nupvals,uvdesc,nested,lines,cols,name,chunk,ncode,nk,recompiles}
 //   rbo(fn)->nil|{code,map,hint,xk,osr,framesize,deopts,prev}
-//   install(fn,code,map,hint,xk,framesize,osr)->true|false,err (also accepts PLAN's order
-//   install(fn,code,map,xk,osr,framesize)); hint may be nil
+//   install(fn,code,map,xk,osr,framesize[,hint])->true|false,err; hint is an optional
+//   per-word u32 array and may be nil/omitted
 //   natives=[native Value -> id 0..9]; jit=false; onhot(fn); log(s) writes s+"\n" to stderr;
 //   layout and rt are empty until phase 6; mcode is absent until phase 6.
 // XK is 0-based (XK[0]=nil; the Lua xk array supplies XK[1..]); map/osr/xk/framesize encoding is
@@ -161,6 +161,20 @@ static uint32_t installLen(Value v, uint32_t limit, const char *what, char *msg,
     return (uint32_t)n;
 }
 
+static int readU32s(Table *t, uint32_t *out, uint32_t n, const char *what,
+                    char *msg, size_t cap) {
+    for (uint32_t i = 0; i < n; i++) {
+        Value v = tabGet(t, num(i + 1));
+        double d = isNum(v) ? asNum(v) : -1;
+        if (!(d >= 0 && d <= 4294967295.0) || (double)(uint32_t)d != d) {
+            snprintf(msg, cap, "vm.install %s[%u] is not a u32", what, i + 1);
+            return 0;
+        }
+        out[i] = (uint32_t)d;
+    }
+    return 1;
+}
+
 NAT(nativeVmInstall) {
     Closure *cl = NULL;
     Proto *p = NULL;
@@ -173,19 +187,9 @@ NAT(nativeVmInstall) {
     if (!isKind(ARG(0), O_CLO)) return installBad(ret, "vm.install expects a function");
     cl = (Closure *)asObj(ARG(0));
     p = cl->p;
-    // Primary order: fn, code, map, hint, xk, framesize, osr.  PLAN's shorter
-    // order (fn, code, map, xk, osr, framesize) is also accepted.
-    Value hintA = NIL, xkA, osrA, fsA;
-    if (nargs >= 7) {
-        hintA = ARG(3);
-        xkA = ARG(4);
-        fsA = ARG(5);
-        osrA = ARG(6);
-    } else {
-        xkA = ARG(3);
-        osrA = ARG(4);
-        fsA = ARG(5);
-    }
+    // The one signature from PLAN, plus an optional per-word hint array:
+    // fn, code, map, xk, osr, framesize, hint?
+    Value hintA = ARG(6), xkA = ARG(3), osrA = ARG(4), fsA = ARG(5);
     if (!isNum(fsA)) return installBad(ret, "vm.install framesize must be a number");
     double fdv = asNum(fsA);
     if (!(fdv >= 1.0 && fdv <= 250.0) || (double)(uint32_t)fdv != fdv)
@@ -228,34 +232,12 @@ NAT(nativeVmInstall) {
         snprintf(msg, sizeof msg, "out of memory");
         goto reject;
     }
-    Table *ctab = (Table *)asObj(ARG(1)), *mtab = (Table *)asObj(ARG(2));
-    for (uint32_t i = 0; i < ncode; i++) {
-        Value cv = tabGet(ctab, num(i + 1)), mv = tabGet(mtab, num(i + 1));
-        if (!isNum(cv) || !(asNum(cv) >= 0 && asNum(cv) <= 4294967295.0) ||
-            (double)(uint32_t)asNum(cv) != asNum(cv)) {
-            snprintf(msg, sizeof msg, "vm.install code[%u] is not a u32", i + 1);
-            goto reject;
-        }
-        code[i] = (uint32_t)asNum(cv);
-        if (!isNum(mv) || !(asNum(mv) >= 0 && asNum(mv) <= 4294967295.0) ||
-            (double)(uint32_t)asNum(mv) != asNum(mv)) {
-            snprintf(msg, sizeof msg, "vm.install map[%u] is not a u32", i + 1);
-            goto reject;
-        }
-        map[i] = (uint32_t)asNum(mv);
-    }
-    if (!isNil(hintA)) {
-        Table *ht = (Table *)asObj(hintA);
-        for (uint32_t i = 0; i < ncode; i++) {
-            Value hv = tabGet(ht, num(i + 1));
-            if (!isNum(hv) || !(asNum(hv) >= 0 && asNum(hv) <= 4294967295.0) ||
-                (double)(uint32_t)asNum(hv) != asNum(hv)) {
-                snprintf(msg, sizeof msg, "vm.install hint[%u] is not a u32", i + 1);
-                goto reject;
-            }
-            hint[i] = (uint32_t)asNum(hv);
-        }
-    }
+    if (!readU32s((Table *)asObj(ARG(1)), code, ncode, "code", msg, sizeof msg) ||
+        !readU32s((Table *)asObj(ARG(2)), map, ncode, "map", msg, sizeof msg))
+        goto reject;
+    if (!isNil(hintA) && !readU32s((Table *)asObj(hintA), hint, ncode, "hint", msg, sizeof msg))
+        goto reject;
+
     xk[0] = NIL;
     if (xlen) {
         Table *xt = (Table *)asObj(xkA);
@@ -320,6 +302,9 @@ NAT(nativeVmLog) {
     return 0;
 }
 
+static int nativeStringSub(Value *args, int nargs, Value *ret);
+static int nativeStringByte(Value *args, int nargs, Value *ret);
+
 // Intrinsic recognition: callers prove the callee syntactically; the handler
 // checks identity again before skipping the CALL machinery.
 int ljRboIntrinsic(int id, Value *args, int nargs, Value *ret) {
@@ -327,12 +312,11 @@ int ljRboIntrinsic(int id, Value *args, int nargs, Value *ret) {
     case 0: {  // string.byte(s, i)
         if (nargs < 1 || !isKind(args[0], O_STR)) return -1;
         if (nargs > 1 && !isNil(args[1]) && !isNum(args[1])) return -1;
-        Str *s = (Str *)asObj(args[0]);
-        double i = nargs > 1 && !isNil(args[1]) ? asNum(args[1]) : 1;
-        if (!(i >= -2147483648.0 && i <= 2147483648.0)) return -1;
-        if (i < 0) i += s->len + 1;
-        if (!(i >= 1 && i <= s->len)) { ret[0] = NIL; return 1; }
-        ret[0] = num((uint8_t)s->data[(uint32_t)i - 1]);
+        int cap = G.nativeRetCap;
+        G.nativeRetCap = 1;
+        int got = nativeStringByte(args, nargs, ret);
+        G.nativeRetCap = cap;
+        if (!got) ret[0] = NIL;
         return 1;
     }
     case 1: case 2: case 3: {  // math.floor/ceil/sqrt
@@ -361,18 +345,9 @@ int ljRboIntrinsic(int id, Value *args, int nargs, Value *ret) {
         if (nargs < 1 || !isKind(args[0], O_STR)) return -1;
         if (nargs > 1 && !isNil(args[1]) && !isNum(args[1])) return -1;
         if (nargs > 2 && !isNil(args[2]) && !isNum(args[2])) return -1;
-        Str *s = (Str *)asObj(args[0]);
-        double len = s->len;
-        double i = nargs > 1 && !isNil(args[1]) ? asNum(args[1]) : 1;
-        double j = nargs > 2 && !isNil(args[2]) ? asNum(args[2]) : -1;
-        if (!(i >= -2147483648.0 && i <= 2147483648.0) ||
-            !(j >= -2147483648.0 && j <= 2147483648.0)) return -1;
-        if (i < 0) i += len + 1;
-        if (j < 0) j += len + 1;
-        if (i < 1) i = 1;
-        if (j > len) j = len;
-        ret[0] = j < i ? newStr("", 0)
-                       : newStr(s->data + (uint32_t)i - 1, (uint32_t)(j - i + 1));
+        if (nargs > 1 && asNum(args[1]) != asNum(args[1])) return -1;
+        if (nargs > 2 && asNum(args[2]) != asNum(args[2])) return -1;
+        nativeStringSub(args, nargs, ret);
         return 1;
     }
     case 9: {  // select('#', ...)

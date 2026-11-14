@@ -6,10 +6,6 @@
 
 #include "lj.h"
 
-#ifdef LJ_OPCOUNT
-extern uint64_t ljOpCount[256];
-#endif
-
 // The dispatch helpers are inline fast paths around out-of-line slow ones.
 #if defined(__GNUC__)
 #define LJ_INLINE __attribute__((always_inline)) inline
@@ -695,58 +691,9 @@ static LJ_INLINE int finishFrame(Value *src, int n, int baseFrames) {
 int interpLoop(int baseFrames) {
     static void *disp[256] = {
         [OP__MAX ... 255] = &&L_BAD,
-        [OP_MOV] = &&L_MOV, [OP_KGET] = &&L_KGET, [OP_KSHORT] = &&L_KSHORT,
-        [OP_KPRI] = &&L_KPRI, [OP_KNIL] = &&L_KNIL,
-        [OP_NOT] = &&L_NOT, [OP_UNM] = &&L_UNM, [OP_LEN] = &&L_LEN, [OP_BNOT] = &&L_BNOT,
-        [OP_ADDVV] = &&L_ADDVV, [OP_SUBVV] = &&L_SUBVV, [OP_MULVV] = &&L_MULVV,
-        [OP_DIVVV] = &&L_DIVVV, [OP_MODVV] = &&L_MODVV, [OP_POWVV] = &&L_POWVV,
-        [OP_IDIVVV] = &&L_IDIVVV,
-        [OP_ADDVK] = &&L_ADDVK, [OP_SUBVK] = &&L_SUBVK, [OP_MULVK] = &&L_MULVK,
-        [OP_DIVVK] = &&L_DIVVK, [OP_MODVK] = &&L_MODVK, [OP_POWVK] = &&L_POWVK,
-        [OP_IDIVVK] = &&L_IDIVVK, [OP_SUBKV] = &&L_SUBKV, [OP_DIVKV] = &&L_DIVKV,
-        [OP_BANDVV] = &&L_BANDVV, [OP_BORVV] = &&L_BORVV, [OP_BXORVV] = &&L_BXORVV,
-        [OP_SHLVV] = &&L_SHLVV, [OP_SHRVV] = &&L_SHRVV, [OP_SARVV] = &&L_SARVV,
-        [OP_BANDVK] = &&L_BANDVK, [OP_BORVK] = &&L_BORVK, [OP_BXORVK] = &&L_BXORVK,
-        [OP_SHLVK] = &&L_SHLVK, [OP_SHRVK] = &&L_SHRVK, [OP_SARVK] = &&L_SARVK,
-        [OP_CAT] = &&L_CAT,
-        [OP_ISLT] = &&L_ISLT, [OP_ISGE] = &&L_ISGE, [OP_ISLE] = &&L_ISLE,
-        [OP_ISGT] = &&L_ISGT, [OP_ISEQV] = &&L_ISEQV, [OP_ISNEV] = &&L_ISNEV,
-        [OP_ISEQK] = &&L_ISEQK, [OP_ISNEK] = &&L_ISNEK, [OP_ISEQP] = &&L_ISEQP,
-        [OP_ISNEP] = &&L_ISNEP, [OP_ISLTK] = &&L_ISLTK, [OP_ISGEK] = &&L_ISGEK,
-        [OP_ISLEK] = &&L_ISLEK, [OP_ISGTK] = &&L_ISGTK,
-        [OP_IST] = &&L_IST, [OP_ISF] = &&L_ISF, [OP_ISTC] = &&L_ISTC, [OP_ISFC] = &&L_ISFC,
-        [OP_JMP] = &&L_JMP, [OP_LOOP] = &&L_LOOP, [OP_FORI] = &&L_FORI,
-        [OP_FORL] = &&L_FORL, [OP_ISNEXT] = &&L_ISNEXT, [OP_ITERC] = &&L_ITERC,
-        [OP_ITERL] = &&L_ITERL,
-        [OP_TNEW] = &&L_TNEW, [OP_GGET] = &&L_GGET, [OP_GSET] = &&L_GSET,
-        [OP_TGETV] = &&L_TGETV, [OP_TGETS] = &&L_TGETS, [OP_TGETI] = &&L_TGETI,
-        [OP_TSETV] = &&L_TSETV, [OP_TSETS] = &&L_TSETS, [OP_TSETI] = &&L_TSETI,
-        [OP_SELF] = &&L_SELF, [OP_SETLIST] = &&L_SETLIST,
-        [OP_UGET] = &&L_UGET, [OP_USET] = &&L_USET, [OP_UCLO] = &&L_UCLO,
-        [OP_FNEW] = &&L_FNEW,
-        [OP_CALL] = &&L_CALL, [OP_CALLT] = &&L_CALLT, [OP_RET] = &&L_RET,
-        [OP_RET0] = &&L_RET0, [OP_RET1] = &&L_RET1, [OP_VARG] = &&L_VARG,
-        [OP_VARGT] = &&L_VARGT,
-        [OP_ITERN] = &&L_ITERN, [OP_ITERI] = &&L_ITERI,
-        [OP_GNUM] = &&L_GNUM, [OP_GNUM2] = &&L_GNUM2,
-        [OP_GSTR] = &&L_GSTR, [OP_GTAB] = &&L_GTAB, [OP_GNOMT] = &&L_GNOMT,
-        [OP_GVAL] = &&L_GVAL, [OP_GFUN] = &&L_GFUN, [OP_GCT] = &&L_GCT,
-        [OP_FADD] = &&L_FADD, [OP_FSUB] = &&L_FSUB, [OP_FMUL] = &&L_FMUL,
-        [OP_FDIV] = &&L_FDIV, [OP_FMOD] = &&L_FMOD, [OP_FPOW] = &&L_FPOW,
-        [OP_FUNM] = &&L_FUNM,
-        [OP_FADDK] = &&L_FADDK, [OP_FSUBK] = &&L_FSUBK,
-        [OP_FMULK] = &&L_FMULK, [OP_FDIVK] = &&L_FDIVK,
-        [OP_FMODK] = &&L_FMODK, [OP_FSUBKV] = &&L_FSUBKV,
-        [OP_FDIVKV] = &&L_FDIVKV,
-        [OP_FLT] = &&L_FLT, [OP_FGE] = &&L_FGE, [OP_FLE] = &&L_FLE,
-        [OP_FGT] = &&L_FGT, [OP_FEQ] = &&L_FEQ, [OP_FNE] = &&L_FNE,
-        [OP_FLTK] = &&L_FLTK, [OP_FGEK] = &&L_FGEK, [OP_FLEK] = &&L_FLEK,
-        [OP_FGTK] = &&L_FGTK, [OP_FEQK] = &&L_FEQK, [OP_FNEK] = &&L_FNEK,
-        [OP_TGETA] = &&L_TGETA, [OP_TSETA] = &&L_TSETA,
-        [OP_TGETH] = &&L_TGETH, [OP_TSETH] = &&L_TSETH,
-        [OP_TGETH2] = &&L_TGETH2, [OP_GCALL] = &&L_GCALL, [OP_CDGET] = &&L_CDGET, [OP_CDSET] = &&L_CDGET,
-        [OP_CALLL] = &&L_CALLL, [OP_INTR] = &&L_INTR,
-        [OP_MOV2] = &&L_MOV2,
+#define ENTRY(name, ...) [OP_##name] = &&L_##name,
+        LJ_OPS(ENTRY)
+#undef ENTRY
     };
 
     Frame *f = G.frame;
@@ -769,13 +716,7 @@ int interpLoop(int baseFrames) {
         f->resume = pc; \
     } else f->pc = pc - 1; } while (0)
 #define RESUME() (f->inrbo ? (f->resume ? f->resume : f->rbo->code) : f->pc + 1)
-#ifdef LJ_OPCOUNT
-#define OPCOUNT() (ljOpCount[ins & 0xFF]++)
-#else
-#define OPCOUNT() ((void)0)
-#endif
 #define NEXT() do { ins = *pc++; a = (ins >> 8) & 0xFF; d_ = ins >> 16; \
-                    OPCOUNT(); \
                     goto *disp[ins & 0xFF]; } while (0)
 #define BREG ((ins >> 16) & 0xFF)
 #define CREG ((ins >> 24) & 0xFF)
@@ -1252,7 +1193,7 @@ L_INTR: {
     G.top = base + FSZ();
     NEXT();
 }
-L_CDGET: RBOFAIL();  // CDGET/CDSET are phase 7; deopt if seen
+L_CDGET: L_CDSET: RBOFAIL();  // CDGET/CDSET are phase 7; deopt if seen
 L_MOV2: R(a) = R(d_); R(a + 1) = R(d_ + 1); NEXT();
 
 L_UGET: {
