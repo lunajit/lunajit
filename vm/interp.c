@@ -49,14 +49,14 @@ static inline uint32_t typeBit(Value v) {
 }
 
 static inline void recordType(Proto *p, uint32_t i, Value v) {
-    // Type masks seed RBO (tier 1); a run pinned to the interpreter never reads
-    // them, so LJ_TIER=0 does not pay for the classification.
+    if (p->pflags & PF_NOOPT) return;
     if (!G.tier) return;
     uint32_t bit = typeBit(v) << 24;
     if (bit && !(p->hint[i] & bit)) p->hint[i] |= bit;
 }
 
 static inline void callSite(Proto *p, uint32_t i, Value fn) {
+    if (p->pflags & PF_NOOPT) return;
     if (!G.tier || !p->cfb) return;
     uint32_t ci = p->hint[i] & 0xFFFFFFu;
     if (ci < p->ncallsites) {
@@ -211,11 +211,21 @@ static Value concatValues(Value x, Value y) {
     return v;
 }
 
-// R[a] = R[b] .. ... .. R[c]; plain values make one allocation, anything else
-// folds right-to-left so metamethods see Lua's order.
+// R[a] = R[b] .. ... .. R[c]; plain values make one allocation, otherwise the
+// operands fold right-to-left so metamethods see Lua's order.
 static Value concatRange(Proto *p, uint32_t hint, Value *base, uint32_t b, uint32_t c) {
     int n = (int)c - (int)b + 1;
     if (n <= 0) return newStr("", 0);
+    if (n == 2 && isKind(base[b], O_STR) && isKind(base[c], O_STR)) {
+        Str *x = (Str *)asObj(base[b]), *y = (Str *)asObj(base[c]);
+        uint32_t lx = x->len, ly = y->len;
+        if ((uint64_t)lx + ly < 128) {
+            char buf[128];
+            for (uint32_t i = 0; i < lx; i++) buf[i] = x->data[i];
+            for (uint32_t i = 0; i < ly; i++) buf[lx + i] = y->data[i];
+            return newStr(buf, lx + ly);
+        }
+    }
     int plain = 1;
     size_t total = 0;
     for (int i = 0; i < n; i++) {
@@ -507,7 +517,7 @@ static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nre
     G.frame = f;
     G.top = base + p->framesize;
 
-    if (G.tier > 0 && --p->hot <= 0) tierUp(p, p->code);
+    if (!(p->pflags & PF_NOOPT) && --p->hot <= 0) tierUp(p, p->code);
 }
 
 int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
@@ -811,7 +821,7 @@ L_JMP: {
 }
 L_LOOP: {
     // Hot count and OSR point only.  d is the loop extent, never taken.
-    if (G.tier > 0 && --p->hot <= 0) tierUp(p, pc - 1);
+    if (!(p->pflags & PF_NOOPT) && --p->hot <= 0) tierUp(p, pc - 1);
     NEXT();
 }
 L_FORI: {
@@ -837,7 +847,7 @@ L_FORL: {
     int run = (step > 0) ? (idx <= limit) : (idx >= limit);
     if (run) {
         R(a + 3) = num(idx);
-        if (G.tier > 0 && --p->hot <= 0) tierUp(p, pc - 1);
+        if (!(p->pflags & PF_NOOPT) && --p->hot <= 0) tierUp(p, pc - 1);
         pc += (int32_t)d_ - 0x8000;
     }
     NEXT();
@@ -880,7 +890,7 @@ L_ITERL: {
         // the first result back as the next control.
         uint32_t prevop = (pc - 2 >= p->code) ? (pc[-2] & 0xFF) : 0;
         if (prevop != OP_ITERN && prevop != OP_ITERI) R(a - 1) = R(a);
-        if (G.tier > 0 && --p->hot <= 0) tierUp(p, pc - 1);
+        if (!(p->pflags & PF_NOOPT) && --p->hot <= 0) tierUp(p, pc - 1);
         pc += (int32_t)d_ - 0x8000;
     }
     NEXT();

@@ -1,5 +1,4 @@
-// lj — the ljb4 image reader, the operand/structural verifier, and load/loadbc.
-// An image is untrusted: malformed input raises an ordinary Lua error.
+// lj — the ljb4 reader/verifier and load/loadbc; malformed input is a Lua error.
 
 #include <stdlib.h>
 #include <string.h>
@@ -347,8 +346,6 @@ static void verifyProto(Reader *r, Proto *p) {
         readFail(r, "code does not end in a terminator");
 }
 
-// --- reading ---------------------------------------------------------------
-
 static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, int isRoot) {
     if (++r->depth > MAX_PROTO_DEPTH) readFail(r, "proto nesting too deep");
 
@@ -372,6 +369,7 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
     p->nk = nk;
     p->ncode = ncode;
     p->hot = G.hot ? G.hot : LJ_HOT_DEFAULT;
+    if (!G.tier) p->pflags |= PF_NOOPT;
 
     if (nupvals) {
         p->uvdesc = malloc((size_t)nupvals * sizeof(int16_t));
@@ -492,8 +490,6 @@ Proto *readImage(const uint8_t *data, size_t size) {
     return root;
 }
 
-// --- chunk names -----------------------------------------------------------
-
 static void tagProtoRec(Proto *p, Str *name) {
     p->name = name;
     for (uint32_t i = 0; i <= p->nk; i++)
@@ -504,8 +500,6 @@ void tagProto(Proto *p, const char *name) {
     Str *n = (Str *)asObj(str(name));
     tagProtoRec(p, n);
 }
-
-// --- source and the load natives ------------------------------------------
 
 static int hasImageMagic(const Str *s) {
     return s->len >= 4 && !memcmp(s->data, "ljb4", 4);

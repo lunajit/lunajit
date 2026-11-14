@@ -280,9 +280,7 @@ static void concatAppend(char **buf, uint64_t *len, uint64_t *cap, const char *s
     *len += n;
 }
 
-// --- pattern scan routes ---------------------------------------------------
-// One internal entry (string._scan) serves the Lua matcher's hot scans.  Class
-// ranges arrive packed as (lo,hi) byte pairs; positions are 1-based.
+// Pattern scans for the Lua matcher; class ranges arrive packed as byte pairs.
 static int packedMatch(const uint8_t *r, uint32_t pairs, uint8_t b, int negated) {
     int hit = 0;
     for (uint32_t i = 0; i < pairs * 2; i += 2)
@@ -494,12 +492,14 @@ NAT(nativeTableConcat) {
     char *out = malloc((size_t)capacity);
     if (!out) fail("out of memory");
     char elemBuf[32];
-    double index = first;
-    if (!(first > last)) {
-        for (;;) {
-            if (index != first && separatorLength)
+    Value v;
+    if (first >= 1 && last >= first && last <= (double)t->asize &&
+        first == floor(first) && last == floor(last)) {
+        uint32_t i = (uint32_t)first, end = (uint32_t)last;
+        for (; i <= end; i++) {
+            if (i != (uint32_t)first && separatorLength)
                 concatAppend(&out, &length, &capacity, separator, separatorLength);
-            Value v = tabGet(t, num(index));
+            v = t->arr[i - 1];
             const char *elem;
             uint32_t elemLength;
             if (isKind(v, O_STR)) {
@@ -511,8 +511,28 @@ NAT(nativeTableConcat) {
                 if (elemLength >= (uint32_t)sizeof elemBuf) elemLength = sizeof elemBuf - 1;
             }
             concatAppend(&out, &length, &capacity, elem, elemLength);
-            index += 1;
-            if (!(index <= last)) break;
+        }
+    } else {
+        double index = first;
+        if (!(first > last)) {
+            for (;;) {
+                if (index != first && separatorLength)
+                    concatAppend(&out, &length, &capacity, separator, separatorLength);
+                v = tabGet(t, num(index));
+                const char *elem;
+                uint32_t elemLength;
+                if (isKind(v, O_STR)) {
+                    Str *s = (Str *)asObj(v);
+                    elem = s->data;
+                    elemLength = s->len;
+                } else {
+                    elem = toStr(v, elemBuf, &elemLength);
+                    if (elemLength >= (uint32_t)sizeof elemBuf) elemLength = sizeof elemBuf - 1;
+                }
+                concatAppend(&out, &length, &capacity, elem, elemLength);
+                index += 1;
+                if (!(index <= last)) break;
+            }
         }
     }
     if (length > 0xFFFFFFFFu) fail("out of memory");

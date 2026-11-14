@@ -1,6 +1,5 @@
 // lj — the VM contract: NaN-boxed values, object layouts, frames, and the
-// interfaces between interpreter, collector, loader, natives and FFI.
-// PLAN.md is the normative description; O_FREE is 0 so a zeroed slot is free.
+// interfaces between interpreter, collector, loader, natives and FFI (PLAN.md).
 
 #pragma once
 
@@ -17,8 +16,6 @@
 #define LJ_VALUE_ASSERTS 0
 #endif
 
-// --- configuration ---------------------------------------------------------
-
 #define LJ_STACK      (1u << 20)   // total register stack slots
 #define LJ_MAXFRAMES  65536        // interpreted frames
 #define LJ_HOT_DEFAULT  200
@@ -31,8 +28,6 @@
 #else
 #define LJ_JIT 0
 #endif
-
-// --- values ----------------------------------------------------------------
 
 typedef uint64_t Value;
 
@@ -90,8 +85,6 @@ static inline Value numCanonical(double d) {
     LJ_VALUE_ASSERT(v);
     return v;
 }
-
-// --- objects ---------------------------------------------------------------
 
 enum {
     // Interned string, table, closure, native, prototype, upvalue, bound
@@ -247,8 +240,6 @@ static inline bool isCdata(Value v) {
                         ((GCHead *)asObj(v))->kind == O_CDV);
 }
 
-// --- frames and global state ----------------------------------------------
-
 // One interpreted frame: registers at base[r], results at func+1.  For a
 // vararg callee base sits above the actuals (PUC 5.1 scheme), so
 // base - func - 1 is the live vararg count.  pc is the instruction being
@@ -284,8 +275,6 @@ typedef struct GState {
 
 extern GState G;
 
-// --- opcodes ---------------------------------------------------------------
-
 // Generated from src/ops.lua by `genops` (see the ISA contract there).
 #include "target/ops.h"
 
@@ -296,13 +285,9 @@ typedef enum {
     OP__MAX = OP_COUNT
 } OpCode;
 
-// --- FFI -----------------------------------------------------------------
-
 // The whole FFI contract lives in vm/ffi.h; including it here keeps every VM
 // unit on one header without a second layout definition.
 #include "ffi.h"
-
-// --- collector interface --------------------------------------------------
 
 void gcInit(void *stackBottom);
 void *gcAlloc(size_t size, uint8_t kind);
@@ -348,15 +333,11 @@ static inline void tableStore(Table *t, Value *slot, Value v) {
     gcSet(&t->head, slot, v);
 }
 
-// --- strings ---------------------------------------------------------------
-
 Value newStr(const char *s, uint32_t len);   // interns/copies
 Value str(const char *z);
 void strInternOOM(void);                     // interns "out of memory" early
 
 static inline Str *asStr(Value v) { return (Str *)asObj(v); }
-
-// --- tables ----------------------------------------------------------------
 
 Table *newTable(void);
 Table *newTablePrealloc(uint32_t arrayHint, uint32_t hashHint);

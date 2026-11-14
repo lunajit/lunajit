@@ -1,5 +1,4 @@
-// lj — calls, closures, upvalues, frames, errors and tracebacks.  Interpreted
-// calls switch frames; C recursion remains for natives, metamethods and pcall.
+// lj — calls, closures, upvalues, frames, errors and tracebacks (PLAN.md).
 
 #include <math.h>
 #include <stdlib.h>

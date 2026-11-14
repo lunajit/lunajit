@@ -1,5 +1,4 @@
-// lj — tables and metamethods.  Array part for keys 1..asize, open-addressing
-// hash part otherwise; every store goes through tableStore for the barrier.
+// lj — tables and metamethods; every store goes through tableStore for the barrier.
 
 #include <stdlib.h>
 #include <string.h>

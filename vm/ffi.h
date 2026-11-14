@@ -1,6 +1,4 @@
-// lj — the foreign function interface: ctypes, cdata and foreign calls.
-// The complete contract (aggregate identity, call ABI and platform limit) is
-// in PLAN.md; vm/ffi.c is the single implementation unit.
+// lj — the FFI: ctypes, cdata and foreign calls; the full contract is in PLAN.md.
 
 #pragma once
 

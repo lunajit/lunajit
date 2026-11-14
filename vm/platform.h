@@ -1,5 +1,4 @@
-// lj — target capability macros; generic VM code never tests compiler
-// built-ins directly.  Unsupported architecture/OS pairs are compile errors.
+// lj — target capability macros; unsupported pairs are compile errors.
 
 #pragma once
 

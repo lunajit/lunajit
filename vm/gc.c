@@ -390,7 +390,6 @@ void gcAtMark(void (*fn)(void)) { if (markHookCount == 16) fail("gc: too many ma
 void gcAtSweep(void (*fn)(void)) { if (sweepHookCount == 8) fail("gc: too many sweep hooks"); sweepHooks[sweepHookCount++] = fn; }
 void gcAtShutdown(void (*fn)(void)) { if (shutdownFnCount == 16) fail("gc: too many shutdown hooks"); shutdownFns[shutdownFnCount++] = fn; }
 
-// Loader temp roots are unnecessary: markCStack sees C locals.
 typedef struct FinNode { Value fin, target; struct FinNode *next; } FinNode;
 static FinNode *finQueue;
 static bool queueFinalizer(GCHead *o) {

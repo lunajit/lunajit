@@ -1,5 +1,4 @@
-// lj — interned strings and value conversions.  Bytes are inline in Str; the
-// intern table is weak and purged by the collector's sweep hook.
+// lj — interned strings and value conversions; the intern table is weak.
 
 #include <math.h>
 #include <stdio.h>
@@ -104,27 +103,30 @@ static void sweepInterned(void) {
     if (internTombCount * 4 >= internCap) rebuildInterned();
 }
 
-// 64-bit multiply-mix over 8-byte words and a tail, folded to 32 bits.
+// Short strings use FNV (the intern table's distribution is tuned for it);
+// long strings use the 8-byte block mixer.
 static uint32_t hashStr(const char *s, uint32_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL ^ ((uint64_t)len * 0x9E3779B97F4A7C15ULL);
+    uint32_t h = 2166136261u;
+    if (len < 32) {
+        for (uint32_t i = 0; i < len; i++) h = (h ^ (uint8_t)s[i]) * 16777619u;
+        return h;
+    }
+    uint64_t g = 1469598103934665603ull;
     uint32_t i = 0;
     while (i + 8 <= len) {
-        uint64_t w;
-        memcpy(&w, s + i, 8);
-        h = (h ^ w) * 0x9E3779B97F4A7C15ULL;
-        h ^= h >> 29;
+        uint64_t k;
+        memcpy(&k, s + i, 8);
+        k *= 0x9E3779B97F4A7C15ull;
+        k ^= k >> 29;
+        g = (g ^ k) * 0xff51afd7ed558ccdull;
         i += 8;
     }
-    if (i < len) {
-        uint64_t w = 0;
-        memcpy(&w, s + i, len - i);
-        h = (h ^ w) * 0x9E3779B97F4A7C15ULL;
-    }
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    uint32_t r = (uint32_t)h;
-    return r ? r : 1;
+    while (i < len) { g = (g ^ (uint8_t)s[i]) * 0x100000001b3ull; i++; }
+    g ^= g >> 33; g *= 0xff51afd7ed558ccdull; g ^= g >> 29;
+    h = (uint32_t)(g ^ (g >> 32));
+    h = (h ^ (h >> 16)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13)) * 0xc2b2ae35u;
+    return (h ^ (h >> 16)) | 1u;
 }
 
 // An out-of-memory value that allocates nothing.  fail() itself interns its
