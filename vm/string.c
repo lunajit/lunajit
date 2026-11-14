@@ -11,7 +11,8 @@
 // --- intern table ----------------------------------------------------------
 
 static Str **interned;
-static uint32_t internCap, internCount;
+static uint32_t internCap, internCount, internTombCount;
+static Str *const internTomb = (Str *)(uintptr_t)1;
 
 // Dense list of occupied slots, so the per-collection pass walks live entries
 // instead of the table's capacity.
@@ -29,14 +30,14 @@ static bool internListReserve(void) {
 }
 
 static void freeInternTable(void) {
-    free(interned); interned = NULL; internCap = internCount = 0;
+    free(interned); interned = NULL; internCap = internCount = internTombCount = 0;
     free(internList); internList = NULL; internListLen = internListCap = 0;
 }
 
 static inline uint32_t probeEmpty(Str **tbl, uint32_t cap, uint32_t h) {
     uint32_t mask = cap - 1;
     uint32_t j = h & mask;
-    while (tbl[j]) j = (j + 1) & mask;
+    while (tbl[j] && tbl[j] != internTomb) j = (j + 1) & mask;
     return j;
 }
 
@@ -67,64 +68,40 @@ static Str *findInterned(Str **tbl, uint32_t cap, uint32_t h, const char *s, uin
     uint32_t j = h & mask;
     while (tbl[j]) {
         Str *e = tbl[j];
-        if (e->hash == h && e->len == len && bytesEq(e->data, s, len)) return e;
+        if (e != internTomb && e->hash == h && e->len == len && bytesEq(e->data, s, len))
+            return e;
         j = (j + 1) & mask;
     }
     return NULL;
 }
 
-static void dropDeadInPlace(void) {
-    if (!internCap) return;
+// Rebuild only when tombstones dominate; the normal collection pass just
+// tombstones each dead entry, so short-string churn stays O(live) instead of
+// re-probing the whole table on every collection.
+static void rebuildInterned(void) {
     memset(interned, 0, (size_t)internCap * sizeof *interned);
+    for (uint32_t k = 0; k < internListLen; k++)
+        interned[probeEmpty(interned, internCap, internList[k]->hash)] = internList[k];
+    internTombCount = 0;
+}
+
+static void sweepInterned(void) {
+    if (!internCap) return;
     uint32_t w = 0;
     for (uint32_t k = 0; k < internListLen; k++) {
         Str *e = internList[k];
         if (!e) continue;
-        if (!gcMarked(&e->gc)) { internCount--; continue; }
+        if (!gcMarked(&e->gc)) {
+            uint32_t mask = internCap - 1, i = e->hash & mask;
+            while (interned[i] != e && interned[i]) i = (i + 1) & mask;
+            if (interned[i] == e) { interned[i] = internTomb; internTombCount++; }
+            internCount--;
+            continue;
+        }
         internList[w++] = e;
     }
     internListLen = w;
-    for (uint32_t k = 0; k < w; k++)
-        interned[probeEmpty(interned, internCap, internList[k]->hash)] = internList[k];
-}
-
-// The intern table is weak: entries not reached by marking are dropped before
-// the sweep frees their slots.
-static void rehashInterned(void) {
-    uint32_t live = 0;
-    for (uint32_t k = 0; k < internListLen; k++)
-        if (internList[k] && gcMarked(&internList[k]->gc)) live++;
-
-    if (live * 2 >= internCap) {
-        if (live != internListLen) dropDeadInPlace();
-        return;
-    }
-
-    uint32_t cap = 256;
-    while (cap < live * 4 && cap < internCap) cap *= 2;
-    if (cap > internCap) cap = internCap;
-    if (cap < 256) cap = 256;
-
-    Str **tbl = calloc(cap, sizeof(Str *));
-    if (!tbl) { dropDeadInPlace(); return; }
-    uint32_t n = 0, w = 0;
-    for (uint32_t k = 0; k < internListLen; k++) {
-        Str *e = internList[k];
-        if (!e) continue;
-        if (!gcMarked(&e->gc)) { internCount--; continue; }
-        tbl[probeEmpty(tbl, cap, e->hash)] = e;
-        internList[w++] = e;
-        n++;
-    }
-    internListLen = w;
-    free(interned);
-    interned = tbl;
-    internCap = cap;
-    internCount = n;
-}
-
-static void sweepInterned(void) {
-    if (internCap) rehashInterned();
+    if (internTombCount * 4 >= internCap) rebuildInterned();
 }
 
 // 64-bit multiply-mix over 8-byte words and a tail, folded to 32 bits.
@@ -175,17 +152,18 @@ Value newStr(const char *s, uint32_t len) {
     }
     uint32_t h = hashStr(s, len);
 
-    if (internCount * 2 >= internCap) {
+    if ((internCount + internTombCount) * 2 >= internCap) {
         uint32_t cap = internCap ? internCap * 2 : 256;
         Str **tbl = calloc(cap, sizeof(Str *));
         if (!tbl) strOOM();
         for (uint32_t i = 0; i < internCap; i++) {
-            if (!interned[i]) continue;
+            if (!interned[i] || interned[i] == internTomb) continue;
             tbl[probeEmpty(tbl, cap, interned[i]->hash)] = interned[i];
         }
         free(interned);
         interned = tbl;
         internCap = cap;
+        internTombCount = 0;
     }
 
     Str *found = findInterned(interned, internCap, h, s, len);
@@ -198,6 +176,7 @@ Value newStr(const char *s, uint32_t len) {
     memcpy(s2->data, s, len);
     s2->data[len] = 0;
     uint32_t i = probeEmpty(interned, internCap, h);
+    if (interned[i] == internTomb) internTombCount--;
     interned[i] = s2;
     internCount++;
     internList[internListLen++] = s2;
