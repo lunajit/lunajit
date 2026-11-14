@@ -1,7 +1,6 @@
-// lj — the foreign function interface: ctypes, cdata, the natives behind the
-// native API, and ffiCall().  See vm/ffi.h for the ctype/FFun contract; derived
-// ctypes are interned in `ctRegistry`, a permanent GC root, so pointer
-// equality is type identity.
+// lj — the foreign function interface: ctypes, cdata, the native API and
+// ffiCall().  See vm/ffi.h; derived ctypes are interned in `ctRegistry`, a
+// permanent GC root, so pointer equality is type identity.
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,8 +38,7 @@ static const struct { const char *name; uint8_t ct; uint32_t size, align; } CT_D
 static CType ctBuiltins[NCT];
 static bool ctInit;
 Value ctypeMetaTab = NIL;
-// Interned derived ctypes.  The table is a permanent GC root: every canonical
-// ctype, and therefore every field name it holds, stays alive with it.
+// Every canonical ctype (and the field names it holds) stays alive here.
 static Value ctRegistry = NIL;
 void ctInitBuiltins(void) {
     if (ctInit) return;
@@ -116,9 +114,7 @@ static const CType *intern(CType *cand) {
     for (uint32_t i = 0; i < r->alen; i++) {
         const CType *have = asObj(r->arr[i]);
         if (sameType(have, cand)) {
-            // The candidate is already a GC object: the sweep frees these
-            // side buffers for every O_CT, so clear them before dropping the
-            // reference or the next collection would free them again.
+            // The candidate is GC-owned: clear the buffers the sweep frees.
             free(cand->fields);
             free(cand->sig);
             cand->fields = NULL;
@@ -307,16 +303,7 @@ static void *openLib(const char *name) {
 #if LJ_FFI_PORTABLE
     void *h = NULL;
     if (!name || !strcmp(name, "c")) h = dlopen(NULL, RTLD_LAZY | RTLD_GLOBAL);
-    if (!h && name) {
-        h = dlopen(name, RTLD_LAZY | RTLD_GLOBAL);
-        if (!h && !strchr(name, '/') && !strchr(name, '.')) {
-            static const char *FORMS[] = { "lib%s.so", "lib%s.dylib", "%s.dll" };
-            char buf[256];
-            for (int i = 0; i < 3 && !h; i++)
-                h = dlopen((snprintf(buf, sizeof buf, FORMS[i], name), buf),
-                           RTLD_LAZY | RTLD_GLOBAL);
-        }
-    }
+    if (!h && name) h = dlopen(name, RTLD_LAZY | RTLD_GLOBAL);
     if (!h) {
         char msg[300];
         snprintf(msg, sizeof msg, "ffi: cannot open library '%s'", name ? name : "c");
@@ -388,12 +375,11 @@ Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr, uint8_t flags) {
     return obj(r);
 }
 static bool cdataParts(Value v, const CType **tp, uint8_t **pp, Value *owner) {
-    const CType *t = cdataType(v);
-    if (!t) return false;
-    *tp = t;
-    *pp = cdataPtr(v);
-    *owner = isKind(v, O_CDV) ? ((CDataRef *)asObj(v))->owner : v;
-    return true;
+    switch (kindOf(v)) {
+    case O_CD: { CData *c = asObj(v); *tp = c->ct, *pp = c->data, *owner = v; return true; }
+    case O_CDV: { CDataRef *r = asObj(v); *tp = r->ct, *pp = r->ptr, *owner = r->owner; return true; }
+    default: return false;
+    }
 }
 static void *cdataToAddress(Value v) {
     const CType *t = cdataType(v);
@@ -411,6 +397,16 @@ void *valueToPtr(Value v) {
     if (isNil(v)) return NULL;
     if (isKind(v, O_STR)) return ((Str *)asObj(v))->data;
     if (isKind(v, O_FFN)) return ((FFun *)asObj(v))->fn;
+    if (isKind(v, O_CD)) {
+        CData *c = asObj(v);
+        if (c->ct->ct == CT_PTR) {
+            void *p;
+            memcpy(&p, c->data, PTR_BYTES);
+            return p;
+        }
+        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_ARRAY || c->ct->ct == CT_UNION)
+            return c->data;
+    }
     if (isCdata(v)) return cdataToAddress(v);
     return (void *)(uintptr_t)ffiNumToU64(toNum(
         v, "ffi: a pointer must be a string, cdata, number or nil"));
@@ -861,7 +857,6 @@ static Value aggregateFromSpec(Value specValue, int kind) {
         Str *name = checkStr(tabGet(entry, num(1)), msg);
         fields[i - 1].name = name;
         fields[i - 1].type = ctypeOf(tabGet(entry, num(2)));
-        fields[i - 1].offset = 0;
     }
     return obj((void *)ctAggregate(kind, fields, len));
 }
@@ -1004,20 +999,18 @@ NAT_PUB(nativeFfiTypeof) {
     fail("ffi.typeof expects a ctype, cdata or bound function");
     return 0;
 }
-static const CType *layoutType(Value v, const char *what) {
-    if (isKind(v, O_CT)) return asObj(v);
-    const CType *t = cdataType(v);
-    if (!t) fail(what);
-    return t;
-}
 NAT_PUB(nativeFfiSizeof) {
     (void)nargs;
-    RET(0, num(layoutType(ARG(0), "ffi.sizeof expects a ctype or cdata")->size));
+    const CType *t = isKind(ARG(0), O_CT) ? asObj(ARG(0)) : cdataType(ARG(0));
+    if (!t) fail("ffi.sizeof expects a ctype or cdata");
+    RET(0, num(t->size));
     return 1;
 }
 NAT_PUB(nativeFfiAlignof) {
     (void)nargs;
-    RET(0, num(layoutType(ARG(0), "ffi.alignof expects a ctype or cdata")->align));
+    const CType *t = isKind(ARG(0), O_CT) ? asObj(ARG(0)) : cdataType(ARG(0));
+    if (!t) fail("ffi.alignof expects a ctype or cdata");
+    RET(0, num(t->align));
     return 1;
 }
 NAT_PUB(nativeFfiOffsetof) {

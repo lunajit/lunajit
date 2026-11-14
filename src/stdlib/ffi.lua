@@ -45,9 +45,6 @@ local libc = ffi.lib("c", {
 --- The native constructors live on the `ffi` table (vm/ffi.c); these two are
 --- the pure-Lua shapes of the same operations.
 function ffi.cast(ct, value)
-	if tostring(ct) == "ctype<function>" then
-		error("ffi.cast: a function type cannot be cast to; use a function pointer type", 2)
-	end
 	return ct(value)
 end
 
