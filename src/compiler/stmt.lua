@@ -15,8 +15,6 @@ local constOf = constants.constOf
 local NO_CONST = constants.NO_CONST
 local isMultiValue = constants.isMultiValue
 
-local MULTI = expr.MULTI
-
 local function bodyReturns(block)
 	local body = block.body
 	return #body > 0 and body[#body].type == "return"

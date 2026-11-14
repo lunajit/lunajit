@@ -1,19 +1,14 @@
--- Expressions as PUC-style descriptors, plus the destination-directed
--- compilers used by statements and expression lists.
+-- Expressions as PUC-style descriptors, plus the destination-directed compilers used by statements and expression lists.
 --
--- A descriptor names where a value can be found without forcing it into a
--- register: a constant, an existing register, an instruction whose A field is
--- still free (RELOC), a pending call, or a conditional with jump lists.  Code
--- is emitted left to right; a descriptor that owns a register leaves f.reg
--- above it until the consumer materializes it, and consumers materialize a
--- descriptor before emitting anything else.
+-- A descriptor names where a value can be found without forcing it into a register: a constant, an existing register, an
+-- instruction whose A field is still free (RELOC), a pending call, or a conditional with jump lists.  Code is emitted
+-- left to right; a descriptor that owns a register leaves f.reg above it until the consumer materializes it, and
+-- consumers materialize a descriptor before emitting anything else.
 --
--- Comparisons and `and`/`or` are not materialized into booleans for control
--- flow.  condJumps(e, want) emits code and returns the list of JMP positions
--- taken when the expression's truthiness equals `want`; the caller patches
--- them to its target.  The fallthrough after those instructions is the other
--- truthiness, which is what makes `not` correct for NaN: the negation is a
--- branch-direction choice, never an inverted IEEE comparison.
+-- Comparisons and `and`/`or` are not materialized into booleans for control flow.  condJumps(e, want) emits code and
+-- returns the list of JMP positions taken when the expression's truthiness equals `want`; the caller patches them to its
+-- target.  The fallthrough after those instructions is the other truthiness, which is what makes `not` correct for NaN:
+-- the negation is a branch-direction choice, never an inverted IEEE comparison.
 ---
 ---@module "lj.compiler.expr"
 
@@ -258,10 +253,9 @@ local function compileArith(f, node, binop)
 	return { k = E.RELOC, pc = pc }
 end
 
---- Compiles `a .. b .. ...`.  CAT folds one register range right-to-left,
---- which is exactly the operator's associativity, so the right spine becomes
---- one CAT over consecutive operand registers.  A parenthesized left operand
---- keeps its own grouping: it is one value in the outer range.
+--- Compiles `a .. b .. ...`.  CAT folds one register range right-to-left, which is exactly the operator's associativity,
+--- so the right spine becomes one CAT over consecutive operand registers.  A parenthesized left operand keeps its own
+--- grouping: it is one value in the outer range.
 local function compileConcat(f, node)
 	local operands = { node.lhs }
 	local rhs = node.rhs
@@ -448,10 +442,8 @@ local function compileTable(f, node, dst)
 	end
 	f.p:emit("TNEW", treg, arrayCount < 255 and arrayCount or 255,
 		math.min(log2ceil(hashCount), 30))
-	-- The leading run of positional fields is one SETLIST: values at
-	-- R[treg+1..], the starting array index in the constant operand.  A
-	-- destination-directed build must drop f.reg to that base first: the
-	-- caller may have reserved the slot from a higher register.
+	-- Positional fields are one SETLIST: values at R[treg+1..], starting index in the constant operand.  A
+	-- destination-directed build drops f.reg to that base first: the caller may have reserved the slot higher.
 	f.reg = treg + 1
 	local prefix = 0
 	while prefix < fieldCount do
@@ -839,13 +831,10 @@ local function compileTailCall(f, node)
 end
 
 return {
-	E = E,
-	MULTI = MULTI,
 	compileExpr = compileExpr,
 	compileInto = compileInto,
 	compileExprList = compileExprList,
 	compileTailCall = compileTailCall,
-	compileCallAt = compileCallAt,
 	condJumps = condJumps,
 	toReg = toReg,
 	toTemp = toTemp,
