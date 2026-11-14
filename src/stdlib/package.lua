@@ -1,3 +1,4 @@
+local ffi = ...
 package = {
 	path = "./?.ljbc;./?/init.ljbc",
 	loaded = { bit = bit, ffi = ffi, ["string.buffer"] = string.buffer },

@@ -1,6 +1,7 @@
 -- GC correctness: marking is iterative (a deep live graph must not run off the
--- C stack during the collection an allocation triggers), and the collector has
--- a public control surface (collectgarbage/gcinfo) that later suites use.
+-- C stack during the collection an allocation triggers), generational barriers
+-- keep an old parent's young child alive, and the collector has a public
+-- control surface (collectgarbage) that later suites use.
 --
 -- Every case runs on the lj VM through lde-test: the collector only exists
 -- there, and the crash these tests guard against (P0-8) is a process signal, so
@@ -111,31 +112,59 @@ test.it("repeated collection never loses a reachable value", function()
 end)
 
 -- ============================================================================
--- collectgarbage / gcinfo
+-- collectgarbage
 -- ============================================================================
 
-test.it("collectgarbage count and gcinfo track live data", function()
-	test.equal(out(([==[
-		collectgarbage("collect")
-		assert(type(collectgarbage("count")) == "number", "count is not a number")
-		assert(type(gcinfo()) == "number" and gcinfo() >= 0, "gcinfo is not a number")
-
-		-- Two batches: the second measure is strictly more live data, so the
-		-- growth check does not depend on the baseline heap's size.
-		local keep = {}
-		for i = 1, %d do keep[i] = { i } end
-		local mid = collectgarbage("count")
-		for i = 1, %d do keep[%d + i] = { i } end
-		local grown = collectgarbage("count")
-		assert(grown > mid, "count did not grow with live tables")
-
-		keep = nil
+test.it("collectgarbage count tracks live data", function()
+	-- Each measurement is taken inside a function that holds the batch, so
+	-- the batch is live for the count and unreachable when the function
+	-- returns.  The stress build collects before every allocation, which
+	-- leaves dead C-stack words the conservative scan still accepts until a
+	-- later call overwrites them; that is retention, not a leak, so the
+	-- shrink half is skipped there.
+	local shrink = os.getenv("LJ_GC_TEST_N") and "" or ([==[
 		collectgarbage("collect")
 		collectgarbage("collect")
 		local after = collectgarbage("count")
 		assert(after < grown, "count did not shrink after the tables died")
+	]==])
+	test.equal(out(([==[
+		local function churn(n)
+			local keep = {}
+			for i = 1, n do keep[i] = { i } end
+			return collectgarbage("count")
+		end
+		collectgarbage("collect")
+		local mid = churn(%d)
+		local grown = churn(%d)
+		assert(type(grown) == "number", "count is not a number")
+		assert(grown > mid, "count did not grow with live tables")
+		%s
 		print("ok")
-	]==]):format(TABLES, TABLES, TABLES)), "ok")
+	]==]):format(TABLES, TABLES * 2, shrink)), "ok")
+end)
+
+test.it("an old table keeps the young child stored into it", function()
+	-- The generational barrier's contract: once `keep` is old, a store into it
+	-- of a freshly allocated table must put `keep` in the remembered set.  A
+	-- missing barrier lets a minor collection reclaim the child while `keep`
+	-- still points at its reused slot, so the field read below sees garbage
+	-- (or the run crashes).  One million children forces many automatic
+	-- collections; the stress build uses LJ_GC_TEST_N to stay small.
+	local churn = tonumber(os.getenv("LJ_GC_TEST_N")) or 1000000
+	test.equal(out(([==[
+		local keep = { "old" }
+		collectgarbage("collect")     -- promote keep to the old generation
+		for i = 1, %d do
+			local child = { i, tag = "child" }
+			keep[1] = child           -- old parent -> young child, every time
+		end
+		collectgarbage("collect")
+		assert(type(keep[1]) == "table", "the old table lost its child")
+		assert(keep[1][1] == %d, "the child's field was not preserved: " .. tostring(keep[1][1]))
+		assert(keep[1].tag == "child", "the child's field was not preserved")
+		print("ok")
+	]==]):format(churn, churn)), "ok")
 end)
 
 test.it("collectgarbage options match the collector's capabilities", function()
@@ -229,7 +258,7 @@ test.it("cdata reachable only through a closed upvalue survives collection", fun
 			return function() return p end
 		end
 		local ptr = mk(ffi.cast(ffi.ptr(ffi.i32), 777))    -- class-sized cdata
-		local big = mk(ffi.arraytype(ffi.u8, 512)())  -- oversized: the gcDirect path
+		local big = mk(ffi.array(ffi.u8, 512)())  -- oversized: the gcDirect path
 		collectgarbage('collect')
 		collectgarbage('collect')
 		ffi.gc(ptr(), nil)

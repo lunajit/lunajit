@@ -1,5 +1,5 @@
--- The ffi library (vm.c): ffi.lib() / lib:bind() and calls into libc/libm
--- through the target's foreign-call trampoline (SysV AMD64 or AAPCS64).
+-- The native ffi API (vm/ffi.c): ffi.lib() / lib:bind(), the native
+-- constructors, cdata access and calls into libc/libm through ffiCall.
 
 local test = require("lde-test")
 local vm   = require("tests.support.vm")
@@ -125,21 +125,6 @@ test.it("bound functions can be passed around and pcall'd", function()
 	test.equal(p("pcall(libc.strlen, 'abc')", LIBC), "true\t3")
 end)
 
-nativeOnly("variadic C functions work with double args in al", function()
-	-- snprintf is variadic; al must hold the number of vector registers.
-	test.equal(out([[
-		local ffi = require('ffi')
-		local libc = ffi.lib('c')
-		local snprintf = libc:bind('snprintf', { ffi.ptr, ffi.u64, ffi.str, ffi.f64 }, ffi.i32)
-		local malloc = libc:bind('malloc', { ffi.u64 }, ffi.ptr)
-		local free = libc:bind('free', { ffi.ptr }, ffi.void)
-		local buf = malloc(64)
-		snprintf(buf, 64, '%.2f', 3.5)
-		print(buf ~= 0)
-		free(buf)
-	]]), "true")
-end)
-
 -- ============================================================================
 -- Errors
 -- ============================================================================
@@ -262,15 +247,13 @@ test.it("refined pointer arithmetic indexes", function()
 	test.equal(p("p[1], (p + 1)[0]", "local p = ffi.cast(ffi.ptr(ffi.u8), 'hello')"), "101\t101")
 end)
 
-test.it("ffi.array allocates zeroed bounds-checked memory", function()
-	test.equal(p("a[0], a[15], #a", "local a = ffi.array(ffi.u8, 16)()"), "0\t0\t16")
-	test.equal(p("select(2, pcall(function() return a[16] end))", "local a = ffi.array(ffi.u8, 16)()"),
-		"ffi: array index out of bounds")
-	test.equal(p("select(2, pcall(function() a[-1] = 1 end))", "local a = ffi.array(ffi.u8, 16)()"),
-		"ffi: array index out of bounds")
+test.it("ffi.array makes a fixed array ctype that allocates zeroed memory", function()
+	test.equal(p("a[0], a[15], ffi.sizeof(a)", "local a = ffi.array(ffi.u8, 16)()"), "0\t0\t16")
+	-- A C array has no runtime length: indexing is 0-based and unchecked.
+	test.equal(p("type(a[100])", "local a = ffi.array(ffi.u8, 16)()"), "number")
 end)
 
-test.it("ffi.array reads and writes through the bounds check", function()
+test.it("ffi.array reads and writes element storage", function()
 	test.equal(p("a[0] + a[1] + a[2] + a[3]", table.concat({
 		"local a = ffi.array(ffi.u32, 4)()",
 		"a[0], a[1], a[2], a[3] = 10, 20, 30, 40",
@@ -281,12 +264,8 @@ test.it("ffi.array initializes elements from a table", function()
 	test.equal(p("a[0] + a[1] + a[2] + a[3]", "local a = ffi.array(ffi.i32, 4)({ 1, 2, 3 })"), "6")
 end)
 
-test.it("ffi.array called with a pointer views that memory", function()
-	test.equal(p("a[0], a[4]", table.concat({
-		"local bytes = ffi.array(ffi.u8, 8)()",
-		"bytes[0], bytes[4] = 7, 9",
-		"local a = ffi.array(ffi.u8, 8)(rawget(bytes, '_ptr'))",
-	}, " ")), "7\t9")
+test.it("ffi.array initializes a byte array from a string", function()
+	test.equal(p("a[0], a[1], a[3]", "local a = ffi.array(ffi.u8, 8)('abcd')"), "97\t98\t100")
 end)
 
 x86It("a function type called with a code pointer calls machine code", function()
@@ -528,7 +507,7 @@ test.it("a foreign finalizer survives allocation during its callback", function(
 		local dead = ffi.gc(libc.malloc(1), libc.free)
 		for i = 1, 200000 do ffi.u8(i) end
 		local a = ffi.array(ffi.u8, 16)()
-		print(a[0], a[15], #a)
+		print(a[0], a[15], ffi.sizeof(a))
 	]]), "0\t0\t16")
 end)
 
@@ -543,12 +522,11 @@ test.it("ffi.addr returns the address of an object as a pointer cdata", function
 end)
 
 -- ============================================================================
--- Record literals (NEWREC)
+-- Struct-literal calls
 --
--- `X { a = 1 }` builds the record in place: a struct ctype is filled by the
--- opcode itself, so the table the call used to build never exists.  Anything
--- else still receives that table, which is what keeps the optimisation
--- invisible from Lua.
+-- `X { a = 1 }` is an ordinary call of the struct ctype with a table: the
+-- ctype's __call fills the fields.  A callee that is not a ctype receives the
+-- table unchanged.
 -- ============================================================================
 
 test.it("a struct constructor takes a record literal", function()

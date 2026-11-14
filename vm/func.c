@@ -187,7 +187,10 @@ static int callRec(Value fn, Value *args, int nargs, Value *ret, int nres, int c
         G.nativeRetCap = cap < 0 ? 0 : cap;
         return nat->fn(args, nargs, ret);
     }
-    if (isKind(fn, O_FFN)) return callForeign((FFun *)asObj(fn), args, nargs, ret, cap);
+    if (isKind(fn, O_FFN)) {
+        int r = ffiCall((FFun *)asObj(fn), args, nargs, nres == 0 ? NULL : ret);
+        return nres == 0 ? 0 : r;
+    }
     if (isKind(fn, O_CT)) {
         // A ctype is callable through its shared metatable's __call.
         return callMeta(fn, args, nargs, ret, nres, cap, hops);

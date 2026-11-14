@@ -11,7 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "cdata.h"
 #include "lj.h"
 
 // --- intern table ----------------------------------------------------------
@@ -80,37 +79,34 @@ static Str *findInterned(Str **tbl, uint32_t cap, uint32_t h, const char *s, uin
 }
 
 static void dropDeadInPlace(void) {
-    uint32_t w = 0, live = 0;
+    if (!internCap) return;
+    memset(interned, 0, (size_t)internCap * sizeof *interned);
+    uint32_t w = 0;
     for (uint32_t k = 0; k < internListLen; k++) {
         Str *e = internList[k];
         if (!e) continue;
-        if (!e->mark) { interned[probeEmpty(interned, internCap, e->hash)] = NULL; continue; }
+        if (!gcMarked(&e->gc)) { internCount--; continue; }
         internList[w++] = e;
-        live++;
     }
     internListLen = w;
-    if (live != internCount) {
-        // Re-probe every live entry; clearing a slot can break another entry's
-        // probe chain, so a plain in-place delete is not safe.
-        Str **tbl = calloc(internCap ? internCap : 1, sizeof(Str *));
-        if (!tbl) return;   // the stale entries are dead either way
-        for (uint32_t k = 0; k < w; k++)
-            tbl[probeEmpty(tbl, internCap, internList[k]->hash)] = internList[k];
-        free(interned);
-        interned = tbl;
-        internCount = live;
-    }
+    for (uint32_t k = 0; k < w; k++)
+        interned[probeEmpty(interned, internCap, internList[k]->hash)] = internList[k];
 }
 
+// The intern table is weak: a string is reachable only from the values that
+// hold it, so an entry marking did not reach is dropped before the sweep frees
+// its slot.  Marks are sticky (mark == gcEpoch); reading a previous epoch's
+// nonzero mark as "live" would leave a dangling intern entry.
 static void rehashInterned(void) {
     uint32_t live = 0;
     for (uint32_t k = 0; k < internListLen; k++)
-        if (internList[k] && internList[k]->mark) live++;
+        if (internList[k] && gcMarked(&internList[k]->gc)) live++;
 
     if (live * 2 >= internCap) {
         if (live != internListLen) dropDeadInPlace();
         return;
     }
+
     uint32_t cap = 256;
     while (cap < live * 4 && cap < internCap) cap *= 2;
     if (cap > internCap) cap = internCap;
@@ -122,7 +118,7 @@ static void rehashInterned(void) {
     for (uint32_t k = 0; k < internListLen; k++) {
         Str *e = internList[k];
         if (!e) continue;
-        if (!e->mark) { internCount--; continue; }
+        if (!gcMarked(&e->gc)) { internCount--; continue; }
         tbl[probeEmpty(tbl, cap, e->hash)] = e;
         internList[w++] = e;
         n++;
@@ -171,7 +167,7 @@ typedef struct {
 } OomStr;
 __attribute__((aligned(16)))
 static OomStr oomStorage = {
-    { O_STR, 0, 0, 0, 0, NULL },
+    { O_STR, 0, 0, 0, 0 },
     sizeof(oomText) - 1, 0, "out of memory"
 };
 

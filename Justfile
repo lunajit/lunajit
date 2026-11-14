@@ -9,12 +9,8 @@ bootstrap_luapath := "target/?.lua;target/?/init.lua;target/process/?.lua;target
 
 default: test
 
-# Compatibility FFI front-end (ffi.cdef/new/typeof/...).  The same value must
-# reach the C build (which gates the compat introspection natives) and the
-# stdlib bundler (which decides whether to carry the ffi_cdef/ffi_compat Lua
-# modules), so it is both a cflag and an exported environment variable.
-compat := env_var_or_default("LJ_FFI_COMPAT", "1")
-export LJ_FFI_COMPAT := compat
+# Compatibility FFI front-end (ffi.cdef/new/typeof/...) is now the always-built
+# LuaJIT layer (src/stdlib/luajit); LJ_COMPAT=luajit selects it at runtime.
 
 # The opcode table lives in src/ops.lua; the C VM includes the generated
 # header (see the ISA contract in that file).  `just bootstrap` uses the plain
@@ -34,7 +30,7 @@ stdlib: ops
 # libdl for ffi's dlopen (glibc only; folded into libc elsewhere).
 dl := if os() == "linux" { "-ldl" } else { "" }
 
-cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -DLJ_FFI_COMPAT=" + compat
+cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables"
 
 # -Wno-array-bounds: gcc false-positives on NaN-boxing's bit-masked pointers.
 # -O2, not -O3: for a single-hot-function interpreter, -O3's extra inlining
@@ -99,7 +95,7 @@ test-gcstress: build-gcstress
 # Compile with sanitizers, for debugging the interpreter.
 debug: ops stdlib
     mkdir -p vm/target
-    clang -Wall -Wextra -std=c11 -g -O1 -DLJ_FFI_COMPAT={{compat}} -fsanitize=address,undefined -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
+    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
 
 # Run the whole test suite (compiler tests + the C VM through lde-test).
 test: build

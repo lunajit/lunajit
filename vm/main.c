@@ -124,9 +124,15 @@ int main(int argc, char **argv) {
     Value prims = openLibs();
     gcRoot(&prims);
 
+    // LJ_COMPAT is read exactly once, here, and handed to the stdlib chunk as
+    // its second argument: `luajit` switches require("ffi") to the LuaJIT
+    // front-end (src/stdlib/luajit/ffi.lua).  Nothing else reads the variable.
+    const char *compat = getenv("LJ_COMPAT");
+    Value stdlibArgs[2] = { prims, boo(compat && !strcmp(compat, "luajit")) };
+
     Value ret = NIL;
     runEmbedded(LJ_IMG_STDLIB, (size_t)LJ_IMG_STDLIB_LEN, "src/stdlib/init.lua",
-                &prims, 1, &ret);
+                stdlibArgs, 2, &ret);
     if (runImage(data, size, path, NULL, 0, &ret) > 0) {
         writeValue(stdout, ret);
         putchar('\n');

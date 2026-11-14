@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "cdata.h"
 #include "lj.h"
 
 // --- construction ----------------------------------------------------------

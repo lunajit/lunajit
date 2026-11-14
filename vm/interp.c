@@ -11,7 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "cdata.h"
 #include "lj.h"
 
 #ifdef LJ_OPCOUNT
@@ -444,13 +443,13 @@ void interpMarkRoots(void) {
         if (fend > end) end = fend;
     }
     if (end > G.stack + LJ_STACK) end = G.stack + LJ_STACK;
-    for (Value *v = G.stack; v < end; v++) gcMark(*v);
+    for (Value *v = G.stack; v < end; v++) gcMarkValue(*v);
     for (int i = 0; i < G.nframes; i++) gcMarkObj(G.frames[i].cl);
-    gcMark(G.globals);
-    gcMark(G.nextFn);
-    gcMark(G.ipairsAux);
-    gcMark(G.compilerFn);
-    gcMark(G.errValue);
+    gcMarkValue(G.globals);
+    gcMarkValue(G.nextFn);
+    gcMarkValue(G.ipairsAux);
+    gcMarkValue(G.compilerFn);
+    gcMarkValue(G.errValue);
     for (Upval *u = G.openupval; u; u = u->next) gcMarkObj(u);
 }
 
@@ -534,6 +533,7 @@ static int finishFrame(Value *src, int n, int baseFrames) {
         G.frame = G.nframes ? &G.frames[G.nframes - 1] : NULL;
         if (want >= 0) for (int i = n; i < want; i++) func[i] = NIL;
         G.top = func + (want >= 0 && n < want ? want : n);
+        if (!G.nframes) gcDrainFinalizers();
         return 1;
     }
     Frame *caller = &G.frames[G.nframes - 1];

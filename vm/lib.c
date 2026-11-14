@@ -8,15 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "cdata.h"
 #include "lj.h"
 
 // The old fixed native result bound; retained as a local buffer size, not a
 // result limit (nativeRetCap states the real capacity at each call).
 #define LJ_NRET 256
-
-int nativeFfiUnion(Value *args, int nargs, Value *ret);
-int nativeFfiArrayType(Value *args, int nargs, Value *ret);
 
 Value ljTypeStrs[7];
 Value ljObjTypeName[O_CDV + 1];
@@ -422,12 +418,6 @@ NAT(nativeCollectGarbage) {
     fail("collectgarbage: invalid option");
 }
 
-NAT(nativeGcInfo) {
-    (void)args; (void)nargs;
-    RET(0, num((double)(gcTotalBytes() / 1024)));
-    return 1;
-}
-
 // setIntrinsic(name, fn): the VM's recognition hooks for ISNEXT/ITERI.
 NAT(nativeSetIntrinsic) {
     (void)ret;
@@ -469,7 +459,6 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "table", "seal", nativeTableSeal },
     { "table", "freeze", nativeTableFreeze },
     { NULL, "collectgarbage", nativeCollectGarbage },
-    { NULL, "gcinfo", nativeGcInfo },
     { NULL, "load", nativeLoad },
     { NULL, "loadbc", nativeLoadBc },
     { "ffi", "lib", nativeFfiLib },
@@ -478,16 +467,14 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "fn", nativeFfiFn },
     { "ffi", "struct", nativeFfiStruct },
     { "ffi", "union", nativeFfiUnion },
-    { "ffi", "arraytype", nativeFfiArrayType },
+    { "ffi", "array", nativeFfiArray },
     { "ffi", "gc", nativeFfiGc },
     { "ffi", "sizeof", nativeFfiSizeof },
+    { "ffi", "alignof", nativeFfiAlignof },
+    { "ffi", "offsetof", nativeFfiOffsetof },
+    { "ffi", "typeof", nativeFfiTypeof },
     { "ffi", "string", nativeFfiString },
     { "ffi", "addr", nativeFfiAddr },
-#if LJ_FFI_COMPAT
-    { "ffi", "_ctypeof", nativeFfiCTypeof },
-    { "ffi", "_ctypeinfo", nativeFfiCTypeInfo },
-    { "ffi", "_fieldoffset", nativeFfiFieldOffset },
-#endif
 };
 
 Value openLibs(void) {
@@ -558,7 +545,6 @@ Value openLibs(void) {
     Value arch = str("wasm32");
 #endif
     tabSet((Table *)asObj(ffiLib), str("arch"), arch);
-    tabSet((Table *)asObj(ffiLib), str("_compat_enabled"), boo(LJ_FFI_COMPAT));
     gcPopRoot();
     return obj(prims);
 }

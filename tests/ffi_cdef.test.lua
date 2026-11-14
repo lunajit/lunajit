@@ -1,11 +1,11 @@
--- The ffi.compat C declaration front-end: typedefs, structs, unions, enums,
--- fixed arrays, pointers, function declarations, layout, construction and
--- lazy library binding.
+-- The LuaJIT-shaped C declaration front-end, require("ffi.luajit"): typedefs,
+-- structs, unions, enums, fixed arrays, pointers, function declarations,
+-- layout, construction and lazy library binding.
 --
 -- The front-end is deliberately scoped: unsupported constructs must fail with
--- a located error rather than produce a wrong layout.  When LJ_FFI_COMPAT is
--- enabled the LuaJIT spellings are installed on `ffi` too; `ffi.cdef` is a
--- capability, not a lj-vs-LuaJIT runtime marker (use `type(lj) == "table"`).
+-- a located error rather than produce a wrong layout.  It is always bundled;
+-- LJ_COMPAT=luajit only makes require("ffi") resolve to it (see
+-- tests/ffi_switch.test.lua).
 
 local test = require("lde-test")
 local vm   = require("tests.support.vm")
@@ -13,17 +13,13 @@ local vm   = require("tests.support.vm")
 local out = vm.out
 local p   = vm.p
 
--- The front-end is optional (LJ_FFI_COMPAT=0): skip this whole file rather
--- than failing its cases on a build that deliberately omits it.
-local okCompat, compatFlag = pcall(out, "local ffi = require('ffi') print(ffi._compat_enabled)")
-local compatEnabled = okCompat and compatFlag == "true"
-local it = test.skipIf(not compatEnabled)
+local it = test.it
 
 -- The declarations most cases share.  P is 16/8, S is 24/8 (i at 4, p at 8),
 -- U is 8/8, I4 is 16/4.
 local BASE = [=[
 local ffi = require('ffi')
-local compat = ffi.compat
+local compat = require('ffi.luajit')
 compat.cdef[[
 typedef struct { int x; double y; } P;
 struct S { char c; int i; P p; };
@@ -42,11 +38,14 @@ size_t strlen(const char *s);
 -- Installation and feature detection
 -- ============================================================================
 
-it("ffi.compat is installed and the LuaJIT names are aliases", function()
-	test.equal(p("type(ffi.compat), type(ffi.compat.cdef), type(ffi.cdef), type(ffi.new)",
-		"local ffi = require('ffi') "), "table\tfunction\tfunction\tfunction")
-	test.equal(p("type(ffi.compat.new), type(ffi.compat.typeof), type(ffi.compat.C)",
-		"local ffi = require('ffi') "), "function\tfunction\ttable")
+it("require(\"ffi.luajit\") exposes the LuaJIT front-end", function()
+	test.equal(p("type(compat), type(compat.cdef), type(compat.new), type(compat.typeof)",
+		"local compat = require('ffi.luajit') "), "table\tfunction\tfunction\tfunction")
+	test.equal(p("type(compat.C), type(compat.load), type(compat.sizeof), type(compat.cast)",
+		"local compat = require('ffi.luajit') "), "table\tfunction\tfunction\tfunction")
+	-- The native API stays visible through the module table.
+	test.equal(p("type(compat.lib), type(compat.fn), type(compat.array), type(compat.copy)",
+		"local compat = require('ffi.luajit') "), "function\tfunction\tfunction\tfunction")
 end)
 
 -- ============================================================================
@@ -75,7 +74,7 @@ it("multiple declarations, comments and integer specifiers parse", function()
 		]]
 		print(compat.sizeof('ushort_t'), compat.sizeof('sll_t'),
 			compat.sizeof('NodePtr'), compat.typeof('NodePtr') == compat.typeof('struct Node2 *'))
-	]=], "local ffi = require('ffi') local compat = ffi.compat\n"),
+	]=], "local ffi = require('ffi') local compat = require('ffi.luajit')\n"),
 		"2\t8\t8\ttrue")
 end)
 
@@ -153,9 +152,9 @@ end)
 
 it("declared functions bind lazily through ffi.compat.C and load", function()
 	test.equal(out(BASE .. [[
-		local C = ffi.compat.C
+		local C = compat.C
 		print(type(C.strlen), C.strlen('hello'))
-		local abs = ffi.compat.load('c').abs
+		local abs = compat.load('c').abs
 		print(abs(-5))
 		print(C.strlen == C.strlen, C.E_A, C.E_B, C.E_C)
 	]]), "function\t5\n5\ntrue\t3\t4\t16")
@@ -164,7 +163,7 @@ end)
 it("missing, undeclared and data symbols fail clearly", function()
 	test.equal(out([=[
 		local ffi = require('ffi')
-		local compat = ffi.compat
+		local compat = require('ffi.luajit')
 		compat.cdef[[
 			int definitely_missing_symbol_xyz(int);
 			extern int compat_errno_xyz;
@@ -185,7 +184,7 @@ end)
 it("identical redefinitions are idempotent and conflicts are located", function()
 	test.equal(out([=[
 		local ffi = require('ffi')
-		local compat = ffi.compat
+		local compat = require('ffi.luajit')
 		compat.cdef[[ typedef int MyInt; int idfn(int); ]]
 		compat.cdef[[ typedef int MyInt; ]]       -- identical redefinition
 		compat.cdef[[ int idfn(int x); ]]          -- same signature
@@ -206,7 +205,7 @@ end)
 it("bitfields, VLA, attributes and other unsupported syntax fail clearly", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local compat = ffi.compat
+		local compat = require('ffi.luajit')
 		local function bad(f, needle)
 			local ok, err = pcall(f)
 			if ok then return 'NOERROR' end
@@ -231,7 +230,7 @@ end)
 it("forward declarations parse; using an opaque pointer is an explicit error", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local compat = ffi.compat
+		local compat = require('ffi.luajit')
 		print(pcall(compat.cdef, 'struct Fwd;'))
 		local ok, err = pcall(compat.cdef, 'struct O { struct Fwd *p; };')
 		print(ok, err:find('incomplete', 1, true) ~= nil, err:find('line', 1, true) ~= nil)

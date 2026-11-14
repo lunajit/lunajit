@@ -120,22 +120,9 @@
 #define LJ_HAS_FFI 0
 #endif
 
-// The compatibility FFI front-end (`ffi.cdef`, `ffi.new`, `ffi.typeof`, ...)
-// built in Lua over the same ctypes.  LJ_FFI_COMPAT=0 omits the compat-only
-// introspection natives and tells the standard library to leave the
-// `ffi_cdef`/`ffi_compat` modules out of its bundle; the low-level
-// `ffi.lib` / `ffi.fn` / `ffi.struct` / `ffi.arraytype` API is always built,
-// so a compat-free VM still reaches every C type and call primitive.
-#ifndef LJ_FFI_COMPAT
-#define LJ_FFI_COMPAT 1
-#endif
-#if !LJ_HAS_FFI
-#undef LJ_FFI_COMPAT
-#define LJ_FFI_COMPAT 0
-#endif
-
-// Dynamic loading: dlopen on POSIX, LoadLibraryA/GetProcAddress on Windows,
-// neither on wasm (a curated static registry instead).
+// Dynamic loading: dlopen on POSIX.  Windows and wasm have no loader and no
+// foreign-call path in the portable C (see vm/ffi.c); they compile to a clear
+// runtime error instead of a silently wrong call.
 #define LJ_HAS_DLOPEN      0
 #define LJ_HAS_LOADLIBRARY 0
 #if LJ_OS_LINUX || LJ_OS_MACOS || LJ_OS_ANDROID

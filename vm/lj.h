@@ -118,27 +118,27 @@ enum {
 
 typedef struct GCHead {
     uint8_t kind;      // O_*
-    uint8_t mark;      // collector mark bit
-    uint8_t flags;     // object flags (GCF_* in phase 3)
-    uint8_t gcClass;   // collector size class; phase 3 removes
-    uint32_t aux;      // spare; phase 3 uses it
-    struct GCHead *gcNext;   // heap-list link; phase 3 removes
+    uint8_t mark;      // sticky epoch mark (0 = young, gcEpoch = old)
+    uint8_t flags;     // GCF_*
+    uint8_t extra;     // spare
+    uint32_t aux;      // large-object requested size
 } GCHead;
 
-// The anonymous union promotes the header fields into each object, so `s->kind`
-// works, and `&o->head` is the GCHead the collector takes.
+_Static_assert(sizeof(GCHead) == 8, "GCHead is 8 bytes");
+
+// The union promotes the header fields into each object, so `s->kind` works,
+// and `&o->head` is the GCHead the collector takes.
 #define OBJ_HEADER \
     union { \
         GCHead head; \
+        GCHead gc; \
         struct { \
-            uint8_t kind, mark, flags, gcClass; \
+            uint8_t kind, mark, flags, extra; \
             uint32_t aux; \
-            struct GCHead *gcNext; \
         }; \
     }
 
-// Object flags (phase 3 will define GCF_REMEMBERED etc. here).
-#define GCF_REMEMBERED 1
+enum { GCF_REMEMBERED = 1, GCF_LARGE = 2, GCF_STATIC = 4, GCF_FINLIST = 8 };
 
 static inline uint8_t kindOf(Value v) { return isObj(v) ? ((GCHead *)asObj(v))->kind : 0xFF; }
 static inline bool isKind(Value v, uint8_t k) { return isObj(v) && ((GCHead *)asObj(v))->kind == k; }
@@ -314,23 +314,23 @@ typedef enum {
 
 // --- FFI -----------------------------------------------------------------
 
-int callForeign(FFun *f, Value *args, int nargs, Value *ret, int nres);
+// The whole FFI contract lives in vm/ffi.h; including it here keeps every VM
+// unit on one header without a second layout definition.
+#include "ffi.h"
 
-// Shared metatable providing __call (construction) for every ctype; rooted by
-// openLibs.  Phase 4 replaces this with the canonical ctype registry.
-extern Value ctypeMetaTab;
-
-// --- collector interface (phase 3 replaces gc.c/gc_mark.c) -----------------
+// --- collector interface --------------------------------------------------
 
 void gcInit(void *stackBottom);
 void *gcAlloc(size_t size, uint8_t kind);
 void *gcAllocZeroed(size_t size, uint8_t kind);
 void gcCollect(void);
-extern size_t heapCount, gcThreshold;
-extern size_t gcSideBytes, gcSideThreshold;
 size_t gcTotalBytes(void);
+extern size_t gcDebt, gcSideBytes;
+extern uint8_t gcEpoch;
+void gcSideOwnerAdd(void *obj);
 
-static inline void gcSideAlloc(size_t bytes) { gcSideBytes += bytes; }
+static inline bool gcMarked(const GCHead *o) { return o->mark == gcEpoch; }
+static inline void gcSideAlloc(size_t bytes) { gcSideBytes += bytes; gcDebt += bytes; }
 static inline void gcSideFree(size_t bytes) {
     if (gcSideBytes > bytes) gcSideBytes -= bytes; else gcSideBytes = 0;
 }
@@ -338,38 +338,41 @@ static inline void gcSideRealloc(size_t oldBytes, size_t newBytes) {
     if (newBytes > oldBytes) gcSideAlloc(newBytes - oldBytes);
     else gcSideFree(oldBytes - newBytes);
 }
-void gcSideOwnerAdd(void *obj);
 
-static inline void gcReserve(void) {
-    if (heapCount >= gcThreshold || gcSideBytes >= gcSideThreshold) gcCollect();
-}
-
-static inline void gcSet(Value *slot, Value v) { *slot = v; }
-
-// The write barrier: a plain store under mark-sweep.  Phase 3 implements it.
-static inline void gcBarrier(GCHead *parent, Value child) {
-    (void)parent;
-    (void)child;
-}
-
-// Table stores funnel through this so the barrier has one home.
-static inline void tableStore(Table *t, Value *slot, Value v) {
-    gcBarrier(&t->head, v);
+// A store into a GC-managed slot owned by `parent`.  The generational barrier
+// records an old parent that starts pointing at a young object; table stores,
+// closed-upvalue stores and cdata finalizer stores go through here.
+void gcBarrier(GCHead *parent, Value child);
+static inline void gcSet(GCHead *parent, Value *slot, Value v) {
     *slot = v;
+    if (isObj(v) && __builtin_expect(parent->mark == gcEpoch, 0))
+        gcBarrier(parent, v);
 }
 
+// Marks for the current collection.
+void gcMarkValue(Value v);
+void gcMarkObj(void *p);
+
+// Registers a C-side slot as a permanent root.
 void gcRoot(Value *slot);
+void gcAtMark(void (*fn)(void));
+void gcAtSweep(void (*fn)(void));
+void gcAtShutdown(void (*fn)(void));
+void gcFinalizerArm(CData *c, bool armed);
+void gcDrainFinalizers(void);
+void gcShutdown(void);
+void interpMarkRoots(void);
+
+// Temporary roots for the loader/boot path, between collections only.
 void gcPushRoot(void *obj);
 void gcPopRoot(void);
 size_t gcRootDepth(void);
 void gcRootSetDepth(size_t depth);
-void gcAtMark(void (*fn)(void));
-void gcAtSweep(void (*fn)(void));
-void gcAtShutdown(void (*fn)(void));
-void gcMark(Value v);
-void gcMarkObj(void *p);
-void gcDrainFinalizers(void);
-void gcShutdown(void);
+
+// Table stores funnel through this so the barrier has one home.
+static inline void tableStore(Table *t, Value *slot, Value v) {
+    gcSet(&t->head, slot, v);
+}
 
 // --- strings ---------------------------------------------------------------
 
@@ -498,24 +501,7 @@ void loadCompilerBundle(void);
 size_t ljScratchDepth(void);
 void ljScratchRestore(size_t depth);
 
-// FFI natives live in ffi_natives.c; phase 4 consolidates them.
-int nativeFfiLib(Value *args, int nargs, Value *ret);
-int nativeFfiCopy(Value *args, int nargs, Value *ret);
-int nativeFfiFill(Value *args, int nargs, Value *ret);
-int nativeFfiFn(Value *args, int nargs, Value *ret);
-int nativeFfiStruct(Value *args, int nargs, Value *ret);
-int nativeFfiGc(Value *args, int nargs, Value *ret);
-int nativeFfiSizeof(Value *args, int nargs, Value *ret);
-int nativeFfiString(Value *args, int nargs, Value *ret);
-int nativeFfiAddr(Value *args, int nargs, Value *ret);
-int nativeNewCdata(Value *args, int nargs, Value *ret);
-#if LJ_FFI_COMPAT
-int nativeFfiCTypeof(Value *args, int nargs, Value *ret);
-int nativeFfiCTypeInfo(Value *args, int nargs, Value *ret);
-int nativeFfiFieldOffset(Value *args, int nargs, Value *ret);
-#endif
-
-// A native implementation macro, used by lib.c and ffi_natives.c.
+// A native implementation macro, used by lib.c and ffi.c.
 #define NAT(name) static int name(Value *args, int nargs, Value *ret)
 #define NAT_PUB(name) int name(Value *args, int nargs, Value *ret)
 #define ARG(i) ((i) < nargs ? args[i] : NIL)
