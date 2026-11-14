@@ -142,6 +142,55 @@ test.it("rejects non-number loop values", function()
 	test.includes(runtimeError([[for i = 1, 3, {} do end]]), "'for' step must be a number")
 end)
 
+-- ============================================================================
+-- Comparisons and NaN (branch negation must not invert an IEEE comparison)
+-- ============================================================================
+
+test.it("NaN is false for every ordering comparison", function()
+	test.equal(out([[
+		local nan = 0/0
+		local function s(b) return b and "T" or "F" end
+		return s(nan < 1) .. s(nan <= 1) .. s(nan > 1) .. s(nan >= 1)
+			.. s(1 < nan) .. s(1 <= nan) .. s(1 > nan) .. s(1 >= nan)
+			.. s(nan < nan) .. s(nan <= nan) .. s(nan > nan) .. s(nan >= nan)
+			.. s(nan == nan) .. s(nan ~= nan)
+	]]), "FFFFFFFFFFFFFT")
+end)
+
+test.it("NaN takes the false edge of if, while, repeat and and/or", function()
+	test.equal(out([[
+		local nan = 0/0
+		local log = {}
+		if nan < 1 then log[#log+1] = "if-then" else log[#log+1] = "if-else" end
+		if nan >= 1 then log[#log+1] = "ge-then" else log[#log+1] = "ge-else" end
+		while nan < 1 do log[#log+1] = "while" break end
+		repeat log[#log+1] = "repeat" until not (nan < 1)
+		local a = (nan < 1) and "and" or "or"
+		local b = (nan >= 1) or "or2"
+		local c = not (nan < 1)
+		return table.concat(log, ",") .. "|" .. a .. "|" .. b .. "|" .. tostring(c)
+	]]), "if-else,ge-else,repeat|or|or2|true")
+end)
+
+test.it("comparison metamethods keep operand order through branch negation", function()
+	test.equal(out([[
+		local log = {}
+		local mt = {
+			__lt = function(a, b) log[#log+1] = "lt:" .. a.n .. b.n return false end,
+			__le = function(a, b) log[#log+1] = "le:" .. a.n .. b.n return false end,
+		}
+		local a = setmetatable({ n = "a" }, mt)
+		local b = setmetatable({ n = "b" }, mt)
+		local r = 0
+		if a < b then r = r + 1 end
+		if a <= b then r = r + 2 end
+		if a > b then r = r + 4 end
+		if a >= b then r = r + 8 end
+		local x = not (a < b)
+		return table.concat(log, ",") .. "|" .. r .. "|" .. tostring(x)
+	]]), "lt:ab,le:ab,lt:ba,le:ba,lt:ab|0|true")
+end)
+
 test.it("continue still runs the increment", function()
 	test.equal(eval([[local n = 0 for i = 1, 5 do if i % 2 == 0 then continue end n = n + i end return n]]), 9)
 end)

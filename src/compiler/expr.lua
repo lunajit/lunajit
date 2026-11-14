@@ -78,8 +78,14 @@ local function concatLists(a, b)
 	return out
 end
 
---- Emits jumps taken when `e`'s truthiness equals `wantTrue`; the fallthrough
---- is the opposite.  Returns the (possibly empty) list of JMP positions.
+--- Exact NaN-correct negations: ISGE/ISGT invert the ordered comparison; equality pairs are complements.
+local NEGATE = {
+	ISLT = "ISGE", ISGE = "ISLT", ISLE = "ISGT", ISGT = "ISLE", ISLTK = "ISGEK", ISGEK = "ISLTK", ISLEK = "ISGTK", ISGTK = "ISLEK",
+	ISEQV = "ISNEV", ISNEV = "ISEQV", ISEQK = "ISNEK", ISNEK = "ISEQK",
+	ISEQP = "ISNEP", ISNEP = "ISEQP",
+}
+
+--- Emits jumps taken when `e`'s truthiness equals `wantTrue`; the fallthrough is the opposite.
 condJumps = function(f, e, wantTrue)
 	local truth = constTruth(e)
 	if truth ~= nil then
@@ -88,14 +94,9 @@ condJumps = function(f, e, wantTrue)
 	end
 	local k = e.k
 	if k == E.CMP then
-		f.p:emit(e.op, e.a or 0, 0, e.b or 0)
-		local jumpTrue = f.p:emit("JMP", 0, 0, 0)
-		if wantTrue then return { jumpTrue } end
-		-- The requested edge is "false", but the compare only knows how to
-		-- take its jump when true: jump over the false jump when true.
-		local jumpFalse = f.p:emit("JMP", 0, 0, 0)
-		f.p:patchJump(jumpTrue, jumpFalse + 1)
-		return { jumpFalse }
+		-- The positive op takes its JMP when the condition holds, its negation when it does not.
+		f.p:emit(wantTrue and e.op or NEGATE[e.op], e.a or 0, 0, e.b or 0)
+		return { f.p:emit("JMP", 0, 0, 0) }
 	elseif k == E.NOT then
 		return condJumps(f, e.e, not wantTrue)
 	elseif k == E.AND then
@@ -321,7 +322,7 @@ local function compileCompare(f, node, binop)
 		-- Order comparison.  A number K on the right uses the K form; a
 		-- swapped pair (`a > b` is `b < a`) exchanges the registers, which is
 		-- the same runtime comparison.
-		if right.k == E.KNUM then
+		if binop.kop and right.k == E.KNUM then
 			op, a, b = binop.kop, leftReg, right.idx
 		else
 			a, b = leftReg, toTemp(f, right)

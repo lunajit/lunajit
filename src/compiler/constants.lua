@@ -43,8 +43,10 @@ local BINOPS = {
 	["!="]  = { cmp = true, op = "ISNEV", kop = "ISNEK" },
 	["<"]   = { cmp = true, op = "ISLT", kop = "ISLTK" },
 	["<="]  = { cmp = true, op = "ISLE", kop = "ISLEK" },
-	[">"]   = { cmp = true, op = "ISLT", kop = "ISGTK", swap = true },
-	[">="]  = { cmp = true, op = "ISLE", kop = "ISGEK", swap = true },
+	-- > and >= are Lua's swapped < and <=.  No K form: ISGTK/ISGEK are the NaN-correct negations, so a
+	-- literal RHS is materialized and compared with the swapped register op.
+	[">"]   = { cmp = true, op = "ISLT", swap = true },
+	[">="]  = { cmp = true, op = "ISLE", swap = true },
 }
 
 --- Mirror of a comparison, for a constant on the left: `2 < x` is `x > 2`.
