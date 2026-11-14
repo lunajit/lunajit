@@ -1,15 +1,11 @@
-// lj — the foreign function interface: ctypes, cdata and foreign calls.
-//
-// See vm/ffi.h for the ctype/FFun contract.  This file is the whole FFI:
-// ctype interning (one canonical object per type shape, held in the
-// `ctRegistry` table, a GC root), cdata payload access, the natives behind the
-// native API, and ffiCall().
-
+// lj — the foreign function interface: ctypes, cdata, the natives behind the
+// native API, and ffiCall().  See vm/ffi.h for the ctype/FFun contract; derived
+// ctypes are interned in `ctRegistry`, a permanent GC root, so pointer
+// equality is type identity.
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 #include "convert.h"
 #include "error.h"
 #include "ffi.h"
@@ -18,28 +14,18 @@
 #include "platform.h"
 #include "strings.h"
 #include "tables.h"
-
-// The only platform branch: the register-file call below is valid on the
-// ABIs that pass integer and floating arguments in independent register
-// files (SysV x86-64, AAPCS64, RISC-V LP64D).  Windows and wasm fail at the
-// call site; their loaders are absent too.
+// The only platform branch: independent register files (SysV, AAPCS64, LP64D).
 #if defined(_WIN32) || defined(__wasm__)
 #define LJ_FFI_PORTABLE 0
 #else
 #define LJ_FFI_PORTABLE 1
 #include <dlfcn.h>
 #endif
-
 #define NUMARG "ffi: a number argument expected"
 #define FFI_UNSUPPORTED \
     "ffi: unsupported signature (max 6 integer + 8 float args, no varargs, no struct by value)"
 #define I64_MIN_BITS 0x8000000000000000ULL
 #define PTR_BYTES (sizeof(void *))
-
-// ---------------------------------------------------------------------------
-// Builtin ctypes and the intern registry
-// ---------------------------------------------------------------------------
-
 static const struct { const char *name; uint8_t ct; uint32_t size, align; } CT_DEFS[] = {
     { "f32", CT_F32, 4, 4 }, { "f64", CT_F64, 8, 8 },
     { "i8",  CT_I8,  1, 1 }, { "u8",  CT_U8,  1, 1 },
@@ -50,15 +36,12 @@ static const struct { const char *name; uint8_t ct; uint32_t size, align; } CT_D
     { "str", CT_STR, sizeof(void *), sizeof(void *) }, { "bool", CT_BOOL, 1, 1 },
 };
 #define NCT ((int)(sizeof CT_DEFS / sizeof *CT_DEFS))
-
 static CType ctBuiltins[NCT];
 static bool ctInit;
 Value ctypeMetaTab = NIL;
-
 // Interned derived ctypes.  The table is a permanent GC root: every canonical
 // ctype, and therefore every field name it holds, stays alive with it.
 static Value ctRegistry = NIL;
-
 void ctInitBuiltins(void) {
     if (ctInit) return;
     ctInit = true;
@@ -66,17 +49,14 @@ void ctInitBuiltins(void) {
         ctBuiltins[i].kind = O_CT;
         ctBuiltins[i].ct = CT_DEFS[i].ct;
         ctBuiltins[i].nfields = 0;
-        ctBuiltins[i].size = CT_DEFS[i].size;
-        ctBuiltins[i].align = CT_DEFS[i].align;
+        ctBuiltins[i].size = CT_DEFS[i].size, ctBuiltins[i].align = CT_DEFS[i].align;
         ctBuiltins[i].fields = NULL;
         ctBuiltins[i].n = 0;
     }
 }
-
 int ctBuiltinCount(void) { return NCT; }
 const CType *ctBuiltin(int i) { ctInitBuiltins(); return &ctBuiltins[i]; }
 const char *ctBuiltinName(int i) { return CT_DEFS[i].name; }
-
 const char *ctKindName(int ct) {
     for (int i = 0; i < NCT; i++)
         if (CT_DEFS[i].ct == ct) return CT_DEFS[i].name;
@@ -86,16 +66,13 @@ const char *ctKindName(int ct) {
     if (ct == CT_FN) return "function";
     return "?";
 }
-
 const CType *ctypeOf(Value v) {
     if (isKind(v, O_CT)) return asObj(v);
     fail("ffi: a type must be a ctype (ffi.u64, ffi.ptr, ...)");
     return NULL;
 }
-
 static const CType *builtinCache[32];
 static bool builtinCacheInit;
-
 static const CType *builtinType(int ct) {
     if ((unsigned)ct >= sizeof builtinCache / sizeof builtinCache[0]) return NULL;
     if (!builtinCacheInit) {
@@ -105,7 +82,6 @@ static const CType *builtinType(int ct) {
     }
     return builtinCache[ct];
 }
-
 static Table *registry(void) {
     if (isNil(ctRegistry)) {
         ctRegistry = obj(newTable());
@@ -113,7 +89,6 @@ static Table *registry(void) {
     }
     return asObj(ctRegistry);
 }
-
 static bool sameFields(const CType *a, const CType *b) {
     if (a->nfields != b->nfields) return false;
     for (int i = 0; i < a->nfields; i++)
@@ -123,14 +98,11 @@ static bool sameFields(const CType *a, const CType *b) {
             return false;
     return true;
 }
-
-// Structural identity: candidates are compared against an interned ctype.
 static bool sameType(const CType *a, const CType *b) {
     if (a == b) return true;
     if (a->ct != b->ct) return false;
     switch (a->ct) {
-    case CT_PTR: return a->base == b->base && a->n == b->n;
-    case CT_ARRAY: return a->base == b->base && a->n == b->n;
+    case CT_PTR: case CT_ARRAY: return a->base == b->base && a->n == b->n;
     case CT_STRUCT:
     case CT_UNION: return a->size == b->size && a->align == b->align && sameFields(a, b);
     case CT_FN:
@@ -139,8 +111,6 @@ static bool sameType(const CType *a, const CType *b) {
     default: return false;
     }
 }
-
-// Returns the canonical ctype for `cand`, freeing it when an equal one exists.
 static const CType *intern(CType *cand) {
     Table *r = registry();
     for (uint32_t i = 0; i < r->alen; i++) {
@@ -159,21 +129,17 @@ static const CType *intern(CType *cand) {
     tabSet(r, num((double)r->alen + 1), obj(cand));
     return cand;
 }
-
 static CType *newCType(int kind) {
     CType *t = gcAllocZeroed(sizeof(CType), O_CT);
     t->ct = (uint8_t)kind;
     return t;
 }
-
 static const CType *ctPtrTo(const CType *base) {
     CType *t = newCType(CT_PTR);
     t->base = base;
-    t->size = (uint32_t)sizeof(void *);
-    t->align = (uint32_t)sizeof(void *);
+    t->size = t->align = (uint32_t)sizeof(void *);
     return intern(t);
 }
-
 static const CType *ctArrayOf(const CType *base, uint32_t n) {
     if (base->ct == CT_VOID || base->ct == CT_FN || base->ct == CT_STR)
         fail("ffi.array: an array element type must be a C object type");
@@ -186,7 +152,6 @@ static const CType *ctArrayOf(const CType *base, uint32_t n) {
     t->align = base->align;
     return intern(t);
 }
-
 static const CType *ctAggregate(int kind, const CField *fields, int nfields) {
     if (nfields < 0 || nfields > FFI_MAX_FIELDS) fail("ffi: too many fields");
     uint32_t align = 1, size = 0;
@@ -213,130 +178,78 @@ static const CType *ctAggregate(int kind, const CField *fields, int nfields) {
     t->fields = copy;
     return intern(t);
 }
-
 static const CType *ctFn(const uint8_t *sig, int nargs) {
     CType *t = newCType(CT_FN);
     t->nfields = (uint16_t)nargs;
-    t->size = (uint32_t)sizeof(void *);
-    t->align = (uint32_t)sizeof(void *);
+    t->size = t->align = (uint32_t)sizeof(void *);
     t->sig = malloc((size_t)nargs + 1);
     if (!t->sig) fail("out of memory");
     memcpy(t->sig, sig, (size_t)nargs + 1);
     return intern(t);
 }
-
-// ---------------------------------------------------------------------------
-// Exact scalar payload access
-// ---------------------------------------------------------------------------
-
+// Payload shape per scalar ctype kind: byte width and integer signedness.
+static const uint8_t CT_SIZE[CT_UNION + 1] = {
+    [CT_F32] = 4, [CT_F64] = 8, [CT_I8] = 1, [CT_U8] = 1,
+    [CT_I16] = 2, [CT_U16] = 2, [CT_I32] = 4, [CT_U32] = 4,
+    [CT_I64] = 8, [CT_U64] = 8, [CT_PTR] = sizeof(void *),
+    [CT_FN] = sizeof(void *), [CT_BOOL] = 1,
+};
+static const bool CT_SIGNED[CT_UNION + 1] = {
+    [CT_I8] = true, [CT_I16] = true, [CT_I32] = true, [CT_I64] = true,
+};
+static uint64_t payloadBits(const uint8_t *p, int ct) {
+    uint64_t u = 0;
+    switch (CT_SIZE[ct]) {
+    case 1: { uint8_t x; memcpy(&x, p, 1); u = x; break; }
+    case 2: { uint16_t x; memcpy(&x, p, 2); u = x; break; }
+    case 4: { uint32_t x; memcpy(&x, p, 4); u = x; break; }
+    case 8: memcpy(&u, p, 8); break;
+    default: break;
+    }
+    return u;
+}
+static int64_t signExtend(uint64_t u, int ct) {
+    int bits = CT_SIZE[ct] * 8;
+    return bits == 64 ? (int64_t)u : (int64_t)(u << (64 - bits)) >> (64 - bits);
+}
 double scalarLoad(const uint8_t *p, int ct) {
-    switch (ct) {
-    case CT_F32: { float x; memcpy(&x, p, 4); return (double)x; }
-    case CT_F64: { double x; memcpy(&x, p, 8); return x; }
-    case CT_I8:  { int8_t x; memcpy(&x, p, 1); return x; }
-    case CT_U8:  { uint8_t x; memcpy(&x, p, 1); return x; }
-    case CT_I16: { int16_t x; memcpy(&x, p, 2); return x; }
-    case CT_U16: { uint16_t x; memcpy(&x, p, 2); return x; }
-    case CT_I32: { int32_t x; memcpy(&x, p, 4); return x; }
-    case CT_U32: { uint32_t x; memcpy(&x, p, 4); return x; }
-    case CT_I64: { int64_t x; memcpy(&x, p, 8); return (double)x; }
-    case CT_U64: { uint64_t x; memcpy(&x, p, 8); return (double)x; }
-    case CT_PTR: { void *x; memcpy(&x, p, PTR_BYTES); return (double)(uintptr_t)x; }
-    default: return 0;
-    }
+    if (ct == CT_F32) { float x; memcpy(&x, p, 4); return (double)x; }
+    if (ct == CT_F64) { double x; memcpy(&x, p, 8); return x; }
+    uint64_t u = payloadBits(p, ct);
+    return CT_SIGNED[ct] ? (double)signExtend(u, ct) : (double)u;
 }
-
 int64_t scalarLoadI64(const uint8_t *p, int ct) {
-    switch (ct) {
-    case CT_I8:  { int8_t x; memcpy(&x, p, 1); return x; }
-    case CT_U8:  { uint8_t x; memcpy(&x, p, 1); return x; }
-    case CT_I16: { int16_t x; memcpy(&x, p, 2); return x; }
-    case CT_U16: { uint16_t x; memcpy(&x, p, 2); return x; }
-    case CT_I32: { int32_t x; memcpy(&x, p, 4); return x; }
-    case CT_U32: { uint32_t x; memcpy(&x, p, 4); return x; }
-    case CT_I64: { int64_t x; memcpy(&x, p, 8); return x; }
-    case CT_U64: { uint64_t x; memcpy(&x, p, 8); return (int64_t)x; }
-    case CT_F32: case CT_F64: return ffiNumToI64(scalarLoad(p, ct));
-    case CT_PTR: case CT_FN: {
-        void *x; memcpy(&x, p, PTR_BYTES); return (int64_t)(intptr_t)x;
-    }
-    default: return 0;
-    }
+    if (ct == CT_F32 || ct == CT_F64) return ffiNumToI64(scalarLoad(p, ct));
+    uint64_t u = payloadBits(p, ct);
+    return CT_SIGNED[ct] ? signExtend(u, ct) : (int64_t)u;
 }
-
 uint64_t scalarLoadU64(const uint8_t *p, int ct) {
-    switch (ct) {
-    case CT_I8:  { int8_t x; memcpy(&x, p, 1); return (uint64_t)(int64_t)x; }
-    case CT_U8:  { uint8_t x; memcpy(&x, p, 1); return x; }
-    case CT_I16: { int16_t x; memcpy(&x, p, 2); return (uint64_t)(int64_t)x; }
-    case CT_U16: { uint16_t x; memcpy(&x, p, 2); return x; }
-    case CT_I32: { int32_t x; memcpy(&x, p, 4); return (uint64_t)(int64_t)x; }
-    case CT_U32: { uint32_t x; memcpy(&x, p, 4); return x; }
-    case CT_I64: { int64_t x; memcpy(&x, p, 8); return (uint64_t)x; }
-    case CT_U64: { uint64_t x; memcpy(&x, p, 8); return x; }
-    case CT_F32: case CT_F64: return ffiNumToU64(scalarLoad(p, ct));
-    case CT_PTR: case CT_FN: {
-        void *x; memcpy(&x, p, PTR_BYTES); return (uint64_t)(uintptr_t)x;
-    }
-    default: return 0;
-    }
+    if (ct == CT_F32 || ct == CT_F64) return ffiNumToU64(scalarLoad(p, ct));
+    uint64_t u = payloadBits(p, ct);
+    return CT_SIGNED[ct] ? (uint64_t)signExtend(u, ct) : u;
 }
-
-void scalarStoreI64(uint8_t *p, int ct, int64_t x) {
-    switch (ct) {
-    case CT_I8:  { int8_t v = (int8_t)x; memcpy(p, &v, 1); break; }
-    case CT_U8:  { uint8_t v = (uint8_t)(uint64_t)x; memcpy(p, &v, 1); break; }
-    case CT_I16: { int16_t v = (int16_t)x; memcpy(p, &v, 2); break; }
-    case CT_U16: { uint16_t v = (uint16_t)(uint64_t)x; memcpy(p, &v, 2); break; }
-    case CT_I32: { int32_t v = (int32_t)x; memcpy(p, &v, 4); break; }
-    case CT_U32: { uint32_t v = (uint32_t)(uint64_t)x; memcpy(p, &v, 4); break; }
-    case CT_I64: case CT_U64: { int64_t v = x; memcpy(p, &v, 8); break; }
-    case CT_PTR: case CT_FN: {
-        void *v = (void *)(uintptr_t)(uint64_t)x; memcpy(p, &v, PTR_BYTES); break;
-    }
-    default: break;
-    }
-}
-
 void scalarStoreU64(uint8_t *p, int ct, uint64_t x) {
-    switch (ct) {
-    case CT_I8:  { int8_t v = (int8_t)x; memcpy(p, &v, 1); break; }
-    case CT_U8:  { uint8_t v = (uint8_t)x; memcpy(p, &v, 1); break; }
-    case CT_I16: { int16_t v = (int16_t)x; memcpy(p, &v, 2); break; }
-    case CT_U16: { uint16_t v = (uint16_t)x; memcpy(p, &v, 2); break; }
-    case CT_I32: { int32_t v = (int32_t)x; memcpy(p, &v, 4); break; }
-    case CT_U32: { uint32_t v = (uint32_t)x; memcpy(p, &v, 4); break; }
-    case CT_I64: case CT_U64: { uint64_t v = x; memcpy(p, &v, 8); break; }
-    case CT_PTR: case CT_FN: {
-        void *v = (void *)(uintptr_t)x; memcpy(p, &v, PTR_BYTES); break;
-    }
+    if (ct == CT_F32 || ct == CT_F64 || !CT_SIZE[ct]) return;
+    switch (CT_SIZE[ct]) {
+    case 1: { uint8_t v = (uint8_t)x; memcpy(p, &v, 1); break; }
+    case 2: { uint16_t v = (uint16_t)x; memcpy(p, &v, 2); break; }
+    case 4: { uint32_t v = (uint32_t)x; memcpy(p, &v, 4); break; }
+    case 8: memcpy(p, &x, 8); break;
     default: break;
     }
 }
-
+void scalarStoreI64(uint8_t *p, int ct, int64_t x) { scalarStoreU64(p, ct, (uint64_t)x); }
 void scalarStore(uint8_t *p, int ct, double d) {
-    switch (ct) {
-    case CT_F32: { float x = (float)d; memcpy(p, &x, 4); break; }
-    case CT_F64: { double x = d; memcpy(p, &x, 8); break; }
-    case CT_I8:  { int8_t x = (int8_t)ffiNumToI64(d); memcpy(p, &x, 1); break; }
-    case CT_U8:  { uint8_t x = (uint8_t)ffiNumToU64(d); memcpy(p, &x, 1); break; }
-    case CT_I16: { int16_t x = (int16_t)ffiNumToI64(d); memcpy(p, &x, 2); break; }
-    case CT_U16: { uint16_t x = (uint16_t)ffiNumToU64(d); memcpy(p, &x, 2); break; }
-    case CT_I32: { int32_t x = (int32_t)ffiNumToI64(d); memcpy(p, &x, 4); break; }
-    case CT_U32: { uint32_t x = (uint32_t)ffiNumToU64(d); memcpy(p, &x, 4); break; }
-    case CT_I64: { int64_t x = ffiNumToI64(d); memcpy(p, &x, 8); break; }
-    case CT_U64: { uint64_t x = ffiNumToU64(d); memcpy(p, &x, 8); break; }
-    case CT_PTR: { void *x = (void *)(uintptr_t)ffiNumToU64(d); memcpy(p, &x, PTR_BYTES); break; }
-    default: break;
-    }
+    if (ct == CT_F32) { float x = (float)d; memcpy(p, &x, 4); return; }
+    if (ct == CT_F64) { memcpy(p, &d, 8); return; }
+    bool unsignedClass = ct == CT_PTR || ct == CT_FN || ctIsUnsigned(ct);
+    scalarStoreU64(p, ct, unsignedClass ? ffiNumToU64(d) : (uint64_t)ffiNumToI64(d));
 }
-
 int64_t ffiNumToI64(double d) {
     if (d >= -9223372036854775808.0 && d < 9223372036854775808.0)
         return (int64_t)d;
     return INT64_MIN;
 }
-
 uint64_t ffiNumToU64(double d) {
     if (d >= 0.0) {
         if (d < 9223372036854775808.0) return (uint64_t)d;
@@ -346,15 +259,9 @@ uint64_t ffiNumToU64(double d) {
     }
     return (uint64_t)ffiNumToI64(d);
 }
-
-// ---------------------------------------------------------------------------
-// Signatures, binding and the loader
-// ---------------------------------------------------------------------------
-
 int ffiTypeSpec(Value v) {
     if (isNil(v)) return F_VOID;
-    if (!isKind(v, O_CT))
-        fail("ffi: a type must be a ctype (ffi.u64, ffi.ptr, ...)");
+    if (!isKind(v, O_CT)) fail("ffi: a type must be a ctype (ffi.u64, ffi.ptr, ...)");
     const CType *t = asObj(v);
     switch (t->ct) {
     case CT_F32: return F_F32;
@@ -369,8 +276,6 @@ int ffiTypeSpec(Value v) {
     default: return F_INT;
     }
 }
-
-// Fills sig[0] (return) and sig[1..nargs] (arguments); returns nargs.
 static int sigFromTable(Value retSpec, Table *argsT, uint8_t *sig) {
     int nargs = argsT ? (int)tabLen(argsT) : 0;
     if (nargs > 255) fail("ffi: too many arguments");
@@ -379,7 +284,6 @@ static int sigFromTable(Value retSpec, Table *argsT, uint8_t *sig) {
         sig[i + 1] = (uint8_t)ffiTypeSpec(tabGet(argsT, num(i + 1)));
     return nargs;
 }
-
 static void checkSig(const uint8_t *sig, int nargs) {
     int ni = 0, nf = 0;
     for (int i = 1; i <= nargs; i++) {
@@ -388,7 +292,6 @@ static void checkSig(const uint8_t *sig, int nargs) {
     }
     if (ni > 6 || nf > 8) fail(FFI_UNSUPPORTED);
 }
-
 static FFun *newFFun(void *fn, const uint8_t *sig, int nargs) {
     checkSig(sig, nargs);
     FFun *f = gcAllocZeroed(sizeof(FFun) + (size_t)nargs, O_FFN);
@@ -398,12 +301,8 @@ static FFun *newFFun(void *fn, const uint8_t *sig, int nargs) {
     memcpy(f->args, sig + 1, (size_t)nargs);
     return f;
 }
-
 static Value boxPtr(void *p) { return p ? newPtrCdata(p) : NIL; }
 static Value boxStr(const char *p) { return p ? newStr(p, (uint32_t)strlen(p)) : NIL; }
-
-// Opens a library; NULL or "c" names the process itself, and a bare name like
-// "m" is expanded to libm.so / libm.dylib.  Handles live forever.
 static void *openLib(const char *name) {
 #if LJ_FFI_PORTABLE
     void *h = NULL;
@@ -413,10 +312,9 @@ static void *openLib(const char *name) {
         if (!h && !strchr(name, '/') && !strchr(name, '.')) {
             static const char *FORMS[] = { "lib%s.so", "lib%s.dylib", "%s.dll" };
             char buf[256];
-            for (int i = 0; i < 3 && !h; i++) {
-                snprintf(buf, sizeof buf, FORMS[i], name);
-                h = dlopen(buf, RTLD_LAZY | RTLD_GLOBAL);
-            }
+            for (int i = 0; i < 3 && !h; i++)
+                h = dlopen((snprintf(buf, sizeof buf, FORMS[i], name), buf),
+                           RTLD_LAZY | RTLD_GLOBAL);
         }
     }
     if (!h) {
@@ -431,7 +329,6 @@ static void *openLib(const char *name) {
     return NULL;
 #endif
 }
-
 static Value ffiBindSig(void *h, const char *name, const uint8_t *sig, int nargs) {
 #if LJ_FFI_PORTABLE
     void *sym = dlsym(h, name);
@@ -445,29 +342,21 @@ static Value ffiBindSig(void *h, const char *name, const uint8_t *sig, int nargs
     }
     return obj(newFFun(sym, sig, nargs));
 }
-
 static Value ffiBind(void *h, const char *name, Table *argsT, Value retSpec) {
     uint8_t sig[256];
     int nargs = sigFromTable(retSpec, argsT, sig);
     return ffiBindSig(h, name, sig, nargs);
 }
-
-// ---------------------------------------------------------------------------
-// Object access
-// ---------------------------------------------------------------------------
-
 const CType *cdataType(Value v) {
     if (isKind(v, O_CD)) return ((CData *)asObj(v))->ct;
     if (isKind(v, O_CDV)) return ((CDataRef *)asObj(v))->ct;
     return NULL;
 }
-
 uint8_t *cdataPtr(Value v) {
     if (isKind(v, O_CD)) return ((CData *)asObj(v))->data;
     if (isKind(v, O_CDV)) return ((CDataRef *)asObj(v))->ptr;
     return NULL;
 }
-
 Value newCdata(const CType *ct) {
     size_t sz = ct->size < 8 ? 8 : ct->size;
     CData *c = gcAllocZeroed(sizeof(CData) + sz, O_CD);
@@ -475,17 +364,14 @@ Value newCdata(const CType *ct) {
     c->fin = NIL;
     return obj(c);
 }
-
 Value newPtrCdata(void *p) {
     return newPtrCdataOf(builtinType(CT_PTR), p);
 }
-
 Value newPtrCdataOf(const CType *ct, void *p) {
     Value v = newCdata(ct);
     memcpy(((CData *)asObj(v))->data, &p, PTR_BYTES);
     return v;
 }
-
 Value newScalarCdata(int ct, uint64_t bits) {
     const CType *t = builtinType(ct);
     if (!t) fail("ffi: no builtin type for this scalar");
@@ -493,7 +379,6 @@ Value newScalarCdata(int ct, uint64_t bits) {
     scalarStoreU64(((CData *)asObj(v))->data, ct, bits);
     return v;
 }
-
 Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr, uint8_t flags) {
     CDataRef *r = gcAllocZeroed(sizeof(CDataRef), O_CDV);
     r->ct = ct;
@@ -502,83 +387,37 @@ Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr, uint8_t flags) {
     r->flags = flags;
     return obj(r);
 }
-
-typedef struct {
-    const CType *ct;
-    uint8_t *data;
-    Value owner;
-    uint8_t flags;
-} CDataView;
-
-// meta.c hands over the object pointer; O_CD and O_CDV have different layouts.
-static bool cdataView(void *o, CDataView *view) {
-    if (!o) return false;
-    switch (((Obj *)o)->kind) {
-    case O_CD: {
-        CData *c = o;
-        view->ct = c->ct;
-        view->data = c->data;
-        view->owner = obj(c);
-        view->flags = 0;
-        return true;
-    }
-    case O_CDV: {
-        CDataRef *r = o;
-        view->ct = r->ct;
-        view->data = r->ptr;
-        view->owner = r->owner;
-        view->flags = r->flags;
-        return true;
-    }
-    default: return false;
-    }
+static bool cdataParts(Value v, const CType **tp, uint8_t **pp, Value *owner) {
+    const CType *t = cdataType(v);
+    if (!t) return false;
+    *tp = t;
+    *pp = cdataPtr(v);
+    *owner = isKind(v, O_CDV) ? ((CDataRef *)asObj(v))->owner : v;
+    return true;
 }
-
 static void *cdataToAddress(Value v) {
     const CType *t = cdataType(v);
     uint8_t *p = cdataPtr(v);
     if (!t || !p) return NULL;
-    switch (t->ct) {
-    case CT_PTR: case CT_FN: {
-        void *x; memcpy(&x, p, PTR_BYTES); return x;
+    if (t->ct == CT_PTR || t->ct == CT_FN) {
+        void *x;
+        memcpy(&x, p, PTR_BYTES);
+        return x;
     }
-    case CT_STRUCT: case CT_ARRAY: case CT_UNION: return p;
-    case CT_F32: case CT_F64:
-        return (void *)(uintptr_t)ffiNumToU64(scalarLoad(p, t->ct));
-    default:
-        if (ctIsInt(t->ct)) return (void *)(uintptr_t)scalarLoadU64(p, t->ct);
-        return p;
-    }
+    if (t->ct == CT_STRUCT || t->ct == CT_ARRAY || t->ct == CT_UNION) return p;
+    return (void *)(uintptr_t)scalarLoadU64(p, t->ct);
 }
-
 void *valueToPtr(Value v) {
     if (isNil(v)) return NULL;
     if (isKind(v, O_STR)) return ((Str *)asObj(v))->data;
     if (isKind(v, O_FFN)) return ((FFun *)asObj(v))->fn;
-    if (isKind(v, O_CD)) {
-        CData *c = asObj(v);
-        if (c->ct->ct == CT_PTR) {
-            void *p;
-            memcpy(&p, c->data, PTR_BYTES);
-            return p;
-        }
-        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_ARRAY ||
-            c->ct->ct == CT_UNION)
-            return c->data;
-    }
     if (isCdata(v)) return cdataToAddress(v);
     return (void *)(uintptr_t)ffiNumToU64(toNum(
         v, "ffi: a pointer must be a string, cdata, number or nil"));
 }
-
-// ---------------------------------------------------------------------------
-// Element load/store, field resolution and indexing
-// ---------------------------------------------------------------------------
-
 static Value elemLoad(Value owner, const CType *t, const uint8_t *p) {
     switch (t->ct) {
-    case CT_STRUCT:
-    case CT_UNION:
+    case CT_STRUCT: case CT_UNION:
         return newCdataRef(t, owner, (uint8_t *)p, CDREF_FIELD);
     case CT_ARRAY:
         return newCdataRef(t, owner, (uint8_t *)p, CDREF_ARRAY);
@@ -594,19 +433,13 @@ static Value elemLoad(Value owner, const CType *t, const uint8_t *p) {
         if (!t->sig) fail("ffi: a function type has no signature");
         return obj(newFFun(code, t->sig, t->nfields));
     }
-    case CT_I64:
-    case CT_U64: {
-        Value v = newCdata(t);
-        memcpy(((CData *)asObj(v))->data, p, 8);
-        return v;
-    }
+    case CT_I64: case CT_U64: return newScalarCdata(t->ct, scalarLoadU64(p, t->ct));
     case CT_VOID: fail("ffi: cannot read a void field"); return NIL;
     case CT_STR: fail("ffi: a str field is not a C object type"); return NIL;
     case CT_BOOL: return boo(*(const uint8_t *)p != 0);
     default: return numCanonical(scalarLoad(p, t->ct));
     }
 }
-
 static double valueAsDouble(Value v) {
     if (isCdata(v)) {
         const CType *t = cdataType(v);
@@ -617,43 +450,17 @@ static double valueAsDouble(Value v) {
     }
     return toNum(v, "ffi: a number expected for this field");
 }
-
-static uint64_t valueToBits(Value v) {
-    if (isCdata(v)) {
-        const CType *t = cdataType(v);
-        if (t->ct == CT_STRUCT || t->ct == CT_UNION ||
-            t->ct == CT_ARRAY || t->ct == CT_VOID)
-            fail("ffi: a number expected for this field");
-        return scalarLoadU64(cdataPtr(v), t->ct);
-    }
-    if (isNum(v)) return ffiNumToU64(asNum(v));
-    return ffiNumToU64(toNum(v, "ffi: a number expected for this field"));
-}
-
-// Whole-aggregate copies need the exact same ctype; the intern registry makes
-// pointer equality the whole test.
 static const uint8_t *cdataBytes(Value v, const CType *ct) {
     if (cdataType(v) == ct) return cdataPtr(v);
     return NULL;
 }
-
 static void elemStore(const CType *t, uint8_t *p, Value v) {
     switch (t->ct) {
-    case CT_STRUCT: {
+    case CT_STRUCT: case CT_UNION: case CT_ARRAY: {
         const uint8_t *src = cdataBytes(v, t);
-        if (!src) fail("ffi: incompatible struct field assignment");
-        memcpy(p, src, t->size);
-        return;
-    }
-    case CT_UNION: {
-        const uint8_t *src = cdataBytes(v, t);
-        if (!src) fail("ffi: incompatible union field assignment");
-        memcpy(p, src, t->size);
-        return;
-    }
-    case CT_ARRAY: {
-        const uint8_t *src = cdataBytes(v, t);
-        if (!src) fail("ffi: incompatible array field assignment");
+        if (!src) fail(t->ct == CT_STRUCT ? "ffi: incompatible struct field assignment"
+                         : t->ct == CT_UNION ? "ffi: incompatible union field assignment"
+                         : "ffi: incompatible array field assignment");
         memcpy(p, src, t->size);
         return;
     }
@@ -671,17 +478,13 @@ static void elemStore(const CType *t, uint8_t *p, Value v) {
         if (isKind(v, O_CLO) || isKind(v, O_NAT))
             fail("ffi: callbacks are not implemented (cannot store a Lua function in a function-pointer field)");
         if (isCdata(v)) {
-            void *code = (void *)(uintptr_t)valueToBits(v);
+            void *code = (void *)(uintptr_t)cdataToU64(v, "ffi: a number expected for this field");
             memcpy(p, &code, PTR_BYTES);
             return;
         }
         fail("ffi: a function-pointer cdata expected for this field");
         return;
     }
-    case CT_I64:
-    case CT_U64:
-        scalarStoreU64(p, t->ct, valueToBits(v));
-        return;
     case CT_VOID: fail("ffi: cannot write a void field"); return;
     case CT_BOOL: {
         uint8_t b;
@@ -700,8 +503,6 @@ static void elemStore(const CType *t, uint8_t *p, Value v) {
         return;
     }
 }
-
-// Interned names make the field lookup a pointer compare.
 static const CType *structField(const CType *st, Value k, uint8_t *base, uint8_t **out) {
     if (!isKind(k, O_STR)) return NULL;
     Str *name = asObj(k);
@@ -713,27 +514,19 @@ static const CType *structField(const CType *st, Value k, uint8_t *base, uint8_t
     }
     return NULL;
 }
-
-static bool integerIndex(Value k, int64_t *out) {
+static bool indexValue(Value k, int64_t *out) {
     if (isNum(k)) {
         double d = asNum(k);
-        if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
-            return false;
+        if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) return false;
         *out = (int64_t)d;
         return true;
     }
     if (isCdata(k)) {
         const CType *t = cdataType(k);
-        if (t && ctIsInt(t->ct)) {
-            *out = scalarLoadI64(cdataPtr(k), t->ct);
-            return true;
-        }
+        if (t && ctIsInt(t->ct)) { *out = scalarLoadI64(cdataPtr(k), t->ct); return true; }
     }
     return false;
 }
-
-// Arrays and pointers index like C: no bounds check, a loud error for a
-// non-integral key.
 static int64_t arrayIndex(Value k) {
     if (isNum(k)) {
         double d = asNum(k);
@@ -741,14 +534,11 @@ static int64_t arrayIndex(Value k) {
         if ((double)i != d) fail("ffi: an array index must be an integer");
         return i;
     }
-    if (isCdata(k)) {
-        const CType *t = cdataType(k);
-        if (t && ctIsInt(t->ct)) return scalarLoadI64(cdataPtr(k), t->ct);
-    }
+    int64_t i;
+    if (indexValue(k, &i)) return i;
     fail("ffi: an array index must be a number");
     return 0;
 }
-
 static const CType *arrayElement(const CType *at, const uint8_t *data,
                                  int64_t index, uint8_t **out) {
     const CType *base = at->base;
@@ -756,7 +546,6 @@ static const CType *arrayElement(const CType *at, const uint8_t *data,
     *out = (uint8_t *)data + index * (int64_t)base->size;
     return base;
 }
-
 static const CType *pointerElement(const CType *pt, const uint8_t *payload,
                                    int64_t index, uint8_t **out) {
     const CType *base = pt->base;
@@ -767,181 +556,109 @@ static const CType *pointerElement(const CType *pt, const uint8_t *payload,
     *out = (uint8_t *)ptr + index * (int64_t)base->size;
     return base;
 }
-
-static const CType *cdataTarget(void *o, Value k, uint8_t **out, Value *owner) {
-    CDataView view;
-    if (!cdataView(o, &view)) return NULL;
-    *owner = view.owner;
-    if (view.ct->ct == CT_ARRAY)
-        return arrayElement(view.ct, view.data, arrayIndex(k), out);
-    if (view.ct->ct == CT_PTR) {
+static const CType *cdataTarget(const CType *ct, uint8_t *data, Value k, uint8_t **out) {
+    if (ct->ct == CT_ARRAY) return arrayElement(ct, data, arrayIndex(k), out);
+    if (ct->ct == CT_PTR) {
         int64_t index;
-        if (integerIndex(k, &index))
-            return pointerElement(view.ct, view.data, index, out);
-        const CType *base = view.ct->base;
-        if (base && (base->ct == CT_STRUCT || base->ct == CT_UNION) &&
-            isKind(k, O_STR)) {
+        if (indexValue(k, &index)) return pointerElement(ct, data, index, out);
+        const CType *base = ct->base;
+        if (base && (base->ct == CT_STRUCT || base->ct == CT_UNION) && isKind(k, O_STR)) {
             void *ptr;
-            memcpy(&ptr, view.data, PTR_BYTES);
+            memcpy(&ptr, data, PTR_BYTES);
             return structField(base, k, (uint8_t *)ptr, out);
         }
         return NULL;
     }
-    if (view.ct->ct == CT_STRUCT || view.ct->ct == CT_UNION)
-        return structField(view.ct, k, view.data, out);
+    if (ct->ct == CT_STRUCT || ct->ct == CT_UNION) return structField(ct, k, data, out);
     return NULL;
 }
-
+static const CType *directField(CData *c, Value k, uint8_t **p) {
+    if (((Obj *)c)->kind != O_CD || !isKind(k, O_STR)) return NULL;
+    if (c->ct->ct != CT_STRUCT && c->ct->ct != CT_UNION) return NULL;
+    return structField(c->ct, k, c->data, p);
+}
 bool cdataGet(CData *c, Value k, Value *out) {
-    Obj *o = (Obj *)c;
-    if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
-        isKind(k, O_STR)) {
-        uint8_t *p;
-        const CType *t = structField(c->ct, k, c->data, &p);
-        if (!t) return false;
-        *out = elemLoad(obj(c), t, p);
-        return true;
-    }
     uint8_t *p;
+    const CType *t = directField(c, k, &p);
+    if (t) { *out = elemLoad(obj(c), t, p); return true; }
     Value owner;
-    const CType *t = cdataTarget(c, k, &p, &owner);
-    if (!t) return false;
-    *out = elemLoad(owner, t, p);
+    if (!cdataParts(obj(c), &t, &p, &owner)) return false;
+    const CType *field = cdataTarget(t, p, k, &p);
+    if (!field) return false;
+    *out = elemLoad(owner, field, p);
     return true;
 }
-
 bool cdataSet(CData *c, Value k, Value v) {
-    Obj *o = (Obj *)c;
-    if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
-        isKind(k, O_STR)) {
-        uint8_t *p;
-        const CType *t = structField(c->ct, k, c->data, &p);
-        if (!t) return false;
-        elemStore(t, p, v);
-        return true;
-    }
     uint8_t *p;
+    const CType *t = directField(c, k, &p);
+    if (t) { elemStore(t, p, v); return true; }
     Value owner;
-    const CType *t = cdataTarget(c, k, &p, &owner);
-    if (!t) return false;
-    if (o->kind == O_CDV && (((CDataRef *)c)->flags & CDREF_READONLY))
-        fail("ffi: attempt to write a read-only reference");
-    elemStore(t, p, v);
+    if (!cdataParts(obj(c), &t, &p, &owner)) return false;
+    const CType *field = cdataTarget(t, p, k, &p);
+    if (!field) return false;
+    elemStore(field, p, v);
     return true;
 }
-
-// ---------------------------------------------------------------------------
-// Construction and conversion
-// ---------------------------------------------------------------------------
-
 void cdataInit(CData *c, Value v) {
     const CType *t = c->ct;
-    int ct = t->ct;
-    if (ct == CT_PTR) {
-        if (isCdata(v)) {
-            const CType *s = cdataType(v);
-            if (s->ct == CT_U64 || s->ct == CT_I64 || s->ct == CT_PTR || s->ct == CT_FN) {
-                memcpy(c->data, cdataPtr(v), PTR_BYTES);
-                return;
-            }
+    if (t->ct == CT_STRUCT) fail("ffi: cannot convert this cdata to a struct");
+    // Integer strings are parsed exactly; a double would lose bits above 2^53.
+    if (ctIsInt(t->ct) && isKind(v, O_STR)) {
+        Str *s = asObj(v);
+        char *end;
+        if (ctIsUnsigned(t->ct)) {
+            uint64_t u = strtoull(s->data, &end, 0);
+            if (end == s->data || *end != 0) fail("ffi: a number expected");
+            scalarStoreU64(c->data, t->ct, u);
+        } else {
+            int64_t i = strtoll(s->data, &end, 0);
+            if (end == s->data || *end != 0) fail("ffi: a number expected");
+            scalarStoreI64(c->data, t->ct, i);
         }
-        void *p = valueToPtr(v);
-        memcpy(c->data, &p, PTR_BYTES);
         return;
     }
-    if (ct == CT_F32 || ct == CT_F64) {
-        scalarStore(c->data, ct, valueAsDouble(v));
-        return;
-    }
-    if (ctIsInt(ct)) {
-        // Integer strings are parsed exactly; toNum would lose bits above 2^53.
-        if (isKind(v, O_STR)) {
-            Str *s = asObj(v);
-            char *end;
-            if (ctIsUnsigned(ct)) {
-                uint64_t u = strtoull(s->data, &end, 0);
-                if (end == s->data || *end != 0) fail("ffi: a number expected");
-                scalarStoreU64(c->data, ct, u);
-            } else {
-                int64_t i = strtoll(s->data, &end, 0);
-                if (end == s->data || *end != 0) fail("ffi: a number expected");
-                scalarStoreI64(c->data, ct, i);
-            }
-            return;
-        }
-        scalarStoreU64(c->data, ct, valueToBits(v));
-        return;
-    }
-    if (ct == CT_BOOL) { c->data[0] = isFalsy(v) ? 0 : 1; return; }
-    if (ct == CT_ARRAY || ct == CT_UNION) {
-        const uint8_t *src = cdataBytes(v, t);
-        if (!src) fail("ffi: incompatible aggregate assignment");
-        memcpy(c->data, src, t->size);
-        return;
-    }
-    if (ct == CT_STRUCT) fail("ffi: cannot convert this cdata to a struct");
-    fail("ffi: a number expected");
+    elemStore(t, c->data, v);
 }
-
+static const uint8_t *scalarPayload(Value v, const CType **tp, const char *what) {
+    const CType *t = cdataType(v);
+    if (!t) return NULL;
+    if (t->ct == CT_STRUCT || t->ct == CT_UNION ||
+        t->ct == CT_ARRAY || t->ct == CT_VOID) fail(what);
+    *tp = t;
+    return cdataPtr(v);
+}
 int64_t cdataToI64(Value v, const char *what) {
-    if (isKind(v, O_CD)) {
-        CData *c = asObj(v);
-        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION ||
-            c->ct->ct == CT_ARRAY || c->ct->ct == CT_VOID) fail(what);
-        return scalarLoadI64(c->data, c->ct->ct);
-    }
-    if (isCdata(v)) {
-        const CType *t = cdataType(v);
-        if (t->ct == CT_STRUCT || t->ct == CT_UNION ||
-            t->ct == CT_ARRAY || t->ct == CT_VOID) fail(what);
-        return scalarLoadI64(cdataPtr(v), t->ct);
-    }
+    const CType *t;
+    const uint8_t *p = scalarPayload(v, &t, what);
+    if (p) return scalarLoadI64(p, t->ct);
     if (isNum(v)) return ffiNumToI64(asNum(v));
     double d;
     if (coerce(v, &d)) return ffiNumToI64(d);
     fail(what);
     return 0;
 }
-
 uint64_t cdataToU64(Value v, const char *what) {
-    if (isKind(v, O_CD)) {
-        CData *c = asObj(v);
-        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION ||
-            c->ct->ct == CT_ARRAY || c->ct->ct == CT_VOID) fail(what);
-        return scalarLoadU64(c->data, c->ct->ct);
-    }
-    if (isCdata(v)) {
-        const CType *t = cdataType(v);
-        if (t->ct == CT_STRUCT || t->ct == CT_UNION ||
-            t->ct == CT_ARRAY || t->ct == CT_VOID) fail(what);
-        return scalarLoadU64(cdataPtr(v), t->ct);
-    }
+    const CType *t;
+    const uint8_t *p = scalarPayload(v, &t, what);
+    if (p) return scalarLoadU64(p, t->ct);
     if (isNum(v)) return ffiNumToU64(asNum(v));
     double d;
     if (coerce(v, &d)) return ffiNumToU64(d);
     fail(what);
     return 0;
 }
-
-// ---------------------------------------------------------------------------
-// Comparison
-// ---------------------------------------------------------------------------
-
 static bool cdataIsInt(Value v) {
     const CType *t = cdataType(v);
     return t && ctIsInt(t->ct);
 }
-
 static bool cdataIsUnsigned(Value v) {
     const CType *t = cdataType(v);
     return t && t->ct == CT_U64;
 }
-
 static bool cdataIsPtr(Value v) {
     const CType *t = cdataType(v);
     return t && t->ct == CT_PTR;
 }
-
 static uintptr_t pointerAddress(Value v) {
     const CType *t = cdataType(v);
     uint8_t *p = cdataPtr(v);
@@ -952,60 +669,40 @@ static uintptr_t pointerAddress(Value v) {
     }
     return (uintptr_t)cdataToAddress(v);
 }
-
 int cdataCompare(Value x, Value y, int mode) {
-    bool xc = isCdata(x), yc = isCdata(y);
+    bool xc = isCdata(x), yc = isCdata(y), xp = xc && cdataIsPtr(x), yp = yc && cdataIsPtr(y);
     if (!xc && !yc) return -1;
-
-    if ((xc && cdataIsPtr(x)) || (yc && cdataIsPtr(y))) {
+    if (xp || yp) {
         if (mode != CDATA_CMP_EQ) {
-            if (xc && yc && cdataIsPtr(x) && cdataIsPtr(y)) {
-                uintptr_t a = pointerAddress(x), b = pointerAddress(y);
-                return mode == CDATA_CMP_LT ? a < b : a <= b;
-            }
-            return -1;
+            if (!xp || !yp) return -1;
+            uintptr_t a = pointerAddress(x), b = pointerAddress(y);
+            return mode == CDATA_CMP_LT ? a < b : a <= b;
         }
         if (isNil(x) || isNil(y)) {
             Value p = isNil(x) ? y : x;
             return cdataIsPtr(p) && pointerAddress(p) == 0;
         }
-        if (xc && yc && cdataIsPtr(x) && cdataIsPtr(y))
-            return pointerAddress(x) == pointerAddress(y);
+        if (xp && yp) return pointerAddress(x) == pointerAddress(y);
         return 0;
     }
-
     // Two references name the same object when their addresses match.
     if (mode == CDATA_CMP_EQ && isKind(x, O_CDV) && isKind(y, O_CDV)) {
         CDataRef *rx = asObj(x), *ry = asObj(y);
         return rx->ct == ry->ct && rx->ptr == ry->ptr;
     }
-
     bool xi = xc && cdataIsInt(x), yi = yc && cdataIsInt(y);
     if (!xi && !yi) return -1;
-
-    const CType *xt = xc ? cdataType(x) : NULL;
-    const CType *yt = yc ? cdataType(y) : NULL;
-    bool xnum = xc ? xi : isNum(x);
-    bool ynum = yc ? yi : isNum(y);
+    bool xnum = xc ? xi : isNum(x), ynum = yc ? yi : isNum(y);
     if (!xnum || !ynum) return mode == CDATA_CMP_EQ ? 0 : -1;
-
     bool uns = cdataIsUnsigned(x) || cdataIsUnsigned(y);
-    uint64_t ux, uy;
-    if (xc) ux = scalarLoadU64(cdataPtr(x), xt->ct);
-    else ux = uns ? ffiNumToU64(asNum(x)) : (uint64_t)ffiNumToI64(asNum(x));
-    if (yc) uy = scalarLoadU64(cdataPtr(y), yt->ct);
-    else uy = uns ? ffiNumToU64(asNum(y)) : (uint64_t)ffiNumToI64(asNum(y));
-
+    uint64_t ux = xc ? scalarLoadU64(cdataPtr(x), cdataType(x)->ct)
+                     : uns ? ffiNumToU64(asNum(x)) : (uint64_t)ffiNumToI64(asNum(x));
+    uint64_t uy = yc ? scalarLoadU64(cdataPtr(y), cdataType(y)->ct)
+                     : uns ? ffiNumToU64(asNum(y)) : (uint64_t)ffiNumToI64(asNum(y));
     if (mode == CDATA_CMP_EQ) return ux == uy;
     if (uns) return mode == CDATA_CMP_LT ? ux < uy : ux <= uy;
-    return mode == CDATA_CMP_LT ? (int64_t)ux < (int64_t)uy
-                                : (int64_t)ux <= (int64_t)uy;
+    return mode == CDATA_CMP_LT ? (int64_t)ux < (int64_t)uy : (int64_t)ux <= (int64_t)uy;
 }
-
-// ---------------------------------------------------------------------------
-// Arithmetic and bitwise operations
-// ---------------------------------------------------------------------------
-
 static uint64_t upow(uint64_t base, uint64_t exp) {
     uint64_t r = 1;
     while (exp) {
@@ -1015,7 +712,6 @@ static uint64_t upow(uint64_t base, uint64_t exp) {
     }
     return r;
 }
-
 static Value intArith(Value x, Value y, int op) {
     bool uns = cdataIsUnsigned(x) || cdataIsUnsigned(y);
     uint64_t a = cdataToU64(x, "attempt to perform arithmetic on a non-number");
@@ -1063,7 +759,6 @@ static Value intArith(Value x, Value y, int op) {
     }
     return newScalarCdata(uns ? CT_U64 : CT_I64, r);
 }
-
 static bool pointerInfo(Value v, const CType **ct, uintptr_t *addr) {
     const CType *t = cdataType(v);
     if (!t || t->ct != CT_PTR) return false;
@@ -1071,7 +766,6 @@ static bool pointerInfo(Value v, const CType **ct, uintptr_t *addr) {
     *addr = pointerAddress(v);
     return true;
 }
-
 static int64_t pointerScale(const CType *ct) {
     const CType *base = ct->base;
     if (!base) return 1;
@@ -1079,9 +773,7 @@ static int64_t pointerScale(const CType *ct) {
         fail("ffi: pointer arithmetic on a type with no size");
     return (int64_t)base->size;
 }
-
 static const CType *cdataResultType(Value x, Value y);
-
 static bool integerOffset(Value v, int64_t *out) {
     if (isNum(v)) { *out = ffiNumToI64(asNum(v)); return true; }
     if (cdataIsInt(v)) {
@@ -1090,19 +782,16 @@ static bool integerOffset(Value v, int64_t *out) {
     }
     return false;
 }
-
 Value arithResult(Value xv, Value yv, int op, double res) {
     const CType *pxct, *pyct;
     uintptr_t px, py;
     bool xp = pointerInfo(xv, &pxct, &px);
     bool yp = pointerInfo(yv, &pyct, &py);
-
     if (op == ARITH_SUB && xp && yp) {
         int64_t scale = pointerScale(pxct);
         int64_t diff = (int64_t)(px - py);
         return num((double)(diff / scale));
     }
-
     if (op == ARITH_ADD || op == ARITH_SUB) {
         Value offv = xp ? yv : xv;
         const CType *pct = xp ? pxct : pyct;
@@ -1119,10 +808,8 @@ Value arithResult(Value xv, Value yv, int op, double res) {
         if (xp && yp) fail("ffi: cannot add two pointers");
     }
     if (xp || yp) fail("ffi: invalid arithmetic on a pointer");
-
     bool xi = cdataIsInt(xv), yi = cdataIsInt(yv);
     if (xi || yi) return intArith(xv, yv, op);
-
     if (!isCdata(xv) && !isCdata(yv)) return num(res);
     const CType *ctx = cdataType(xv), *cty = cdataType(yv);
     if ((ctx && (ctx->ct == CT_STRUCT || ctx->ct == CT_UNION ||
@@ -1135,7 +822,6 @@ Value arithResult(Value xv, Value yv, int op, double res) {
     scalarStore(((CData *)asObj(v))->data, ct->ct, res);
     return v;
 }
-
 Value bitResult(Value xv, Value yv, int64_t res) {
     if (!isCdata(xv) && !isCdata(yv)) return num((double)res);
     if (cdataType(xv) && (cdataType(xv)->ct == CT_F32 || cdataType(xv)->ct == CT_F64))
@@ -1150,7 +836,6 @@ Value bitResult(Value xv, Value yv, int64_t res) {
         fail("ffi: invalid bitwise op on a non-numeric cdata");
     return newScalarCdata(uns ? CT_U64 : CT_I64, (uint64_t)res);
 }
-
 static const CType *cdataResultType(Value x, Value y) {
     const CType *tx = cdataType(x), *ty = cdataType(y);
     if (!tx) return ty;
@@ -1159,26 +844,16 @@ static const CType *cdataResultType(Value x, Value y) {
     int ry = (ty->ct <= CT_F64 ? 100 : 0) + (int)ty->size;
     return rx >= ry ? tx : ty;
 }
-
-// ---------------------------------------------------------------------------
-// The natives
-// ---------------------------------------------------------------------------
-
 static Value constructCdata(const CType *ctype, Value init, int nargs);
 static int nativeFfiBind(Value *args, int nargs, Value *ret);
-
-// ffi.struct(spec) / ffi.union(spec): { {name, type}, ... }.
 static Value aggregateFromSpec(Value specValue, int kind) {
     const char *fn = kind == CT_UNION ? "ffi.union" : "ffi.struct";
     char msg[128];
     snprintf(msg, sizeof msg, "%s expects a list of {name, type} tables", fn);
     Table *spec = checkTab(specValue, msg);
     int len = (int)tabLen(spec);
+    if (len > FFI_MAX_FIELDS) fail("ffi: too many fields");
     CField fields[FFI_MAX_FIELDS];
-    if (len > FFI_MAX_FIELDS) {
-        snprintf(msg, sizeof msg, "%s: too many fields", fn);
-        fail(msg);
-    }
     for (int i = 1; i <= len; i++) {
         snprintf(msg, sizeof msg, "%s: entries must be {name, type} tables", fn);
         Table *entry = checkTab(tabGet(spec, num(i)), msg);
@@ -1190,18 +865,14 @@ static Value aggregateFromSpec(Value specValue, int kind) {
     }
     return obj((void *)ctAggregate(kind, fields, len));
 }
-
 NAT_PUB(nativeFfiStruct) {
     RET(0, aggregateFromSpec(ARG(0), CT_STRUCT));
     return 1;
 }
-
 NAT_PUB(nativeFfiUnion) {
     RET(0, aggregateFromSpec(ARG(0), CT_UNION));
     return 1;
 }
-
-// ffi.fn(args, ret?): a function-pointer type.
 NAT_PUB(nativeFfiFn) {
     Table *argTypes = isNil(ARG(0)) ? NULL : checkTab(ARG(0), "ffi.fn args must be a table");
     int nparams = argTypes ? (int)tabLen(argTypes) : 0;
@@ -1211,73 +882,60 @@ NAT_PUB(nativeFfiFn) {
     RET(0, obj((void *)ctFn(sig, nparams)));
     return 1;
 }
-
-// Element count of ffi.array(T, n): a number or an integer cdata.
 static uint32_t arrayCount(Value count) {
+    uint64_t n;
     if (isNum(count)) {
         double d = asNum(count);
-        if (d != d) fail("ffi.array expects an integer element count");
-        if (d < 0) fail("ffi.array: a negative element count");
-        if (d > 4294967295.0) fail("ffi.array: array is too large");
-        uint32_t n = (uint32_t)d;
-        if ((double)n != d) fail("ffi.array expects an integer element count");
-        return n;
-    }
-    if (isCdata(count)) {
-        const CType *t = cdataType(count);
-        if (!t || !ctIsInt(t->ct)) fail("ffi.array expects an element count");
-        if (ctIsUnsigned(t->ct)) {
-            uint64_t u = scalarLoadU64(cdataPtr(count), t->ct);
-            if (u > UINT32_MAX) fail("ffi.array: array is too large");
-            return (uint32_t)u;
+        if (!(d >= 0 && d <= 4294967295.0) || (double)(uint32_t)d != d) {
+            if (d < 0) fail("ffi.array: a negative element count");
+            if (d > 4294967295.0) fail("ffi.array: array is too large");
+            fail("ffi.array expects an integer element count");
         }
+        return (uint32_t)d;
+    }
+    if (!isCdata(count) || !ctIsInt(cdataType(count)->ct))
+        fail("ffi.array expects an element count");
+    const CType *t = cdataType(count);
+    if (ctIsUnsigned(t->ct)) n = scalarLoadU64(cdataPtr(count), t->ct);
+    else {
         int64_t i = scalarLoadI64(cdataPtr(count), t->ct);
         if (i < 0) fail("ffi.array: a negative element count");
-        if ((uint64_t)i > UINT32_MAX) fail("ffi.array: array is too large");
-        return (uint32_t)i;
+        n = (uint64_t)i;
     }
-    fail("ffi.array expects an element count");
-    return 0;
+    if (n > UINT32_MAX) fail("ffi.array: array is too large");
+    return (uint32_t)n;
 }
-
-// ffi.array(base, n): a fixed T[n] ctype (no variable-length arrays).
 NAT_PUB(nativeFfiArray) {
     RET(0, obj((void *)ctArrayOf(ctypeOf(ARG(0)), arrayCount(ARG(1)))));
     return 1;
 }
-
-// One array initializer entry: table key 1 maps to element 0.
-static void initArrayEntry(CData *c, uint32_t oneBased, Value v) {
-    if (oneBased < 1) fail("ffi: an array initializer index must be a positive integer");
-    if (oneBased > c->ct->n) fail("ffi: too many array initializers");
-    if (!cdataSet(c, num((double)(oneBased - 1)), v))
-        fail("ffi: incompatible array element initializer");
-}
-
-static void initArrayFromTable(CData *c, Table *t) {
+// Initializer walker; the three table constructors differ in one key conversion.
+typedef bool (*EntryFn)(CData *c, Value k, Value v);
+static void initFromTable(CData *c, Table *t, EntryFn fn) {
     for (uint32_t i = 0; i < t->alen; i++)
-        if (!isNil(t->arr[i])) initArrayEntry(c, i + 1, t->arr[i]);
-    for (uint32_t s = 0; s < t->cap; s++) {
-        Value k = t->slots[s].key, v = t->slots[s].val;
-        if (isNil(k) || isNil(v) || !isNum(k)) continue;
-        double d = asNum(k);
-        if (d != d || d < 1 || d > 4294967295.0 || (double)(uint32_t)d != d)
-            fail("ffi: an array initializer index must be a positive integer");
-        initArrayEntry(c, (uint32_t)d, v);
+        if (!isNil(t->arr[i])) fn(c, num((double)i + 1), t->arr[i]);
+    for (uint32_t i = 0; i < t->cap; i++) {
+        Value k = t->slots[i].key, v = t->slots[i].val;
+        if (!isNil(k) && !isNil(v)) fn(c, k, v);
     }
 }
-
-static void initUnionFromTable(CData *c, Table *t) {
-    for (uint32_t i = 0; i < t->alen; i++)
-        if (!isNil(t->arr[i])) fail("ffi: unknown union field in constructor");
-    for (uint32_t s = 0; s < t->cap; s++) {
-        Value k = t->slots[s].key, v = t->slots[s].val;
-        if (isNil(k) || isNil(v)) continue;
-        if (!cdataSet(c, k, v)) fail("ffi: unknown union field in constructor");
-    }
+static bool structEntry(CData *c, Value k, Value v) {
+    if (!cdataSet(c, k, v)) fail("ffi: unknown struct field in constructor");
+    return true;
 }
-
-// Construction from an initializer, shared by the ctype __call and ffi.cast.
+static bool unionEntry(CData *c, Value k, Value v) {
+    if (!cdataSet(c, k, v)) fail("ffi: unknown union field in constructor");
+    return true;
+}
+static bool arrayEntry(CData *c, Value k, Value v) {
+    if (!isNum(k)) return true;               // non-numeric keys are not elements
+    double d = asNum(k);
+    if (d != d || d < 1 || d > 4294967295.0 || (double)(uint32_t)d != d)
+        fail("ffi: an array initializer index must be a positive integer");
+    if (d > (double)c->ct->n) fail("ffi: too many array initializers");
+    if (!cdataSet(c, num(d - 1), v)) fail("ffi: incompatible array element initializer");
+    return true;
+}
 static Value constructCdata(const CType *ctype, Value init, int hasInit) {
     if (ctype->ct == CT_FN) {
         void *code = valueToPtr(init);
@@ -1286,29 +944,14 @@ static Value constructCdata(const CType *ctype, Value init, int hasInit) {
     }
     Value cdataValue = newCdata(ctype);
     CData *cdata = asObj(cdataValue);
-    if (ctype->ct == CT_STRUCT) {
+    if (ctype->ct == CT_STRUCT || ctype->ct == CT_ARRAY || ctype->ct == CT_UNION) {
         if (!hasInit) return cdataValue;
         const uint8_t *src = cdataBytes(init, ctype);
         if (src) {
             memcpy(cdata->data, src, ctype->size);
             return cdataValue;
         }
-        Table *fields = checkTab(init, "a struct constructor expects a table or cdata");
-        for (uint32_t i = 0; i < fields->alen; i++) {
-            if (isNil(fields->arr[i])) continue;
-            if (!cdataSet(cdata, num(i + 1), fields->arr[i]))
-                fail("ffi: unknown struct field in constructor");
-        }
-        for (uint32_t i = 0; i < fields->cap; i++) {
-            if (isNil(fields->slots[i].key) || isNil(fields->slots[i].val)) continue;
-            if (!cdataSet(cdata, fields->slots[i].key, fields->slots[i].val))
-                fail("ffi: unknown struct field in constructor");
-        }
-        return cdataValue;
-    }
-    if (ctype->ct == CT_ARRAY) {
-        if (!hasInit) return cdataValue;
-        if (isKind(init, O_STR)) {
+        if (ctype->ct == CT_ARRAY && isKind(init, O_STR)) {
             const CType *base = ctype->base;
             if (base->ct != CT_I8 && base->ct != CT_U8)
                 fail("ffi: only a byte array can be initialized from a string");
@@ -1317,33 +960,19 @@ static Value constructCdata(const CType *ctype, Value init, int hasInit) {
             if (n) memcpy(cdata->data, s->data, n);
             return cdataValue;
         }
-        const uint8_t *src = cdataBytes(init, ctype);
-        if (src) {
-            memcpy(cdata->data, src, ctype->size);
-            return cdataValue;
-        }
         if (isKind(init, O_TAB)) {
-            initArrayFromTable(cdata, asObj(init));
+            EntryFn fn = ctype->ct == CT_ARRAY ? arrayEntry
+                       : ctype->ct == CT_UNION ? unionEntry : structEntry;
+            initFromTable(cdata, asObj(init), fn);
             return cdataValue;
         }
-        fail("ffi: an array constructor expects a table, string or cdata");
-    }
-    if (ctype->ct == CT_UNION) {
-        if (!hasInit) return cdataValue;
-        const uint8_t *src = cdataBytes(init, ctype);
-        if (src) {
-            memcpy(cdata->data, src, ctype->size);
-            return cdataValue;
-        }
-        Table *fields = checkTab(init, "ffi: a union constructor expects a table or cdata");
-        initUnionFromTable(cdata, fields);
-        return cdataValue;
+        fail(ctype->ct == CT_ARRAY ? "ffi: an array constructor expects a table, string or cdata"
+             : ctype->ct == CT_UNION ? "ffi: a union constructor expects a table or cdata"
+             : "a struct constructor expects a table or cdata");
     }
     if (hasInit) cdataInit(cdata, init);
     return cdataValue;
 }
-
-// The __call behind every ctype.
 NAT_PUB(nativeNewCdata) {
     if (!isKind(ARG(0), O_CT)) fail("attempt to call a non-ctype value");
     const CType *ctype = asObj(ARG(0));
@@ -1360,28 +989,14 @@ NAT_PUB(nativeNewCdata) {
     RET(0, constructCdata(ctype, init, nargs > 1));
     return 1;
 }
-
-// ffi.cast(T, v): T(v), but a function type is a signature, not a cast target.
-NAT_PUB(nativeFfiCast) {
-    const CType *ct = ctypeOf(ARG(0));
-    if (ct->ct == CT_FN)
-        fail("ffi.cast: a function type cannot be cast to; use a function pointer type");
-    Value a[2] = { ARG(0), ARG(1) }, out = NIL;
-    nativeNewCdata(a, 2, &out);
-    RET(0, out);
-    return 1;
-}
-
-// ffi.typeof(v): the canonical ctype of a ctype, cdata or bound function.
 NAT_PUB(nativeFfiTypeof) {
     Value v = ARG(0);
     if (isKind(v, O_CT)) { RET(0, v); return 1; }
-    const CType *t = cdataType(v);
-    if (t) { RET(0, obj((void *)t)); return 1; }
+    if (cdataType(v)) { RET(0, obj((void *)cdataType(v))); return 1; }
     if (isKind(v, O_FFN)) {
         FFun *f = asObj(v);
         uint8_t sig[256];
-        sig[0] = f->ret;
+        memcpy(sig, &f->ret, 1);
         memcpy(sig + 1, f->args, f->nargs);
         RET(0, obj((void *)ctFn(sig, f->nargs)));
         return 1;
@@ -1389,35 +1004,22 @@ NAT_PUB(nativeFfiTypeof) {
     fail("ffi.typeof expects a ctype, cdata or bound function");
     return 0;
 }
-
-// ffi.istype(T, v): exact C type identity.  Canonical ctypes make it a compare.
-NAT_PUB(nativeFfiIsType) {
-    const CType *want = ctypeOf(ARG(0));
-    RET(0, boo(cdataType(ARG(1)) == want));
-    return 1;
+static const CType *layoutType(Value v, const char *what) {
+    if (isKind(v, O_CT)) return asObj(v);
+    const CType *t = cdataType(v);
+    if (!t) fail(what);
+    return t;
 }
-
 NAT_PUB(nativeFfiSizeof) {
     (void)nargs;
-    Value v = ARG(0);
-    if (isKind(v, O_CT)) { RET(0, num(((CType *)asObj(v))->size)); return 1; }
-    const CType *t = cdataType(v);
-    if (t) { RET(0, num(t->size)); return 1; }
-    fail("ffi.sizeof expects a ctype or cdata");
-    return 0;
+    RET(0, num(layoutType(ARG(0), "ffi.sizeof expects a ctype or cdata")->size));
+    return 1;
 }
-
 NAT_PUB(nativeFfiAlignof) {
     (void)nargs;
-    Value v = ARG(0);
-    if (isKind(v, O_CT)) { RET(0, num(((CType *)asObj(v))->align)); return 1; }
-    const CType *t = cdataType(v);
-    if (t) { RET(0, num(t->align)); return 1; }
-    fail("ffi.alignof expects a ctype or cdata");
-    return 0;
+    RET(0, num(layoutType(ARG(0), "ffi.alignof expects a ctype or cdata")->align));
+    return 1;
 }
-
-// ffi.offsetof(T, name): a struct/union field's byte offset, or nil.
 NAT_PUB(nativeFfiOffsetof) {
     const CType *t = ctypeOf(ARG(0));
     if (t->ct != CT_STRUCT && t->ct != CT_UNION)
@@ -1432,15 +1034,11 @@ NAT_PUB(nativeFfiOffsetof) {
     RET(0, NIL);
     return 1;
 }
-
-// ffi.gc(cdata, finalizer or nil): arms or disarms a deferred finalizer.
 NAT_PUB(nativeFfiGc) {
     if (!isKind(ARG(0), O_CD)) fail("ffi.gc expects a cdata");
     CData *cdata = asObj(ARG(0));
-    // Numeric scalars are immutable, so a finalizer there would be wrong.
-    if (cdata->ct->ct != CT_PTR && cdata->ct->ct != CT_STRUCT &&
-        cdata->ct->ct != CT_UNION && cdata->ct->ct != CT_ARRAY &&
-        cdata->ct->ct != CT_FN)
+    int ct = cdata->ct->ct;
+    if (ct != CT_PTR && ct != CT_STRUCT && ct != CT_UNION && ct != CT_ARRAY && ct != CT_FN)
         fail("ffi.gc: invalid C type");
     Value fin = ARG(1);
     if (!isNil(fin) && !isKind(fin, O_CLO) && !isKind(fin, O_NAT) && !isKind(fin, O_FFN))
@@ -1449,22 +1047,18 @@ NAT_PUB(nativeFfiGc) {
     RET(0, ARG(0));
     return 1;
 }
-
 // 2^31-1 keeps every length exactly representable and inside a Str's uint32_t.
 #define MAX_FFI_LENGTH ((double)0x7fffffffu)
-
 static size_t lengthArg(Value v, const char *what) {
     double d = isNum(v) ? asNum(v) : toNum(v, what);
     if (!(d >= 0 && d <= MAX_FFI_LENGTH) || (double)(uint32_t)d != d) fail(what);
     return (size_t)d;
 }
-
 static int byteArg(Value v, const char *what) {
     double d = isNum(v) ? asNum(v) : toNum(v, what);
     if (!(d >= -2147483648.0 && d <= 2147483647.0)) fail(what);
     return (int)d;
 }
-
 NAT_PUB(nativeFfiCopy) {
     void *dst = valueToPtr(ARG(0));
     void *src = valueToPtr(ARG(1));
@@ -1474,7 +1068,6 @@ NAT_PUB(nativeFfiCopy) {
     RET(0, ARG(0));
     return 1;
 }
-
 NAT_PUB(nativeFfiFill) {
     void *dst = valueToPtr(ARG(0));
     size_t len = lengthArg(ARG(1), "ffi.fill expects a length");
@@ -1484,26 +1077,21 @@ NAT_PUB(nativeFfiFill) {
     RET(0, ARG(0));
     return 1;
 }
-
 NAT_PUB(nativeFfiAddr) {
     if (!isObj(ARG(0))) fail("ffi.addr expects an object");
     RET(0, newPtrCdata(asObj(ARG(0))));
     return 1;
 }
-
 NAT_PUB(nativeFfiString) {
     Value v = ARG(0);
     if (isKind(v, O_STR)) { RET(0, v); return 1; }
     const char *p = valueToPtr(v);
     if (!p) { RET(0, NIL); return 1; }
-    uint32_t len = isNil(ARG(1))
-        ? (uint32_t)strlen(p)
-        : (uint32_t)lengthArg(ARG(1), "ffi.string expects a length");
+    uint32_t len = isNil(ARG(1)) ? (uint32_t)strlen(p)
+                                 : (uint32_t)lengthArg(ARG(1), "ffi.string expects a length");
     RET(0, newStr(p, len));
     return 1;
 }
-
-// ffi.lib(name?, defs?): a library table of bound functions, with `bind`.
 NAT_PUB(nativeFfiLib) {
     Value name = ARG(0);
     void *h = openLib(isNil(name) ? NULL : checkStr(name, "ffi.lib expects a library name")->data);
@@ -1527,7 +1115,6 @@ NAT_PUB(nativeFfiLib) {
     RET(0, obj(lib));
     return 1;
 }
-
 NAT(nativeFfiBind) {
     (void)nargs;
     Table *lib = checkTab(ARG(0), "bind must be called as lib:bind(name, args, ret)");
@@ -1540,11 +1127,6 @@ NAT(nativeFfiBind) {
     RET(0, fn);
     return 1;
 }
-
-// ---------------------------------------------------------------------------
-// Foreign calls
-// ---------------------------------------------------------------------------
-
 // One prototype for every call: six integer registers and eight FP registers,
 // exactly SysV/AAPCS64/LP64D argument placement.  A double or float return is
 // read through the matching prototype (the value comes back in xmm0).
@@ -1552,7 +1134,6 @@ NAT(nativeFfiBind) {
                    double, double, double, double, double, double, double, double
 #define FFI_ARGS ia[0], ia[1], ia[2], ia[3], ia[4], ia[5], \
                  da[0], da[1], da[2], da[3], da[4], da[5], da[6], da[7]
-
 static uint64_t intArg(Value v, int type) {
     switch (type) {
     case F_STR:
@@ -1572,9 +1153,6 @@ static uint64_t intArg(Value v, int type) {
                         : (uint64_t)toInt(v, NUMARG);
     }
 }
-
-// An f32 argument travels as a double whose low 32 bits hold the float bits,
-// so the callee reads exactly the bytes its float parameter names.
 static double fpArg(Value v, int type) {
     double d = isNum(v) ? asNum(v) : toNum(v, NUMARG);
     if (type != F_F32) return d;
@@ -1585,14 +1163,12 @@ static double fpArg(Value v, int type) {
     memcpy(&d, &bits, 8);
     return d;
 }
-
 int ffiCall(FFun *f, Value *args, int n, Value *ret) {
     if (n != (int)f->nargs) fail("ffi: wrong number of arguments");
     uint64_t ia[6] = { 0 };
     double da[8] = { 0 };
     int ni = 0, nd = 0;
-    // newFFun rejected anything that does not fit, so neither counter can
-    // overflow here.
+    // newFFun rejected signatures that do not fit, so neither counter overflows.
     for (int i = 0; i < n; i++) {
         int type = f->args[i];
         if (type == F_F32 || type == F_DOUBLE) da[nd++] = fpArg(args[i], type);
@@ -1614,14 +1190,7 @@ int ffiCall(FFun *f, Value *args, int n, Value *ret) {
     case F_INT: ret[0] = num((double)(int32_t)(uint32_t)r.i); break;
     case F_I64: ret[0] = newScalarCdata(CT_I64, r.i); break;
     case F_U64: ret[0] = newScalarCdata(CT_U64, r.i); break;
-    case F_F32: {
-        uint32_t lo;
-        memcpy(&lo, &r.f, 4);
-        float x;
-        memcpy(&x, &lo, 4);
-        ret[0] = numCanonical((double)x);
-        break;
-    }
+    case F_F32: ret[0] = numCanonical((double)r.f); break;
     case F_DOUBLE: ret[0] = numCanonical(r.d); break;
     case F_STR: ret[0] = boxStr((const char *)(uintptr_t)r.i); break;
     default: ret[0] = boxPtr((void *)(uintptr_t)r.i); break;

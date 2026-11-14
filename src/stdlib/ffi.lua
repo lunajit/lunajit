@@ -42,4 +42,18 @@ local libc = ffi.lib("c", {
 	memmem  = ffi.fn({ ffi.ptr, ffi.u64, ffi.ptr, ffi.u64 }, ffi.ptr),
 })
 
+--- The native constructors live on the `ffi` table (vm/ffi.c); these two are
+--- the pure-Lua shapes of the same operations.
+function ffi.cast(ct, value)
+	if tostring(ct) == "ctype<function>" then
+		error("ffi.cast: a function type cannot be cast to; use a function pointer type", 2)
+	end
+	return ct(value)
+end
+
+function ffi.istype(ct, value)
+	local ok, got = pcall(ffi.typeof, value)
+	return ok and got == ct
+end
+
 return libc

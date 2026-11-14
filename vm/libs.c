@@ -567,9 +567,7 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "sizeof", nativeFfiSizeof },
     { "ffi", "alignof", nativeFfiAlignof },
     { "ffi", "offsetof", nativeFfiOffsetof },
-    { "ffi", "istype", nativeFfiIsType },
     { "ffi", "typeof", nativeFfiTypeof },
-    { "ffi", "cast", nativeFfiCast },
     { "ffi", "string", nativeFfiString },
     { "ffi", "addr", nativeFfiAddr },
 };
