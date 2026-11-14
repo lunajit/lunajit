@@ -130,6 +130,7 @@ NAT(nativeSetmetatable) {
     if (t->tflags & TB_FROZEN) fail("attempt to set a metatable on a frozen table");
     Value meta = ARG(1);
     t->meta = isNil(meta) ? NULL : checkTab(meta, "metatable must be a table or nil");
+    gcBarrier(&t->head, meta);
     RET(0, obj(t));
     return 1;
 }
