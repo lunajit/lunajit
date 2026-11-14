@@ -1,11 +1,5 @@
-// lj — the T0 bytecode interpreter.
-//
-// Computed-goto dispatch over 32-bit words.  Registers live in G.stack at
-// frame->base; a Lua call switches frames instead of recursing through C, so
-// only natives, metamethods and pcall consume C stack.  Inline caches live in
-// Proto.hint (one u32 per instruction): low 24 bits are the payload, high 8 the
-// observed result-type mask.  Arithmetic and compare slow paths set bit 31
-// ("saw a non-number"); the string GET/SET and call-site payloads never use it.
+// lj — the T0 bytecode interpreter: computed-goto dispatch over 32-bit words.
+// Lua frames live in G.stack; hint words hold operand payloads and type masks.
 
 #include <math.h>
 #include <stdlib.h>
@@ -17,8 +11,7 @@
 extern uint64_t ljOpCount[256];
 #endif
 
-// The dispatch loop's helpers are small fast paths around out-of-line slow
-// paths; GCC otherwise leaves whole calls in the opcode bodies.
+// The dispatch helpers are inline fast paths around out-of-line slow ones.
 #if defined(__GNUC__)
 #define LJ_INLINE __attribute__((always_inline)) inline
 #define LJ_NOINLINE __attribute__((noinline))
@@ -26,8 +19,6 @@ extern uint64_t ljOpCount[256];
 #define LJ_INLINE inline
 #define LJ_NOINLINE
 #endif
-
-// --- hint payloads ---------------------------------------------------------
 
 #define T_NIL 0x01u
 #define T_BOOL 0x02u
@@ -86,7 +77,14 @@ static const int MM_OF_ARITH[] = {
 static inline double modDouble(double x, double y) {
     if (x >= 0.0 && y > 0.0 && x < 9223372036854775808.0 && y < 9223372036854775808.0) {
         int64_t ix = (int64_t)x, iy = (int64_t)y;
-        if ((double)ix == x && (double)iy == y) return (double)(ix % iy);
+        if ((double)ix == x && (double)iy == y) {
+            // A power-of-two divisor is a mask; otherwise prefer 32-bit
+            // division, which is markedly cheaper than the 64-bit form.
+            if ((iy & (iy - 1)) == 0) return (double)(ix & (iy - 1));
+            if (ix <= 0xFFFFFFFFLL && iy <= 0xFFFFFFFFLL)
+                return (double)((uint32_t)ix % (uint32_t)iy);
+            return (double)(ix % iy);
+        }
     }
     return x - floor(x / y) * y;
 }
@@ -129,7 +127,7 @@ static inline Value bitSlow(Proto *p, uint32_t i, int op, Value x, Value y) {
 }
 
 // `x == y` with Lua semantics: IEEE numbers, identity, cdata coercion, then
-// __eq for two tables.  The caller has saved pc.
+// __eq.  Cold paths only; the caller keeps pc saved.
 static LJ_NOINLINE bool valueEqSlow(Value x, Value y) {
     if (isCdata(x) || isCdata(y)) {
         int r = cdataCompare(x, y, CDATA_CMP_EQ);
@@ -217,8 +215,8 @@ static Value concatValues(Value x, Value y) {
     return v;
 }
 
-// R[a] = R[b] .. ... .. R[c].  The all-string/number case is one allocation;
-// anything else folds right-to-left so metamethods see Lua's order.
+// R[a] = R[b] .. ... .. R[c]; plain values make one allocation, anything else
+// folds right-to-left so metamethods see Lua's order.
 static Value concatRange(Proto *p, uint32_t hint, Value *base, uint32_t b, uint32_t c) {
     int n = (int)c - (int)b + 1;
     if (n <= 0) return newStr("", 0);
@@ -271,9 +269,8 @@ static Value lenValue(Value x) {
 
 // --- indexing helpers ------------------------------------------------------
 
-// A `ffi.ptr(ffi.u8)` cdata indexed with an integer reads one byte.  The
-// pattern engine walks subjects this way, and a byte is read per match step:
-// going through cdataGet would allocate a reference cdata for every byte.
+// A `ffi.ptr(ffi.u8)` indexed by an integer reads one byte: one load, no
+// per-byte CDataRef allocation.
 static inline bool getByteCdata(Value t, Value k, Value *out) {
     if (!isKind(t, O_CD) || !isNum(k)) return false;
     CData *cdata = (CData *)asObj(t);
@@ -294,8 +291,7 @@ static LJ_INLINE Value getIndex(Value t, Value k) {
         Table *tab = (Table *)asObj(t);
         Value v = tabGetRaw(tab, k);
         if (!isNil(v) || !tab->meta) return v;
-        // One-level __index chain, like the old getTabFast: the common
-        // instance -> class table shape avoids a second probe of `tab`.
+        // One-level __index chain (old getTabFast's instance -> class shape).
         Value h = getmeta(t, MM_INDEX);
         if (isNil(h)) return NIL;
         if (isKind(h, O_TAB)) {
@@ -303,11 +299,29 @@ static LJ_INLINE Value getIndex(Value t, Value k) {
             v = tabGetRaw(it, k);
             if (!isNil(v) || !it->meta) return v;
         }
+        if (isKind(h, O_CLO) || isKind(h, O_NAT) || isKind(h, O_FFN))
+            return call1(h, t, k);
     } else if (isCdata(t)) {
         Value v;
         if (getByteCdata(t, k, &v)) return v;
     }
     return tableIndex(t, k);
+}
+
+static LJ_INLINE bool setIndexFast(Value t, Value k, Value v) {
+    if (!isKind(t, O_TAB)) return false;
+    Table *tab = (Table *)asObj(t);
+    if (tab->meta || tab->tflags) return false;
+    uint32_t ai;
+    if (!arrayKey(k, &ai)) return false;
+    if (ai <= tab->asize) { tableStore(tab, &tab->arr[ai - 1], v); return true; }
+    // Append inside the current array capacity: no tabSet, no rehash.
+    if (ai == tab->asize + 1 && !isNil(v) && ai <= tab->acap) {
+        tableStore(tab, &tab->arr[ai - 1], v);
+        tab->asize = ai;
+        return true;
+    }
+    return false;
 }
 
 static LJ_INLINE void setIndex(Value t, Value k, Value v) {
@@ -321,9 +335,7 @@ static LJ_INLINE void setIndex(Value t, Value k, Value v) {
     newindex(t, k, v);
 }
 
-// A constant-string get/set with the per-pc slot cache.  The hit test revalidates
-// the slot against the table actually being indexed, so a stale entry is a
-// miss, never a wrong value.  Metatable-free raw hits only.
+// Constant-string get/set with the per-pc slot cache; hits are revalidated.
 static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t i, Value t, Value key) {
     uint32_t h = p->hint[i];
     if (isKind(t, O_TAB)) {
@@ -345,6 +357,11 @@ static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t i, Value t, Value key
             Table *it = (Table *)asObj(mm);
             v = tabGetRaw(it, key);
             if (!isNil(v) || !it->meta) { recordType(p, i, v); return v; }
+        }
+        if (isKind(mm, O_CLO) || isKind(mm, O_NAT) || isKind(mm, O_FFN)) {
+            v = call1(mm, t, key);
+            recordType(p, i, v);
+            return v;
         }
     }
     Value v = tableIndex(t, key);
@@ -430,12 +447,8 @@ static LJ_INLINE void setStrHint(Proto *p, uint32_t i, Value t, Value key, Value
     setStrHintSlow(p, i, t, key, v);
 }
 
-// --- global state ----------------------------------------------------------
-
 void interpMarkRoots(void) {
-    // Scan every live frame's register window, not just G.top: after an
-    // all-results call G.top sits at the result end and can be below the
-    // caller's window end, while its locals below the call base are still live.
+    // Scan every live frame's window: G.top can sit below a caller's end.
     Value *end = G.top;
     if (G.nframes) {
         Frame *topf = &G.frames[G.nframes - 1];
@@ -460,12 +473,9 @@ void tierUp(Proto *p, const uint32_t *pc) {
         unsigned line = p->lines && at < p->ncode ? p->lines[at] : 0;
         fprintf(stderr, "rbo fail %s:%u no rbo\n", p->name ? p->name->data : "?", line);
     }
-    // Phase 5 replaces this with the RBO pipeline.  Until then, tier up once and
-    // stop paying the countdown per iteration.
+    // Phase 5 replaces this with the RBO pipeline; tier up once until then.
     p->hot = 1 << 30;
 }
-
-// --- frames ----------------------------------------------------------------
 
 static inline void pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
     Proto *p = cl->p;
@@ -475,9 +485,8 @@ static inline void pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) 
 
     Value *base;
     if (p->isvararg) {
-        // PUC 5.1 scheme: the actuals stay where they are, the fixed parameters
-        // are copied above all of them, and the registers start after that.
-        // Extra actuals therefore sit at func+1+numparams, below base.
+        // PUC 5.1 vararg layout: actuals stay put, fixed params are copied
+        // above them, and registers start after that.
         int actual = nargs;
         if (actual < p->numparams) {
             for (int i = actual; i < p->numparams; i++) func[1 + i] = NIL;
@@ -511,18 +520,14 @@ int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
     return interpLoop(baseFrames);
 }
 
-// The open-upvalue list is sorted by descending stack address, so one compare
-// says whether anything can close at this level.  Every return goes through
-// here; the out-of-line closeUpvals call is measurable in call-heavy code.
+// The open-upvalue list is sorted by descending stack address; one compare
+// decides whether anything closes at this level on every return.
 static inline void closeAt(Value *level) {
     if (G.openupval && G.openupval->v >= level) closeUpvals(level);
 }
 
-// --- the dispatch loop -----------------------------------------------------
-
-// Finish a returning frame.  `src` holds n results; they are moved to func+1,
-// padded/truncated to the frame's requested count, and the caller (if any) is
-// made current.  Returns 1 when this was the C entry frame.
+// Finish a returning frame: move n results to func+1, pad/truncate to the
+// requested count, and make the caller current.  Returns 1 at the C entry.
 static int finishFrame(Value *src, int n, int baseFrames) {
     Frame *f = G.frame;
     Value *func = f->func;
@@ -544,8 +549,7 @@ static int finishFrame(Value *src, int n, int baseFrames) {
     } else {
         G.top = func + n;
     }
-    // Fixed one-result CALL feedback, recorded in the caller's hint slot.  The
-    // call instruction is the caller's saved current pc.
+    // Fixed one-result CALL feedback in the caller's hint slot.
     if (G.tier && caller->pc && (int)(caller->pc - caller->cl->p->code) >= 0) {
         uint32_t ins = *caller->pc;
         if ((ins & 0xFF) == OP_CALL && ((ins >> 24) & 0xFF) == 2)
@@ -802,8 +806,7 @@ L_FORI: {
     double init = toNum(vi, "'for' initial value must be a number");
     double limit = toNum(vl, "'for' limit must be a number");
     double step = toNum(vs, "'for' step must be a number");
-    // Store the coerced numbers back: FORL does arithmetic on R[a] and reads
-    // R[a+2] directly, so a string bound must not survive here.
+    // FORL reads R[a]/R[a+2] directly, so a string bound must not survive.
     R(a) = num(init);
     R(a + 1) = num(limit);
     R(a + 2) = num(step);
@@ -839,8 +842,7 @@ L_ISNEXT: {
         *target = (tin & 0xFFFFFF00u) | OP_ITERI;
         if (isNil(R(a - 1))) R(a - 1) = num(0);
     } else if (can && top_ == OP_ITERN) {
-        // A later loop entry no longer matches the specialization: go back to
-        // the generic iterator, which interprets the control slot as a key.
+        // A later loop entry no longer matches: restore the generic iterator.
         *target = (tin & 0xFFFFFF00u) | OP_ITERC;
     } else if (can && top_ == OP_ITERI && iter != G.ipairsAux) {
         *target = (tin & 0xFFFFFF00u) | OP_ITERC;
@@ -860,10 +862,8 @@ L_ITERC: {
 }
 L_ITERL: {
     if (!isNil(R(a))) {
-        // ITERN/ITERI maintain their own control slot (an internal scan index
-        // or the current ipairs index); only the generic ITERC needs the first
-        // result copied back as the next control.  The iterator instruction is
-        // immediately before this ITERL in the loop layout.
+        // ITERN/ITERI keep their own control slot; only generic ITERC copies
+        // the first result back as the next control.
         uint32_t prevop = (pc - 2 >= p->code) ? (pc[-2] & 0xFF) : 0;
         if (prevop != OP_ITERN && prevop != OP_ITERI) R(a - 1) = R(a);
         if (G.tier > 0 && --p->hot <= 0) tierUp(p, pc - 1);
@@ -907,6 +907,7 @@ L_TGETI: {
 }
 L_TSETV: {
     Value t = R(BREG), k = R(CREG), v = R(a);
+    if (setIndexFast(t, k, v)) NEXT();
     SAVEPC();
     setIndex(t, k, v);
     NEXT();
@@ -917,6 +918,7 @@ L_TSETS: {
     NEXT();
 }
 L_TSETI: {
+    if (setIndexFast(R(BREG), num((double)CREG), R(a))) NEXT();
     SAVEPC();
     setIndex(R(BREG), num((double)CREG), R(a));
     NEXT();
@@ -987,10 +989,8 @@ doCall: {
         pc = f->pc;
         continue;
     }
-    // A native writes into the caller's slots at R[ca..] and may produce more
-    // values than this call wants; the excess is truncated after the call.  The
-    // top must cover the argument list (which can extend past framesize for a
-    // b=0 call), or the native's own nested calls would reuse those slots.
+    // A native writes at R[ca..]; its argument list (b=0 may pass framesize)
+    // must stay below top for the native's own nested calls.
     int cap = (int)(G.stack + LJ_STACK - (base + ca));
     if (cap < 0) cap = 0;
     int got;

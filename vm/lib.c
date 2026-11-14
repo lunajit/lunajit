@@ -1,8 +1,5 @@
-// lj — the C natives behind the standard library.
-//
-// openLibs builds the primitive table passed to the stdlib chunk.  Nothing in
-// it is published as a global by C; src/stdlib/init.lua decides what becomes
-// public.  The ffi natives live in ffi_natives.c (phase 4 consolidates them).
+// lj — the C natives behind the standard library.  openLibs builds the
+// primitive table; src/stdlib/init.lua decides what becomes public.
 
 #include <math.h>
 #include <stdlib.h>
@@ -235,41 +232,8 @@ NAT(nativeStringSub) {
     return 1;
 }
 
-NAT(nativeStringScan) {
-    Str *s = checkStr(ARG(0), "string.gmatch expects a string");
-    double fromNum = argNum(ARG(1), "string.gmatch expects a number");
-    int quantifier = (int)argNum(ARG(2), "string.gmatch expects a number");
-    int negated = (int)argNum(ARG(3), "string.gmatch expects a number");
-    uint8_t lo = (uint8_t)(int)argNum(ARG(4), "string.gmatch expects a number");
-    uint8_t hi = (uint8_t)(int)argNum(ARG(5), "string.gmatch expects a number");
-    uint32_t len = s->len;
-    uint32_t pos = (uint32_t)fromNum;
-    const uint8_t *data = (const uint8_t *)s->data;
-    while (pos <= len + 1) {
-        uint32_t start = pos, i = start;
-        if (negated) {
-            while (i <= len) {
-                uint8_t b = data[i - 1];
-                if (b >= lo && b <= hi) break;
-                i++;
-            }
-        } else {
-            while (i <= len) {
-                uint8_t b = data[i - 1];
-                if (b < lo || b > hi) break;
-                i++;
-            }
-        }
-        uint32_t run = i - start;
-        if (quantifier == 3 && run == 0) { pos = start + 1; continue; }
-        RET(0, newStr(s->data + (start - 1), run));
-        RET(1, num(run > 0 ? (double)i : (double)i + 1));
-        return 2;
-    }
-    return 0;
-}
-
 NAT(nativeStringByte) {
+
     Str *s = checkStr(ARG(0), "string.byte expects a string");
     double i = isNil(ARG(1)) ? 1 : argNum(ARG(1), "string.byte expects a number");
     double j = isNil(ARG(2)) ? i : argNum(ARG(2), "string.byte expects a number");
@@ -314,6 +278,199 @@ static void concatAppend(char **buf, uint64_t *len, uint64_t *cap, const char *s
     }
     memcpy(*buf + *len, src, n);
     *len += n;
+}
+
+// --- pattern scan routes ---------------------------------------------------
+// One internal entry (string._scan) serves the Lua matcher's hot scans.  Class
+// ranges arrive packed as (lo,hi) byte pairs; positions are 1-based.
+static int packedMatch(const uint8_t *r, uint32_t pairs, uint8_t b, int negated) {
+    int hit = 0;
+    for (uint32_t i = 0; i < pairs * 2; i += 2)
+        if (b >= r[i] && b <= r[i + 1]) { hit = 1; break; }
+    return negated ? !hit : hit;
+}
+static const char *findBytes(const char *h, size_t hn, const char *n, size_t nn) {
+    if (!nn) return h;
+    if (nn > hn) return NULL;
+    const char *p = h, *end = h + hn;
+    while ((size_t)(end - p) >= nn) {
+        p = memchr(p, (unsigned char)n[0], (size_t)(end - p) - nn + 1);
+        if (!p) return NULL;
+        if (nn == 1 || memcmp(p + 1, n + 1, nn - 1) == 0) return p;
+        p++;
+    }
+    return NULL;
+}
+static uint32_t runLength(const uint8_t *d, uint32_t len, uint32_t from,
+                          int quant, int neg, const uint8_t *r, uint32_t pairs) {
+    uint32_t i = from;
+    while (i <= len && packedMatch(r, pairs, d[i - 1], neg)) i++;
+    if (quant == 3 && i == from) return 0;
+    return i - from;
+}
+// First match of one item at or after `from`; 0 when there is none.
+static int scanItem(const uint8_t *d, uint32_t len, uint32_t from, int quant,
+                    int neg, const uint8_t *r, uint32_t pairs, int anchored,
+                    uint32_t *f, uint32_t *t) {
+    uint32_t pos = from;
+    for (;;) {
+        if (quant == 2 || quant == 3) {
+            uint32_t n = runLength(d, len, pos, quant, neg, r, pairs);
+            if (quant == 3 && n == 0) {
+                if (anchored) return 0;
+                if (++pos > len) return 0;
+                continue;
+            }
+            *f = pos; *t = pos + n - 1; return 1;
+        }
+        if (pos > len) return 0;
+        if (packedMatch(r, pairs, d[pos - 1], neg)) { *f = *t = pos; return 1; }
+        if (anchored) return 0;
+        pos++;
+    }
+}
+static int scanMode(const char *m, uint32_t len) {
+    static const char *const names[] = {
+        "plain", "run", "pos", "str", "gmatch", "gsubitem", "gsubliteral"
+    };
+    for (int i = 0; i < 7; i++)
+        if (strlen(names[i]) == len && memcmp(m, names[i], len) == 0) return i;
+    return -1;
+}
+NAT(nativeStringScan) {
+    if (!isKind(ARG(0), O_STR)) fail("string._scan: a mode string expected");
+    Str *m = asObj(ARG(0));
+    int mode = scanMode(m->data, m->len);
+    if (mode == 4 && nargs == 6) {                       // gmatch token
+        Str *s = checkStr(ARG(1), "string.gmatch expects a string");
+        uint32_t from = (uint32_t)argNum(ARG(2), "string.gmatch expects a number");
+        int quant = (int)argNum(ARG(3), "string.gmatch expects a number");
+        int neg = (int)argNum(ARG(4), "string.gmatch expects a number");
+        Str *packed = checkStr(ARG(5), "string._scan expects ranges");
+        if (from < 1) from = 1;
+        if (from > s->len + 1) return 0;
+        uint32_t f, t;
+        if (!scanItem((const uint8_t *)s->data, s->len, from, quant, neg,
+                      (const uint8_t *)packed->data, packed->len / 2, 0, &f, &t))
+            return 0;
+        RET(0, newStr(s->data + f - 1, t >= f ? t - f + 1 : 0));
+        RET(1, num(t >= f ? (double)t + 1 : (double)f + 1));
+        return 2;
+    }
+    if (mode == 0 && nargs == 4) {                       // plain
+        Str *s = checkStr(ARG(1), "string.find expects a string");
+        Str *p = checkStr(ARG(2), "string.find expects a string");
+        double init = argNum(ARG(3), "string.find expects a number");
+        if (!(init >= 1)) init = 1;
+        if (!(init <= (double)s->len + 1)) return 0;
+        uint32_t i = (uint32_t)init;
+        if (!p->len) { RET(0, num(i)); RET(1, num((double)i - 1)); return 2; }
+        if (p->len > s->len - i + 1) return 0;
+        const char *base = s->data + i - 1;
+        const char *hit = findBytes(base, s->len - i + 1, p->data, p->len);
+        if (!hit) return 0;
+        double from = (double)i + (double)(hit - base);
+        RET(0, num(from));
+        RET(1, num(from + (double)p->len - 1));
+        return 2;
+    }
+    if (mode == 1 && nargs == 6) {                       // run at a position
+        Str *s = checkStr(ARG(1), "string._scan expects a string");
+        uint32_t from = (uint32_t)argNum(ARG(2), "string._scan expects a number");
+        int quant = (int)argNum(ARG(3), "string._scan expects a number");
+        int neg = (int)argNum(ARG(4), "string._scan expects a number");
+        Str *packed = checkStr(ARG(5), "string._scan expects ranges");
+        if (from < 1) from = 1;
+        uint32_t n = 0;
+        if (from <= s->len + 1)
+            n = runLength((const uint8_t *)s->data, s->len, from, quant, neg,
+                          (const uint8_t *)packed->data, packed->len / 2);
+        if (quant == 3 && n == 0) return 0;
+        RET(0, num(from));
+        RET(1, num((double)(from + n) - 1));
+        return 2;
+    }
+    if ((mode == 2 || mode == 3) && nargs == 7) {        // find position / text
+        Str *s = checkStr(ARG(1), "string._scan expects a string");
+        uint32_t from = (uint32_t)argNum(ARG(2), "string._scan expects a number");
+        int quant = (int)argNum(ARG(3), "string._scan expects a number");
+        int neg = (int)argNum(ARG(4), "string._scan expects a number");
+        Str *packed = checkStr(ARG(5), "string._scan expects ranges");
+        int anchored = (int)argNum(ARG(6), "string._scan expects a number");
+        if (from < 1) from = 1;
+        uint32_t f, t;
+        if (!scanItem((const uint8_t *)s->data, s->len, from, quant, neg,
+                      (const uint8_t *)packed->data, packed->len / 2, anchored, &f, &t))
+            return 0;
+        if (mode == 3) {
+            RET(0, newStr(s->data + f - 1, t >= f ? t - f + 1 : 0));
+            return 1;
+        }
+        RET(0, num(f));
+        RET(1, num(t));
+        return 2;
+    }
+    if (mode == 5 && nargs == 7) {                       // gsub, one byte item
+        Str *s = checkStr(ARG(1), "string.gsub expects a string");
+        Str *rep = checkStr(ARG(2), "string.gsub expects a string");
+        Str *packed = checkStr(ARG(3), "string._scan expects ranges");
+        int neg = (int)argNum(ARG(4), "string._scan expects a number");
+        int anchored = (int)argNum(ARG(5), "string._scan expects a number");
+        double limit = argNum(ARG(6), "string.gsub expects a number");
+        if (limit == 0) { RET(0, obj(s)); RET(1, num(0)); return 2; }
+        const uint8_t *d = (const uint8_t *)s->data, *r = (const uint8_t *)packed->data;
+        uint32_t pairs = packed->len / 2, len = s->len;
+        uint64_t outLen = 0, cap = (uint64_t)len + 16;
+        char *out = malloc((size_t)cap);
+        if (!out) fail("out of memory");
+        uint32_t count = 0, pos = 1;
+        while (pos <= len) {
+            if ((double)count == limit) break;
+            if (packedMatch(r, pairs, d[pos - 1], neg)) {
+                if (rep->len) concatAppend(&out, &outLen, &cap, rep->data, rep->len);
+                count++;
+            } else if (anchored) break;
+            else concatAppend(&out, &outLen, &cap, s->data + pos - 1, 1);
+            pos++;
+        }
+        if (pos <= len) concatAppend(&out, &outLen, &cap, s->data + pos - 1, len - pos + 1);
+        if (outLen > 0xFFFFFFFFu) fail("out of memory");
+        Value result = newStr(out, (uint32_t)outLen);
+        free(out);
+        RET(0, result);
+        RET(1, num((double)count));
+        return 2;
+    }
+    if (mode == 6 && nargs == 5) {                       // gsub, literal
+        Str *s = checkStr(ARG(1), "string.gsub expects a string");
+        Str *lit = checkStr(ARG(2), "string.gsub expects a string");
+        Str *rep = checkStr(ARG(3), "string.gsub expects a string");
+        double limit = argNum(ARG(4), "string.gsub expects a number");
+        if (!lit->len) fail("string._scan: empty literal");
+        if (limit == 0) { RET(0, obj(s)); RET(1, num(0)); return 2; }
+        uint64_t outLen = 0, cap = (uint64_t)s->len + 16;
+        char *out = malloc((size_t)cap);
+        if (!out) fail("out of memory");
+        uint32_t count = 0, last = 1, scan = 1;
+        while ((double)count != limit && scan <= s->len + 1 && lit->len <= s->len - scan + 1) {
+            const char *base = s->data + scan - 1;
+            const char *hit = findBytes(base, s->len - scan + 1, lit->data, lit->len);
+            if (!hit) break;
+            uint32_t from = scan + (uint32_t)(hit - base), to = from + lit->len - 1;
+            if (from > last) concatAppend(&out, &outLen, &cap, s->data + last - 1, from - last);
+            if (rep->len) concatAppend(&out, &outLen, &cap, rep->data, rep->len);
+            count++; last = to + 1; scan = last;
+        }
+        if (last <= s->len) concatAppend(&out, &outLen, &cap, s->data + last - 1, s->len - last + 1);
+        if (outLen > 0xFFFFFFFFu) fail("out of memory");
+        Value result = newStr(out, (uint32_t)outLen);
+        free(out);
+        RET(0, result);
+        RET(1, num((double)count));
+        return 2;
+    }
+    fail("string._scan: bad mode or argument count");
+    return 0;
 }
 
 NAT(nativeTableConcat) {

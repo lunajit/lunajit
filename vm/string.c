@@ -1,10 +1,5 @@
-// lj — interned strings and value conversions.
-//
-// Bytes are inline in the Str object (data[]), so a short string costs one
-// allocation and a long one costs one arena object with no side buffer.  The
-// intern table is weak: marking reaches live strings through Values, and the
-// sweep hook purges the entries marking did not reach before the collector
-// frees them.
+// lj — interned strings and value conversions.  Bytes are inline in Str; the
+// intern table is weak and purged by the collector's sweep hook.
 
 #include <math.h>
 #include <stdio.h>
@@ -93,10 +88,8 @@ static void dropDeadInPlace(void) {
         interned[probeEmpty(interned, internCap, internList[k]->hash)] = internList[k];
 }
 
-// The intern table is weak: a string is reachable only from the values that
-// hold it, so an entry marking did not reach is dropped before the sweep frees
-// its slot.  Marks are sticky (mark == gcEpoch); reading a previous epoch's
-// nonzero mark as "live" would leave a dangling intern entry.
+// The intern table is weak: entries not reached by marking are dropped before
+// the sweep frees their slots.
 static void rehashInterned(void) {
     uint32_t live = 0;
     for (uint32_t k = 0; k < internListLen; k++)

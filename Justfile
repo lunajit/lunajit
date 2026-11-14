@@ -30,7 +30,7 @@ stdlib: ops
 # libdl for ffi's dlopen (glibc only; folded into libc elsewhere).
 dl := if os() == "linux" { "-ldl" } else { "" }
 
-cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables"
+cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-crossjumping"
 
 # -Wno-array-bounds: gcc false-positives on NaN-boxing's bit-masked pointers.
 # -O2, not -O3: for a single-hot-function interpreter, -O3's extra inlining
@@ -95,7 +95,7 @@ test-gcstress: build-gcstress
 # Compile with sanitizers, for debugging the interpreter.
 debug: ops stdlib
     mkdir -p vm/target
-    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
+    clang -Wall -Wextra -std=c11 -g -O1 -fno-crossjumping -fsanitize=address,undefined -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
 
 # Run the whole test suite (compiler tests + the C VM through lde-test).
 test: build

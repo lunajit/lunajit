@@ -1,15 +1,6 @@
-// lj — the whole VM contract: values, object layouts, global state, and the
-// interfaces between the interpreter, collector, loader, natives and FFI.
-//
-// Values are NaN-boxed doubles (PLAN.md "Values and objects"): a QNAN pattern
-// holds a tag, or with the sign bit set a 48-bit object pointer.  All numbers
-// are doubles; there is no integer subtype.  Strings are interned, so Value
-// equality is string equality after kind checks.
-//
-// Every heap object starts with a GCHead.  The current collector also needs a
-// size class and a heap-list link; phase 3 replaces gc.c/gc_mark.c and shrinks
-// this header to the 8-byte form in PLAN.md.  O_FREE is 0 so a zeroed slot is a
-// free slot.
+// lj — the VM contract: NaN-boxed values, object layouts, frames, and the
+// interfaces between interpreter, collector, loader, natives and FFI.
+// PLAN.md is the normative description; O_FREE is 0 so a zeroed slot is free.
 
 #pragma once
 
@@ -103,17 +94,10 @@ static inline Value numCanonical(double d) {
 // --- objects ---------------------------------------------------------------
 
 enum {
-    O_FREE = 0,   // must stay 0
-    O_STR,        // interned string
-    O_TAB,        // table
-    O_CLO,        // closure
-    O_NAT,        // native function
-    O_PRO,        // compiled prototype
-    O_UPV,        // upvalue (never stored in a Value)
-    O_FFN,        // bound foreign function
-    O_CT,         // ctype
-    O_CD,         // cdata with inline payload
-    O_CDV         // cdata reference (typed view of other storage)
+    // Interned string, table, closure, native, prototype, upvalue, bound
+    // foreign function, ctype, owned cdata, cdata reference; 0 is a free slot.
+    O_FREE = 0, O_STR, O_TAB, O_CLO, O_NAT, O_PRO, O_UPV, O_FFN,
+    O_CT, O_CD, O_CDV
 };
 
 typedef struct GCHead {
@@ -264,11 +248,10 @@ static inline bool isCdata(Value v) {
 
 // --- frames and global state ----------------------------------------------
 
-// One interpreted frame.  Registers live in G.stack at base[r].  The call site
-// slot is func (the caller's R[a]); results are written to func+1.  For a
-// vararg callee, base is shifted above the actuals (PUC 5.1 scheme), so
+// One interpreted frame: registers at base[r], results at func+1.  For a
+// vararg callee base sits above the actuals (PUC 5.1 scheme), so
 // base - func - 1 is the live vararg count.  pc is the instruction being
-// executed (for tracebacks and deopt); a suspended frame resumes at pc + 1.
+// executed; a suspended frame resumes at pc + 1.
 typedef struct Frame {
     Closure *cl;
     const uint32_t *pc;
@@ -339,9 +322,7 @@ static inline void gcSideRealloc(size_t oldBytes, size_t newBytes) {
     else gcSideFree(oldBytes - newBytes);
 }
 
-// A store into a GC-managed slot owned by `parent`.  The generational barrier
-// records an old parent that starts pointing at a young object; table stores,
-// closed-upvalue stores and cdata finalizer stores go through here.
+// Generational barrier: an old parent that starts pointing at a young child.
 void gcBarrier(GCHead *parent, Value child);
 static inline void gcSet(GCHead *parent, Value *slot, Value v) {
     *slot = v;
@@ -391,10 +372,11 @@ static inline Value normKey(Value k) { return isNum(k) && asNum(k) == 0 ? num(0)
 static inline bool arrayKey(Value k, uint32_t *out) {
     if (!isNum(k)) return false;
     double d = asNum(k);
-    if (d < 1 || d > UINT32_MAX) return false;
-    uint32_t i = (uint32_t)d;
-    if ((double)i != d) return false;
-    *out = i;
+    // One double->integer conversion is enough: small positive integers are the
+    // overwhelmingly common key, and a 64-bit conversion covers the range test.
+    int64_t i = (int64_t)d;
+    if ((double)i != d || i < 1 || i > UINT32_MAX) return false;
+    *out = (uint32_t)i;
     return true;
 }
 

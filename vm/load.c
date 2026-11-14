@@ -1,11 +1,5 @@
-// lj — the ljb4 image reader, the mode-driven verifier, and load/loadbc.
-//
-// An image is untrusted: load() reaches the reader through any string that
-// starts with "ljb4".  The verifier checks every operand the interpreter does
-// not re-check per dispatch, plus the structural rules (pairjmp successors,
-// FORI/FORL and ITERC/ITERL pairing, ISNEXT targets, termination, nesting and
-// exact image length).  A malformed image raises an ordinary Lua error and
-// never leaves a temporary root behind.
+// lj — the ljb4 image reader, the operand/structural verifier, and load/loadbc.
+// An image is untrusted: malformed input raises an ordinary Lua error.
 
 #include <stdlib.h>
 #include <string.h>

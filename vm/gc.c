@@ -1,9 +1,5 @@
-// lj — the garbage collector.  Generational non-moving mark/sweep: 64 KiB
-// pages, one size class each, plus an address-sorted large-object array.
-// mark == gcEpoch is old/marked, 0 is young; a major flips 1<->2 and queues all
-// pages, a minor marks roots plus the remembered set and queues young pages.
-// Sweep is lazy per page.  The C stack is scanned conservatively (registers via
-// setjmp); interpMarkRoots() supplies the interpreter's precise roots.
+// lj — generational non-moving mark/sweep: 64 KiB pages, sticky marks, lazy
+// per-page sweep, conservative C-stack scan plus precise interpreter roots.
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -393,8 +389,7 @@ void gcAtMark(void (*fn)(void)) { if (markHookCount == 16) fail("gc: too many ma
 void gcAtSweep(void (*fn)(void)) { if (sweepHookCount == 8) fail("gc: too many sweep hooks"); sweepHooks[sweepHookCount++] = fn; }
 void gcAtShutdown(void (*fn)(void)) { if (shutdownFnCount == 16) fail("gc: too many shutdown hooks"); shutdownFns[shutdownFnCount++] = fn; }
 
-// Loader/boot temporary roots were removed with the conservative stack scan:
-// a live Value or object pointer in a C local is found by markCStack.
+// Loader temp roots are unnecessary: markCStack sees C locals.
 typedef struct FinNode { Value fin, target; struct FinNode *next; } FinNode;
 static FinNode *finQueue;
 static bool queueFinalizer(GCHead *o) {

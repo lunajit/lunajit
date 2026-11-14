@@ -1,9 +1,5 @@
-// lj — calls, closures, upvalues, frames, errors and tracebacks.
-//
-// Interpreted calls do not recurse through C: the callee's registers live above
-// the caller's in G.stack, ljPushFrame moves the parameters into place and
-// interpLoop switches frames.  C recursion remains only for natives,
-// metamethods and pcall, and callDepth bounds it.
+// lj — calls, closures, upvalues, frames, errors and tracebacks.  Interpreted
+// calls switch frames; C recursion remains for natives, metamethods and pcall.
 
 #include <math.h>
 #include <stdlib.h>
@@ -82,8 +78,7 @@ Closure *newClosure(Proto *proto) {
     return cl;
 }
 
-// One sorted list, descending by stack address (PUC Lua's layout).  The head is
-// the highest open slot, so closing at a level is a prefix walk.
+// One sorted list, descending by stack address; closing is a prefix walk.
 Upval *findUpval(Value *slot) {
     Upval *u = G.openupval;
     Upval **link = &G.openupval;

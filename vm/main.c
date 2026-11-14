@@ -1,8 +1,4 @@
 // lj — process entry: embedded images, globals, env configuration, the CLI.
-//
-// The VM runs three images: the stdlib at startup, the compiler on the first
-// source chunk, and the user's chunk.  Images are raw ljb4 bytecode embedded as
-// C arrays by `just build` (see src/init.lua).
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,9 +41,7 @@ static int envInt(const char *name, int fallback) {
     return (int)v;
 }
 
-// Runs one image (or source, compiled through the embedded compiler).  Nothing
-// keeps a pointer into the image bytes after readImage: code, constants and
-// debug info are copied out.
+// Run one image (or source through the embedded compiler).
 static int runImage(const uint8_t *data, size_t size, const char *name,
                     Value *args, int nargs, Value *ret) {
     Value bc = NIL;
@@ -60,8 +54,7 @@ static int runImage(const uint8_t *data, size_t size, const char *name,
         data = (const uint8_t *)s->data;
         size = s->len;
     }
-    // A compiled source image is a GC string; keep the tagged Value live while
-    // readImage allocates the proto tree.
+    // Keep the compiled source image (a GC string) alive across readImage.
     volatile Value keepBc = bc;
     Proto *proto = readImage(data, size);
     tagProto(proto, name);
@@ -136,16 +129,6 @@ int main(int argc, char **argv) {
         writeValue(stdout, ret);
         putchar('\n');
     }
-#ifdef LJ_OPCOUNT
-    {
-        extern uint64_t ljOpCount[256];
-#define OPNAME(n, a, b, c, f) #n,
-        static const char *names[] = { LJ_OPS(OPNAME) };
-#undef OPNAME
-        for (int i = 0; i < OP_COUNT; i++)
-            if (ljOpCount[i]) fprintf(stderr, "%-10s %llu\n", names[i], (unsigned long long)ljOpCount[i]);
-    }
-#endif
     free(data);
     gcShutdown();
     return 0;

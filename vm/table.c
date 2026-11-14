@@ -1,10 +1,5 @@
-// lj — tables and metamethods.
-//
-// An array part for dense positive integer keys 1..asize and an open-addressing
-// hash part for everything else.  Keys compare bitwise, with -0.0 folded into
-// 0.0.  Every store goes through tabSet or tableStore so the collector barrier
-// has one home.  Metamethod absence is cached per metatable in mmabsent, which
-// is cleared whenever a `__`-prefixed string key is stored into that table.
+// lj — tables and metamethods.  Array part for keys 1..asize, open-addressing
+// hash part otherwise; every store goes through tableStore for the barrier.
 
 #include <stdlib.h>
 #include <string.h>
@@ -169,10 +164,8 @@ void tabSetListPrefix(Table *t, const Value *src, int n, int stride) {
     if ((uint32_t)n > t->asize) t->asize = (uint32_t)n;
 }
 
-// SETLIST's store: write a table constructor's values at indexes start+1..start+n
-// (start comes from the K constant, 0 for the first batch).  Unlike tabSet, a
-// nil in the middle belongs in the array part and extends its border: the array
-// part is the batch the constructor wrote, so `#{"a",nil,"c"}` can report 3.
+// SETLIST writes a constructor batch; unlike tabSet, a nil in the middle
+// belongs to the array part and extends its border.
 void tabSetList(Table *t, uint32_t start, const Value *src, int n, int stride) {
     if (n <= 0) return;
     if (t->tflags & TB_FROZEN) fail("attempt to modify a frozen table");
