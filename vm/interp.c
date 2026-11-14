@@ -647,33 +647,37 @@ int interpLoop(int baseFrames) {
             R(a) = bitResult(x_, y_, (expr)); \
         } else { SAVEPC(); R(a) = bitSlow(p, HINT(), op, x_, y_); } \
         NEXT(); } while (0)
+#define ENTER_PAIR() do { \
+        uint32_t j_ = *pc; \
+        if (((j_ >> 8) & 0xFF) == 0) { pc += 1 + (int32_t)(j_ >> 16) - 0x8000; NEXT(); } \
+    } while (0)
 #define CMP_REG(op, expr) do { \
         Value x_ = R(a), y_ = R(d_); \
         int cond_; \
         if (isNum(x_) && isNum(y_)) cond_ = (expr); \
         else { SAVEPC(); cond_ = cmpSlow(op, x_, y_); } \
-        if (!cond_) pc++; \
+        if (cond_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
 #define CMP_K(op, expr) do { \
         Value x_ = R(a), y_ = p->k[d_]; \
         int cond_; \
         if (isNum(x_) && isNum(y_)) cond_ = (expr); \
         else { SAVEPC(); cond_ = cmpSlow(op, x_, y_); } \
-        if (!cond_) pc++; \
+        if (cond_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
 #define CMP_NOT_REG(op, expr) do { \
         Value x_ = R(a), y_ = R(d_); \
         int skip_; \
         if (isNum(x_) && isNum(y_)) skip_ = (expr); \
         else { SAVEPC(); skip_ = cmpSlow(op, x_, y_); } \
-        if (skip_) pc++; \
+        if (!skip_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
 #define CMP_NOT_K(op, expr) do { \
         Value x_ = R(a), y_ = p->k[d_]; \
         int skip_; \
         if (isNum(x_) && isNum(y_)) skip_ = (expr); \
         else { SAVEPC(); skip_ = cmpSlow(op, x_, y_); } \
-        if (skip_) pc++; \
+        if (!skip_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
 
     ins = *pc++;
