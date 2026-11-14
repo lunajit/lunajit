@@ -644,16 +644,11 @@ test.it("malformed images are rejected with a loader error", function()
 	q.ops[i][4] = 255
 	add("const-upvfield", p:bytecode({ debug = false }), "constant index out of range")
 
-	-- CLOSURE constant that is not a proto, and NEWREC's field-name run.
+	-- CLOSURE constant that is not a proto.
 	p = chunkOf(upSrc)
 	q, i = findOp(p, Proto.Op.CLOSURE)
 	q.ops[i][3], q.ops[i][4] = 0, 0
 	add("closure-const", p:bytecode({ debug = false }), "closure constant out of range")
-
-	p = chunkOf("local function f(t) return t.a end return f{a=1,b=2}")
-	q, i = findOp(p, Proto.Op.NEWREC)
-	q.ops[i][4] = 200
-	add("newrec-list", p:bytecode({ debug = false }), "record field list out of range")
 
 	-- A root proto has no parent to supply upvalue cells.
 	p = chunkOf("return 1")

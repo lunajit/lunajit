@@ -256,7 +256,6 @@ typedef struct {
 // and every get/set/sizeof/cast path dispatches on the object kind.
 enum {
     CDREF_READONLY = 1,     // const field or global
-    CDREF_EXTERNAL = 2,     // memory not owned by `owner`
     CDREF_ARRAY     = 4,    // an array element
     CDREF_FIELD     = 8     // a struct/union field
 };

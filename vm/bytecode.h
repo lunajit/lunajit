@@ -27,9 +27,6 @@ enum {
     // R[a][1..c] = R[b..b+c-1]: a table literal's positional prefix, with a
     // compile-time count.
     SETLISTK,
-    // `R[a] { name = v, ... }`: R[a+1] = record(R[a], R[a+2..a+1+b], K[c]), with
-    // the b field names NUL-separated in K[c].
-    NEWREC,
     // R[a] = R[b] <cmp> K[c]: the comparison forms with the right operand in
     // the constant pool, so `x == nil` or `i < 100` needs no LOADK.  Index 0
     // is nil, like LOADK.
@@ -99,38 +96,38 @@ enum {
 // The numbering is mirrored by hand in src/compiler/opcodes.lua.  Pin the
 // values that copy assumes so a renumbering fails the build instead of
 // silently changing the bytecode format.
-_Static_assert(OP_COUNT == 82,
+_Static_assert(OP_COUNT == 81,
                "opcode count changed: update src/compiler/opcodes.lua");
 _Static_assert(MOVE == 0, "MOVE must stay opcode 0");
 _Static_assert(RET == 31, "RET must stay opcode 31");
 _Static_assert(FPREP == 38 && FLOOP == 39, "FPREP/FLOOP must stay opcodes 38/39");
 _Static_assert(FFLOOP == 43, "FFLOOP must stay opcode 43");
-_Static_assert(SELF == 45 && SETLISTK == 46 && NEWREC == 47,
-               "SELF/SETLISTK/NEWREC must stay opcodes 45/46/47");
-_Static_assert(EQK == 48 && LTK == 49 && LEK == 50,
-               "EQK/LTK/LEK must stay opcodes 48/49/50");
-_Static_assert(TFORCALL == 51 && JNIL == 52,
-               "TFORCALL/JNIL must stay opcodes 51/52");
-_Static_assert(GETUPVSELF == 53 && GETUPV2 == 54 && JT == 55 && MOVE2 == 56,
+_Static_assert(SELF == 45 && SETLISTK == 46,
+               "SELF/SETLISTK must stay opcodes 45/46");
+_Static_assert(EQK == 47 && LTK == 48 && LEK == 49,
+               "EQK/LTK/LEK must stay opcodes 47/48/49");
+_Static_assert(TFORCALL == 50 && JNIL == 51,
+               "TFORCALL/JNIL must stay opcodes 50/51");
+_Static_assert(GETUPVSELF == 52 && GETUPV2 == 53 && JT == 54 && MOVE2 == 55,
                "fusion opcode numbering changed");
-_Static_assert(CALLG == 57 && CALL1 == 58 && GETUPVFIELD == 59,
+_Static_assert(CALLG == 56 && CALL1 == 57 && GETUPVFIELD == 58,
                "superinstruction numbering changed");
-_Static_assert(CALLG1 == 60 && CALLU == 61 && CALLU1SUB == 62 && SELFCALL1 == 63,
+_Static_assert(CALLG1 == 59 && CALLU == 60 && CALLU1SUB == 61 && SELFCALL1 == 62,
                "second-wave superinstruction numbering changed");
-_Static_assert(MODKADDK == 64 && MULKMODK == 65 && EQKJF == 66,
+_Static_assert(MODKADDK == 63 && MULKMODK == 64 && EQKJF == 65,
                "third-wave superinstruction numbering changed");
-_Static_assert(ADDLOOP == 67, "ADDLOOP numbering changed");
-_Static_assert(TYPEEQ == 68, "TYPEEQ numbering changed");
-_Static_assert(TABADD == 69, "TABADD numbering changed");
-_Static_assert(LTKJF == 70 && LEKJF == 71, "branch fusion numbering changed");
-_Static_assert(MULSETTAB == 72, "MULSETTAB numbering changed");
-_Static_assert(GETFIELD2 == 73, "GETFIELD2 numbering changed");
-_Static_assert(MULSETTABLOOP == 74 && TABADDLOOP == 75 && MULKMODADDLOOP == 76,
+_Static_assert(ADDLOOP == 66, "ADDLOOP numbering changed");
+_Static_assert(TYPEEQ == 67, "TYPEEQ numbering changed");
+_Static_assert(TABADD == 68, "TABADD numbering changed");
+_Static_assert(LTKJF == 69 && LEKJF == 70, "branch fusion numbering changed");
+_Static_assert(MULSETTAB == 71, "MULSETTAB numbering changed");
+_Static_assert(GETFIELD2 == 72, "GETFIELD2 numbering changed");
+_Static_assert(MULSETTABLOOP == 73 && TABADDLOOP == 74 && MULKMODADDLOOP == 75,
                "loop fusion numbering changed");
-_Static_assert(UPVADD == 77 && FIELDADD == 78 && FIELDMUL == 79,
+_Static_assert(UPVADD == 76 && FIELDADD == 77 && FIELDMUL == 78,
                "value fusion numbering changed");
-_Static_assert(NEWTAB2 == 80, "NEWTAB2 numbering changed");
-_Static_assert(CALL0 == 81, "CALL0 numbering changed");
+_Static_assert(NEWTAB2 == 79, "NEWTAB2 numbering changed");
+_Static_assert(CALL0 == 80, "CALL0 numbering changed");
 _Static_assert(OP_COUNT == CALL0 + 1, "OP_COUNT must follow CALL0");
 
 typedef struct {

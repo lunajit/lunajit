@@ -63,43 +63,42 @@ local Op = {
 	MODK    = 44, -- R[a] = R[b] %% K[c]
 	SELF    = 45, -- R[a] = R[b][K[c]]; R[a+1] = R[b]   (a method call's two halves)
 	SETLISTK = 46, -- R[a][1..c] = R[b..b+c-1], a known count (table literal prefix)
-	NEWREC  = 47, -- R[a+1] = record(R[a], R[a+2..a+1+b], K[c])  (see Proto:newRecord)
-	EQK     = 48, -- R[a] = R[b] == K[c]   (K[0] is nil)
-	LTK     = 49, -- R[a] = R[b] < K[c]
-	LEK     = 50, -- R[a] = R[b] <= K[c]
-	TFORCALL = 51, -- generic-for iteration: R[a+2] = R[b] (control), then
+	EQK     = 47, -- R[a] = R[b] == K[c]   (K[0] is nil)
+	LTK     = 48, -- R[a] = R[b] < K[c]
+	LEK     = 49, -- R[a] = R[b] <= K[c]
+	TFORCALL = 50, -- generic-for iteration: R[a+2] = R[b] (control), then
 	               -- R[b..b+c-1] = R[a](R[a+1], R[a+2])
-	JNIL    = 52, -- if R[a] is nil then pc += b; else fall through  (WIDE, signed)
+	JNIL    = 51, -- if R[a] is nil then pc += b; else fall through  (WIDE, signed)
 	-- Fusion opcodes below are emitted by optimize.lua for embedded bundles.
-	GETUPVSELF = 53, -- R[a] = upvalue[b][K[c]]; R[a+1] = upvalue[b]
-	GETUPV2    = 54, -- R[a] = upvalue[b]; R[a+1] = upvalue[c]
-	JT         = 55, -- R[a] = not R[a]; if the old R[a] was truthy then pc += b (WIDE, signed)
-	MOVE2      = 56, -- R[a] = R[b]; R[a+1] = R[c]
-	CALLG      = 57, -- R[a] = _G[K[k]]; CALL R[a], shape
-	CALL1      = 58, -- R[a+1] = R[s]; CALL R[a], 2, c
-	GETUPVFIELD= 59, -- R[a] = upvalue[up][K[k]]
-	CALLG1     = 60, -- R[a]=_G[K[k]]; R[a+1]=R[s]; CALL 1/1
-	CALLU      = 61, -- R[a]=upvalue[up]; CALL shape
-	CALLU1SUB  = 62, -- R[a]=upvalue[up](R[b]-K[k]); 1/1
-	SELFCALL1  = 63, -- SELF + one argument call, 1 result
-	MODKADDK   = 64, -- R[a] = R[b] % K[c&15] + K[c>>4]
-	MULKMODK   = 65, -- R[a] = (R[b] * K[c&15]) % K[c>>4]
-	EQKJF      = 66, -- R[a] = R[a] == K[b]; if false jump (WIDE? no, signed8)
-	ADDLOOP    = 67, -- R[a]+=R[b]; numeric-for control at a+1, branch c
-	TYPEEQ     = 68, -- type(R[b]) == K[c&15], branch c>>4
-	TABADD     = 69, -- R[a] += R[b][R[c]]
-	LTKJF      = 70, -- if not (R[a] < K[b]) jump c; result dead
-	LEKJF      = 71, -- if not (R[a] <= K[b]) jump c; result dead
-	MULSETTAB  = 72, -- R[a][R[b]] = R[b] * K[c]
-	GETFIELD2  = 73, -- R[a],R[a+1] = two tables' field c>>4
-	MULSETTABLOOP = 74,
-	TABADDLOOP = 75,
-	MULKMODADDLOOP = 76,
-	UPVADD = 77,
-	FIELDADD = 78,
-	FIELDMUL = 79,
-	NEWTAB2 = 80,
-	CALL0 = 81,
+	GETUPVSELF = 52, -- R[a] = upvalue[b][K[c]]; R[a+1] = upvalue[b]
+	GETUPV2    = 53, -- R[a] = upvalue[b]; R[a+1] = upvalue[c]
+	JT         = 54, -- R[a] = not R[a]; if the old R[a] was truthy then pc += b (WIDE, signed)
+	MOVE2      = 55, -- R[a] = R[b]; R[a+1] = R[c]
+	CALLG      = 56, -- R[a] = _G[K[k]]; CALL R[a], shape
+	CALL1      = 57, -- R[a+1] = R[s]; CALL R[a], 2, c
+	GETUPVFIELD= 58, -- R[a] = upvalue[up][K[k]]
+	CALLG1     = 59, -- R[a]=_G[K[k]]; R[a+1]=R[s]; CALL 1/1
+	CALLU      = 60, -- R[a]=upvalue[up]; CALL shape
+	CALLU1SUB  = 61, -- R[a]=upvalue[up](R[b]-K[k]); 1/1
+	SELFCALL1  = 62, -- SELF + one argument call, 1 result
+	MODKADDK   = 63, -- R[a] = R[b] % K[c&15] + K[c>>4]
+	MULKMODK   = 64, -- R[a] = (R[b] * K[c&15]) % K[c>>4]
+	EQKJF      = 65, -- R[a] = R[a] == K[b]; if false jump (WIDE? no, signed8)
+	ADDLOOP    = 66, -- R[a]+=R[b]; numeric-for control at a+1, branch c
+	TYPEEQ     = 67, -- type(R[b]) == K[c&15], branch c>>4
+	TABADD     = 68, -- R[a] += R[b][R[c]]
+	LTKJF      = 69, -- if not (R[a] < K[b]) jump c; result dead
+	LEKJF      = 70, -- if not (R[a] <= K[b]) jump c; result dead
+	MULSETTAB  = 71, -- R[a][R[b]] = R[b] * K[c]
+	GETFIELD2  = 72, -- R[a],R[a+1] = two tables' field c>>4
+	MULSETTABLOOP = 73,
+	TABADDLOOP = 74,
+	MULKMODADDLOOP = 75,
+	UPVADD = 76,
+	FIELDADD = 77,
+	FIELDMUL = 78,
+	NEWTAB2 = 79,
+	CALL0 = 80,
 }
 
 --- Ops whose b operand is a 16-bit field spanning encoded bytes 3-4.
@@ -294,12 +293,6 @@ function Proto:vararg(dst, n) return self:emit(Op.VARARG, dst, n + 1) end
 --- R[tbl][1..n] = R[src..src+n-1]: the positional prefix of a table literal,
 --- whose count the compiler knows and whose array slots NEWTAB reserved.
 function Proto:setListK(tbl, src, n) return self:emit(Op.SETLISTK, tbl, src, n) end
-
---- The record `R[dst] { name = v, ... }` into R[dst + 1]: field values in
---- R[dst+2..dst+1+n], their names in K[k..k+n-1].  The record lands one slot
---- above the callee, where a call's single argument belongs, so an ordinary
---- CALL follows unchanged (see newRecord in vm/cdata.c).
-function Proto:newRecord(dst, n, k) return self:emit(Op.NEWREC, dst, n, k) end
 
 --- Append every value from R[src] up to the stack top to the table in R[tbl],
 --- starting at the integer index held in R[idx].

@@ -1,4 +1,4 @@
-#include "cdata.h"
+#include "ffi.h"
 #include "error.h"
 #include "gc.h"
 #include "interp.h"
