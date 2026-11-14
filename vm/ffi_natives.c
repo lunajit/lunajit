@@ -55,7 +55,8 @@ NAT(nativeFfiBind) {
 }
 
 // ffi.fn(args, ret?): a function-pointer type.  Calling it with a code pointer
-// returns a callable function, which is how JIT-compiled code becomes callable.
+// returns a callable function, which is how a machine-code pointer becomes
+// callable.
 NAT_PUB(nativeFfiFn) {
     Table *argTypes = isNil(ARG(0)) ? NULL : checkTab(ARG(0), "ffi.fn args must be a table");
     int nparams = argTypes ? (int)tabLen(argTypes) : 0;
@@ -211,8 +212,8 @@ NAT_PUB(nativeFfiArrayType) {
 }
 
 // One array initializer entry: `oneBased` is the Lua table key (1-based, the
-// LuaJIT sequence form) and element `oneBased - 1` receives the value.  The
-// element write itself uses cdataSet, so scalar conversions and aggregate
+// sequence form) and element `oneBased - 1` receives the value.  The element
+// write itself uses cdataSet, so scalar conversions and aggregate
 // write-through stay in one place.
 static void initArrayEntry(CData *c, uint32_t oneBased, Value v) {
     if (oneBased < 1) fail("ffi: an array initializer index must be a positive integer");
@@ -222,7 +223,7 @@ static void initArrayEntry(CData *c, uint32_t oneBased, Value v) {
 }
 
 // A table initializer fills a[0] from t[1], a[1] from t[2], ...; missing
-// entries stay zero and excess entries are errors, as in LuaJIT.  Dense
+// entries stay zero and excess entries are errors.  Dense
 // elements live in the table's array part; a sparse numeric key can sit in the
 // hash part, so both are walked.  Non-numeric keys are not initializers.
 static void initArrayFromTable(CData *c, Table *t) {
@@ -363,8 +364,8 @@ NAT_PUB(nativeNewCdata) {
 NAT_PUB(nativeFfiGc) {
     if (!isKind(ARG(0), O_CD)) fail("ffi.gc expects a cdata");
     CData *cdata = asObj(ARG(0));
-    // LuaJIT only allows finalizers on pointer/aggregate/function-pointer
-    // cdata.  In particular, numeric scalars are immutable and shared by the
+    // Only pointer/aggregate/function-pointer cdata take finalizers.  In
+    // particular, numeric scalars are immutable and shared by the
     // scalar-return cache, so a finalizer there would be wrong.
     if (cdata->ct->ct != CT_PTR && cdata->ct->ct != CT_STRUCT &&
         cdata->ct->ct != CT_UNION && cdata->ct->ct != CT_ARRAY &&
@@ -424,8 +425,7 @@ NAT_PUB(nativeFfiFill) {
     return 1;
 }
 
-// ffi.addr(x): the address of a heap object as a pointer cdata.  The JIT reads
-// bound foreign functions through it.
+// ffi.addr(x): the address of a heap object as a pointer cdata.
 NAT_PUB(nativeFfiAddr) {
     if (!isObj(ARG(0))) fail("ffi.addr expects an object");
     RET(0, newPtrCdata(asObj(ARG(0))));

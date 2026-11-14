@@ -9,8 +9,7 @@
 -- concatenated it with itself.  scratchReg now treats everything below
 -- ctx.liveTop as live and only reuses a caller-owned temporary at or above it.
 --
--- Every case runs in the interpreter and with the JIT hot enough to compile
--- the function, because the miscompile is in the shared bytecode.
+-- Every case runs the compiled bytecode in the interpreter.
 
 local test    = require("lde-test")
 local lex     = require("lj.compiler.lexer")
@@ -28,33 +27,23 @@ local function bytecode(src)
 	return proto:bytecode()
 end
 
---- Runs a chunk on the lj VM.  Without `jitOn` the interpreter is pinned by
---- LJ_NOJIT=1; with it the key is omitted entirely, because the VM treats even
---- an empty value as "interpreter only".
+--- Runs a chunk on the lj VM.
 ---@param src string
 ---@param env? table<string, string>
----@param jitOn? boolean
 ---@return string stdout, string stderr
-local function run(src, env, jitOn)
+local function run(src, env)
 	local e = {}
-	if not jitOn then e.LJ_NOJIT = "1" end
 	for k, v in pairs(env or {}) do e[k] = v end
 	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = bytecode(src), env = e })
 	if code ~= 0 then error("vm failed: " .. tostring(stderr)) end
 	return ((stdout or ""):gsub("\n$", "")), stderr or ""
 end
 
---- The same chunk under the interpreter and under the JIT, both matching
---- `want`.  The JIT run must report machine code, so a leaked LJ_NOJIT cannot
---- make the second run a vacuous second interpreter run.
+--- Runs a chunk and checks its output.
 ---@param src string
 ---@param want string
 local function both(src, want)
-	test.equal(run(src), want)
-	local got, stderr = run(src, { LJ_JIT_HOT = "1", LJ_PROFILE = "1" }, true)
-	test.truthy(
-		stderr:match("machine%-code calls: [1-9]") or stderr:match("regions compiled: [1-9]"),
-		"the JIT did not compile or run any machine code; stderr:\n" .. stderr)
+	local got = run(src)
 	test.equal(got, want)
 end
 

@@ -7,7 +7,6 @@
 #include "error.h"
 #include "gc.h"
 #include "interp.h"
-#include "jitruntime.h"
 #include "natives.h"
 #include "natives_internal.h"
 #include "strings.h"
@@ -39,11 +38,10 @@ static Value compileSource(Value src, Value name, Value *err) {
     loadCompilerBundle();
     if (isNil(compilerFn)) { *err = str("not an lj bytecode chunk"); return NIL; }
     Value args[2] = { src, name }, out[2] = { NIL, NIL };
-    // The compiler's helpers must not recursively become hot while they compile
-    // this chunk.
-    jitCompiling++;
+    // Deep compiles get extra call-depth headroom (vm/call.c).
+    compiling++;
     call(compilerFn, args, 2, out, 2);
-    jitCompiling--;
+    compiling--;
     if (!isKind(out[0], O_STR)) {
         *err = isNil(out[1]) ? str("compilation failed") : out[1];
         return NIL;

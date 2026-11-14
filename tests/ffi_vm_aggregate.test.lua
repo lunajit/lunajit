@@ -1,10 +1,9 @@
 -- VM fixed arrays and unions: layout, initialization, 0-based indexing,
 -- write-through aggregate elements, and the pointer-decay rules.
 --
--- Every case runs once pinned to the interpreter and once under the JIT with a
--- one-call hot threshold.  Arrays and unions have no dedicated fast path, so
--- the JIT reaches the same tableIndex -> cdataGet/cdataSet helpers; both runs
--- must produce the interpreter's output.
+-- Every case runs the compiled bytecode in the interpreter.  Arrays and unions
+-- have no dedicated fast path; they go through tableIndex ->
+-- cdataGet/cdataSet.
 
 local test    = require("lde-test")
 local lex     = require("lj.compiler.lexer")
@@ -22,30 +21,23 @@ local function bytecode(src)
 	return proto:bytecode()
 end
 
---- Runs a chunk on the lj VM.  Without `jitOn` the interpreter is pinned by
---- LJ_NOJIT=1; with it the hot threshold is lowered so the access helpers are
---- reached from compiled code.
+--- Runs a chunk on the lj VM.
 ---@param src string
 ---@param env? table<string, string>
----@param jitOn? boolean
 ---@return string  stdout minus the trailing newline
-local function run(src, env, jitOn)
+local function run(src, env)
 	local e = {}
-	if not jitOn then e.LJ_NOJIT = "1" end
 	for k, v in pairs(env or {}) do e[k] = v end
 	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = bytecode(src), env = e })
 	if code ~= 0 then error("vm failed: " .. tostring(stderr)) end
 	return ((stdout or ""):gsub("\n$", ""))
 end
 
---- Runs the chunk in the interpreter and under the JIT, checks both against
---- the expected text, and therefore checks they agree with each other.
+--- Runs the chunk and checks it against the expected text.
 ---@param src string
----@param want string  interpreter stdout
----@param jitWant? string  JIT stdout; defaults to `want`
-local function both(src, want, jitWant)
+---@param want string
+local function both(src, want)
 	test.equal(run(src), want)
-	test.equal(run(src, { LJ_JIT_HOT = "1" }, true), jitWant or want)
 end
 
 -- The libc calls below need real symbols; the wasm registry may not carry

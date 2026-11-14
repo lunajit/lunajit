@@ -119,9 +119,6 @@ static inline void gcClassUnlink(GcBlock *b, int c) {
 // The C stack base, recorded by gcInit and scanned by markCStack.
 extern void *stackBottom;
 
-// Whether `p` is the address of an allocated, not-yet-swept heap object.
-bool gcIsHeapObject(const void *p);
-
 static inline GcBlock *gcBlockOf(uintptr_t a) {
     GcBlock *cache = gcBlockCache;
     if (cache && a - (uintptr_t)cache->data < GC_BLOCK_CAP) return cache;

@@ -4,9 +4,7 @@
 #include "error.h"
 #include "ffi.h"
 #include "interp.h"
-#include "jitruntime.h"
 #include "meta.h"
-#include "prof.h"
 #include "scratch.h"
 #include "value.h"
 
@@ -45,9 +43,9 @@ static int ccallLimit(void) {
     // stack error, while still bounding a compile that recurses through
     // user-replaceable globals.
 #if LJ_ASAN_BUILD
-    return LJ_MAX_CCALL_SANITIZED + (jitCompiling ? 128 : 0);
+    return LJ_MAX_CCALL_SANITIZED + (compiling ? 128 : 0);
 #else
-    return LJ_MAX_CCALL + (jitCompiling ? 2048 : 0);
+    return LJ_MAX_CCALL + (compiling ? 2048 : 0);
 #endif
 }
 
@@ -56,11 +54,7 @@ static void chargeCall(void) {
     callDepth++;
 }
 
-// Charges one interpreted entry.  A successful compiled dispatch is *not*
-// charged: its machine frame reserves stackTop slots through jitRtEnterFrame
-// (P0-7), which is the correct budget for code that does not push an
-// interpreter frame, and keeps legitimate compiled recursion (thousands deep)
-// independent of this C-re-entry limit.
+// Charges one interpreted entry.
 static int runCharged(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     chargeCall();
     int got = run(cl, args, nargs, ret, nres);
@@ -82,22 +76,6 @@ int callDispatch(Value fn, Value *args, int nargs, Value *out, int want) {
 static int callCore(Value fn, Value *args, int nargs, Value *ret, int nres, int cap) {
     if (isKind(fn, O_CLO)) {
         Closure *cl = asObj(fn);
-        Proto *proto = cl->proto;
-        Value jitValue = proto->jit;
-        if (isKind(jitValue, O_CD)) {
-            Jit *jit = NULL;
-            int got = jitTryRun(fn, args, nargs, ret, nres, &jit);
-            if (got >= 0) {
-                if (nres >= 0 && got > nres) got = nres;
-                if (profEnabled) profJitCall();
-                return got;
-            }
-            // The bail is charged exactly as callJit charges it.  The code
-            // already ran, so interpret instead of asking for it again.
-            if (got == JIT_BAIL && jitEnabled && jit->bails <= JIT_MAX_BAILS) jit->bails++;
-            return runCharged(cl, args, nargs, ret, nres);
-        }
-        if (isNil(jitValue) && jitEnabled && jitTick(cl)) jitHot(cl, 0, args, nargs);
         return runCharged(cl, args, nargs, ret, nres);
     }
     if (isKind(fn, O_FFN)) {
@@ -165,14 +143,6 @@ static int callCore(Value fn, Value *args, int nargs, Value *ret, int nres, int 
         scratchLeave(scratch);
         return got;
     }
-    if (isKind(fn, O_CD) && jitType && ((CData *)asObj(fn))->ct == jitType) {
-        // No Closure path reaches a compiled frame here; callJit may still fall
-        // back to run(), so charge the C frame like any other dispatch.
-        chargeCall();
-        int got = callJit(asObj(fn), NULL, args, nargs, ret, nres);
-        callDepth--;
-        return got;
-    }
     Value handler = getmeta(fn, MM_CALL);
     if (!isNil(handler)) {
         // From the shared pool rather than this frame: a REGS-sized local would
@@ -196,8 +166,7 @@ static int callCore(Value fn, Value *args, int nargs, Value *ret, int nres, int 
 }
 
 // call() saves nothing here: the depth is charged at each dispatch site in
-// callCore (interpreted run, native, foreign, __call, callJit), so a successful
-// compiled dispatch is governed by the JIT's own stackTop reservation instead.
+// callCore (interpreted run, native, foreign, __call).
 static int callImpl(Value fn, Value *args, int nargs, Value *ret, int nres, int cap) {
     int got;
     if (nres < 0 && cap < NRET) {
@@ -222,8 +191,8 @@ static int callImpl(Value fn, Value *args, int nargs, Value *ret, int nres, int 
 int call(Value fn, Value *args, int nargs, Value *ret, int nres) {
     // nres is the destination capacity whenever it is non-negative: every
     // caller in the tree passes a buffer (or a frame remainder) at least that
-    // large.  nres == 0 still needs room for one Value, because callForeign and
-    // the JIT write their single result before the caller drops it.
+    // large.  nres == 0 still needs room for one Value, because callForeign
+    // writes its single result before the caller drops it.
     int cap = nres > 0 ? nres : (nres == 0 ? 1 : NRET);
     return callImpl(fn, args, nargs, ret, nres, cap);
 }

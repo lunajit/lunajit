@@ -321,12 +321,11 @@ local compoundOp = {
 }
 
 -- The parser is recursive descent, so a pathological source nests one Lua
--- call (and, when the compiler itself has been compiled by the JIT, one C
--- stack frame) per level.  The VM's stack budget catches the Lua case, but it
--- cannot protect a JIT-compiled compiler's C stack, and the resulting signal
--- is uncatchable.  Bound the structural recursion explicitly; the limit is
--- generous compared with LuaJIT's own 200-level syntax limit, while leaving
--- room for the several calls each level makes.
+-- call per level.  The VM's stack budget catches the deep case, but the
+-- resulting error must stay catchable, so bound the structural recursion
+-- explicitly; the limit is generous compared with the reference
+-- implementation's 200-level syntax limit, while leaving room for the several
+-- calls each level makes.
 local MAX_DEPTH = 600
 
 local Parser = {}

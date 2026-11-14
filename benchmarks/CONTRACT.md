@@ -19,8 +19,9 @@ updating the runner and site together.
 
 | id | runtime | mode | command |
 |---|---|---|---|
-| `lj` | this repo's `vm/target/lj` | JIT | `LJ_VM` override, else repo path |
-| `lj-int` | same binary | interpreter | `LJ_NOJIT=1` |
+| `lj` | this repo's `vm/target/lj` | default | `LJ_VM` override, else repo path |
+| `lj-rbo` | same binary | RBO tier | `LJ_TIER=1` |
+| `lj-int` | same binary | interpreter | `LJ_TIER=0` |
 | `luajit` | `luajit` | JIT/trace | `luajit` |
 | `luajit-int` | `luajit -j off` | interpreter | `luajit -j off` |
 | `lua` | `lua` | interpreter | `lua` (5.4) |
@@ -86,8 +87,8 @@ Rules:
   Use this for a variant that must stay at a small iteration count (for
   example, repeated binding).
 - `platforms` override resolution: exact platform id first, then the base kind
-  (`lj-int` falls back to `lj`, `luajit-int` falls back to `luajit`). Exact
-  overrides win.
+  (`lj-rbo`/`lj-int` fall back to `lj`, `luajit-int` falls back to `luajit`).
+  Exact overrides win.
 
 - `platforms` override shape:
 
@@ -114,7 +115,7 @@ Known keys:
   `library.table_move`, `library.string_pack`, `library.coroutine`,
   `library.utf8`, `library.debug`, `library.collectgarbage`, `library.bit`.
 - `ffi`, `ffi.cdef`, `ffi.callback`, `ffi.vararg`.
-- `jit`, `jit.region`, `jit.trace`.
+- `lj`, `jit`, `jit.trace`.
 
 Unknown requirements are a catalog error.
 

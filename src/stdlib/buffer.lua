@@ -43,17 +43,13 @@ end
 -- invariants that the Lua-visible fields can only change through this closure.
 --
 -- The mutable fields live in one table.  The helpers below receive that table
--- as an argument instead of capturing it as a mutable upvalue: a JIT-compiled
--- caller writes its stale copy of a shared scalar upvalue back after a callee
--- (reserve) updated it, which reverted the pointer to a block realloc had
--- already freed and made the next realloc a double free.  The dispatcher's
--- `state` upvalue is never reassigned, so only the table's fields change.
+-- as an argument instead of capturing it as a mutable upvalue, so only the
+-- table's fields change and the dispatcher's `state` upvalue is never
+-- reassigned.
 local function newDispatch(buffer, size)
 	local pointer = libc.malloc(size)
 	-- The ffi returns nil for a null pointer (boxPtr), not a zero cdata.  Test
-	-- truthiness rather than `pointer == nil`: a JIT-compiled `== nil` against
-	-- a freshly boxed ffi result miscompiles the following stores (the same
-	-- class as P0-6), which reverted the buffer's pointer after growth.
+	-- truthiness, which is the same test everywhere.
 	if not pointer then error("buffer: out of memory") end
 	local address = tonumber(ffi.u64(pointer))
 	if address == 0 then error("buffer: out of memory") end

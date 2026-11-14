@@ -191,52 +191,6 @@ test.it("closures capture the loop variable per iteration", function()
 	return fns[1]() + fns[2]() * 10 + fns[3]() * 100]]), 321)
 end)
 
---- The opcode of the numeric-for back edge in `src`'s first loop.
----@param src string
----@return number
-local function backEdgeOp(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	for i = 1, proto.opCount do
-		local op = proto.ops[i][1]
-		if op == Proto.Op.FLOOP or op == Proto.Op.FFLOOP then return op end
-	end
-	error("no numeric-for back edge in the source")
-end
-
-test.it("a call in the loop body keeps the FFLOOP back edge", function()
-	-- A CALL writes results at and above its base register, never below it,
-	-- and the body allocates that base above the loop state.  The counter,
-	-- limit and step therefore survive, so FLOOP's per-iteration type checks
-	-- can be skipped even though the body calls out.
-	local src = [[local s = 0
-	local function add(x, y) return x + y end
-	for i = 1, 10 do s = add(s, i) end
-	return s]]
-	test.equal(backEdgeOp(src), Proto.Op.FFLOOP)
-	test.equal(eval(src), 55)
-end)
-
-test.it("a native call may write more results than the CALL asked for", function()
-	-- string.find returns two values; with one wanted, the VM may still write
-	-- the second into the slot after the result.  That slot is at or above the
-	-- call base, so the loop state below it is untouched and the back edge can
-	-- stay FFLOOP without knowing the callee.
-	local src = [[local n = 0
-	for i = 1, 3 do
-		local a = string.find("abc", "b")
-		n = n + i + a
-	end
-	return n]]
-	test.equal(backEdgeOp(src), Proto.Op.FFLOOP)
-	test.equal(eval(src), 12)
-end)
-
-test.it("a body that writes the counter still takes the FLOOP back edge", function()
-	test.equal(backEdgeOp([[local s = 0
-	for i = 1, 10 do i = i + 1 s = s + i end
-	return s]]), Proto.Op.FLOOP)
-end)
-
 --- True when the compiled chunk of `src` (or any proto nested in it) contains
 --- `op`.
 ---@param src string
@@ -819,12 +773,9 @@ end)
 -- ============================================================================
 -- C stack: recursion depth
 --
--- run() keeps its per-frame state in a C local table, and jitRtCall used to
--- keep a REGS-sized pair of marshalling arrays as C locals — 4 KB per compiled
--- call.  Every level of Lua recursion that ran compiled code therefore pushed
--- kilobytes onto the C stack, and a program recursing a few thousand deep died
--- with SIGSEGV instead of raising "stack overflow".  These depths all fit in
--- the VM's own register stack, so they must raise nothing at all.
+-- run() keeps its per-frame state in a C local table.  A program recursing a
+-- few thousand deep must fit the VM's own register stack and raise nothing at
+-- all, rather than dying with SIGSEGV.
 -- ============================================================================
 
 test.it("recursion thousands deep does not exhaust the C stack", function()

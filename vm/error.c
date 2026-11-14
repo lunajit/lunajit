@@ -5,7 +5,6 @@
 #include "convert.h"
 #include "error.h"
 #include "gc.h"
-#include "prof.h"
 #include "strings.h"
 
 jmp_buf *errJmp;
@@ -33,7 +32,6 @@ void throwValue(Value v) {
         else
             fprintf(stderr, "  at %s: (unknown position)\n", p->srcName ? p->srcName : "?");
     }
-    profPrint();
     exit(1);
 }
 

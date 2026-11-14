@@ -528,17 +528,6 @@ Proto *readProto(Reader *r) {
     if (!p->upvals) readFail(rootBase, "out of memory");
     for (int i = 0; i < p->numUpvals; i++) p->upvals[i] = (int16_t)r16(r);
 
-    // Hot-compilation state (see interp.c): every closure of the proto
-    // shares it, so it starts empty here, at the only place a proto is born.
-    // Two region slots: the two most common hot loops per function each get
-    // their own machine-code region; further loops stay interpreted.
-    p->calls = 0;
-    p->jit = NIL;
-    p->region = NIL;
-    p->regionPc = -1;
-    p->region2 = NIL;
-    p->regionPc2 = -1;
-
     // Constant 0 is always nil, so LOADK dst,0 is the nil load.  calloc:
     // the GC can run mid-loop and treats the unfilled tail as nil.
     p->consts = calloc(p->numConsts + 1, sizeof(Value));
@@ -591,8 +580,8 @@ Proto *readProto(Reader *r) {
     // Proto:serialize).  Run-length encoded -- one run per stretch of ops
     // sharing a position, each a count and the position as a delta from the
     // previous run's, both zigzag LEB128.  The runs are expanded here into the
-    // per-op arrays the traceback and profiler paths index directly, so those
-    // stay a plain array read and the encoding is confined to this function.
+    // per-op arrays the traceback paths index directly, so those stay a plain
+    // array read and the encoding is confined to this function.
     size_t debugBytes = (size_t)p->numOps * sizeof(uint32_t);
     p->lines = malloc(debugBytes + 1);
     p->cols = malloc(debugBytes + 1);

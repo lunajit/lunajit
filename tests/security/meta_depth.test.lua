@@ -8,9 +8,7 @@
 -- call()-depth counter does.  A regression here used to exit 139 (SIGSEGV),
 -- which pcall cannot catch.
 --
--- Both engines are exercised.  Under the JIT the metamethod closures compile
--- (LJ_JIT_HOT=1), which is the case that crashed: compiled calls do not touch
--- stackTop.  Child VMs have a deadline so a signal is a failure, not a hang.
+-- Child VMs have a deadline so a signal is a failure, not a hang.
 
 local test    = require("lde-test")
 local lex     = require("lj.compiler.lexer")
@@ -37,12 +35,9 @@ local function run(src, env)
 end
 
 local function both(src, want)
-	local code, out, err = run(src, { LJ_NOJIT = "1" })
-	test.equal(code, 0, "interpreter died (exit " .. code .. "):\n" .. err)
-	test.equal(out, want, "interpreter output; stderr:\n" .. err)
-	code, out, err = run(src, { LJ_JIT_HOT = "1", LJ_PROFILE = "1" })
-	test.equal(code, 0, "JIT died (exit " .. code .. "):\n" .. err)
-	test.equal(out, want, "JIT output; stderr:\n" .. err)
+	local code, out, err = run(src)
+	test.equal(code, 0, "died (exit " .. code .. "):\n" .. err)
+	test.equal(out, want, "output; stderr:\n" .. err)
 end
 
 test.it("recursive __index is a catchable stack overflow", function()

@@ -2,7 +2,6 @@
 
 #include "error.h"
 #include "gc.h"
-#include "prof.h"
 #include "tables.h"
 #include "interp.h"
 
@@ -37,10 +36,10 @@ Table *newTablePrealloc(uint32_t arraySize, uint32_t hashSize) {
         gcSideAlloc((size_t)cap * sizeof(Value));
         gcSideOwnerAdd(t);
         // No nil fill: only slots below `alen` are ever read (tabGet's array
-        // fast path, tabLen, next, the collector's mark loop, and the JIT's
-        // inline paths all stop at alen), and alen is 0 here.  Clearing the
-        // capacity was a full memcpy-sized store per allocation for a
-        // table-heavy workload to read back nothing.
+        // fast path, tabLen, next, and the collector's mark loop all stop at
+        // alen), and alen is 0 here.  Clearing the capacity was a
+        // full memcpy-sized store per allocation for a table-heavy workload to
+        // read back nothing.
         t->arr = arr;
         t->acap = cap;
     }
@@ -79,7 +78,6 @@ static bool tabHas(Table *t, Value k) {
 }
 
 void tabSet(Table *t, Value key, Value v) {
-    if (profEnabled) profSlow(SLOW_TABSET);
     // Every write path funnels through here or setTabFast; this one also covers
     // rawset, __newindex handlers, insertions and rehashes, all of which can
     // rebind a global.
@@ -87,7 +85,7 @@ void tabSet(Table *t, Value key, Value v) {
     if (isNil(key)) fail("table index is nil");
     if (isNum(key) && asNum(key) != asNum(key)) fail("table index is NaN");
     // Immutable tables reject stores here, the single gate every write path
-    // (settabFast, newindex, rawset, SETLIST, the JIT runtime helpers) goes
+    // (settabFast, newindex, rawset, SETLIST) goes
     // through.  A frozen table takes no writes at all; a sealed one takes
     // writes to existing keys only.
     if (t->flags & TB_FROZEN) fail("attempt to modify a frozen table");

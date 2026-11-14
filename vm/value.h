@@ -127,7 +127,7 @@ static inline bool isKind(Value v, uint8_t k) { return isObj(v) && ((Obj *)asObj
 typedef struct {
     OBJ_HEADER;
     uint32_t len, hash;
-    char *data;          // at offset 24, where the JIT's reflection reads it
+    char *data;          // bytes; points at small[] for a short string
     char small[16];      // short strings keep their bytes here, data points at it
 } Str;
 
@@ -152,20 +152,18 @@ struct Table {
     Table *meta;
 };
 
-// The JIT hardcodes these offsets; reordering a field must update it too.
-// They are LP64 facts: wasm32 has 4-byte pointers, so the same fields do not
-// land at the same offsets and the JIT does not exist there to read them.
+// Layout facts, checked at compile time.  They are LP64 facts: wasm32 has
+// 4-byte pointers, so the same fields do not land at the same offsets.
 #if UINTPTR_MAX > 0xFFFFFFFFu
-_Static_assert(offsetof(Table, flags) == 2, "Table.flags must sit at offset 2 (JIT layout)");
-_Static_assert(offsetof(Table, n) == 16, "Table.n must sit at offset 16 (JIT layout)");
-_Static_assert(offsetof(Table, alen) == 24, "Table.alen must sit at offset 24 (JIT layout)");
-_Static_assert(offsetof(Table, acap) == 28, "Table.acap must sit at offset 28 (JIT layout)");
-_Static_assert(offsetof(Table, arr) == 32, "Table.arr must sit at offset 32 (JIT layout)");
-_Static_assert(offsetof(Table, meta) == 112, "Table.meta must sit at offset 112 (JIT layout)");
+_Static_assert(offsetof(Table, flags) == 2, "Table.flags must sit at offset 2");
+_Static_assert(offsetof(Table, n) == 16, "Table.n must sit at offset 16");
+_Static_assert(offsetof(Table, alen) == 24, "Table.alen must sit at offset 24");
+_Static_assert(offsetof(Table, acap) == 28, "Table.acap must sit at offset 28");
+_Static_assert(offsetof(Table, arr) == 32, "Table.arr must sit at offset 32");
+_Static_assert(offsetof(Table, meta) == 112, "Table.meta must sit at offset 112");
 #endif
-// The JIT's setmetatable intrinsic tests TB_FROZEN as a byte at Table.flags.
 _Static_assert(TB_FROZEN == 2 && TB_SEALED == 1,
-               "Table.flags bit values are hardcoded by the JIT");
+               "TB_SEALED and TB_FROZEN values are fixed");
 
 typedef struct Proto {
     OBJ_HEADER;
@@ -177,14 +175,6 @@ typedef struct Proto {
     uint8_t *code;
     uint32_t *lines, *cols;   // debug info: the source position of each op
     const char *srcName;      // debug info: the chunk's name, for tracebacks
-    // Hot-compilation state, shared by every closure of the proto because the
-    // machine code is; codes below are read at these offsets by src/jit.
-    Value jit;         // NIL: not compiled; FALSE: blacklisted; else the jit cdata
-    Value region;      // the hot loop region, same encoding
-    int32_t calls;     // the hot counter: calls and back-edges until compilation
-    int32_t regionPc;  // the region's FLOOP op (0-based), -1 when none
-    Value region2;     // a second hot loop region, same encoding
-    int32_t regionPc2;
 } Proto;
 
 typedef struct Upval {
@@ -198,11 +188,10 @@ typedef struct {
     OBJ_HEADER;
     Proto *proto;
     Upval **upvals;
-    // No hot-compilation state here: the machine code and the hot counters are
-    // per-proto (see Proto above), because every closure of a proto shares
-    // them.  src/jit mirrors proto@16 and upvals@24, so these two fields must
-    // not move.
 } Closure;
+
+// Allocates the closure and its upvalue-pointer array as one GC object.
+Closure *newClosure(Proto *proto);
 
 typedef int (*NativeFn)(Value *args, int nargs, Value *ret);
 // Variables-result natives read nativeRetCap (vm/call.h); the flag lets the
@@ -225,8 +214,7 @@ typedef struct {
 // array types are created per constructor call.  A cdata carries its payload
 // inline.
 
-// The two aggregate kinds are appended so every existing kind keeps its
-// numeric value: the JIT compares CT_PTR/CT_U8 by number (see src/jit/emit).
+// The scalar kinds first, then the aggregate kinds.
 enum { CT_F32, CT_F64, CT_I8, CT_U8, CT_I16, CT_U16, CT_I32, CT_U32,
        CT_I64, CT_U64, CT_PTR, CT_STRUCT, CT_VOID, CT_FN, CT_STR, CT_BOOL,
        CT_ARRAY, CT_UNION };

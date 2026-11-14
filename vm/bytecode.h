@@ -96,14 +96,11 @@ enum {
     OP_COUNT
 };
 
-// The numbering is mirrored by hand in src/compiler/opcodes.lua,
-// src/jit/opcode.lua and vm/prof.c's OP_NAMES.  Pin the values those copies
-// assume so a renumbering fails the build instead of silently changing the
-// bytecode format.  tests/opcode_numbers.test.lua checks the Lua copies and
-// the profiler names against this enum.
+// The numbering is mirrored by hand in src/compiler/opcodes.lua.  Pin the
+// values that copy assumes so a renumbering fails the build instead of
+// silently changing the bytecode format.
 _Static_assert(OP_COUNT == 82,
-               "opcode count changed: update src/compiler/opcodes.lua, "
-               "src/jit/opcode.lua and vm/prof.c");
+               "opcode count changed: update src/compiler/opcodes.lua");
 _Static_assert(MOVE == 0, "MOVE must stay opcode 0");
 _Static_assert(RET == 31, "RET must stay opcode 31");
 _Static_assert(FPREP == 38 && FLOOP == 39, "FPREP/FLOOP must stay opcodes 38/39");

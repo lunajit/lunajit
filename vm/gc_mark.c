@@ -29,46 +29,6 @@
 Value *roots[MAX_ROOTS];
 int rootCount;
 
-// Objects rooted by raw address for the process lifetime.  The JIT bakes an
-// upvalue-resolved FFun's address and boxed Value into machine code, and the
-// collector traces neither (a Jit marks only its fallback), so the address is
-// all that keeps the object alive.  A plain Value array cannot be used here:
-// the pinned object is the FFun itself, and the address may be stale or bogus
-// by the time Lua hands it over, so the pin is an object pointer checked
-// against the heap rather than a dereference.
-static void **pinned;
-static size_t pinnedCount, pinnedCap;
-
-bool gcIsHeapObject(const void *p) {
-    uintptr_t a = (uintptr_t)p;
-    if (a & 15) return false;
-    GcBlock *block = gcBlockOf(a);
-    if (block) return gcSlotSet(block, p);
-    // Oversized objects are malloc'd outside the arena.  There are few, and
-    // this test runs only when the JIT pins an address.
-    for (size_t i = 0; i < gcDirectCount; i++)
-        if (gcDirect[i] == (GcLink *)p) return true;
-    return false;
-}
-
-bool gcPinAt(void *addr) {
-    if (!addr) return false;
-    for (size_t i = 0; i < pinnedCount; i++)
-        if (pinned[i] == addr) return true;   // already pinned
-    // Pointer comparisons only: gcIsHeapObject's block test is the same reason.
-    // A foreign or stale address must not crash the VM.
-    if (!gcIsHeapObject(addr)) return false;
-    if (pinnedCount == pinnedCap) {
-        size_t cap = pinnedCap ? pinnedCap * 2 : 64;
-        void **grown = realloc(pinned, cap * sizeof *grown);
-        if (!grown) return false;   // compile falls back; never fatal
-        pinned = grown;
-        pinnedCap = cap;
-    }
-    pinned[pinnedCount++] = addr;
-    return true;
-}
-
 void gcRoot(Value *slot) {
     if (rootCount == MAX_ROOTS) fail("gc: too many roots");
     roots[rootCount++] = slot;
@@ -249,10 +209,6 @@ static void markChildren(GcLink *o) {
         // collect) in between while the proto is only a temporary root.
         if (proto->consts)
             for (int i = 0; i <= proto->numConsts; i++) gcMark(proto->consts[i]);
-        // The machine code keeps its consts blob and fallback closure alive.
-        gcMark(proto->jit);
-        gcMark(proto->region);
-        gcMark(proto->region2);
         break;
     }
     case O_UPV: {
@@ -272,7 +228,6 @@ static void markChildren(GcLink *o) {
         CData *cdata = (CData *)o;
         gcMarkObj((void *)cdata->ct);
         gcMark(cdata->fin);
-        if (jitType && cdata->ct == jitType) gcMark(((Jit *)cdata->data)->fallback);
         break;
     }
     case O_CDV: {
@@ -539,7 +494,6 @@ void gcCollect(void) {
     markCount = 0;
 
     for (int i = 0; i < rootCount; i++) gcMark(*roots[i]);
-    for (size_t i = 0; i < pinnedCount; i++) gcMarkObj(pinned[i]);
     for (size_t i = 0; i < tempRootCount; i++) gcMarkObj(tempRoots[i]);
     for (int i = 0; i < markHookCount; i++) markHooks[i]();
     for (size_t i = 0; i < stackTop; i++) gcMark(stack[i]);
@@ -635,9 +589,6 @@ void gcShutdown(void) {
         if (!isNil(((CData *)o)->fin)) queueFinalizer(o);
     }
     gcDrainFinalizers();
-    free(pinned);
-    pinned = NULL;
-    pinnedCount = pinnedCap = 0;
     free(directSet);
     directSet = NULL;
     directSetAlloc = directSetMask = 0;

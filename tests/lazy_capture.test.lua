@@ -1,8 +1,7 @@
--- The compiler and JIT bundles are loaded on demand -- the first source
--- loadstring() or jit.compile() pulls in the compiler, and the first jit call
--- pulls in the JIT.  By then user code may already have shadowed math.floor and
--- math.ceil, so those bundles must capture the unshadowed libc functions the
--- standard library stashed as package.loaded["lj.rawmath"], never the globals.
+-- The compiler bundle is loaded on demand -- the first loadstring() pulls it
+-- in.  By then user code may already have shadowed math.floor and math.ceil,
+-- so the bundle must capture the unshadowed libc functions the standard
+-- library stashed as package.loaded["lj.rawmath"], never the globals.
 
 local test    = require("lde-test")
 local lex     = require("lj.compiler.lexer")
@@ -23,7 +22,7 @@ local function out(src)
 	return ((stdout or ""):gsub("\n$", ""))
 end
 
-test.it("loadstring and jit.compile ignore shadowed math.floor/math.ceil", function()
+test.it("loadstring ignores shadowed math.floor/math.ceil", function()
 	test.equal(out([==[
 		local realFloor, realCeil = math.floor, math.ceil
 		local ok, err = pcall(function()
@@ -32,12 +31,10 @@ test.it("loadstring and jit.compile ignore shadowed math.floor/math.ceil", funct
 			print(math.floor(1.5))                     -- the shadow is live
 			local f = loadstring("return 1 + 2 * 3")    -- loads the compiler
 			print(f())
-			local g = jit.compile("local x = ... return x * 2 + 1")  -- loads the JIT
-			print(g(20))
 		end)
 		math.floor, math.ceil = realFloor, realCeil
 		if not ok then error(err) end
-	]==]), "999\n7\n41")
+	]==]), "999\n7")
 end)
 
 test.it("a shadowed math.floor that raises does not leak into the bundles", function()
@@ -48,10 +45,8 @@ test.it("a shadowed math.floor that raises does not leak into the bundles", func
 			math.ceil = function() error("shadowed ceil was called") end
 			local f = loadstring("return 10 // 4")
 			print(f())
-			local g = jit.compile("local x = ... return x + 0.5")
-			print(g(41.5))
 		end)
 		math.floor, math.ceil = realFloor, realCeil
 		if not ok then error(err) end
-	]==]), "2\n42")
+	]==]), "2")
 end)

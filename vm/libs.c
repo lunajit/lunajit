@@ -1,7 +1,7 @@
 // lj — the core natives, the primitive table, and its setup.
 //
-// The ffi and jit natives live in ffi_natives.c and jit_natives.c; load and
-// loadbc in load.c.  Every native is registered in one table here.
+// The ffi natives live in ffi_natives.c; load and loadbc in load.c.  Every
+// native is registered in one table here.
 
 #include <math.h>
 #include <stdlib.h>
@@ -92,7 +92,7 @@ NAT(nativeTostring) {
     // Moving it here routes it through call(), whose depth guard turns a
     // metamethod that calls tostring on itself into a catchable
     // "stack overflow" instead of a C-stack signal (P0-9), and it is the one
-    // result of the metamethod, as in LuaJIT.
+    // result of the metamethod, as the reference implementation has it.
     Value handler = getmeta(v, MM_TOSTRING);
     if (!isFalsy(handler)) {
         Value arg = v, res = NIL;
@@ -211,13 +211,10 @@ NAT(nativePcall) {
     jmp_buf jb, *prev = errJmp;
     size_t savedStack = stackTop;
     ErrFrame *savedFrames = errTop;
-    // The C-call guard and the compiled-frame upvalue registry have the same
-    // problem: the unwind skips their normal bookkeeping.  Restore the depth
-    // the protected call saw and close every machine-frame upvalue list
-    // registered after this point (P0-5/P0-9).
+    // The C-call guard and the open-upvalue lists have the same problem: the
+    // unwind skips their normal bookkeeping.  Restore the depth the protected
+    // call saw and close every upvalue list the abandoned frames held open.
     int savedDepth = callDepth;
-    uint64_t savedJitOpens = jitOpenMark();
-    uint64_t savedJitFrames = jitFrameMark();
     errJmp = &jb;
     if (setjmp(jb)) {
         errJmp = prev;
@@ -227,10 +224,6 @@ NAT(nativePcall) {
         // into slots that stackTop is about to give back, which the collector
         // stops scanning; leaving them open is the UAF P0-5 describes.
         closeUpvalsFrom(savedStack);
-        jitOpenUnwind(savedJitOpens);
-        // Machine frames entered after the boundary are abandoned; their
-        // register ranges must stop being treated as live roots.
-        jitFrameUnwind(savedJitFrames);
         stackTop = savedStack;
         scratchDepthRestore(savedScratch);
         callDepth = savedDepth;
@@ -566,10 +559,6 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "lib", nativeFfiLib },
     { "ffi", "copy", nativeFfiCopy },
     { "ffi", "fill", nativeFfiFill },
-    { "jit", "on", nativeJitOn },
-    { "jit", "off", nativeJitOff },
-    { "jit", "rt", nativeJitRt },
-    { "ffi", "jitbind", nativeJitBind },
     { "ffi", "fn", nativeFfiFn },
     { "ffi", "struct", nativeFfiStruct },
     { "ffi", "union", nativeFfiUnion },
@@ -638,17 +627,6 @@ Value openLibs(void) {
         key = str(NATIVES[i].name);
         tabSet(dst, key, obj(fn));
     }
-    // The jit table is a native table (on/off/rt) that the bundle adds to when
-    // it loads; __index pulls it in, so `jit.iscompiled(f)` works whether or not
-    // f ever compiled.
-    Value jitLib = tabGet(prims, str("jit"));
-    if (isKind(jitLib, O_TAB)) {
-        Table *jitMeta = newTable();
-        Native *index = newNative(nativeJitIndex);
-        tabSet(jitMeta, str("__index"), obj(index));
-        ((Table *)asObj(jitLib))->meta = jitMeta;   // a metatable, not a `__metatable` field
-    }
-
     Value ffiLib = tabGet(prims, str("ffi"));
     for (int i = 0; i < ctBuiltinCount(); i++)
         tabSet(asObj(ffiLib), str(ctBuiltinName(i)), obj((void *)ctBuiltin(i)));
@@ -667,9 +645,9 @@ Value openLibs(void) {
     tabSet(asObj(ffiLib), str("os"), os);
 
     // The target architecture, for packages and tests that must branch on the
-    // running VM rather than on the build host (LuaJIT's ffi.arch).  A test
-    // that runs machine code or asserts a register model has to know whether
-    // LJ_VM is the x86-64 binary or a cross-run AArch64 one.
+    // running VM rather than on the build host (the compat API's ffi.arch).  A
+    // test that asserts a register model has to know whether LJ_VM is the
+    // x86-64 binary or a cross-run AArch64 one.
 #if LJ_ARCH_X86_64
     Value arch = str("x86_64");
 #elif LJ_ARCH_AARCH64

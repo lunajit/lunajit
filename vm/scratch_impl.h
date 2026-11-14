@@ -1,9 +1,7 @@
 // lj — the marshalling-pool implementation (see scratch.h).
 //
-// Included by exactly one translation unit per build: jitcall.c when the JIT
-// is enabled (so the pool and jitRtCall compile together, as they always
-// have), and scratch.c in the interpreter-only build.  Keeping the definitions
-// in one fragment avoids a second copy of the nesting-depth logic.
+// Included by scratch.c.  Keeping the definitions in one fragment avoids a
+// second copy of the nesting-depth logic.
 
 #pragma once
 

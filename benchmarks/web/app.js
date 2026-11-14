@@ -1,5 +1,6 @@
 const ENGINES = [
-  { id: "lj", label: "lj JIT", color: "#5aa9ff" },
+  { id: "lj", label: "lj default", color: "#5aa9ff" },
+  { id: "lj-rbo", label: "lj RBO", color: "#3fb6c9" },
   { id: "lj-int", label: "lj interp", color: "#a8ccf5" },
   { id: "luajit", label: "LuaJIT", color: "#f0a35e" },
   { id: "luajit-int", label: "LuaJIT interp", color: "#f7d29a" },
@@ -330,7 +331,7 @@ function overrideFor(caseRecord, variant, platformId) {
   const exact = (variant.platforms && variant.platforms[platformId]) ||
     (caseRecord.platforms && caseRecord.platforms[platformId]);
   if (exact) return exact;
-  if (platformId === "lj-int") {
+  if (platformId === "lj-rbo" || platformId === "lj-int") {
     return (variant.platforms && variant.platforms.lj) || (caseRecord.platforms && caseRecord.platforms.lj);
   }
   if (platformId === "luajit-int") {

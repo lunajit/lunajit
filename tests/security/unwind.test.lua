@@ -1,17 +1,15 @@
 -- P0-5 / P0-9: a protected call must not leave the VM in a state that
 -- outlives the frames it abandoned.
 --
--- Two failure modes share one cause: throwValue() longjmps over run()'s and
--- generated code's epilogues.  (P0-5) An open upvalue points into the
--- abandoned frame's slots; pcall lowers stackTop over them, the collector stops
--- marking them, and the next allocation reuse turns the closure's `x` into a
--- freed table or a number.  (P0-9) A chain that re-enters through call() --
--- metamethods, pcall itself, callback natives -- grows the C stack without
--- consuming a visible frame, so the interpreter's frame budget cannot stop it
--- and the process dies with SIGSEGV.
+-- Two failure modes share one cause: throwValue() longjmps over run()'s
+-- epilogue.  (P0-5) An open upvalue points into the abandoned frame's slots;
+-- pcall lowers stackTop over them, the collector stops marking them, and the
+-- next allocation reuse turns the closure's `x` into a freed table or a
+-- number.  (P0-9) A chain that re-enters through call() -- metamethods, pcall
+-- itself, callback natives -- grows the C stack without consuming a visible
+-- frame, so the interpreter's frame budget cannot stop it and the process
+-- dies with SIGSEGV.
 --
--- These cases run on the interpreter and with the JIT hot, because a compiled
--- frame keeps its upvalue list in the machine frame and needs the same unwind.
 -- Every child has a deadline: the old bugs were signals, which no Lua error
 -- can catch and which would otherwise hang the suite.
 
@@ -47,18 +45,13 @@ local function run(src, env)
 	return code or -1, ((stdout or ""):gsub("\n$", "")), stderr or ""
 end
 
---- Interpreter first, then the JIT with a low hot threshold so the functions in
---- these cases really compile.  A signal is a non-zero exit, so the exit code
---- is the "no crash" assertion.
+--- A signal is a non-zero exit, so the exit code is the "no crash" assertion.
 ---@param src string
 ---@param want string
 local function both(src, want)
-	local code, out, err = run(src, { LJ_NOJIT = "1" })
-	test.equal(code, 0, "interpreter died (exit " .. code .. "):\n" .. err)
-	test.equal(out, want, "interpreter output; stderr:\n" .. err)
-	code, out, err = run(src, { LJ_JIT_HOT = "1", LJ_PROFILE = "1" })
-	test.equal(code, 0, "JIT died (exit " .. code .. "):\n" .. err)
-	test.equal(out, want, "JIT output; stderr:\n" .. err)
+	local code, out, err = run(src)
+	test.equal(code, 0, "died (exit " .. code .. "):\n" .. err)
+	test.equal(out, want, "output; stderr:\n" .. err)
 end
 
 -- ============================================================================
@@ -75,29 +68,6 @@ test.it("an upvalue escaped through a pcall error keeps its value", function()
 		end
 		for i = 1, 200 do pcall(mk) end
 		-- Reuse the abandoned register slots and collect the frame they held.
-		local junk
-		for i = 1, 500000 do junk = { i } end
-		collectgarbage("collect")
-		local v = saved()
-		print(type(v), type(v) == "table" and v.mark or "n/a")
-	]], "table\talive")
-end)
-
-test.it("a compiled frame's open upvalue list is closed on unwind", function()
-	-- The JIT half runs with LJ_JIT_HOT=1, so mk crosses the threshold on its
-	-- first call and this is a machine frame that errors out from under its
-	-- epilogue; the registry in vm/closure.c must close the list.  (Do not
-	-- call the internal jit._hot directly here: it bypasses the VM's
-	-- jitCompiling bookkeeping, and with a hot threshold of 1 the compiler
-	-- helpers then try to auto-compile themselves.)
-	both([[
-		local saved
-		local function mk()
-			local x = { mark = "alive" }
-			saved = function() return x end
-			error("boom")
-		end
-		for i = 1, 300 do pcall(mk) end
 		local junk
 		for i = 1, 500000 do junk = { i } end
 		collectgarbage("collect")
@@ -165,7 +135,7 @@ test.it("deep pcall nesting reaches the frame budget without a signal", function
 		print(nest(200))
 		local ok, err = pcall(nest, 100000)
 		print(ok, err)
-	]], { LJ_NOJIT = "1" })
+	]])
 	test.equal(code, 0, err)
 	test.equal(out, "200\nfalse\tstack overflow")
 end)

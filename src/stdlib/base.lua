@@ -58,12 +58,11 @@ function xpcall(fn, handler, ...)
 		-- All of the function's results, plus the status.
 		return true, unpack(results, 2, results.n)
 	end
-	-- Exactly one value from the handler, as in LuaJIT.
+	-- Exactly one value from the handler.
 	local handled = handler(results[2])
 	return false, handled
 end
 
--- Both names are deliberately lj's own: the jit bundle tells lj from the host
--- toolchain by testing whether `jit.version` is set (see src/jit/init.lua).
+-- The version marker's name is deliberately lj's own.
 _VERSION = "lj"
 lj = { version = "0.1.0" }

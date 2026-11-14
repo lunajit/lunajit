@@ -197,8 +197,7 @@ local function lastRet(proto)
 	error("fixture: chunk has no RET")
 end
 
---- A hand-built proto, the same shape tests/callpath.test.lua uses for the
---- superinstructions no default source emits.
+--- A hand-built proto, for the superinstructions no default source emits.
 ---@param ops table
 ---@param constants table
 ---@param opts? { numParams?: number, numRegs?: number, upvalues?: number[] }
@@ -336,8 +335,8 @@ end)
 
 test.it("serialized synthetic images for the remaining opcodes load and run", function()
 	-- Ops no default source emits in this build.  Their images are built from
-	-- Proto tables (the tests/callpath.test.lua pattern) so the verifier's
-	-- operand rules for them are exercised too.
+	-- Proto tables so the verifier's operand rules for them are exercised
+	-- too.
 	local floop = chunk({
 		{ Proto.Op.LOADK, 1, 1, 0 },     -- R1 = 1 (counter)
 		{ Proto.Op.LOADK, 2, 2, 0 },     -- R2 = 3 (limit)

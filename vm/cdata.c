@@ -2,8 +2,9 @@
 //
 // The type registry and cdata allocation live in ctype.c.  Integer cdata is
 // exact: every load/store of an i64/u64 payload keeps its 64 bits, and
-// arithmetic follows LuaJIT's sticky 64-bit rules.  Only `tonumber` and the
-// float conversion helpers are allowed to round through a double.
+// arithmetic follows the reference implementation's sticky 64-bit rules.  Only
+// `tonumber` and the float conversion helpers are allowed to round through a
+// double.
 
 #include <limits.h>
 #include <stdlib.h>
@@ -133,8 +134,8 @@ void scalarStore(uint8_t *p, int ct, double d) {
     }
 }
 
-// LuaJIT's double→integer conversions.  Out-of-range and NaN become
-// INT64_MIN; uint64 follows LuaJIT's wrap rules (negative values two's
+// The reference double→integer conversions.  Out-of-range and NaN become
+// INT64_MIN; uint64 follows the reference wrap rules (negative values two's
 // complement, values >= 2^64 wrapped by one 2^64 step).
 int64_t ffiNumToI64(double d) {
     if (d >= -9223372036854775808.0 && d < 9223372036854775808.0)
@@ -251,7 +252,7 @@ static void *cdataToAddress(Value v) {
     case CT_STRUCT: return p;
     case CT_ARRAY: case CT_UNION:
         // Arrays and unions decay to their storage's address, never to a
-        // numeric value (LuaJIT's pointer-decay rule for aggregate arguments).
+        // numeric value (the pointer-decay rule for aggregate arguments).
         return p;
     case CT_F32: case CT_F64:
         return (void *)(uintptr_t)ffiNumToU64(scalarLoad(p, t->ct));
@@ -452,7 +453,7 @@ static const CType *structField(const CType *st, Value k, uint8_t *base, uint8_t
     return NULL;
 }
 
-// A pointer/array index accepts a Lua number or an integer cdata, like LuaJIT.
+// A pointer/array index accepts a Lua number or an integer cdata.
 static bool integerIndex(Value k, int64_t *out) {
     if (isNum(k)) {
         double d = asNum(k);
@@ -612,11 +613,12 @@ Value newScalarCdata(int ct, uint64_t bits) {
     return v;
 }
 
-// Scalar cdata is immutable, and ffi.gc rejects numeric scalars (as LuaJIT
-// does), so a bounded direct-mapped cache can serve repeated foreign returns
-// without allocating.  This is the interim fast path until raw K_I64/K_U64
-// values can be materialized without a cdata object; it changes only object
-// identity, which LuaJIT documents as unsuitable for cdata.
+// Scalar cdata is immutable, and ffi.gc rejects numeric scalars (as the
+// reference implementation does), so a bounded direct-mapped cache can serve
+// repeated foreign returns without allocating.  This is the interim fast path
+// until raw K_I64/K_U64 values can be materialized without a cdata object; it
+// changes only object identity, which the reference implementation documents
+// as unsuitable for cdata.
 #define SCALAR_CACHE_SIZE 512u
 typedef struct {
     uint64_t bits;
@@ -657,8 +659,8 @@ void cdataInit(CData *c, Value v) {
     const CType *t = c->ct;
     int ct = t->ct;
     if (ct == CT_PTR) {
-        // ffi.u64 is also used to carry raw pointers for the JIT; preserve its
-        // bits rather than round-tripping the address through a double.
+        // ffi.u64 is also used to carry raw pointers; preserve its bits rather
+        // than round-tripping the address through a double.
         if (isCdata(v)) {
             const CType *s = cdataType(v);
             if (s->ct == CT_U64 || s->ct == CT_I64 || s->ct == CT_PTR || s->ct == CT_FN) {

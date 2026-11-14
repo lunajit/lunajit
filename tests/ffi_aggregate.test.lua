@@ -43,23 +43,8 @@ local function run(src, env)
 	return ((stdout or ""):gsub("\n$", "")), stderr or ""
 end
 
---- The interpreter alone, with the JIT disabled by the VM's own knob.
----@param src string
----@return string
-local function runInterp(src)
-	return (run(src, { LJ_NOJIT = "1" }))
-end
-
---- The JIT enabled with a low hot threshold.  LJ_NOJIT must be absent
---- entirely: the VM treats any value, even "", as interpreter-only.
----@param src string
----@return string
-local function runJit(src)
-	return (run(src, { LJ_JIT_HOT = "1" }))
-end
-
 local compatEnabled = (function()
-	local ok, value = pcall(runInterp, "local ffi = require('ffi') print(ffi._compat_enabled)")
+	local ok, value = pcall(run, "local ffi = require('ffi') print(ffi._compat_enabled)")
 	return ok and value == "true"
 end)()
 
@@ -70,20 +55,11 @@ end)()
 ---@param prelude? string
 ---@return string
 local function p(expr, prelude)
-	if expr:find("\n", 1, true) then return (runInterp((prelude or "") .. expr)) end
-	return (runInterp((prelude or "") .. " print(" .. expr .. ")"))
+	if expr:find("\n", 1, true) then return (run((prelude or "") .. expr)) end
+	return (run((prelude or "") .. " print(" .. expr .. ")"))
 end
 
 local FFI = "local ffi = require('ffi') "
-
--- The JIT in this tree is x86-64 only.  Probe the VM, not the build host:
--- LJ_VM may name a cross binary or a wasm runner.
-local vmArch = (function()
-	local ok, value = pcall(runInterp, FFI .. "print(ffi.arch)")
-	if not ok or type(value) ~= "string" then return nil end
-	return value
-end)()
-local x64It = test.skipIf(vmArch ~= "x86_64")
 
 -- ============================================================================
 -- Layout: size and alignment come from the type
@@ -326,13 +302,13 @@ test.it("an array or union constructor rejects a bare scalar", function()
 end)
 
 -- ============================================================================
--- Interpreter / JIT equivalence
+-- Aggregate access checksum
 -- ============================================================================
 
 -- Every aggregate access kind in one loop: fixed array read/write,
 -- array-of-struct field read/write, union field read/write, and a struct
--- array field.  The checksum is pure integer arithmetic, so it is exact in
--- both engines and can be computed independently by the host.
+-- array field.  The checksum is pure integer arithmetic, so it is exact and
+-- can be computed independently by the host.
 local AGGREGATE_SRC = [[
 	local ffi = require('ffi')
 	local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
@@ -384,10 +360,6 @@ local function expectedAggregate(n)
 	return acc
 end
 
-test.it("aggregate access is exact in the interpreter", function()
-	test.equal(runInterp(AGGREGATE_SRC), tostring(expectedAggregate(5000)))
-end)
-
-x64It("aggregate access is identical with the JIT on", function()
-	test.equal(runJit(AGGREGATE_SRC), runInterp(AGGREGATE_SRC))
+test.it("aggregate access is exact", function()
+	test.equal(run(AGGREGATE_SRC), tostring(expectedAggregate(5000)))
 end)

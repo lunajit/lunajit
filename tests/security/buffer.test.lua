@@ -202,7 +202,7 @@ test.it("ffi.copy and ffi.fill reject invalid lengths and fill bytes", function(
 end)
 
 -- ============================================================================
--- Sustained growth under the JIT
+-- Sustained growth
 -- ============================================================================
 
 test.it("sustained growth keeps the realloc pointer current", function()

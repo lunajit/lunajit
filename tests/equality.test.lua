@@ -1,7 +1,7 @@
 -- Numeric equality is IEEE, not raw NaN-boxed Value equality: -0.0 equals
--- 0.0 and NaN is unequal.  `==`, `rawequal` and the JIT's EQ must all agree,
--- while interned strings, objects, cdata coercion, `__eq` and table-key
--- normalization keep their existing behavior.  FIXES.md F2.
+-- 0.0 and NaN is unequal.  `==` and `rawequal` must agree, while interned
+-- strings, objects, cdata coercion, `__eq` and table-key normalization keep
+-- their existing behavior.  FIXES.md F2.
 
 local test    = require("lde-test")
 local lex     = require("lj.compiler.lexer")
@@ -19,37 +19,30 @@ local function bytecode(src)
 	return proto:bytecode()
 end
 
---- Runs a chunk on the lj VM.  With `jitOn` unset the interpreter is pinned
---- by LJ_NOJIT=1; with it set the JIT runs and the hot threshold is lowered
---- so the comparison functions are compiled on their first call.
+--- Runs a chunk on the lj VM.
 ---@param src string
 ---@param env? table<string, string>
----@param jitOn? boolean
 ---@return string  stdout minus the trailing newline
-local function run(src, env, jitOn)
+local function run(src, env)
 	local e = {}
-	if not jitOn then e.LJ_NOJIT = "1" end
 	for k, v in pairs(env or {}) do e[k] = v end
 	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = bytecode(src), env = e })
 	if code ~= 0 then error("vm failed: " .. tostring(stderr)) end
 	return ((stdout or ""):gsub("\n$", ""))
 end
 
---- Runs the chunk in the interpreter and under the JIT, checks both against
---- the expected text, and therefore checks they agree with each other.
+--- Runs the chunk and checks it against the expected text.
 ---@param src string
----@param want string  interpreter stdout
----@param jitWant? string  JIT stdout; defaults to `want`
-local function both(src, want, jitWant)
+---@param want string
+local function both(src, want)
 	test.equal(run(src), want)
-	test.equal(run(src, { LJ_JIT_HOT = "1" }, true), jitWant or want)
 end
 
 -- ============================================================================
 -- The repro: raw Value equality used to get signed zero and NaN backwards
 -- ============================================================================
 
-test.it("the F2 repro is IEEE in the interpreter and the JIT", function()
+test.it("the F2 repro is IEEE", function()
 	both([[
 		print(-0.0 == 0.0, 0/0 == 0/0, rawequal(-0.0, 0.0), rawequal(0/0, 0/0))
 	]], "true\tfalse\ttrue\tfalse")
@@ -153,36 +146,4 @@ test.it("numeric cdata coerces by value and rawequal stays raw", function()
 		print(nan == nan, nan == nan2, nan == 0/0, rawequal(nan, nan), rawequal(nan, nan2))
 	]], "true\ttrue\ttrue\ttrue\tfalse\ntrue\ttrue\ttrue\n"
 		.. "true\tfalse\tfalse\ttrue\tfalse")
-end)
-
--- ============================================================================
--- Interpreter/JIT differential on hot numeric comparisons
--- ============================================================================
-
-test.it("a hot compiled loop agrees with the interpreter", function()
-	both([[
-		local function check(n)
-			local hits = 0
-			for i = 1, n do
-				local nan = 0/0
-				if -0.0 == 0.0 then hits = hits + 1 end
-				if nan == nan then hits = hits + 100 end
-				if nan ~= nan then hits = hits + 1000 end
-				if i == i + 1 then hits = hits + 10000 end
-			end
-			return hits
-		end
-		local n = check(200)
-		print(n, jit.iscompiled(check))
-	]], "200200\tfalse", "200200\ttrue")
-end)
-
-test.it("the JIT compiles and runs the comparison function", function()
-	local src = [[
-		local function eq(a, b) return a == b end
-		local r
-		for i = 1, 100 do r = eq(i, i) end
-		print(r, jit.iscompiled(eq))
-	]]
-	test.equal(run(src, { LJ_JIT_HOT = "1" }, true), "true\ttrue")
 end)

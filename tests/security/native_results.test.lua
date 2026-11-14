@@ -13,8 +13,7 @@
 -- top, and the LuaJIT result shapes of xpcall (all function results on success,
 -- exactly one handler result on error) and assert (all arguments).
 --
--- Both engines run every case; the interpreter and the JIT share the natives
--- and the generic call path but not the call site, so both are exercised.
+-- Every case runs the compiled bytecode in the interpreter.
 
 local test    = require("lde-test")
 local lex     = require("lj.compiler.lexer")
@@ -41,12 +40,9 @@ local function run(src, env)
 end
 
 local function both(src, want)
-	local code, out, err = run(src, { LJ_NOJIT = "1" })
-	test.equal(code, 0, "interpreter died (exit " .. code .. "):\n" .. err)
-	test.equal(out, want, "interpreter output; stderr:\n" .. err)
-	code, out, err = run(src, { LJ_JIT_HOT = "1", LJ_PROFILE = "1" })
-	test.equal(code, 0, "JIT died (exit " .. code .. "):\n" .. err)
-	test.equal(out, want, "JIT output; stderr:\n" .. err)
+	local code, out, err = run(src)
+	test.equal(code, 0, "died (exit " .. code .. "):\n" .. err)
+	test.equal(out, want, "output; stderr:\n" .. err)
 end
 
 -- ============================================================================

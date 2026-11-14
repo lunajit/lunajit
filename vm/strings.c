@@ -118,8 +118,8 @@ static void dropDeadInPlace(void) {
 // string is reachable only from the values that hold it, and an entry whose
 // string nothing reached is dropped before the sweep frees it.  Without this,
 // every string ever created stays resident for the life of the process — the
-// reason a string-churn workload used ~24x the memory of PUC Lua or LuaJIT,
-// all of it dead.
+// reason a string-churn workload used ~24x the memory of PUC Lua or the
+// reference implementation, all of it dead.
 //
 // Until the sweep hook runs, the table still holds entries for dead strings.
 // That is safe because marking has already finished, and because a *new*

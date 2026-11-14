@@ -7,6 +7,9 @@
 
 #include <stddef.h>
 
+#include "gc.h"
+#include "meta.h"
+#include "tables.h"
 #include "value.h"
 
 typedef struct CType CType;
@@ -20,26 +23,12 @@ extern Value globals;        // the globals table
 extern uint32_t globalsVersion;
 extern Value compilerFn;     // the embedded compiler's compile(), or NIL
 
-// Inflates and runs the embedded bundles, once each, on demand.
-void loadJitBundle(void);
+// Runs the embedded compiler bundle, once, on demand.
 void loadCompilerBundle(void);
 
-extern const CType *jitType;  // the jit function struct, registered by ffi.jitbind
-// Non-zero while the JIT or the compiler runs: hot counters reset instead of
-// triggering, so compiling cannot recursively make its own helpers hot.
-extern int jitCompiling;
-void jitSetEnabled(int on);   // jit.on()/jit.off()
-
-// A JIT-compiled function is a struct cdata with this exact layout; the Lua-side
-// jit writes it (see JitFn in src/jit/init.lua), so the field order must not
-// change.
-typedef struct {
-    void *code;
-    Value fallback;
-    const void *consts;
-    int64_t calls;
-    int64_t bails;
-} Jit;
+// Non-zero while the compiler runs: call-depth headroom grows, so compiling
+// from deep inside a program is not a spurious stack overflow.
+extern int compiling;
 
 // The open-upvalue list of every live frame, one per frame slot, indexed by the
 // frame's offset in stack[]/REGS.  A frame's open Upvals are reachable from
@@ -56,69 +45,79 @@ void gcMarkOpenLists(void);
 // protected call started from, so frames below it keep their open lists.
 void closeUpvalsFrom(size_t stackOffset);
 
-// Compiled frames keep their open-upvalue list head in their machine frame
-// (src/jit/emit/init.lua), which a longjmp abandons.  jitRtClosure registers
-// every list it sees; a protected boundary takes a serial before running and
-// closes every list registered after it on error.  The serial orders frames by
-// entry, so lists belonging to frames below the boundary are untouched.
-uint64_t jitOpenMark(void);
-void jitOpenUnwind(uint64_t mark);
-// Retires the registry entry for a machine-frame chain whose ownership has
-// moved (runResume adopts it into the interpreter frame).  Does not close it.
-void jitOpenForgetList(Upval *open);
-
-// Live compiled-frame register roots.  Generated code registers the contiguous
-// range of Value slots its machine frame keeps live; the collector marks them
-// explicitly, so a sanitizer/optimized layout that hides them from the
-// conservative C-stack scan cannot free a live table or closure.
-//
-// Slot layout expected by the API: `regs` points at the lowest-addressed Value
-// of a contiguous run and `nregs` is its length; the call only ever reads
-// regs[0..nregs-1].  Emit's slots descend from slot0 (R[r] at slot0[-r]), so
-// `regs = slot0 - (nregs - 1)` with `nregs = last-register + 2` covers R[0..n]
-// when n is the highest register the frame can hold; passing the machine
-// frame's whole Value-slot area is fine, and non-Value spilt words are ignored
-// by the marker.
-//
-// jitFrameMark() returns the current serial; a protected boundary saves it
-// before entering code and calls jitFrameUnwind(mark) on error to drop frames
-// entered after the boundary.  jitFrameLeave(regs) retires one frame on the
-// normal path and must be called with the same `regs` pointer in the epilogue
-// (before rbp/rsp are restored).  Registration may allocate (catchable
-// "out of memory"); marking never does.
-uint64_t jitFrameMark(void);
-void jitFrameEnter(Value *regs, int nregs);
-void jitFrameLeave(Value *regs);
-void jitFrameUnwind(uint64_t mark);
-
-// One whole-function JIT bail: continue `cl` in the interpreter from op `pc`
-// (1-based, the proto's original pc space) with the register file and open
-// upvalues the machine code was holding.  See runResume().
-typedef struct {
-    Closure *cl;
-    Value *regs;      // ascending: regs[r] is R[r], nregs entries; need not
-                      // alias stack[]
-    int nregs;        // plan.frameReg + 1 (<= REGS)
-    int pc;           // 1-based op in cl->proto->code to resume at
-    Value *va;        // varargs, points after numParams in the original args
-    int nva;
-    int top;          // the frame's `top` value at the bail
-    Upval *open;      // machine frame's open-upvalue chain (may be NULL)
-    Value *ret;       // result buffer, run()'s contract
-    long nres;        // -1 = keep all; otherwise run()'s nres
-} JitResume;
-
-// Resumes a bailed whole-function compile without replaying its completed
-// prefix: allocates a normal frame above stackTop, copies f->regs, adopts
-// f->open (rebinding slots into the new frame), and enters the dispatch loop at
-// f->pc.  Results follow run()'s RET contract.  The caller's JIT stack
-// reservation for the machine frame stays counted; a throw unwinds it through
-// pcall as usual.
-int runResume(const JitResume *f);
-
 // Executes `fn` with `nargs` arguments at `args`, writing at most `nres`
 // results into `ret` (nres < 0 means "all of them") and returning how many
 // results there were.
 int call(Value fn, Value *args, int nargs, Value *ret, int nres);
 
 int run(Closure *cl, Value *args, int nargs, Value *ret, int nres);
+
+// GETTAB/GETFIELD fast path: a plain table, or the common one-level __index
+// chain (instance -> class table).  Returns false to send the caller to
+// tableIndex().
+static inline bool getTabFast(Value t, Value k, Value *out) {
+    if (!isKind(t, O_TAB)) return false;
+    Table *table = asObj(t);
+    Value v = tabGet(table, k);
+    if (!isNil(v)) { *out = v; return true; }
+    if (!table->meta) { *out = NIL; return true; }
+    Value handler = tabGet(table->meta, mmName[MM_INDEX]);
+    if (isKind(handler, O_TAB)) {
+        Table *indexTable = asObj(handler);
+        v = tabGet(indexTable, k);
+        if (!isNil(v) || !indexTable->meta) { *out = v; return true; }
+    }
+    return false;
+}
+
+// SETTAB/SETFIELD fast path: a raw write when the slot already holds a value or
+// no metatable could route the store through __newindex.  Returns false to send
+// the caller to newindex().  always_inline: the dispatch loop's SETTAB/SETFIELD
+// cases are its hottest stores, and gcc -O2 otherwise emits this as a call.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline bool setTabFast(Value t, Value k, Value v) {
+    if (!isKind(t, O_TAB)) return false;
+    Table *table = asObj(t);
+    // tabSet enforces the flags; existing keys stay writable on a sealed table.
+    if (table->flags & (TB_FROZEN | TB_SEALED)) { tabSet(table, k, v); return true; }
+    if (isNil(k) || (isNum(k) && asNum(k) != asNum(k))) { tabSet(table, k, v); return true; }
+    uint32_t ai;
+    if (arrayKey(k, &ai)) {
+        if (ai <= table->alen) {
+            if (!table->meta || !isNil(table->arr[ai - 1])) {
+                gcSet(&table->arr[ai - 1], v);
+                return true;
+            }
+            // A nil slot behind a metatable: the key is absent, so __newindex
+            // decides (unless the key lives in the hash part).
+            if (!isNil(tabGet(table, k))) { tabSet(table, k, v); return true; }
+            return false;
+        }
+        // A plain append with room in the array part needs no tabSet call:
+        // extend the border exactly like tabSet's append path.
+        if (!table->meta && ai == table->alen + 1 && !isNil(v) && ai <= table->acap) {
+            gcSet(&table->arr[ai - 1], v);
+            table->alen = ai;
+            return true;
+        }
+        if (!table->meta || !isNil(tabGet(table, k))) { tabSet(table, k, v); return true; }
+        return false;
+    }
+    if (!table->meta) {
+        // A hash-part write to the globals table can rebind a global, so it
+        // invalidates the TYPEEQ cache.  Array-part writes cannot (the cache's
+        // key is a field name), which is why the check lives here and not
+        // above: it must cost the array-heavy store paths nothing.
+        if (t == globals) globalsVersion++;
+        Value key = normKey(k);
+        if (table->n >= (table->cap + 1) / 2) { tabSet(table, k, v); return true; }
+        Slot *slot = findSlot(table->slots, table->cap, key);
+        if (isNil(slot->key)) { gcSet(&slot->key, key); table->n++; }
+        gcSet(&slot->val, v);
+        return true;
+    }
+    if (!isNil(tabGet(table, k))) { tabSet(table, k, v); return true; }
+    return false;
+}

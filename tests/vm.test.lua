@@ -645,28 +645,6 @@ test.it("nested generic for loops", function()
 	test.equal(eval(ITER .. "local n = 0 for _, a in iter, {1, 2}, 0 do for _, b in iter, {1, 2, 3}, 0 do n = n + 1 end end return n"), 6)
 end)
 
--- B3: TFORCALL + JNIL replace the per-iteration MOVE/CALL/nil-test sequence.
--- These pin the semantics that fusion could get wrong: the exit test is
--- "nil", not "falsy", and the control value is the previous call's first
--- result (false included).
-
-test.it("generic for compiles its iteration to TFORCALL + JNIL", function()
-	local Op = require("lj.compiler.opcode").Op
-	local src = "local t = {} for k, v in pairs(t) do t[k] = v end"
-	local proto = assert(compile(parse(lex(src, "<test>"), "<test>")))
-	local counts = {}
-	for i = 1, proto.opCount do
-		local op = proto.ops[i][1]
-		counts[op] = (counts[op] or 0) + 1
-	end
-	test.equal(counts[Op.TFORCALL], 1, "one fused iterator call")
-	test.equal(counts[Op.JNIL], 1, "one fused nil exit")
-	-- The only loop-metering call left is the iterator; `pairs(t)` itself is a
-	-- one-argument fused call (GETFIELD + MOVE + CALL -> CALL1).
-	test.equal(counts[Op.CALL] or 0, 0, "no separate iterator CALL")
-	test.equal(counts[Op.CALL1], 1, "pairs() uses the fused one-argument call")
-end)
-
 test.it("a false first result keeps a generic for going", function()
 	-- Only nil ends the loop, so the control value becomes false and the
 	-- iterator sees it on the next call.

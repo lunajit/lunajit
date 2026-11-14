@@ -108,7 +108,7 @@ end
 
 --- Escape hatch for the compare-constant opcodes (see OPTIMIZATION_PLAN.md
 --- B2): LJ_NOCMPK=1 compiles every comparison back to LOADK + EQ/LT/LE, so the
---- interpreter and JIT can be A/B measured with identical source.
+--- interpreter can be A/B measured with identical source.
 local cmpK = not os.getenv("LJ_NOCMPK")
 
 local function compileBinaryOp(ctx, node, dst, binop)

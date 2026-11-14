@@ -80,8 +80,8 @@ int cdataCompare(Value x, Value y, int mode);
 
 // Exact conversions.  `cdataToI64` sign/zero-extends integer cdata, converts
 // floating cdata through the C double conversion, and reads a pointer's
-// address.  `ffiNumToI64`/`ffiNumToU64` implement the LuaJIT double conversion
-// rules (out-of-range/NaN to INT64_MIN; uint64 wraps as LuaJIT does).
+// address.  `ffiNumToI64`/`ffiNumToU64` implement the reference double
+// conversion rules (out-of-range/NaN to INT64_MIN; uint64 wraps the same way).
 int64_t cdataToI64(Value v, const char *what);
 uint64_t cdataToU64(Value v, const char *what);
 int64_t ffiNumToI64(double d);

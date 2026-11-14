@@ -12,10 +12,9 @@
 -- LJ_NOOPT=1 disables the pass, so an A/B can attribute a change to it.
 --
 -- The pass is on by default.  It changes the bytecode layout that
--- tests/compiler_golden.test.lua, tests/serialize.test.lua and
--- tests/golden_codegen.test.lua pin, so those tables were re-blessed for B1
--- with a reviewed diff (each pin moves by whole dropped instructions); with
--- LJ_NOOPT=1 they still reproduce the pre-pass bytes.
+-- tests/serialize.test.lua pins, so that table was re-blessed for B1 with a
+-- reviewed diff (each pin moves by whole dropped instructions); with
+-- LJ_NOOPT=1 it still reproduces the pre-pass bytes.
 --
 -- It runs once per proto, not to a fixpoint: jump threading happens before the
 -- dead set is chosen, so a chain collapsed by threading can leave a
@@ -372,8 +371,7 @@ local tabAddFusion = not (os.getenv and os.getenv("LJ_NOTABADD"))
 local mulSetTabFusion = not (os.getenv and os.getenv("LJ_NOMULSETTAB"))
 -- The closures/methods value fusions; LJ_NOUPVADD / LJ_NOFIELDARITH isolate them.
 local upvAddFusion = not (os.getenv and os.getenv("LJ_NOUPVADD"))
--- FIELDADD/FIELDMUL fold the GETFIELD2 pair with its arithmetic; the JIT's
--- luainline pass accepts both shapes, so this is on by default.
+-- FIELDADD/FIELDMUL fold the GETFIELD2 pair with its arithmetic.
 -- LJ_NOFIELDARITH=1 restores the pair for an A/B on one build.
 local fieldArithFusion = not (os.getenv and os.getenv("LJ_NOFIELDARITH"))
 -- NEWTAB2 is off by default: it costs `methods` about 2% wall (two fewer
@@ -394,34 +392,6 @@ local loopBodyFusion = not (os.getenv and os.getenv("LJ_NOLOOPFUSE"))
 -- 131.9M cycles and 408.1M to 392.3M instructions against the plain pairs.
 -- LJ_NOLOOPBODY_STORE=1 restores the pairs for an A/B on one build.
 local loopBodyStoreFusion = not (os.getenv and os.getenv("LJ_NOLOOPBODY_STORE"))
-
--- The interpreter's superinstructions are optimized before the JIT sees them;
--- a JIT-enabled process must keep the historical stream, which is the shape
--- every JIT analysis/emit path and region map was built around.  The no-JIT
--- build and LJ_NOJIT=1 keep all of them.  Host LuaJIT tests do not expose the
--- lj-only `_active` hook, so they continue to exercise the fused stream.
-local function ljJitActive()
-    local g = jit
-    return type(g) == "table" and type(g.version) == "nil"
-        and type(g._active) == "function" and g._active() ~= false
-end
-if ljJitActive() then
-    callFusion = false
-    packFusion = false
-    selfCall1Fusion = false
-    addLoopFusion = false
-    typeEqFusion = false
-    tabAddFusion = false
-    mulSetTabFusion = false
-    upvAddFusion = false
-    fieldArithFusion = false
-    newTab2Fusion = false
-    call0Fusion = false
-    fieldPairFusion = false
-    compareFusion = false
-    loopBodyFusion = false
-    loopBodyStoreFusion = false
-end
 
 --- True when no op after the first in a window of `width` is a jump target.
 ---@param targets table<integer, boolean>
@@ -1246,10 +1216,9 @@ end
 local M = {}
 
 -- Embedded bundles opt in from src/init.lua.  User bytecode keeps the
--- historical instruction stream, so the golden bytecode tests and the JIT's
--- existing op patterns are unchanged.  The call superinstructions above are
--- not behind this flag: they are emitted for every chunk unless LJ_NOCALLFUSE
--- is set.
+-- historical instruction stream, so the golden bytecode tests are unchanged.
+-- The call superinstructions above are not behind this flag: they are emitted
+-- for every chunk unless LJ_NOCALLFUSE is set.
 M.fuseEnabled = false
 
 function M.enableFusion() M.fuseEnabled = true end

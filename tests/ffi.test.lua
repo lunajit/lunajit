@@ -552,21 +552,6 @@ test.it("a foreign finalizer survives allocation during its callback", function(
 end)
 
 -- ============================================================================
--- ffi.jitbind
--- ============================================================================
-
-nativeOnly("ffi.jitbind validates its arguments", function()
-	test.equal(p("select(2, pcall(ffi.jitbind, {}, load('return 1')))", "local ffi = require('ffi')"),
-		"ffi.jitbind expects a struct cdata")
-	test.equal(p("select(2, pcall(ffi.jitbind, cd, 42))",
-		"local ffi = require('ffi') local cd = ffi.struct({ { 'x', ffi.i32 } })()"),
-		"ffi.jitbind expects the jit function struct (code, fallback, consts, calls, bails)")
-	test.equal(p("select(2, pcall(ffi.jitbind, cd, 42))",
-		[==[local ffi = require('ffi') local J = ffi.struct({ { 'a', ffi.ptr }, { 'b', ffi.ptr }, { 'c', ffi.ptr }, { 'd', ffi.i64 }, { 'e', ffi.i64 } }) local cd = J()]==]),
-		"ffi.jitbind expects a closure as the fallback")
-end)
-
--- ============================================================================
 -- ffi.addr
 -- ============================================================================
 

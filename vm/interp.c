@@ -9,10 +9,8 @@
 #include "error.h"
 #include "gc.h"
 #include "interp.h"
-#include "jitruntime.h"
 #include "meta.h"
 #include "natives.h"
-#include "prof.h"
 #include "strings.h"
 #include "tables.h"
 
@@ -30,9 +28,21 @@ Value globals = NIL;
 // set on it, so the TYPEEQ cache can be validated with one compare.
 uint32_t globalsVersion;
 Value compilerFn = NIL;
-const CType *jitType;
+int compiling;
 
 Upval *openLists[MAXFRAMES];
+
+// How many slots of each frame window in stack[] the current occupant has
+// written, indexed like openLists[].  A frame owns a whole REGS window but
+// writes only Proto.numRegs registers plus any all-results/vararg spill; every
+// slot above this mark is dead.  Frame entry clears up to the mark the previous
+// occupant left, because the collector scans the whole window: a stale Value
+// there is not a root, and keeping it alive is observable.  The address of a
+// swept object is reused by the next allocation, so the mark resurrects a new
+// object that merely landed on the same address -- gcstress caught a dead table
+// surviving `keep = nil` because slot 13 of the top-level frame still held the
+// address of a freed stdlib table that a new one had been given.
+static uint16_t frameUsed[MAXFRAMES];
 
 // Constant-key GETFIELD/SELF cache, one entry per bytecode pc (mod the table
 // size) for the whole interpreter; see TabFieldIC in tables.h.  Shared by every
@@ -45,6 +55,13 @@ void gcMarkOpenLists(void) {
     for (size_t i = 0; i < MAXFRAMES; i++)
         for (Upval *upval = openLists[i]; upval; upval = upval->next)
             gcMarkObj(upval);
+}
+
+// Records that the running frame wrote R[0..end).  `end` only ever grows while
+// a frame is running, so one compare covers the hot spill paths.
+static inline void frameWrote(size_t frame, int end) {
+    if ((uint32_t)end > frameUsed[frame / REGS])
+        frameUsed[frame / REGS] = (uint16_t)end;
 }
 
 // GETFIELD/SETFIELD key: the constant index in c.
@@ -145,62 +162,6 @@ static void gcMarkErrFrames(void) {
 
 // Registers the interpreter's mark hooks once, on the first run().
 static int rootsHooked;
-// What runRegion found for a loop back edge.  `jit` is NULL when the slot was
-// just blacklisted; otherwise `cont` is jitRunCode's continuation, and the
-// caller applies its own completion test (the two callers differ on purpose).
-typedef struct {
-    Jit *jit;
-    int cont;
-} RegionRun;
-
-// Charges a region bail to the slot: the profile counter and the permanent
-// blacklist budget, which every completion failure shares.
-static inline void regionBail(Jit *jit) {
-    if (profEnabled) profBail();
-    jit->bails++;
-}
-
-// The region dispatch shared by L_JMP and the numeric-for back edge: pick the
-// compiled region that owns thisPc, blacklist a slot whose bail budget is spent,
-// and run it.  `ef->ip` becomes the current instruction first, so a traceback
-// from inside the code points at the back edge (V12).  `floopA` is the FLOOP's
-// register base for profile attribution, or -1 for a plain JMP.  Returns false
-// when no region owns the pc, so the caller counts a hot tick instead.
-// always_inline: this is the back-edge fast path, and the constant floopA lets
-// the JMP call site drop the profile block entirely.
-#if defined(__GNUC__)
-__attribute__((always_inline))
-#endif
-static inline bool runRegion(Closure *cl, Proto *proto, int thisPc, Value *regs,
-                             ErrFrame *ef, const uint8_t *curIp, int floopA,
-                             RegionRun *run) {
-    int which;
-    if (isKind(proto->region, O_CD) && proto->regionPc == thisPc) which = 0;
-    else if (isKind(proto->region2, O_CD) && proto->regionPc2 == thisPc) which = 1;
-    else return false;
-    Value reg = which ? proto->region2 : proto->region;
-    Jit *jit = (Jit *)((CData *)asObj(reg))->data;
-    if (jit->bails > JIT_MAX_BAILS) {
-        if (which) proto->region2 = FALSE; else proto->region = FALSE;
-        run->jit = NULL;
-        return true;
-    }
-    if (profEnabled && floopA >= 0 &&
-        isNum(regs[floopA]) && isNum(regs[floopA + 1]) && isNum(regs[floopA + 2])) {
-        // attribute the region's body ops to the proto's pcs
-        double fin = asNum(regs[floopA + 1]), step = asNum(regs[floopA + 2]);
-        double it = asNum(regs[floopA]);
-        uint64_t iters = 1;
-        if (step > 0 && it <= fin) iters = (uint64_t)((fin - it) / step) + 1;
-        else if (step < 0 && it >= fin) iters = (uint64_t)((it - fin) / (-step)) + 1;
-        profRegion(proto, thisPc, iters);
-    }
-    ef->ip = curIp;
-    run->jit = jit;
-    run->cont = jitRunCode(jit, cl, regs, 0, regs, 0);
-    return true;
-}
-
 // One `x <op> K[k]` step as an expression, following ARITHK exactly: the
 // numeric fast path, then coerce (which also covers cdata operands, whose
 // result arithResult wraps), then the metamethod.  The metamethod index lines
@@ -375,6 +336,52 @@ static inline bool tabArraySet(Value t, Value k, Value v) {
 static Value tabIndexSlow(Value t, Value k);
 static void tabSetSlow(Value t, Value k, Value v);
 
+// One byte of a `uint8_t *` cdata at a numeric index, for GETTAB's fast path.
+static bool getByteCdata(Value t, Value k, Value *out) {
+    if (!isKind(t, O_CD) || !isNum(k)) return false;
+    CData *cdata = asObj(t);
+    if (cdata->ct->ct != CT_PTR || !cdata->ct->base || cdata->ct->base->ct != CT_U8) return false;
+    double d = asNum(k);
+    // Reject NaN, negative and out-of-range keys before the cast: the cast is
+    // undefined for them, and no byte index can reach that far.
+    if (!(d >= 0 && d < 9007199254740992.0)) return false;
+    int64_t i = (int64_t)d;
+    if ((double)i != d) return false;
+    void *p;
+    memcpy(&p, cdata->data, sizeof p);   // 4 bytes on wasm32, 8 on LP64
+    *out = num((double)((uint8_t *)p)[i]);
+    return true;
+}
+
+// R[b] .. R[c], with the metamethod and the error order CONCAT has always had.
+static Value concatValues(Value x, Value y) {
+    char xbuf[32], ybuf[32];
+    uint32_t xlen, ylen;
+    if ((!isNum(x) && !isKind(x, O_STR) && !isKind(x, O_CD)) ||
+        (!isNum(y) && !isKind(y, O_STR) && !isKind(y, O_CD)))
+        return metaBin(MM_CONCAT, x, y, "attempt to concatenate a non-string value");
+    const char *xs = toStr(x, xbuf, &xlen), *ys = toStr(y, ybuf, &ylen);
+    // The common short concatenation builds in a stack buffer.
+    char small[64];
+    char *buf = xlen + ylen + 1 <= sizeof small ? small : malloc(xlen + ylen + 1);
+    if (!buf) fail("out of memory");
+    memcpy(buf, xs, xlen);
+    memcpy(buf + xlen, ys, ylen);
+    Value v = newStr(buf, xlen + ylen);
+    if (buf != small) free(buf);
+    return v;
+}
+
+// #x for a non-string x: __len first, then a table's border, else an error.
+static Value lenValue(Value x) {
+    Value handler = getmeta(x, MM_LEN);
+    if (!isNil(handler)) return call1(handler, x, x);
+    if (isKind(x, O_STR)) return num(((Str *)asObj(x))->len);
+    if (isKind(x, O_TAB)) return num(tabLen(asObj(x)));
+    fail("attempt to get length of a non-string/table value");
+    return NIL;   // unreachable: fail longjmps
+}
+
 // TYPEEQ's view of the global `type`: which value _G["type"] resolves to, and
 // whether it is the registered native.  Validated by globalsVersion, so a
 // rebinding (or a metatable on _G) costs a re-resolution on the next compare
@@ -418,8 +425,7 @@ static Value typeEqSlow(Value arg) {
 // inside it, and the fib benchmark changes by several percent when it does.
 static Value fieldLookup(Value t, Value k, uint32_t pc, const uint8_t *code);
 
-static int runEngine(Closure *cl, Value *args, int nargs, Value *ret, int nres,
-                     const JitResume *resume) {
+static int runEngine(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
     Proto *p = cl->proto;
     if (stackTop + REGS > STACK) fail("stack overflow");
 
@@ -433,39 +439,23 @@ static int runEngine(Closure *cl, Value *args, int nargs, Value *ret, int nres,
     int depth = 0;
     stackTop += REGS;
 
-    // Only the registers the compiler says the chunk can touch need clearing;
-    // numRegs == 0 means an image without the field.
+    // Clear the registers the compiler says the chunk can touch; numRegs == 0
+    // means an image without the field.  A previous frame at this offset may
+    // have written further (all-results spills, or simply a bigger proto), and
+    // the collector scans the whole window, so clear up to its mark as well.
     int nregs = p->numRegs ? p->numRegs : REGS;
+    int clear = frameUsed[frame / REGS] > nregs ? frameUsed[frame / REGS] : nregs;
+    frameUsed[frame / REGS] = (uint16_t)nregs;
     Value *va;
     int nva, top;
-    if (!resume) {
-        for (int i = 0; i < nregs; i++) R[i] = NIL;
-        R[0] = globals;
-        int numParams = p->numParams;
-        for (int i = 0; i < numParams && i < nargs; i++) R[i + 1] = args[i];
-        // Extra arguments stay in the caller's frame, which outlives this one.
-        va = args + numParams;
-        nva = nargs > numParams ? nargs - numParams : 0;
-        top = 0;
-    } else {
-        // Resume from a whole-function JIT bail: the machine frame's registers
-        // are the authoritative state, including the completed prefix's side
-        // effects in its locals.  Copy them into the fresh frame instead of
-        // replaying the prefix.
-        if (resume->pc < 1 || resume->pc > p->numOps)
-            fail("invalid resume pc");
-        int copy = resume->nregs;
-        if (copy < 0 || copy > REGS || (copy && !resume->regs))
-            fail("invalid resume registers");
-        for (int i = 0; i < copy; i++) R[i] = resume->regs[i];
-        // Slots the compiled frame never wrote are dead; clear them as a
-        // normal frame entry would.
-        for (int i = copy; i < nregs; i++) R[i] = NIL;
-        R[0] = globals;
-        va = resume->va;
-        nva = resume->nva;
-        top = resume->top;
-    }
+    for (int i = 0; i < clear; i++) R[i] = NIL;
+    R[0] = globals;
+    int numParams = p->numParams;
+    for (int i = 0; i < numParams && i < nargs; i++) R[i + 1] = args[i];
+    // Extra arguments stay in the caller's frame, which outlives this one.
+    va = args + numParams;
+    nva = nargs > numParams ? nargs - numParams : 0;
+    top = 0;
 
     // The open-upvalue list head lives in this frame's slice of the global
     // openLists array, not in a local: an Upval on the list is reachable from
@@ -478,26 +468,6 @@ static int runEngine(Closure *cl, Value *args, int nargs, Value *ret, int nres,
     // closeUpvalsFrom after an unwind (its Upvals may already be swept).
     callStates[frame / REGS].open = NULL;
     Upval *open = NULL;
-    if (resume && resume->open) {
-        // Ownership of the machine frame's chain moves to this interpreter
-        // frame: rebind each slot that points into the copied register buffer
-        // and publish the chain here, so CLOSE/RET and the collector see it.
-        // The machine head must stop being a registered JIT-owned list.
-        jitOpenForgetList(resume->open);
-        uintptr_t base = (uintptr_t)resume->regs;
-        uintptr_t limit = base + (uintptr_t)resume->nregs * sizeof(Value);
-        for (Upval *upval = resume->open; upval; ) {
-            Upval *next = upval->next;
-            uintptr_t slot = (uintptr_t)upval->slot;
-            if (resume->regs && slot >= base && slot < limit &&
-                (slot - base) % sizeof(Value) == 0)
-                upval->slot = &R[(slot - base) / sizeof(Value)];
-            upval->next = open;
-            open = upval;
-            upval = next;
-        }
-        *openCell = open;
-    }
     if (!rootsHooked) {
         rootsHooked = 1;
         gcAtMark(gcMarkOpenLists);
@@ -508,13 +478,13 @@ static int runEngine(Closure *cl, Value *args, int nargs, Value *ret, int nres,
     const uint8_t *code = p->code;
     // ip points at the next instruction; jumps advance it by offset*4, and the
     // targets are validated when the bytecode is read.
-    const uint8_t *ip = resume ? code + (size_t)(resume->pc - 1) * 4 : code;
+    const uint8_t *ip = code;
     int nout = 0;
 
     // This frame's traceback record is a local, and only this frame's: an inline
     // call keeps its record in the CallState slot it pushes, and `curEf` is the
     // one that is running.
-    ErrFrame ef = { errTop, cl, resume ? ip : NULL };
+    ErrFrame ef = { errTop, cl, NULL };
     ErrFrame *curEf = &ef;
     errTop = &ef;
 
@@ -577,7 +547,6 @@ static int runEngine(Closure *cl, Value *args, int nargs, Value *ret, int nres,
     do {                                                        \
         i = ip; ip += 4;                                        \
         a = i[1]; b = i[2]; c = i[3];                           \
-        profExec(p, i[0], (uint32_t)CURPC);                     \
         goto *dispatch[i[0]];                                   \
     } while (0)
 
@@ -612,7 +581,7 @@ L_NEWTAB: {
             R[a] = obj(newTablePrealloc(b, c));
             NEXT();
         }
-L_LEN: curEf->ip = i; R[a] = isKind(R[b], O_STR) ? num(((Str *)asObj(R[b]))->len) : jitRtLen(R[b]); NEXT();
+L_LEN: curEf->ip = i; R[a] = isKind(R[b], O_STR) ? num(((Str *)asObj(R[b]))->len) : lenValue(R[b]); NEXT();
 L_NOT: R[a] = boo(isFalsy(R[b])); NEXT();
 L_UNM: {
     	        double x;
@@ -743,7 +712,7 @@ L_BXOR: BITOP(x ^ y)
 L_SHL: BITOP((int64_t)((uint64_t)x << (y & 63)))
 L_SHR: BITOP((int64_t)((uint64_t)x >> (y & 63)))
 L_SAR: BITOP(x >> (y & 63))
-L_CONCAT: curEf->ip = i; R[a] = jitRtConcat(R[b], R[c]); NEXT();
+L_CONCAT: curEf->ip = i; R[a] = concatValues(R[b], R[c]); NEXT();
 L_EQ: CMPEQ(R[c])
 L_EQK: CMPEQ(p->consts[c])
 L_LT: CMPLT(R[c])
@@ -752,29 +721,7 @@ L_LE: CMPLE(R[c])
 L_LEK: CMPLE(p->consts[c])
 L_JMP: {
             uint16_t bc = (uint16_t)b | ((uint16_t)c << 8);
-            int16_t off = (int16_t)bc;
-            // A backwards jump is a while/repeat back edge: the same hot-loop
-            // trigger the numeric-for ops use.
-            // The flag is read directly: jitOn() is an out-of-line call in
-            // every build, and a back edge is the wrong place to pay one.
-            if (jitEnabled && off < 0) {
-                Proto *proto = cl->proto;
-                int thisPc = CURPC;
-                RegionRun run;
-                if (runRegion(cl, proto, thisPc, R, curEf, i, -1, &run)) {
-                    if (run.jit) {
-                        int cont = run.cont;
-                        // The region runs the loop to completion and returns the
-                        // pc after the loop, or <= 0 after a guard failure.
-                        ip = code + (size_t)(cont > 0 ? cont - 1 : thisPc) * 4;
-                        if (cont <= 0) regionBail(run.jit);
-                        NEXT();
-                    }
-                } else if ((isNil(proto->region) || isNil(proto->region2)) && jitTick(cl)) {
-                    jitHotLoop(cl, thisPc, R, proto->numRegs ? proto->numRegs : REGS);
-                }
-            }
-            ip += off * 4;
+            ip += (int16_t)bc * 4;
             NEXT();
         }
 L_JF: {
@@ -797,41 +744,13 @@ L_CALL: {
             int want = c ? c - 1 : -1;
             if (a + 1 + callArgs > REGS) fail("too many arguments");
             int got;
+            int wrote = 0;
             Value fn = R[a];
             if (isKind(fn, O_CLO)) {
                 Closure *callee = asObj(fn);
                 Proto *calleeProto = callee->proto;
-                // While the JIT is off, nothing here can run or compile machine
-                // code, so the whole probe is skipped: no proto->jit load, no
-                // compiled-code test and no jitTick() call per call.  With the
-                // JIT on, the uncompiled proto is still the one tested first.
-                if (jitEnabled) {
-                    Value jitValue = calleeProto->jit;
-                    if (jitValue != NIL && isKind(jitValue, O_CD)) {
-                        Jit *jit = NULL;
-                        // "All results" still has to stop at the frame end: the
-                        // machine code writes into R[a..], so bound the count it
-                        // may place there.  `want` keeps its meaning below (a
-                        // negative value updates the frame top).
-                        int jitWant = want >= 0 ? want : REGS - a;
-                        got = jitTryRun(fn, &R[a + 1], callArgs, &R[a], jitWant, &jit);
-                        if (got >= 0) {
-                            if (got > jitWant) got = jitWant;
-                            if (profEnabled) profJitCall();
-                            goto callDone;
-                        }
-                        // The bail is charged exactly as callJit charges it.
-                        // The code already ran, so interpret instead of asking
-                        // for it again.
-                        if (got == JIT_BAIL && jit->bails <= JIT_MAX_BAILS) jit->bails++;
-                    } else if (jitValue == NIL && jitTick(callee)) {
-                        jitHot(callee, 0, &R[a + 1], callArgs);
-                    }
-                }
                 {
-                    // Inline: no C call and no run() re-entry.  The hot counter
-                    // still runs, so a closure that becomes hot is dispatched
-                    // through machine code from its next call on.
+                    // Inline: no C call and no run() re-entry.
                     if (stackTop + REGS > STACK) fail("stack overflow");
                     CallState *s = &st[depth++];
                     s->cl = cl; s->p = p; s->ip = ip;
@@ -847,13 +766,17 @@ L_CALL: {
                     // One pass over the new frame's registers: the arguments
                     // land in R[1..], everything above them is cleared.  The
                     // separate clear-then-copy paid two stores per parameter.
+                    // The clear reaches the previous occupant's mark, so no
+                    // stale Value survives into this window.
                     int calleeRegs = p->numRegs ? p->numRegs : REGS;
+                    int clear = frameUsed[frame / REGS] > calleeRegs ? frameUsed[frame / REGS] : calleeRegs;
+                    frameUsed[frame / REGS] = (uint16_t)calleeRegs;
                     int calleeParams = p->numParams;
                     int ncopy = callArgs < calleeParams ? callArgs : calleeParams;
                     R[0] = globals;
                     int j = 0;
                     for (; j < ncopy; j++) R[j + 1] = argp[j];
-                    for (; j < calleeRegs - 1; j++) R[j + 1] = NIL;
+                    for (; j < clear - 1; j++) R[j + 1] = NIL;
                     // Extra arguments stay in the caller's frame, which outlives
                     // the callee.
                     va = argp + calleeParams;
@@ -882,16 +805,23 @@ L_CALL: {
                 if (((Native *)asObj(fn))->flags & NAT_RESULT_CAP)
                     nativeRetCap = REGS - a;
                 got = ((Native *)asObj(fn))->fn(&R[a + 1], callArgs, &R[a]);
+                // A variable-result native may have written more than `want`;
+                // those slots are dead but must still be cleared by the next
+                // frame at this offset, so record the real extent.
+                wrote = got;
                 if (want >= 0 && got > want) got = want;
             } else {
                 // The destination ends at R[REGS-1]; callBound checks both the
                 // bounded and the all-results shape against that (P0-16).
                 got = callBound(fn, &R[a + 1], callArgs, &R[a], want, REGS - a);
+                wrote = got;
             }
-callDone:
             if (a + got > REGS) fail("too many results");
             if (want < 0) top = a + got;
             else for (int j = got; j < want; j++) R[a + j] = NIL;
+            // Results above the proto's register count (an all-results call)
+            // are part of this frame's window until the next frame reuses it.
+            frameWrote(frame, a + wrote);
             NEXT();
         }
 L_TFORCALL: {
@@ -908,21 +838,6 @@ L_TFORCALL: {
             if (isKind(fn, O_CLO)) {
                 Closure *callee = asObj(fn);
                 Proto *calleeProto = callee->proto;
-                if (jitEnabled) {
-                    Value jitValue = calleeProto->jit;
-                    if (jitValue != NIL && isKind(jitValue, O_CD)) {
-                        Jit *jit = NULL;
-                        got = jitTryRun(fn, &R[a + 1], 2, &R[b], want, &jit);
-                        if (got >= 0) {
-                            if (got > want) got = want;
-                            if (profEnabled) profJitCall();
-                            goto tforDone;
-                        }
-                        if (got == JIT_BAIL && jit->bails <= JIT_MAX_BAILS) jit->bails++;
-                    } else if (jitValue == NIL && jitTick(callee)) {
-                        jitHot(callee, 0, &R[a + 1], 2);
-                    }
-                }
                 {
                     // Same inline-frame path as CALL, with the fixed two
                     // arguments and the results landing on the loop variables.
@@ -939,12 +854,14 @@ L_TFORCALL: {
                     p = calleeProto;
                     cl = callee;
                     int calleeRegs = p->numRegs ? p->numRegs : REGS;
+                    int clear = frameUsed[frame / REGS] > calleeRegs ? frameUsed[frame / REGS] : calleeRegs;
+                    frameUsed[frame / REGS] = (uint16_t)calleeRegs;
                     int calleeParams = p->numParams;
                     int ncopy = 2 < calleeParams ? 2 : calleeParams;
                     R[0] = globals;
                     int j = 0;
                     for (; j < ncopy; j++) R[j + 1] = argp[j];
-                    for (; j < calleeRegs - 1; j++) R[j + 1] = NIL;
+                    for (; j < clear - 1; j++) R[j + 1] = NIL;
                     va = argp + calleeParams;
                     nva = 2 > calleeParams ? 2 - calleeParams : 0;
                     open = NULL;
@@ -962,8 +879,8 @@ L_TFORCALL: {
             } else {
                 got = callBound(fn, &R[a + 1], 2, &R[b], want, REGS - b);
             }
-tforDone:
             for (int j = got; j < want; j++) R[b + j] = NIL;
+            frameWrote(frame, b + got);
             NEXT();
         }
 L_JNIL: {
@@ -1053,6 +970,9 @@ L_RET: {
                 if (open) *openCell = open;
                 va = s->va; nva = s->nva;
                 top = s->top;
+                // An all-results return wrote the callee's results past the
+                // caller's proto register count; `top` now brackets them.
+                frameWrote(frame, top);
                 // The head of the chain must be the caller's record, or the next
                 // call in the caller would link its own record to the callee's,
                 // which has already returned.  This frame's record points at it.
@@ -1127,6 +1047,7 @@ L_VARARG: {
             if (a + want > REGS) fail("too many varargs");
             for (int j = 0; j < want; j++) R[a + j] = j < nva ? va[j] : NIL;
             if (!b) top = a + nva;
+            frameWrote(frame, a + want);
             NEXT();
         }
 L_FPREP: {
@@ -1143,36 +1064,10 @@ L_FPREP: {
             }
             NEXT();
         }
-// The shared back-edge of the numeric-for ops: run a compiled region when one
-// owns this loop, count towards compilation otherwise, then jump.  The jump
-// target was validated when the bytecode was read.
+// The shared back-edge of the numeric-for ops: jump by `bc`, a signed 16-bit
+// instruction offset.  The jump target was validated when the bytecode was
+// read.
 #define LOOP_BACKEDGE(bc) do {                                         \
-            if (jitEnabled) {                                          \
-                curEf->ip = i;                                          \
-                int thisPc = CURPC;                                     \
-                Proto *proto = cl->proto;                               \
-                RegionRun run;                                          \
-                if (runRegion(cl, proto, thisPc, R, curEf, i, a, &run)) { \
-                    if (run.jit) {                                      \
-                        int cont = run.cont;                            \
-                        if (cont > 0) {                                 \
-                            /* completion returns the pc after the FLOOP; any */ \
-                            /* other pc is a bail, and has to be counted here */ \
-                            /* or a region that fails every iteration is never */ \
-                            /* blacklisted.                                 */ \
-                            if (cont != thisPc + 2) regionBail(run.jit); \
-                            ip = code + (size_t)(cont - 1) * 4; NEXT();  \
-                        }                                               \
-                        regionBail(run.jit);                            \
-                        /* resume at the FPREP, which precedes the body */ \
-                        ip = i + (int64_t)(int16_t)(bc) * 4;            \
-                        NEXT();                                         \
-                    }                                                   \
-                } else if ((isNil(proto->region) || isNil(proto->region2)) && jitTick(cl)) { \
-                    jitHotLoop(cl, thisPc, R,                           \
-                        proto->numRegs ? proto->numRegs : REGS);        \
-                }                                                       \
-            }                                                           \
             ip += (int16_t)(bc) * 4;                                    \
             NEXT();                                                     \
         } while (0)
@@ -1707,13 +1602,7 @@ done:
 }
 
 int run(Closure *cl, Value *args, int nargs, Value *ret, int nres) {
-    return runEngine(cl, args, nargs, ret, nres, NULL);
-}
-
-int runResume(const JitResume *f) {
-    if (!f || !f->cl) fail("invalid resume frame");
-    if (f->nres < -1 || f->nres > REGS) fail("invalid resume result count");
-    return runEngine(f->cl, NULL, 0, f->ret, (int)f->nres, f);
+    return runEngine(cl, args, nargs, ret, nres);
 }
 
 // See the declaration above: the fused ops' field lookup, kept out of run().

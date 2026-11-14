@@ -46,10 +46,3 @@ NAT_PUB(nativeFfiCTypeof);
 NAT_PUB(nativeFfiCTypeInfo);
 NAT_PUB(nativeFfiFieldOffset);
 #endif
-
-// jit_natives.c
-NAT_PUB(nativeJitOn);
-NAT_PUB(nativeJitOff);
-NAT_PUB(nativeJitRt);
-NAT_PUB(nativeJitBind);
-NAT_PUB(nativeJitIndex);

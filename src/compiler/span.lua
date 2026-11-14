@@ -4,7 +4,7 @@ local span = {}
 
 -- Captured at load time from the table the standard library stashed before any
 -- user code ran: user code can shadow math.floor while the compiler is running
--- (jit.compile of source), and the encoded bytes must not change.
+-- (compiling source at run time), and the encoded bytes must not change.
 local rawmath = package.loaded and package.loaded["lj.rawmath"] or math
 local floor, ceil = rawmath.floor, rawmath.ceil
 

@@ -46,9 +46,9 @@ end
 
 -- An independent decoder for the debug table, written against the format
 -- documentation in Proto:serialize rather than against its encoder.  The
--- debug table is run-length encoded and every consumer (vm/bytecode.c,
--- src/jit/bytecode.lua) decodes it separately, so a round-trip through a
--- second implementation is the only check that all three agree.
+-- debug table is run-length encoded and the VM (vm/bytecode.c) decodes it
+-- separately, so a round-trip through a second implementation is the only
+-- check that both agree.
 ---
 --- Decodes every proto's (line, col) table from a serialized proto body,
 --- returning them in read order.

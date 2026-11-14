@@ -35,8 +35,8 @@ M.KNOWN = {
 	["ffi.cdef"] = true,
 	["ffi.callback"] = true,
 	["ffi.vararg"] = true,
+	lj = true,
 	jit = true,
-	["jit.region"] = true,
 	["jit.trace"] = true,
 }
 
@@ -145,8 +145,8 @@ function M.source()
 	lines[#lines + 1] = "report('ffi.cdef', type(lj) ~= 'table' and type(ffi) == 'table' and type(ffi.cdef) == 'function')"
 	lines[#lines + 1] = "report('ffi.callback', type(lj) ~= 'table' and type(ffi) == 'table' and type(ffi.cdef) == 'function' and type(ffi.cast) == 'function')"
 	lines[#lines + 1] = "report('ffi.vararg', type(lj) ~= 'table' and type(ffi) == 'table' and type(ffi.cdef) == 'function')"
+	lines[#lines + 1] = "report('lj', type(lj) == 'table')"
 	lines[#lines + 1] = "report('jit', type(jit) == 'table')"
-	lines[#lines + 1] = "report('jit.region', type(lj) == 'table' and type(jit) == 'table' and type(jit._compileProto) == 'function')"
 	lines[#lines + 1] = "report('jit.trace', jit_util_ok == true)"
 
 	return table.concat(lines, "\n") .. "\n"

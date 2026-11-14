@@ -3,7 +3,6 @@
 #include "gc.h"
 #include "interp.h"
 #include "meta.h"
-#include "prof.h"
 #include "strings.h"
 #include "tables.h"
 
@@ -49,7 +48,6 @@ Value call1(Value fn, Value a, Value b) {
 }
 
 Value tableIndex(Value t, Value k) {
-    if (profEnabled) profSlow(SLOW_INDEX);
     for (int depth = 0; depth < 64; depth++) {
         if (isKind(t, O_TAB)) {
             Value v = tabGet(asObj(t), k);
@@ -71,7 +69,6 @@ Value tableIndex(Value t, Value k) {
 }
 
 void newindex(Value t, Value k, Value v) {
-    if (profEnabled) profSlow(SLOW_NEWINDEX);
     for (int depth = 0; depth < 64; depth++) {
         if (!isKind(t, O_TAB)) {
             if (isKind(t, O_CD) || isKind(t, O_CDV)) {
@@ -96,7 +93,6 @@ void newindex(Value t, Value k, Value v) {
 
 // Binary metamethod fallback: whichever operand defines it wins.
 Value metaBin(int mm, Value x, Value y, const char *what) {
-    if (profEnabled) profSlow(SLOW_METABIN);
     Value h = getmeta(x, mm);
     if (isNil(h)) h = getmeta(y, mm);
     if (isNil(h)) fail(what);

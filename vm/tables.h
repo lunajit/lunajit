@@ -19,7 +19,7 @@ Table *newTablePrealloc(uint32_t arraySize, uint32_t hashSize);
 // it refuses to append a nil, so one nil among a literal's fields would push
 // that field and every field after it into the hash part.  `src` points at
 // R[1]'s value and `stride` reaches R[2], R[3], ...: +1 for the interpreter's
-// ascending registers, -1 for the JIT's descending frame slots.
+// ascending registers.
 void tabSetListPrefix(Table *t, const Value *src, int n, int stride);
 
 void tabSet(Table *t, Value key, Value v);

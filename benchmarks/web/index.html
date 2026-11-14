@@ -71,7 +71,7 @@
       <div class="method-body">
         <p>Each case is a self-contained Lua body. The runner calibrates an iteration count to the case target, discards warm-up runs, and records the median of measured runs. Time is CPU time inside the VM and is shown as nanoseconds per declared unit. Instruction counts come from <code>perf stat -e instructions:u</code>; they are user-mode instructions for the whole child process minus a startup baseline.</p>
         <p>Ratios in tooltips compare engines for the same case and variant. Unsupported cells are omitted, and measurements below a plausible clock floor are marked invalid instead of being plotted as zero. The chart is logarithmic, so equal visual distances are equal ratios, not equal absolute costs.</p>
-        <p>JIT and interpreter lanes are separate: <code>lj</code>, <code>lj-int</code> (LJ_NOJIT=1), <code>luajit</code>, <code>luajit-int</code> (<code>-j off</code>), and <code>lua</code> 5.4. The runner records runtime versions, commit, host, and raw samples in the JSON files linked above.</p>
+        <p>Tier lanes are separate: <code>lj</code> (default tier), <code>lj-rbo</code> (LJ_TIER=1, RBO tier), <code>lj-int</code> (LJ_TIER=0, interpreter), <code>luajit</code>, <code>luajit-int</code> (<code>-j off</code>), and <code>lua</code> 5.4. The runner records runtime versions, commit, host, and raw samples in the JSON files linked above.</p>
       </div>
     </details>
 

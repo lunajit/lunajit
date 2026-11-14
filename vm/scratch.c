@@ -1,8 +1,6 @@
-// lj — the interpreter-only build's marshalling pool.
+// lj — the marshalling pool.
 //
-// The implementation is the shared fragment in scratch_impl.h; the JIT build
-// gets the same definitions inside jitcall.c so jitRtCall and the pool stay in
-// one translation unit.
+// The implementation is the shared fragment in scratch_impl.h.
 
 #include <stdlib.h>
 

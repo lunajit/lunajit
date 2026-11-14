@@ -1,4 +1,4 @@
-// lj — the shared marshalling pool (see scratchEnter in jitcall.c).
+// lj — the shared marshalling pool (see scratchEnter in scratch.c).
 
 #pragma once
 
