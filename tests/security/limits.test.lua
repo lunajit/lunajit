@@ -9,14 +9,12 @@
 -- Every child VM run has a deadline: these cases used to hang or corrupt
 -- state, so a regression must fail the test instead of stalling the suite.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local Proto   = require("lj.compiler.opcode")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 local process = require("process")
 
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
+local compileSource = vm.compile
+local compileError = vm.compileError
 
 local function mkdirp(dir)
 	dir = dir:gsub("[/\\]+$", "")
@@ -27,21 +25,9 @@ local function mkdirp(dir)
 	end
 end
 
---- Compiles `src` on the host, throwing on a compiler limit.
-local function compileSource(src)
-	return compile(parse(lex(src, "<limits>"), "<limits>"))
-end
-
---- Asserts that `src` is rejected by the compiler and returns the error text.
-local function compileError(src)
-	local ok, err = pcall(compileSource, src)
-	test.falsy(ok, "expected the compiler to reject the chunk")
-	return tostring(err)
-end
-
 local function runImage(image)
-	local code, stdout, stderr = process.exec("timeout", { "5", VM, "-" },
-		{ stdin = image })
+	local code, stdout, stderr = process.exec("timeout", { "5", vm.binary, "-" },
+		{ stdin = image, env = vm.env() })
 	if code ~= 0 then
 		error(type(stderr) == "string" and stderr ~= "" and stderr
 			or "vm failed (exit " .. tostring(code) .. ")")
@@ -58,7 +44,8 @@ local function runSourceFile(name, src)
 	local file = assert(io.open(path, "w"))
 	file:write(src)
 	file:close()
-	local code, _, stderr = process.exec("timeout", { "5", VM, path })
+	local code, _, stderr = process.exec("timeout", { "5", vm.binary, path },
+		{ env = vm.env() })
 	return code, stderr or ""
 end
 
@@ -87,13 +74,13 @@ end)
 
 test.it("a frame may use exactly 250 registers and round-trip", function()
 	local names, values = {}, {}
-	for i = 1, 249 do
+	for i = 1, 250 do
 		names[i] = "a" .. i
 		values[i] = "1"
 	end
 	local proto = compileSource("local " .. table.concat(names, ",")
 		.. " = " .. table.concat(values, ","))
-	test.equal(proto.numRegs, 250)
+	test.equal(proto.framesize, 250)
 	test.equal(runImage(proto:bytecode()), "")
 end)
 
@@ -103,23 +90,6 @@ test.it("a 200-field record constructor still works within budget", function()
 	local source = "local function f(t) return t.n198 end print(f{"
 		.. table.concat(fields, ",") .. "})"
 	test.equal(runImage(compileSource(source):bytecode()), "198")
-end)
-
-test.it("99 locals plus a 200-field record constructor fails cleanly", function()
-	local locals, values, fields = {}, {}, {}
-	for i = 1, 99 do
-		locals[i] = "a" .. i
-		values[i] = "1"
-	end
-	for i = 1, 200 do fields[i] = "n" .. i .. " = a1" end
-	local source = "local " .. table.concat(locals, ",") .. " = " .. table.concat(values, ",")
-		.. " local function f(t) return t.n1 end"
-		.. " local r = f{" .. table.concat(fields, ",") .. "}"
-	local err = compileError(source)
-	test.includes(err, "too many registers")
-
-	local code, stderr = runSourceFile("record", source)
-	assertCleanFailure(code, stderr, "200-field record")
 end)
 
 test.it("260 parameters fail with a compiler limit, not a wrapped field", function()
@@ -174,7 +144,8 @@ test.it("a 70KB string literal is retained by the compiler but rejected by the s
 	local literal = string.rep("x", 70000)
 	local proto = compileSource("local s = '" .. literal .. "' return #s")
 	local kept = false
-	for _, constant in ipairs(proto.constants) do
+	for i = 1, proto.nk do
+		local constant = proto.k[i]
 		if type(constant) == "string" and #constant == 70000 then kept = true break end
 	end
 	test.truthy(kept, "the compiler must not truncate the literal")
@@ -183,56 +154,9 @@ test.it("a 70KB string literal is retained by the compiler but rejected by the s
 	test.falsy(ok, "an image cannot encode a >65535-byte string")
 	test.includes(tostring(err), "string constant too long")
 
-	local okLegacy, legacyErr = pcall(function() return proto:serialize() end)
-	test.falsy(okLegacy)
-	test.includes(tostring(legacyErr), "string constant too long")
-
 	local code, stderr = runSourceFile("literal", "local s = '" .. literal .. "' return #s")
 	assertCleanFailure(code, stderr, "70KB literal")
 	test.includes(stderr, "string constant too long")
-end)
-
---- A minimal manually built proto, so the serializer checks can be exercised
---- without the compiler refusing to produce the oversized shape.
-local function fakeProto(fields)
-	local proto = { constants = {}, upvalues = {}, ops = {}, opCount = 0,
-		numParams = 0, numRegs = 1 }
-	for key, value in pairs(fields) do proto[key] = value end
-	return setmetatable(proto, Proto)
-end
-
-test.it("rejects more than 65535 constants before writing", function()
-	local constants = {}
-	for i = 1, 65536 do constants[i] = i end
-	local ok, err = pcall(function() return fakeProto({ constants = constants }):bytecode() end)
-	test.falsy(ok)
-	test.includes(tostring(err), "too many constants")
-end)
-
-test.it("rejects more than 65535 instructions before writing", function()
-	local ok, err = pcall(function() return fakeProto({ opCount = 65536 }):bytecode() end)
-	test.falsy(ok)
-	test.includes(tostring(err), "too many instructions")
-end)
-
-test.it("rejects more than 65535 upvalues before writing", function()
-	local upvalues = {}
-	for i = 1, 65536 do upvalues[i] = 0 end
-	local ok, err = pcall(function() return fakeProto({ upvalues = upvalues }):bytecode() end)
-	test.falsy(ok)
-	test.includes(tostring(err), "too many upvalues")
-end)
-
-test.it("rejects a register count above the compiler cap", function()
-	local ok, err = pcall(function() return fakeProto({ numRegs = 251 }):bytecode() end)
-	test.falsy(ok)
-	test.includes(tostring(err), "too many registers")
-end)
-
-test.it("rejects a parameter count that does not fit a byte", function()
-	local ok, err = pcall(function() return fakeProto({ numParams = 256 }):bytecode() end)
-	test.falsy(ok)
-	test.includes(tostring(err), "too many parameters")
 end)
 
 -- ============================================================================

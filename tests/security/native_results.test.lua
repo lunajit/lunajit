@@ -15,26 +15,14 @@
 --
 -- Every case runs the compiled bytecode in the interpreter.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 local process = require("process")
 
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
-local function bytecode(src)
-	local proto = compile(parse(lex(src, "<native-results>"), "<native-results>"))
-	if not proto then error("compilation produced no chunk") end
-	return proto:bytecode()
-end
-
 local function run(src, env)
-	local e = {}
-	for k, v in pairs(env or {}) do e[k] = v end
-	local code, stdout, stderr = process.exec("timeout", { "30", VM, "-" }, {
-		stdin = bytecode(src),
-		env = e,
+	local code, stdout, stderr = process.exec("timeout", { "30", vm.binary, "-" }, {
+		stdin = vm.bytecode(src, "<native-results>"),
+		env = vm.env(env),
 	})
 	return code or -1, ((stdout or ""):gsub("\n$", "")), stderr or ""
 end

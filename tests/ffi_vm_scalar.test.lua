@@ -6,32 +6,11 @@
 -- conversion.  `tostring` is the lj display policy: a plain decimal number with
 -- no LL/ULL suffix, never LuaJIT's spelling.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM      = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string
-local function out(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = proto:bytecode() })
-	if code ~= 0 then error(stderr or "vm failed") end
-	return ((stdout or ""):gsub("\n$", ""))
-end
-
---- Runs `expr` through print() so multiple results are visible.  A multi-line
---- body is already a chunk (it owns its print calls), so it runs as-is.
----@param expr string
----@param prelude? string
----@return string
-local function p(expr, prelude)
-	if expr:find("\n", 1, true) then return out((prelude or "") .. expr) end
-	return out((prelude or "") .. " print(" .. expr .. ")")
-end
+local out = vm.out
+local p   = vm.p
 
 -- The libc calls below need real symbols; wasm's static registry may not carry
 -- strtoull/llabs.  Probe the VM, not the build host.

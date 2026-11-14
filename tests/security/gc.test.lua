@@ -6,13 +6,8 @@
 -- there, and the crash these tests guard against (P0-8) is a process signal, so
 -- the exit code is the assertion.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
-
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
 -- Graph sizes.  A stress build (-DLJ_GC_STRESS) collects before every
 -- allocation, which makes marking a 100k-node graph O(n^2); the stress recipe
@@ -26,11 +21,8 @@ local TABLES = tonumber(os.getenv("LJ_GC_TEST_TABLES")) or 20000
 ---@param src string
 ---@return number? code, string stdout, string stderr
 local function run(src)
-	local proto = compile(parse(lex(src, "<gc-test>"), "<gc-test>"))
-	if not proto then error("compilation produced no chunk") end
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = proto:bytecode() })
-	if not code then error("failed to spawn " .. VM .. ": " .. tostring(stderr)) end
-	return code, stdout or "", stderr or ""
+	local code, stdout, stderr = vm.run(src)
+	return code, (stdout:gsub("\n$", "")), stderr
 end
 
 --- Runs a chunk that is expected to succeed and returns trimmed stdout.

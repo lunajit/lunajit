@@ -11,32 +11,13 @@
 --
 -- Every case runs the compiled bytecode in the interpreter.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string  ljbc image
-local function bytecode(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	if not proto then error("compilation produced no chunk") end
-	return proto:bytecode()
-end
-
---- Runs a chunk on the lj VM.
----@param src string
----@param env? table<string, string>
----@return string stdout, string stderr
 local function run(src, env)
-	local e = {}
-	for k, v in pairs(env or {}) do e[k] = v end
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = bytecode(src), env = e })
+	local code, stdout, stderr = vm.run(src, env)
 	if code ~= 0 then error("vm failed: " .. tostring(stderr)) end
-	return ((stdout or ""):gsub("\n$", "")), stderr or ""
+	return (stdout:gsub("\n$", "")), stderr
 end
 
 --- Runs a chunk and checks its output.

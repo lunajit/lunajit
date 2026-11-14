@@ -1,9 +1,6 @@
 ---@module "lj.init"
 
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local optimize = require("lj.compiler.optimize")
+local compile = require("lj.compiler")
 local process = require("process")
 
 --- Path to the C interpreter.
@@ -54,13 +51,9 @@ end
 ---@param path string
 ---@return lj.Proto
 local function compileSource(src, path)
-	local ok, proto = pcall(function() return compile(parse(lex(src), src)) end)
+	local ok, proto = pcall(compile, src, path)
 	if not ok then
 		io.stderr:write("lj: " .. path .. ": " .. tostring(proto) .. "\n")
-		os.exit(1)
-	end
-	if not proto then
-		io.stderr:write("lj: " .. path .. ": empty chunk\n")
 		os.exit(1)
 	end
 	return proto
@@ -214,11 +207,12 @@ local function stdlibBundle()
 	return table.concat(parts)
 end
 
---- The modules that make up the compiler, in dependency order.
+--- The modules that make up the compiler, in dependency order.  `init` is
+--- registered as `lj.compiler` itself; src/ops.lua is bundled as `lj.ops` so
+--- the compiler image has no host dependency.
 local COMPILER_MODULES = {
-	"span", "validate", "lexer", "parser",
-	"opcodes", "dump", "disasm", "serialize", "opcode",
-	"context", "constants", "call", "expr", "loop", "stmt", "optimize", "init", "codegen",
+	"span", "validate", "lexer", "parser", "constants", "emit", "func",
+	"expr", "stmt", "serialize", "disasm", "init",
 }
 
 --- Bundles the compiler into a single chunk that, when run on the lj VM,
@@ -226,30 +220,27 @@ local COMPILER_MODULES = {
 ---@return string source of the bundle
 local function compilerBundle()
 	local parts = { "-- The lj compiler, bundled into one chunk; generated, do not edit.\n" }
+	parts[#parts + 1] = "package.preload['lj.ops'] = function()\n" .. readFile("src/ops.lua") .. "\nend\n"
 	for _, mod in ipairs(COMPILER_MODULES) do
-		parts[#parts + 1] = "package.preload['lj.compiler." .. mod .. "'] = function()\n"
+		local name = mod == "init" and "lj.compiler" or "lj.compiler." .. mod
+		parts[#parts + 1] = "package.preload['" .. name .. "'] = function()\n"
 		parts[#parts + 1] = readFile("src/compiler/" .. mod .. ".lua")
 		parts[#parts + 1] = "\nend\n"
 	end
 	parts[#parts + 1] = [=[
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
+local compile = require("lj.compiler")
 
 --- Compiles `src` into an ljbc image; returns nil plus a message on failure.
 ---@param src string
 ---@param name? string  chunk name used in error messages
 ---@return string? bytecode
 ---@return string? err
-local function compileSource(src, name)
+return function(src, name)
 	name = name or "=(load)"
-	local ok, proto = pcall(function() return compile(parse(lex(src), src)) end)
+	local ok, proto = pcall(compile, src, name)
 	if not ok then return nil, name .. ": " .. tostring(proto) end
-	if not proto then return nil, name .. ": empty chunk" end
 	return proto:bytecode()
 end
-
-return compileSource
 ]=]
 	return table.concat(parts)
 end
@@ -259,7 +250,6 @@ end
 --- the VM embeds.
 ---@param out string  generated C file, e.g. "vm/target/images.c"
 local function embed(out)
-	optimize.enableFusion()
 	writeImages({
 		{ name = "STDLIB", bytes = compileSource(stdlibBundle(), "<stdlib>"):bytecode({ debug = false }) },
 		{ name = "COMPILER", bytes = compileSource(compilerBundle(), "<compiler>"):bytecode({ debug = false }) },

@@ -16,9 +16,8 @@ end
 
 
 local test    = require("lde-test")
+local vm      = require("tests.support.vm")
 local process = require("process")
-
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
 
 local PIPE_PATH = "target/modules/io_bugs_pipe.lua"
 
@@ -31,7 +30,7 @@ local function withPipe(src, input)
 	local file = assert(io.open(PIPE_PATH, "w"))
 	file:write(src)
 	file:close()
-	local code, stdout, stderr = process.exec(VM, { PIPE_PATH }, { stdin = input })
+	local code, stdout, stderr = process.exec(vm.binary, { PIPE_PATH }, { stdin = input, env = vm.env() })
 	if code ~= 0 then error(stderr or "vm failed") end
 	return ((stdout or ""):gsub("\n$", ""))
 end

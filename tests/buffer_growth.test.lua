@@ -8,21 +8,16 @@
 -- suite.  Direct growth from an explicitly zero-sized buffer is covered too,
 -- because string.buffer.new is public.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 local process = require("process")
-
-local VM      = os.getenv("LJ_VM") or "vm/target/lj"
 
 --- Compiles and runs `src`, returning stdout without the final newline.
 ---@param src string
 ---@return string
 local function out(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	local code, stdout, stderr = process.exec("timeout", { "5", VM, "-" },
-		{ stdin = proto:bytecode() })
+	local code, stdout, stderr = process.exec("timeout", { "5", vm.binary, "-" },
+		{ stdin = vm.bytecode(src), env = vm.env() })
 	if code ~= 0 then
 		error(type(stderr) == "string" and stderr ~= "" and stderr
 			or "vm failed (exit " .. tostring(code) .. ")")

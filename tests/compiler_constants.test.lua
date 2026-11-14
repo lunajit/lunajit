@@ -2,36 +2,11 @@
 -- Lua table cannot key directly.  String keys would collide with real string
 -- constants such as "nan": the string and the number would share one slot.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return lj.Proto
-local function compileSrc(src)
-	return compile(parse(lex(src, "<test>"), "<test>"))
-end
-
----@param src string
----@return string  ljbc image
-local function bytecode(src)
-	local proto = compileSrc(src)
-	if not proto then error("compilation produced no chunk") end
-	return proto:bytecode()
-end
-
---- Everything the program wrote to stdout, minus the trailing newline.
----@param src string
----@return string
-local function out(src)
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = bytecode(src) })
-	if code ~= 0 then error(stderr or "vm failed") end
-	return ((stdout or ""):gsub("\n$", ""))
-end
+local compileSrc = vm.compile
+local out = vm.out
 
 --- NaN survives neither comparison, but so does ±0.0; its reciprocal does not.
 local function isNaN(value)
@@ -49,34 +24,34 @@ local function isNegativeZero(value)
 end
 
 test.it("a NaN constant and the string \"nan\" stay separate", function()
-	local constants = compileSrc([[return "nan", 0/0]]).constants
+	local constants = compileSrc([[return "nan", 0/0]]).k
 	test.equal(#constants, 2)
 	test.equal(constants[1], "nan")
 	test.truthy(isNaN(constants[2]))
 end)
 
 test.it("a -0.0 constant and the string \"-0.0\" stay separate", function()
-	local constants = compileSrc([[return "-0.0", -0.0]]).constants
+	local constants = compileSrc([[return "-0.0", -0.0]]).k
 	test.equal(#constants, 2)
 	test.equal(constants[1], "-0.0")
 	test.truthy(isNegativeZero(constants[2]))
 end)
 
 test.it("+0.0 and -0.0 intern as different constants", function()
-	local constants = compileSrc([[return 0.0, -0.0]]).constants
+	local constants = compileSrc([[return 0.0, -0.0]]).k
 	test.equal(#constants, 2)
 	test.truthy(isPositiveZero(constants[1]))
 	test.truthy(isNegativeZero(constants[2]))
 end)
 
 test.it("repeated NaN constants still intern once", function()
-	local constants = compileSrc([[return 0/0, 0/0]]).constants
+	local constants = compileSrc([[return 0/0, 0/0]]).k
 	test.equal(#constants, 1)
 	test.truthy(isNaN(constants[1]))
 end)
 
 test.it("repeated -0.0 constants still intern once", function()
-	local constants = compileSrc([[return -0.0, -0.0]]).constants
+	local constants = compileSrc([[return -0.0, -0.0]]).k
 	test.equal(#constants, 1)
 	test.truthy(isNegativeZero(constants[1]))
 end)

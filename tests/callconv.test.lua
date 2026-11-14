@@ -10,31 +10,10 @@
 --
 -- So each case below runs a chunk and checks what it printed.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string  ljbc image
-local function bytecode(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	if not proto then error("compilation produced no chunk") end
-	return proto:bytecode()
-end
-
---- Runs a chunk on the lj VM.
----@param src string
----@param env? table<string, string>  extra environment
----@return string  stdout with the trailing newline removed
-local function run(src, env)
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = bytecode(src), env = env or {} })
-	if code ~= 0 then error("vm failed: " .. tostring(stderr)) end
-	return ((stdout or ""):gsub("\n$", ""))
-end
+local run = vm.out
 
 --- Checks a chunk's output.  A chunk that prints nothing is a bug in the
 --- test, not a passing case, so an empty result is rejected too.
