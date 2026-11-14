@@ -17,6 +17,7 @@ end
 
 string = raw.string
 type, next, unpack, error, pcall, load = raw.type, raw.next, raw.unpack, raw.error, raw.pcall, raw.load
+select = raw.select
 loadstring = raw.load   -- the C load accepts both ljbc images and source
 loadbc = raw.loadbc     -- like load, but returns the ljbc image
 setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.tonumber
@@ -34,7 +35,7 @@ if ffi._compat_enabled then
 	local cdef = loadModule("ffi_cdef", ffi).new(ffi)
 	loadModule("ffi_compat")(libc, cdef)
 end
-loadModule("base", raw.rawtostring)
+loadModule("base", raw.rawtostring, raw)
 -- src/stdlib/base.lua also publishes the `lj` marker table; keep the FFI
 -- capability flag on the same table after that assignment.
 lj.ffi = true

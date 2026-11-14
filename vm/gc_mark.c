@@ -8,10 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "error.h"
-#include "gc.h"
+#include "lj.h"
 #include "gc_internal.h"
-#include "interp.h"
 
 // Full per-object cleanup at shutdown, for a sanitizer build that reports the
 // leaks; otherwise the OS reclaims the process's memory at exit.
@@ -34,7 +32,7 @@ void gcRoot(Value *slot) {
     roots[rootCount++] = slot;
 }
 
-Obj *tempRoots[MAX_TEMP_ROOTS];
+GCHead *tempRoots[MAX_TEMP_ROOTS];
 size_t tempRootCount;
 
 void gcPushRoot(void *obj) {
@@ -182,46 +180,46 @@ static void markChildren(GcLink *o) {
     case O_TAB: {
         Table *table = (Table *)o;
         if (table->meta) gcMarkObj(table->meta);
-        // Only slots below `alen` are ever written (tabSet's append path stores
-        // at alen+1 and raises the border in the same step), so the tail up to
-        // acap holds uninitialized memory and must not be read, let alone
-        // marked: gcMark would feed a garbage word to the heap-set probe.
-        for (uint32_t i = 0; i < table->alen; i++) gcMark(table->arr[i]);
-        for (uint32_t i = 0; i < table->cap; i++) {
-            gcMark(table->slots[i].key);
-            gcMark(table->slots[i].val);
+        // Only slots below `asize` are ever written; the tail up to acap holds
+        // uninitialized memory and must not be read.
+        for (uint32_t i = 0; i < table->asize; i++) gcMark(table->arr[i]);
+        if (table->node) {
+            for (uint32_t i = 0; i <= table->hmask; i++) {
+                gcMark(table->node[i].key);
+                gcMark(table->node[i].val);
+            }
         }
         break;
     }
     case O_CLO: {
         Closure *cl = (Closure *)o;
-        // proto may be NULL: the closure is reachable while still under
-        // construction (readProto assigns it after the allocation).
-        if (!cl->proto) break;
-        gcMarkObj(cl->proto);
-        for (int i = 0; i < cl->proto->numUpvals; i++) gcMarkObj(cl->upvals[i]);
+        if (!cl->p) break;
+        gcMarkObj(cl->p);
+        for (uint32_t i = 0; i < cl->p->nupvals; i++) gcMarkObj(cl->uv[i]);
         break;
     }
     case O_PRO: {
         Proto *proto = (Proto *)o;
-        // `consts` may still be NULL: readProto stores numConsts before it
-        // allocates the array, and a truncated image can fail (and therefore
-        // collect) in between while the proto is only a temporary root.
-        if (proto->consts)
-            for (int i = 0; i <= proto->numConsts; i++) gcMark(proto->consts[i]);
+        if (proto->k)
+            for (uint32_t i = 0; i <= proto->nk; i++) gcMark(proto->k[i]);
+        if (proto->name) gcMarkObj(proto->name);
+        if (proto->cfb)
+            for (uint32_t i = 0; i < proto->ncallsites; i++) gcMark(proto->cfb[i]);
         break;
     }
     case O_UPV: {
         Upval *upval = (Upval *)o;
-        if (upval->slot == &upval->closed) gcMark(upval->closed);
+        if (upval->v == &upval->closed) gcMark(upval->closed);
         else if (upval->next) gcMarkObj(upval->next);   // keep the open list whole
         break;
     }
     case O_CT: {
         CType *ctype = (CType *)o;
         if (ctype->base) gcMarkObj((void *)ctype->base);
-        for (int i = 0; ctype->fields && i < ctype->nfields; i++)
+        for (int i = 0; ctype->fields && i < ctype->nfields; i++) {
+            if (ctype->fields[i].name) gcMarkObj((void *)ctype->fields[i].name);
             gcMarkObj((void *)ctype->fields[i].type);
+        }
         break;
     }
     case O_CD: {
@@ -245,6 +243,143 @@ static void markChildren(GcLink *o) {
 // extra pass therefore marks at least one more object, and marking always
 // completes: a longjmp out of a half-marked heap is what makes the *next*
 // collection's sweep free reachable objects, so no failure here may unwind.
+#ifdef LJ_GC_VERIFY
+// Debug-only: after marking, every child of a marked object (and every Value on
+// the Lua stack) must already be marked.  A miss names the parent kind and the
+// field, which is exactly the edge the collector forgot.
+static void verifyChild(Value v, GcLink *parent, const char *field) {
+    if (!isObj(v)) return;
+    GcLink *o = asObj(v);
+    if (!o) return;
+    GcBlock *block = gcBlockOf((uintptr_t)o);
+    if (block ? !gcSlotSet(block, o) : !directHas(o)) return;
+    if (!o->gcMark) {
+        fprintf(stderr, "GC VERIFY: unmarked child kind %u from parent kind %u field %s\n",
+                o->kind, parent->kind, field);
+        abort();
+    }
+}
+
+static void verifyRootValue(Value v, const char *what) {
+    if (!isObj(v)) return;
+    GcLink *o = asObj(v);
+    GcBlock *b = gcBlockOf((uintptr_t)o);
+    if (!(b ? gcSlotSet(b, o) : directHas(o))) {
+        fprintf(stderr, "GC VERIFY: root %s is not a live object (%p)\n", what, (void *)o);
+        abort();
+    }
+    if (!o->gcMark) { fprintf(stderr, "GC VERIFY: root %s unmarked kind %u\n", what, o->kind); abort(); }
+}
+
+static void verifyMarked(void) {
+    verifyRootValue(G.globals, "globals");
+    verifyRootValue(G.nextFn, "nextFn");
+    verifyRootValue(G.ipairsAux, "ipairsAux");
+    verifyRootValue(G.compilerFn, "compilerFn");
+    verifyRootValue(G.errValue, "errValue");
+    for (int i = 0; i < rootCount; i++) verifyRootValue(*roots[i], "permanent");
+    for (size_t i = 0; i < tempRootCount; i++) {
+        GcLink *o = (GcLink *)tempRoots[i];
+        if (!o || !o->gcMark) { fprintf(stderr, "GC VERIFY: temp root %zu unmarked\n", i); abort(); }
+    }
+    for (Upval *u = G.openupval; u; u = u->next) {
+        if (!u->mark) { fprintf(stderr, "GC VERIFY: open upvalue unmarked\n"); abort(); }
+    }
+    for (int i = 0; i < G.nframes; i++) {
+        Frame *f = &G.frames[i];
+        Closure *cl = f->cl;
+        GcBlock *b = cl ? gcBlockOf((uintptr_t)cl) : NULL;
+        int live = cl && (b ? gcSlotSet(b, cl) : directHas(cl));
+        if (!live) {
+            fprintf(stderr, "GC VERIFY: frame %d closure is not a live slot (%p)\n", i, (void *)cl);
+            abort();
+        }
+        if (!cl->mark) {
+            fprintf(stderr, "GC VERIFY: frame %d closure unmarked kind %u\n", i, cl->kind);
+            abort();
+        }
+        Proto *p = cl->p;
+        b = p ? gcBlockOf((uintptr_t)p) : NULL;
+        live = p && (b ? gcSlotSet(b, p) : directHas(p));
+        if (!live || !p->mark) {
+            fprintf(stderr, "GC VERIFY: frame %d proto missing/unmarked (%p mark %u)\n",
+                    i, (void *)p, p ? p->mark : 0);
+            abort();
+        }
+    }
+    for (GcBlock *block = gcBlocks; block; block = block->next) {
+        for (GcLink *o = block->objects; o; o = o->next) {
+            if (!o->gcMark) continue;
+            switch (o->kind) {
+            case O_TAB: {
+                Table *t = (Table *)o;
+                for (uint32_t i = 0; i < t->asize; i++) verifyChild(t->arr[i], o, "arr");
+                if (t->node) for (uint32_t i = 0; i <= t->hmask; i++) {
+                    verifyChild(t->node[i].key, o, "key");
+                    verifyChild(t->node[i].val, o, "val");
+                }
+                if (t->meta) verifyChild(obj(t->meta), o, "meta");
+                break;
+            }
+            case O_CLO: {
+                Closure *c = (Closure *)o;
+                if (c->p) {
+                    verifyChild(obj(c->p), o, "proto");
+                    for (uint32_t i = 0; i < c->p->nupvals; i++)
+                        if (c->uv[i]) verifyChild(obj(c->uv[i]), o, "upvalue");
+                }
+                break;
+            }
+            case O_PRO: {
+                Proto *p = (Proto *)o;
+                for (uint32_t i = 0; i <= p->nk; i++) verifyChild(p->k[i], o, "k");
+                if (p->name) verifyChild(obj(p->name), o, "name");
+                if (p->cfb) for (uint32_t i = 0; i < p->ncallsites; i++) verifyChild(p->cfb[i], o, "cfb");
+                break;
+            }
+            case O_UPV: {
+                Upval *u = (Upval *)o;
+                if (u->v == &u->closed) verifyChild(u->closed, o, "closed");
+                break;
+            }
+            case O_CT: {
+                CType *ct = (CType *)o;
+                if (ct->base) verifyChild(obj((void *)ct->base), o, "base");
+                for (int i = 0; ct->fields && i < ct->nfields; i++) {
+                    verifyChild(obj(ct->fields[i].name), o, "field name");
+                    verifyChild(obj((void *)ct->fields[i].type), o, "field type");
+                }
+                break;
+            }
+            case O_CD: {
+                CData *c = (CData *)o;
+                verifyChild(obj((void *)c->ct), o, "ct");
+                verifyChild(c->fin, o, "fin");
+                break;
+            }
+            case O_CDV: {
+                CDataRef *r = (CDataRef *)o;
+                verifyChild(obj((void *)r->ct), o, "ct");
+                verifyChild(r->owner, o, "owner");
+                break;
+            }
+            default: break;
+            }
+        }
+    }
+    for (Value *v = G.stack; v < G.top; v++) {
+        if (isObj(*v)) {
+            GcLink *o = asObj(*v);
+            GcBlock *b = gcBlockOf((uintptr_t)o);
+            if ((b ? gcSlotSet(b, o) : directHas(o)) && !o->gcMark) {
+                fprintf(stderr, "GC VERIFY: unmarked stack value kind %u\n", o->kind);
+                abort();
+            }
+        }
+    }
+}
+#endif
+
 static void gcMarkDrain(void) {
     for (;;) {
         while (grayLen) markChildren(gray[--grayLen]);
@@ -309,24 +444,22 @@ static inline unsigned gcReleaseFields(GcLink *o) {
     switch (o->kind) {
     case O_TAB: {
         Table *table = (Table *)o;
-        unsigned buffers = (table->arr != NULL) + (table->slots != table->small);
+        unsigned buffers = (table->arr != NULL) + (table->node != NULL);
         gcSideFree((size_t)table->acap * sizeof(Value));
         free(table->arr);
-        if (table->slots != table->small) {
-            gcSideFree((size_t)table->cap * sizeof(Slot));
-            free(table->slots);
+        if (table->node) {
+            gcSideFree((size_t)(table->hmask + 1) * sizeof(Node));
+            free(table->node);
         }
         return buffers;
     }
-    case O_STR: {
-        Str *s = (Str *)o;
-        if (s->data != s->small) { gcSideFree((size_t)s->len + 1); free(s->data); }
-        break;
-    }
+    case O_STR:
+        break;   // bytes are inline
     case O_PRO: {
         Proto *proto = (Proto *)o;
-        free(proto->upvals); free(proto->consts); free(proto->code);
-        free(proto->lines); free(proto->cols);
+        free(proto->uvdesc); free(proto->k); free(proto->code);
+        free(proto->hint); free(proto->lines); free(proto->cols);
+        free(proto->cfb);
         break;
     }
     case O_CT: {
@@ -496,7 +629,7 @@ void gcCollect(void) {
     for (int i = 0; i < rootCount; i++) gcMark(*roots[i]);
     for (size_t i = 0; i < tempRootCount; i++) gcMarkObj(tempRoots[i]);
     for (int i = 0; i < markHookCount; i++) markHooks[i]();
-    for (size_t i = 0; i < stackTop; i++) gcMark(stack[i]);
+    interpMarkRoots();
     for (FinNode *node = finQueue; node; node = node->next) {
         gcMark(node->fin);
         gcMark(node->target);

@@ -76,18 +76,21 @@ end)
 -- P0-16: the destination bound is checked before the native runs
 -- ============================================================================
 
-test.it("a native near the frame top fails cleanly instead of overflowing", function()
-	-- 244 locals put the call's result register at R[246]; the frame has ten
-	-- slots left.  Ten results fit, twenty cannot: the old generic path copied
-	-- all twenty and wrote past the frame.
+test.it("a native near the frame top grows into the stack instead of overflowing", function()
+	-- 244 locals put the call's result register near the top of the frame.  A
+	-- multret native (unpack) may legally produce more values than the frame has
+	-- slots: the result list grows into the shared stack (as in PUC Lua), and
+	-- the call must neither overflow nor corrupt the caller.  The old fixed-frame
+	-- cap is gone; only the stack end bounds results now.
 	local locals = {}
 	for i = 1, 244 do locals[i] = "local v" .. i .. " = " .. i end
 	local src = "local t = {}\nfor i = 1, 20 do t[i] = i end\nlocal function f(n)\n"
 		.. table.concat(locals, "\n")
 		.. "\nif n == 10 then return unpack(t, 1, 10) end\nreturn unpack(t, 1, 20)\nend\n"
 		.. "local ok, a = pcall(f, 10)\nprint(ok, a)\n"
-		.. "local ok2, err = pcall(f, 20)\nprint(ok2, err)\n"
-	both(src, "true\t1\nfalse\ttoo many results")
+		.. "local ok2, b = pcall(f, 20)\nprint(ok2, b)\n"
+		.. "print(select('#', f(20)))\n"
+	both(src, "true\t1\ntrue\t1\n20")
 end)
 
 -- ============================================================================

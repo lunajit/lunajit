@@ -6,8 +6,7 @@
 #include <string.h>
 
 #include "cdata.h"
-#include "error.h"
-#include "gc.h"
+#include "lj.h"
 
 static const struct { const char *name; uint8_t ct; uint32_t size, align; } CT_DEFS[] = {
     { "f32", CT_F32, 4, 4 }, { "f64", CT_F64, 8, 8 },

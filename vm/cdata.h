@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "value.h"
+#include "lj.h"
 
 // Shared metatable providing __call (construction) for every ctype.
 extern Value ctypeMetaTab;

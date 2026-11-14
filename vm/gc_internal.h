@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "value.h"
+#include "lj.h"
 
 typedef struct GcLink {
     // Layout-compatible with OBJ_HEADER (vm/value.h) and with Table: kind@0,

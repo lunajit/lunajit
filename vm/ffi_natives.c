@@ -5,15 +5,9 @@
 #include <string.h>
 
 #include "cdata.h"
-#include "convert.h"
-#include "error.h"
 #include "ffi.h"
-#include "gc.h"
-#include "natives.h"
-#include "natives_internal.h"
+#include "lj.h"
 #include "platform.h"
-#include "strings.h"
-#include "tables.h"
 
 static int nativeFfiBind(Value *args, int nargs, Value *ret);
 
@@ -31,10 +25,12 @@ NAT_PUB(nativeFfiLib) {
     Value defs = ARG(1);
     if (!isNil(defs)) {
         Table *defsTable = checkTab(defs, "ffi.lib defs must be a table");
-        for (uint32_t i = 0; i < defsTable->cap; i++) {
-            Slot slot = defsTable->slots[i];
-            if (isKind(slot.key, O_STR) && (isKind(slot.val, O_TAB) || isKind(slot.val, O_CT)))
-                ffiDefInto(ffiHandles[handle], lib, slot.key, slot.val);
+        if (defsTable->node) {
+            for (uint32_t i = 0; i <= defsTable->hmask; i++) {
+                Node slot = defsTable->node[i];
+                if (isKind(slot.key, O_STR) && (isKind(slot.val, O_TAB) || isKind(slot.val, O_CT)))
+                    ffiDefInto(ffiHandles[handle], lib, slot.key, slot.val);
+            }
         }
     }
     RET(0, obj(lib));
@@ -227,12 +223,13 @@ static void initArrayEntry(CData *c, uint32_t oneBased, Value v) {
 // elements live in the table's array part; a sparse numeric key can sit in the
 // hash part, so both are walked.  Non-numeric keys are not initializers.
 static void initArrayFromTable(CData *c, Table *t) {
-    for (uint32_t i = 0; i < t->alen; i++) {
+    for (uint32_t i = 0; i < t->asize; i++) {
         Value v = t->arr[i];
         if (!isNil(v)) initArrayEntry(c, i + 1, v);
     }
-    for (uint32_t s = 0; s < t->cap; s++) {
-        Value k = t->slots[s].key, v = t->slots[s].val;
+    if (!t->node) return;
+    for (uint32_t s = 0; s <= t->hmask; s++) {
+        Value k = t->node[s].key, v = t->node[s].val;
         if (isNil(k) || isNil(v) || !isNum(k)) continue;
         double d = asNum(k);
         if (d != d || d < 1 || d > 4294967295.0 || (double)(uint32_t)d != d)
@@ -244,10 +241,11 @@ static void initArrayFromTable(CData *c, Table *t) {
 // A union table initializer names one field, like a struct's; a positional
 // entry has no field to name and is an error rather than a dropped write.
 static void initUnionFromTable(CData *c, Table *t) {
-    for (uint32_t i = 0; i < t->alen; i++)
+    for (uint32_t i = 0; i < t->asize; i++)
         if (!isNil(t->arr[i])) fail("ffi: unknown union field in constructor");
-    for (uint32_t s = 0; s < t->cap; s++) {
-        Value k = t->slots[s].key, v = t->slots[s].val;
+    if (!t->node) return;
+    for (uint32_t s = 0; s <= t->hmask; s++) {
+        Value k = t->node[s].key, v = t->node[s].val;
         if (isNil(k) || isNil(v)) continue;
         if (!cdataSet(c, k, v)) fail("ffi: unknown union field in constructor");
     }
@@ -302,15 +300,17 @@ NAT_PUB(nativeNewCdata) {
             return 1;
         }
         Table *fields = checkTab(init, "a struct constructor expects a table or cdata");
-        for (uint32_t i = 0; i < fields->alen; i++) {
+        for (uint32_t i = 0; i < fields->asize; i++) {
             if (isNil(fields->arr[i])) continue;
             if (!cdataSet(cdata, num(i + 1), fields->arr[i]))
                 fail("ffi: unknown struct field in constructor");
         }
-        for (uint32_t i = 0; i < fields->cap; i++) {
-            if (isNil(fields->slots[i].key) || isNil(fields->slots[i].val)) continue;
-            if (!cdataSet(cdata, fields->slots[i].key, fields->slots[i].val))
-                fail("ffi: unknown struct field in constructor");
+        if (fields->node) {
+            for (uint32_t i = 0; i <= fields->hmask; i++) {
+                if (isNil(fields->node[i].key) || isNil(fields->node[i].val)) continue;
+                if (!cdataSet(cdata, fields->node[i].key, fields->node[i].val))
+                    fail("ffi: unknown struct field in constructor");
+            }
         }
         RET(0, cdataValue);
         return 1;

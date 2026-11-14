@@ -25,15 +25,19 @@ function math.pow(base, exponent) return base ^ exponent end
 function math.tointeger(value) return floor(value) == value ? floor(value) : nil end
 function math.type(value) return type(value) ~= "number" ? nil : (floor(value) == value ? "integer" : "float") end
 
-function math.min(...values)
-	local minimum = values[1]
-	for i = 2, values.n do if values[i] < minimum then minimum = values[i] end end
+function math.min(first, ...values)
+	local rest = values
+	if rest.n == 0 then return first end
+	local minimum = first
+	for i = 1, rest.n do if rest[i] < minimum then minimum = rest[i] end end
 	return minimum
 end
 
-function math.max(...values)
-	local maximum = values[1]
-	for i = 2, values.n do if values[i] > maximum then maximum = values[i] end end
+function math.max(first, ...values)
+	local rest = values
+	if rest.n == 0 then return first end
+	local maximum = first
+	for i = 1, rest.n do if rest[i] > maximum then maximum = rest[i] end end
 	return maximum
 end
 

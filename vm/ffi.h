@@ -36,7 +36,7 @@
 #include <stdint.h>
 
 #include "platform.h"
-#include "value.h"
+#include "lj.h"
 
 // Canonical names only; void/bool/str are valid here but not as cdata (str is a
 // borrowed char*, not a ctype).

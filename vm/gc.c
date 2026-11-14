@@ -15,8 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "error.h"
-#include "gc.h"
+#include "lj.h"
 #include "gc_internal.h"
 
 #ifdef LJ_GC_STRESS
@@ -254,6 +253,6 @@ void *gcAllocZeroed(size_t size, uint8_t kind) {
     // From the first byte past the header, which carries the heap link and the
     // mark bit.  These bytes are load-bearing: several constructors leave fields
     // for the collector to read as nil before they get round to storing them.
-    memset((uint8_t *)p + sizeof(Obj), 0, size - sizeof(Obj));
+    memset((uint8_t *)p + sizeof(GCHead), 0, size - sizeof(GCHead));
     return p;
 }

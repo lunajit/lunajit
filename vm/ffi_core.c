@@ -17,13 +17,9 @@
 #include <string.h>
 
 #include "cdata.h"
-#include "convert.h"
-#include "error.h"
 #include "ffi.h"
-#include "gc.h"
+#include "lj.h"
 #include "platform.h"
-#include "strings.h"
-#include "tables.h"
 
 #if !LJ_HAS_FFI
 #error "vm/ffi_core.c is not part of a build without FFI (LJ_HAS_FFI=0)"

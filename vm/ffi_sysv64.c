@@ -9,8 +9,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "error.h"
 #include "ffi.h"
+#include "lj.h"
 #include "platform.h"
 
 #if !LJ_HAS_FFI

@@ -1,4 +1,4 @@
-local rawtostring = ...
+local rawtostring, raw = ...
 local pcall, error, unpack = pcall, error, unpack
 
 -- The C primitive dispatches __tostring itself, through call()'s depth guard
@@ -25,18 +25,19 @@ function assert(value, ...)
 	return value, ...
 end
 
-function select(index, ...values)
-	if index == "#" then return values.n end
-	if index < 0 then index = values.n + index + 1 end
-	return unpack(values, index, values.n)
+-- select moved to C (vm/lib.c): the Lua version packed a table per call.
+-- The shared, upvalue-free ipairs iterator.  ITERI recognizes it by identity,
+-- so it must be this one function for every ipairs loop and must not capture
+-- anything.  `raw.setIntrinsic` hands it to the VM.
+local function ipairsAux(list, index)
+	index = index + 1
+	local value = list[index]
+	if value ~= nil then return index, value end
 end
+raw.setIntrinsic("ipairsAux", ipairsAux)
 
 function ipairs(list)
-	return function(list, index)
-		index = index + 1
-		local value = list[index]
-		if value ~= nil then return index, value end
-	end, list, 0
+	return ipairsAux, list, 0
 end
 
 function pairs(object)

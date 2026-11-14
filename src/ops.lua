@@ -1,7 +1,9 @@
 -- The lj bytecode ISA: the single source of truth for opcodes, operand modes and flags.
 -- `genops` emits vm/target/ops.h; the compiler, verifier, disassembler, optimizer and JIT read it.
 --
--- Word: 32 bits, u32 little-endian in an image.  ABC = op:8 a:8 b:8 c:8; AD = op:8 a:8 d:16.
+-- Word: 32 bits, u32 little-endian in an image.  ABC = op:8 a:8 b:8 c:8, i.e.
+-- op in bits 0-7, a 8-15, b 16-23, c 24-31; AD = op:8 a:8 d:16, d in bits
+-- 16-31 (low byte first).
 -- K is the constant pool, G the globals table, R[n] a register of the current frame.  Indexing
 -- honors __index/__newindex; arithmetic, concat, len and comparisons honor their metamethods.
 --
@@ -11,7 +13,9 @@
 -- k any K index (d field) | kn number K | ks string K | kp primitive (0 nil, 1 false, 2 true) |
 -- lit literal (KSHORT's d is int16) | jmp target = pc + 1 + (d - 0x8000) | uv upvalue index |
 -- proto K holding a Proto | cnt biased count n-1 (0 = to top/all only where stated).  Registers
--- are < framesize (<= 250); K, uv and proto indexes are < nk/nupvals.  Flags: pairjmp (must be
+-- are < framesize (<= 250).  K indexes are 1..nk, and K[0] is the implicit nil
+-- constant, so only `k`-mode operands may name 0; uv indexes are < nupvals;
+-- proto-mode operands name a 1..nk K holding a tag-5 Proto.  Flags: pairjmp (must be
 -- followed by JMP) | rbo (runtime-only; images reject it) | term (never falls through) | call
 -- (a call site: the loader assigns it a cfb index; only CALL, CALLT and ITERC carry it).
 --
@@ -39,7 +43,8 @@
 --              Non-numbers raise.
 --   FORL a d   R[a] += R[a+2]; in range: R[a+3]=R[a], jump to d (body start, the instruction
 --              after FORI); else fall through.
---   ISNEXT a d generic-for prologue; always jumps to d, an ITERC.  When R[a-3] is G.nextFn,
+--   ISNEXT a d generic-for prologue; always jumps to d, the ITERC at the end of the loop body.
+--              When R[a-3] is G.nextFn,
 --              R[a-2] a table and R[a-1] nil (and the ITERC has <= 2 visible vars), rewrite it in
 --              place to ITERN and set the control to the internal start index; when R[a-3] is
 --              G.ipairsAux, rewrite it to ITERI.  A later mismatch rewrites the target back to
@@ -47,7 +52,7 @@
 --   ITERC a b c  R[a-3]=f, R[a-2]=s, R[a-1]=ctrl, visible R[a..].  Copy f,s,ctrl to R[a..a+2],
 --              call with 2 args (c must be 3), b-1 results at R[a..a+b-2].
 --   ITERL a d  if R[a] is nil, exit (fall through); else R[a-1] = R[a] (the control) and jump to
---              d (a back edge).
+--              d (the body start, the instruction after ISNEXT).  The body ends here.
 --   ITERN a b c  runtime-only ITERC for `next`: R[a-2] is the table, R[a-1] the scan index; store
 --              the next key/value at R[a], R[a+1] and the index at R[a-1], or nil at R[a] when
 --              done; falls through to ITERL.  ITERI a b c: ipairs; i = ctrl+1, store i at R[a] and

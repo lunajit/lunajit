@@ -11,12 +11,8 @@
 #include <string.h>
 
 #include "cdata.h"
-#include "convert.h"
-#include "error.h"
-#include "gc.h"
+#include "lj.h"
 #include "platform.h"
-#include "strings.h"
-#include "tables.h"
 #if LJ_HAS_FFI
 #include "ffi.h"
 #endif
@@ -206,7 +202,7 @@ typedef struct {
 // CData*; an O_CDV has a different layout, so never trust the static type.
 static bool cdataView(void *o, CDataView *view) {
     if (!o) return false;
-    switch (((Obj *)o)->kind) {
+    switch (((GCHead *)o)->kind) {
     case O_CD: {
         CData *c = o;
         view->ct = c->ct;
@@ -220,7 +216,7 @@ static bool cdataView(void *o, CDataView *view) {
         view->ct = r->ct;
         view->data = r->ptr;
         view->owner = r->owner;
-        view->flags = r->flags;
+        view->flags = r->rflags;
         return true;
     }
     default:
@@ -233,7 +229,7 @@ Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr, uint8_t flags) {
     r->ct = ct;
     r->owner = owner;
     r->ptr = ptr;
-    r->flags = flags;
+    r->rflags = flags;
     return obj(r);
 }
 
@@ -542,7 +538,7 @@ static const CType *cdataTarget(void *o, Value k, uint8_t **out, Value *owner) {
 }
 
 bool cdataGet(CData *c, Value k, Value *out) {
-    Obj *o = (Obj *)c;
+    GCHead *o = (GCHead *)c;
     // Owned struct/union fields are the hottest cdata access.  Go straight to
     // the field table instead of materializing the generic CDataView.
     if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
@@ -562,7 +558,7 @@ bool cdataGet(CData *c, Value k, Value *out) {
 }
 
 bool cdataSet(CData *c, Value k, Value v) {
-    Obj *o = (Obj *)c;
+    GCHead *o = (GCHead *)c;
     if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
         isKind(k, O_STR)) {
         uint8_t *p;
@@ -575,7 +571,7 @@ bool cdataSet(CData *c, Value k, Value v) {
     Value owner;
     const CType *t = cdataTarget(c, k, &p, &owner);
     if (!t) return false;
-    if (o->kind == O_CDV && (((CDataRef *)c)->flags & CDREF_READONLY))
+    if (o->kind == O_CDV && (((CDataRef *)c)->rflags & CDREF_READONLY))
         fail("ffi: attempt to write a read-only reference");
     elemStore(t, p, v);
     return true;
