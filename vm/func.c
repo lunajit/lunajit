@@ -32,6 +32,11 @@
 
 GState G;
 
+#ifdef LJ_OPCOUNT
+#include <stdio.h>
+uint64_t ljOpCount[256];
+#endif
+
 void callDepthEnter(void) {
     if (++G.callDepth > LJ_CCALL_LIMIT) fail("stack overflow");
 }
@@ -107,49 +112,8 @@ void closeUpvals(Value *level) {
 
 // --- frames ----------------------------------------------------------------
 
-void ljPushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
-    Proto *p = cl->p;
-    if (G.nframes >= LJ_MAXFRAMES) fail("stack overflow");
-    int need = 1 + nargs + (int)p->framesize;
-    if (func + need > G.stack + LJ_STACK) fail("stack overflow");
-
-    Value *base;
-    if (p->isvararg) {
-        // PUC 5.1 scheme: the actuals stay where they are, the fixed parameters
-        // are copied above all of them, and the registers start after that.
-        // Extra actuals therefore sit at func+1+numparams, below base.
-        int actual = nargs;
-        if (actual < p->numparams) {
-            for (int i = actual; i < p->numparams; i++) func[1 + i] = NIL;
-            actual = p->numparams;
-        }
-        base = func + 1 + actual;
-        if (base + p->framesize > G.stack + LJ_STACK) fail("stack overflow");
-        for (int i = 0; i < p->numparams; i++) base[i] = func[1 + i];
-    } else {
-        base = func + 1;
-        for (int i = nargs; i < p->numparams; i++) base[i] = NIL;
-    }
-    if (base + p->framesize > G.stack + LJ_STACK) fail("stack overflow");
-
-    Frame *f = &G.frames[G.nframes++];
-    f->cl = cl;
-    f->pc = p->code;
-    f->base = base;
-    f->func = func;
-    f->nres = nres;
-    f->inrbo = 0;
-    G.frame = f;
-    G.top = base + p->framesize;
-
-    if (G.tier > 0 && --p->hot <= 0) tierUp(p, p->code);
-}
-
-int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
-    int baseFrames = G.nframes;
-    ljPushFrame(cl, func, nargs, nres);
-    return interpLoop(baseFrames);
-}
+// Defined in interp.c beside the dispatch loop: the interpreted call path has
+// to inline this, and a cross-unit call per Lua call is measurable.
 
 // --- C-initiated calls -----------------------------------------------------
 

@@ -454,7 +454,6 @@ Table *checkTab(Value v, const char *what);
 Closure *newClosure(Proto *proto);
 Upval *findUpval(Value *slot);
 void closeUpvals(Value *level);
-void ljPushFrame(Closure *cl, Value *func, int nargs, int32_t nres);
 int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres);
 int interpLoop(int baseFrames);
 void interpMarkRoots(void);

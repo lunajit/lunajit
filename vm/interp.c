@@ -14,6 +14,20 @@
 #include "cdata.h"
 #include "lj.h"
 
+#ifdef LJ_OPCOUNT
+extern uint64_t ljOpCount[256];
+#endif
+
+// The dispatch loop's helpers are small fast paths around out-of-line slow
+// paths; GCC otherwise leaves whole calls in the opcode bodies.
+#if defined(__GNUC__)
+#define LJ_INLINE __attribute__((always_inline)) inline
+#define LJ_NOINLINE __attribute__((noinline))
+#else
+#define LJ_INLINE inline
+#define LJ_NOINLINE
+#endif
+
 // --- hint payloads ---------------------------------------------------------
 
 #define T_NIL 0x01u
@@ -45,13 +59,17 @@ static inline uint32_t typeBit(Value v) {
 }
 
 static inline void recordType(Proto *p, uint32_t i, Value v) {
+    // Type masks seed RBO (tier 1); a run pinned to the interpreter never reads
+    // them, so LJ_TIER=0 does not pay for the classification.
+    if (!G.tier) return;
     uint32_t bit = typeBit(v) << 24;
     if (bit && !(p->hint[i] & bit)) p->hint[i] |= bit;
 }
 
 static inline void callSite(Proto *p, uint32_t i, Value fn) {
+    if (!G.tier || !p->cfb) return;
     uint32_t ci = p->hint[i] & 0xFFFFFFu;
-    if (p->cfb && ci < p->ncallsites) {
+    if (ci < p->ncallsites) {
         Value prev = p->cfb[ci];
         if (prev != fn) p->cfb[ci] = isNil(prev) ? fn : FALSE;
     }
@@ -113,9 +131,7 @@ static inline Value bitSlow(Proto *p, uint32_t i, int op, Value x, Value y) {
 
 // `x == y` with Lua semantics: IEEE numbers, identity, cdata coercion, then
 // __eq for two tables.  The caller has saved pc.
-static inline bool valueEq(Value x, Value y) {
-    if (isNum(x) && isNum(y)) return asNum(x) == asNum(y);
-    if (x == y) return true;
+static LJ_NOINLINE bool valueEqSlow(Value x, Value y) {
     if (isCdata(x) || isCdata(y)) {
         int r = cdataCompare(x, y, CDATA_CMP_EQ);
         if (r >= 0) return r != 0;
@@ -127,6 +143,12 @@ static inline bool valueEq(Value x, Value y) {
         if (!isNil(h)) return !isFalsy(call1(h, x, y));
     }
     return false;
+}
+
+static LJ_INLINE bool valueEq(Value x, Value y) {
+    if (isNum(x) && isNum(y)) return asNum(x) == asNum(y);
+    if (x == y) return true;
+    return valueEqSlow(x, y);
 }
 
 static inline bool valueLt(Value x, Value y) {
@@ -250,16 +272,46 @@ static Value lenValue(Value x) {
 
 // --- indexing helpers ------------------------------------------------------
 
-static inline Value getIndex(Value t, Value k) {
+// A `ffi.ptr(ffi.u8)` cdata indexed with an integer reads one byte.  The
+// pattern engine walks subjects this way, and a byte is read per match step:
+// going through cdataGet would allocate a reference cdata for every byte.
+static inline bool getByteCdata(Value t, Value k, Value *out) {
+    if (!isKind(t, O_CD) || !isNum(k)) return false;
+    CData *cdata = (CData *)asObj(t);
+    const CType *ct = cdata->ct;
+    if (!ct || ct->ct != CT_PTR || !ct->base || ct->base->ct != CT_U8) return false;
+    double d = asNum(k);
+    if (!(d >= 0 && d < 9007199254740992.0)) return false;
+    int64_t i = (int64_t)d;
+    if ((double)i != d) return false;
+    void *p;
+    memcpy(&p, cdata->data, sizeof p);
+    *out = num((double)((const uint8_t *)p)[i]);
+    return true;
+}
+
+static LJ_INLINE Value getIndex(Value t, Value k) {
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         Value v = tabGetRaw(tab, k);
         if (!isNil(v) || !tab->meta) return v;
+        // One-level __index chain, like the old getTabFast: the common
+        // instance -> class table shape avoids a second probe of `tab`.
+        Value h = getmeta(t, MM_INDEX);
+        if (isNil(h)) return NIL;
+        if (isKind(h, O_TAB)) {
+            Table *it = (Table *)asObj(h);
+            v = tabGetRaw(it, k);
+            if (!isNil(v) || !it->meta) return v;
+        }
+    } else if (isCdata(t)) {
+        Value v;
+        if (getByteCdata(t, k, &v)) return v;
     }
     return tableIndex(t, k);
 }
 
-static inline void setIndex(Value t, Value k, Value v) {
+static LJ_INLINE void setIndex(Value t, Value k, Value v) {
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         if (!tab->meta && !tab->tflags) {
@@ -273,18 +325,10 @@ static inline void setIndex(Value t, Value k, Value v) {
 // A constant-string get/set with the per-pc slot cache.  The hit test revalidates
 // the slot against the table actually being indexed, so a stale entry is a
 // miss, never a wrong value.  Metatable-free raw hits only.
-static Value getStrHint(Proto *p, uint32_t i, Value t, Value key) {
+static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t i, Value t, Value key) {
     uint32_t h = p->hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
-        uint32_t slot = h & 0xFFFFFFu;
-        if (slot && tab->node && slot - 1 <= tab->hmask) {
-            Node *n = &tab->node[slot - 1];
-            if (n->key == key && !isNil(n->val)) {
-                recordType(p, i, n->val);
-                return n->val;
-            }
-        }
         Value v = tabGetRaw(tab, key);
         if (!isNil(v) || !tab->meta) {
             if (!isNil(v) && tab->node) {
@@ -294,6 +338,14 @@ static Value getStrHint(Proto *p, uint32_t i, Value t, Value key) {
             }
             recordType(p, i, v);
             return v;
+        }
+        // One-level __index table, the instance -> class shape.
+        Value mm = getmeta(t, MM_INDEX);
+        if (isNil(mm)) { recordType(p, i, NIL); return NIL; }
+        if (isKind(mm, O_TAB)) {
+            Table *it = (Table *)asObj(mm);
+            v = tabGetRaw(it, key);
+            if (!isNil(v) || !it->meta) { recordType(p, i, v); return v; }
         }
     }
     Value v = tableIndex(t, key);
@@ -309,7 +361,23 @@ static Value getStrHint(Proto *p, uint32_t i, Value t, Value key) {
     return v;
 }
 
-static void setStrHint(Proto *p, uint32_t i, Value t, Value key, Value v) {
+static LJ_INLINE Value getStrHint(Proto *p, uint32_t i, Value t, Value key) {
+    uint32_t h = p->hint[i];
+    if (isKind(t, O_TAB)) {
+        Table *tab = (Table *)asObj(t);
+        uint32_t slot = h & 0xFFFFFFu;
+        if (slot && tab->node && slot - 1 <= tab->hmask) {
+            Node *n = &tab->node[slot - 1];
+            if (n->key == key && !isNil(n->val)) {
+                recordType(p, i, n->val);
+                return n->val;
+            }
+        }
+    }
+    return getStrHintSlow(p, i, t, key);
+}
+
+static LJ_NOINLINE void setStrHintSlow(Proto *p, uint32_t i, Value t, Value key, Value v) {
     uint32_t h = p->hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
@@ -334,6 +402,33 @@ static void setStrHint(Proto *p, uint32_t i, Value t, Value key, Value v) {
         }
     }
     newindex(t, key, v);
+}
+
+static LJ_INLINE void setStrHint(Proto *p, uint32_t i, Value t, Value key, Value v) {
+    uint32_t h = p->hint[i];
+    if (isKind(t, O_TAB)) {
+        Table *tab = (Table *)asObj(t);
+        if ((tab->tflags & (TB_SEALED | TB_FROZEN)) == 0) {
+            uint32_t slot = h & 0xFFFFFFu;
+            if (slot && tab->node && slot - 1 <= tab->hmask) {
+                Node *n = &tab->node[slot - 1];
+                if (n->key == key && !isNil(n->val)) {
+                    tableStore(tab, &n->val, v);
+                    return;
+                }
+            }
+            if (!tab->meta) {
+                tabSet(tab, key, v);
+                if (tab->node) {
+                    Node *n = findNode(tab->node, tab->hmask, key);
+                    if (n->key == key && !isNil(n->val))
+                        p->hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
+                }
+                return;
+            }
+        }
+    }
+    setStrHintSlow(p, i, t, key, v);
 }
 
 // --- global state ----------------------------------------------------------
@@ -371,6 +466,59 @@ void tierUp(Proto *p, const uint32_t *pc) {
     p->hot = 1 << 30;
 }
 
+// --- frames ----------------------------------------------------------------
+
+static inline void pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
+    Proto *p = cl->p;
+    if (G.nframes >= LJ_MAXFRAMES) fail("stack overflow");
+    int need = 1 + nargs + (int)p->framesize;
+    if (func + need > G.stack + LJ_STACK) fail("stack overflow");
+
+    Value *base;
+    if (p->isvararg) {
+        // PUC 5.1 scheme: the actuals stay where they are, the fixed parameters
+        // are copied above all of them, and the registers start after that.
+        // Extra actuals therefore sit at func+1+numparams, below base.
+        int actual = nargs;
+        if (actual < p->numparams) {
+            for (int i = actual; i < p->numparams; i++) func[1 + i] = NIL;
+            actual = p->numparams;
+        }
+        base = func + 1 + actual;
+        if (base + p->framesize > G.stack + LJ_STACK) fail("stack overflow");
+        for (int i = 0; i < p->numparams; i++) base[i] = func[1 + i];
+    } else {
+        base = func + 1;
+        for (int i = nargs; i < p->numparams; i++) base[i] = NIL;
+    }
+    if (base + p->framesize > G.stack + LJ_STACK) fail("stack overflow");
+
+    Frame *f = &G.frames[G.nframes++];
+    f->cl = cl;
+    f->pc = p->code;
+    f->base = base;
+    f->func = func;
+    f->nres = nres;
+    f->inrbo = 0;
+    G.frame = f;
+    G.top = base + p->framesize;
+
+    if (G.tier > 0 && --p->hot <= 0) tierUp(p, p->code);
+}
+
+int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
+    int baseFrames = G.nframes;
+    pushFrame(cl, func, nargs, nres);
+    return interpLoop(baseFrames);
+}
+
+// The open-upvalue list is sorted by descending stack address, so one compare
+// says whether anything can close at this level.  Every return goes through
+// here; the out-of-line closeUpvals call is measurable in call-heavy code.
+static inline void closeAt(Value *level) {
+    if (G.openupval && G.openupval->v >= level) closeUpvals(level);
+}
+
 // --- the dispatch loop -----------------------------------------------------
 
 // Finish a returning frame.  `src` holds n results; they are moved to func+1,
@@ -398,7 +546,7 @@ static int finishFrame(Value *src, int n, int baseFrames) {
     }
     // Fixed one-result CALL feedback, recorded in the caller's hint slot.  The
     // call instruction is the caller's saved current pc.
-    if (caller->pc && (int)(caller->pc - caller->cl->p->code) >= 0) {
+    if (G.tier && caller->pc && (int)(caller->pc - caller->cl->p->code) >= 0) {
         uint32_t ins = *caller->pc;
         if ((ins & 0xFF) == OP_CALL && ((ins >> 24) & 0xFF) == 2)
             recordType(caller->cl->p, (uint32_t)(caller->pc - caller->cl->p->code),
@@ -453,40 +601,47 @@ int interpLoop(int baseFrames) {
 
     for (;;) {
     uint32_t ins;
-    uint32_t a, b_, c_;
+    uint32_t a, d_;
     int ca, cnargs;
     int32_t cwant;
 
 #define R(n) (base[(n)])
 #define SAVEPC() (f->pc = pc - 1)
-#define NEXT() do { ins = *pc++; a = (ins >> 8) & 0xFF; \
-                    b_ = (ins >> 16) & 0xFF; c_ = (ins >> 24) & 0xFF; d_ = ins >> 16; \
+#ifdef LJ_OPCOUNT
+#define OPCOUNT() (ljOpCount[ins & 0xFF]++)
+#else
+#define OPCOUNT() ((void)0)
+#endif
+#define NEXT() do { ins = *pc++; a = (ins >> 8) & 0xFF; d_ = ins >> 16; \
+                    OPCOUNT(); \
                     goto *disp[ins & 0xFF]; } while (0)
+#define BREG ((ins >> 16) & 0xFF)
+#define CREG ((ins >> 24) & 0xFF)
 #define HINT() ((uint32_t)((pc - 1) - p->code))
 #define ARITH_VV(mm, kind, expr) do { \
-        Value x_ = R(b_), y_ = R(c_); \
+        Value x_ = R(BREG), y_ = R(CREG); \
         if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
         else { SAVEPC(); R(a) = arithSlow(p, HINT(), kind, x_, y_); } \
         NEXT(); } while (0)
 #define ARITH_VK(mm, kind, expr) do { \
-        Value x_ = R(b_), y_ = p->k[c_]; \
+        Value x_ = R(BREG), y_ = p->k[CREG]; \
         if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
         else { SAVEPC(); R(a) = arithSlow(p, HINT(), kind, x_, y_); } \
         NEXT(); } while (0)
 #define ARITH_KV(mm, kind, expr) do { \
-        Value x_ = p->k[b_], y_ = R(c_); \
+        Value x_ = p->k[BREG], y_ = R(CREG); \
         if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
         else { SAVEPC(); R(a) = arithSlow(p, HINT(), kind, x_, y_); } \
         NEXT(); } while (0)
 #define BIT_VV(op, expr) do { \
-        Value x_ = R(b_), y_ = R(c_); \
+        Value x_ = R(BREG), y_ = R(CREG); \
         if (isNum(x_) && isNum(y_)) { \
             int64_t ix_ = (int64_t)asNum(x_), iy_ = (int64_t)asNum(y_); \
             R(a) = bitResult(x_, y_, (expr)); \
         } else { SAVEPC(); R(a) = bitSlow(p, HINT(), op, x_, y_); } \
         NEXT(); } while (0)
 #define BIT_VK(op, expr) do { \
-        Value x_ = R(b_), y_ = p->k[c_]; \
+        Value x_ = R(BREG), y_ = p->k[CREG]; \
         if (isNum(x_) && isNum(y_)) { \
             int64_t ix_ = (int64_t)asNum(x_), iy_ = (int64_t)asNum(y_); \
             R(a) = bitResult(x_, y_, (expr)); \
@@ -507,12 +662,8 @@ int interpLoop(int baseFrames) {
         if (!cond_) pc++; \
         NEXT(); } while (0)
 
-    uint32_t d_;
-
     ins = *pc++;
     a = (ins >> 8) & 0xFF;
-    b_ = (ins >> 16) & 0xFF;
-    c_ = (ins >> 24) & 0xFF;
     d_ = ins >> 16;
     goto *disp[ins & 0xFF];
 
@@ -586,7 +737,7 @@ L_SARVK: BIT_VK(5, ix_ >> (iy_ & 63));
 
 L_CAT: {
     SAVEPC();
-    R(a) = concatRange(p, HINT(), base, b_, c_);
+    R(a) = concatRange(p, HINT(), base, BREG, CREG);
     NEXT();
 }
 
@@ -636,7 +787,7 @@ L_ISTC: R(a) = R(d_); if (isFalsy(R(d_))) pc++; NEXT();
 L_ISFC: R(a) = R(d_); if (!isFalsy(R(d_))) pc++; NEXT();
 
 L_JMP: {
-    if (a) closeUpvals(base + a);
+    if (a) closeAt(base + a);
     pc += (int32_t)d_ - 0x8000;
     NEXT();
 }
@@ -723,7 +874,7 @@ L_ITERL: {
 
 L_TNEW: {
     SAVEPC();
-    R(a) = obj(newTablePrealloc(b_, c_ ? (1u << c_) : 0));
+    R(a) = obj(newTablePrealloc(BREG, CREG ? (1u << CREG) : 0));
     NEXT();
 }
 L_GGET: {
@@ -737,7 +888,7 @@ L_GSET: {
     NEXT();
 }
 L_TGETV: {
-    Value t = R(b_), k = R(c_);
+    Value t = R(BREG), k = R(CREG);
     SAVEPC();
     R(a) = getIndex(t, k);
     recordType(p, HINT(), R(a));
@@ -745,42 +896,42 @@ L_TGETV: {
 }
 L_TGETS: {
     SAVEPC();
-    R(a) = getStrHint(p, HINT(), R(b_), p->k[c_]);
+    R(a) = getStrHint(p, HINT(), R(BREG), p->k[CREG]);
     NEXT();
 }
 L_TGETI: {
     SAVEPC();
-    R(a) = getIndex(R(b_), num((double)c_));
+    R(a) = getIndex(R(BREG), num((double)CREG));
     recordType(p, HINT(), R(a));
     NEXT();
 }
 L_TSETV: {
-    Value t = R(b_), k = R(c_), v = R(a);
+    Value t = R(BREG), k = R(CREG), v = R(a);
     SAVEPC();
     setIndex(t, k, v);
     NEXT();
 }
 L_TSETS: {
     SAVEPC();
-    setStrHint(p, HINT(), R(b_), p->k[c_], R(a));
+    setStrHint(p, HINT(), R(BREG), p->k[CREG], R(a));
     NEXT();
 }
 L_TSETI: {
     SAVEPC();
-    setIndex(R(b_), num((double)c_), R(a));
+    setIndex(R(BREG), num((double)CREG), R(a));
     NEXT();
 }
 L_SELF: {
-    Value receiver = R(b_);
+    Value receiver = R(BREG);
     SAVEPC();
-    Value fn = getStrHint(p, HINT(), receiver, p->k[c_]);
+    Value fn = getStrHint(p, HINT(), receiver, p->k[CREG]);
     R(a) = fn;
     R(a + 1) = receiver;
     NEXT();
 }
 L_SETLIST: {
-    uint32_t n = b_ ? b_ - 1 : (uint32_t)(G.top - (base + a + 1));
-    uint32_t start = (uint32_t)asNum(p->k[c_]);
+    uint32_t n = BREG ? BREG - 1 : (uint32_t)(G.top - (base + a + 1));
+    uint32_t start = (uint32_t)asNum(p->k[CREG]);
     SAVEPC();
     Table *t = checkTab(R(a), "SETLIST expects a table");
     tabSetList(t, start, base + a + 1, (int)n, 1);
@@ -801,7 +952,7 @@ L_USET: {
     *u->v = v;
     NEXT();
 }
-L_UCLO: closeUpvals(base + a); NEXT();
+L_UCLO: closeAt(base + a); NEXT();
 L_FNEW: {
     SAVEPC();
     Proto *np = (Proto *)asObj(p->k[d_]);
@@ -828,7 +979,7 @@ doCall: {
     Value fn = R(ca);
     if (isKind(fn, O_CLO)) {
         SAVEPC();
-        ljPushFrame((Closure *)asObj(fn), base + ca, cnargs, cwant);
+        pushFrame((Closure *)asObj(fn), base + ca, cnargs, cwant);
         f = G.frame;
         cl = f->cl;
         p = cl->p;
@@ -837,15 +988,12 @@ doCall: {
         continue;
     }
     // A native writes into the caller's slots at R[ca..] and may produce more
-    // values than this call wants (select/unpack in an expression); the excess
-    // is truncated after the call.  The only hard bound is the stack end.
-    int cap = (int)(G.stack + LJ_STACK - (base + ca));
-    if (cap < 0) cap = 0;
-    int got;
-    // A native writes into the caller's slots at R[ca..] and may produce more
     // values than this call wants; the excess is truncated after the call.  The
     // top must cover the argument list (which can extend past framesize for a
     // b=0 call), or the native's own nested calls would reuse those slots.
+    int cap = (int)(G.stack + LJ_STACK - (base + ca));
+    if (cap < 0) cap = 0;
+    int got;
     Value *argEnd = base + ca + 1 + cnargs;
     Value *newTop = base + p->framesize;
     if (argEnd > newTop) newTop = argEnd;
@@ -880,7 +1028,7 @@ L_CALLT: {
     Value *oldbase = base;
     int olda = (int)a;
     callSite(p, HINT(), fn);
-    closeUpvals(base);
+    closeAt(base);
     G.nframes--;
     G.frame = G.nframes ? &G.frames[G.nframes - 1] : NULL;
     if (isKind(fn, O_CLO)) {
@@ -888,7 +1036,7 @@ L_CALLT: {
         // sit at func+1, so move them down out of the abandoned window.
         if (nargs > 0) memmove(func + 1, oldbase + olda + 1, (size_t)nargs * sizeof(Value));
         *func = fn;
-        ljPushFrame((Closure *)asObj(fn), func, nargs, want);
+        pushFrame((Closure *)asObj(fn), func, nargs, want);
         f = G.frame;
         cl = f->cl;
         p = cl->p;
@@ -931,7 +1079,7 @@ L_CALLT: {
 L_RET: {
     int n = d_ ? (int)d_ - 1 : (int)(G.top - (base + a));
     Value *src = base + a;
-    closeUpvals(base);
+    closeAt(base);
     if (finishFrame(src, n, baseFrames)) return n;
     f = G.frame;
     cl = f->cl;
@@ -941,13 +1089,13 @@ L_RET: {
     continue;
 }
 L_RET0: {
-    closeUpvals(base);
+    closeAt(base);
     if (finishFrame(base + a, 0, baseFrames)) return 0;
     f = G.frame; cl = f->cl; p = cl->p; base = f->base; pc = f->pc + 1;
     continue;
 }
 L_RET1: {
-    closeUpvals(base);
+    closeAt(base);
     if (finishFrame(base + a, 1, baseFrames)) return 1;
     f = G.frame; cl = f->cl; p = cl->p; base = f->base; pc = f->pc + 1;
     continue;

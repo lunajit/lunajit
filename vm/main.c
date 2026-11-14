@@ -131,6 +131,16 @@ int main(int argc, char **argv) {
         writeValue(stdout, ret);
         putchar('\n');
     }
+#ifdef LJ_OPCOUNT
+    {
+        extern uint64_t ljOpCount[256];
+#define OPNAME(n, a, b, c, f) #n,
+        static const char *names[] = { LJ_OPS(OPNAME) };
+#undef OPNAME
+        for (int i = 0; i < OP_COUNT; i++)
+            if (ljOpCount[i]) fprintf(stderr, "%-10s %llu\n", names[i], (unsigned long long)ljOpCount[i]);
+    }
+#endif
     free(data);
     gcShutdown();
     return 0;
