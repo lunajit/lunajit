@@ -30,8 +30,11 @@
 --              sign/zero-extends, else error), shift counts use & 63, the result is a double
 --   CAT a b c  R[a] = R[b] .. R[b+1] .. ... .. R[c] in one allocation
 --   ISxx       always followed by exactly one JMP: if the condition holds, execution enters the
---              JMP; otherwise it is skipped.  ISLT/ISGE/ISLE/ISGT (a d regs) use <, >=, <=, >;
---              ISLTK/ISGEK/ISLEK/ISGTK use number K[d] as the RHS; ISEQV/ISNEV use ==/~=;
+--              JMP; otherwise it is skipped.  ISLT/ISGE/ISLE/ISGT (a d regs) test R[a] < R[d],
+--              not (R[a] < R[d]), R[a] <= R[d], not (R[a] <= R[d]) -- ISGE/ISGT are the exact
+--              NaN-correct negations, and >/>= codegen swaps the positive operands instead;
+--              ISLTK/ISGEK/ISLEK/ISGTK use number K[d] as the RHS with the same negation rule;
+--              ISEQV/ISNEV use ==/~=;
 --              ISEQK/ISNEK compare with string or number K[d]; ISEQP/ISNEP compare with
 --              primitive d; IST/ISF test R[d]; ISTC/ISFC copy R[d] to R[a], then test it
 --              (true/false).

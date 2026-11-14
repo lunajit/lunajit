@@ -68,8 +68,6 @@ static void poolStr(Reader *r, uint16_t index, const uint8_t **out, uint32_t *le
     readFail(r, "bad string index");
 }
 
-// --- verification ----------------------------------------------------------
-
 static inline void needReg(Reader *r, uint32_t reg, uint32_t frames) {
     if (reg >= frames) readFail(r, "register out of range");
 }

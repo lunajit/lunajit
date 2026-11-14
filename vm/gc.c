@@ -296,6 +296,7 @@ static void markChildren(GCHead *o) {
     case O_TAB: {
         Table *t = (Table *)o;
         if (t->meta) gcMarkObj(t->meta);
+        gcMarkValue(t->mmindex);
         for (uint32_t i = 0; i < t->asize; i++) gcMarkValue(t->arr[i]);
         for (uint32_t i = 0; t->node && i <= t->hmask; i++) {
             gcMarkValue(t->node[i].key); gcMarkValue(t->node[i].val);

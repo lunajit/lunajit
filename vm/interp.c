@@ -65,8 +65,6 @@ static inline void callSite(Proto *p, uint32_t i, Value fn) {
     }
 }
 
-// --- arithmetic and comparison helpers ------------------------------------
-
 // arithResult/bitResult index: ADD, SUB, MUL, DIV, IDIV, MOD, POW.
 enum { A_ADD, A_SUB, A_MUL, A_DIV, A_IDIV, A_MOD, A_POW };
 
@@ -188,15 +186,13 @@ static inline bool valueLe(Value x, Value y) {
 static inline int cmpSlow(int op, Value x, Value y) {
     switch (op) {
     case 0: return valueLt(x, y);       // <
-    case 1: return valueLe(y, x);       // >=
+    case 1: return !valueLt(x, y);      // >= is not <
     case 2: return valueLe(x, y);       // <=
-    case 3: return valueLt(y, x);       // >
+    case 3: return !valueLe(x, y);      // > is not <=
     case 4: return valueEq(x, y);       // ==
     default: return !valueEq(x, y);     // ~=
     }
 }
-
-// --- string operations -----------------------------------------------------
 
 static Value concatValues(Value x, Value y) {
     char xbuf[32], ybuf[32];
@@ -266,8 +262,6 @@ static Value lenValue(Value x) {
     fail("attempt to get length of a non-string/table value");
     return NIL;
 }
-
-// --- indexing helpers ------------------------------------------------------
 
 // A `ffi.ptr(ffi.u8)` indexed by an integer reads one byte: one load, no
 // per-byte CDataRef allocation.
@@ -403,6 +397,7 @@ static LJ_NOINLINE void setStrHintSlow(Proto *p, uint32_t i, Value t, Value key,
                 Node *n = &tab->node[slot - 1];
                 if (n->key == key && !isNil(n->val)) {
                     tableStore(tab, &n->val, v);
+                    if (key == mmName[MM_INDEX]) tab->mmindex = v;
                     return;
                 }
             }
@@ -430,6 +425,7 @@ static LJ_INLINE void setStrHint(Proto *p, uint32_t i, Value t, Value key, Value
                 Node *n = &tab->node[slot - 1];
                 if (n->key == key && !isNil(n->val)) {
                     tableStore(tab, &n->val, v);
+                    if (key == mmName[MM_INDEX]) tab->mmindex = v;
                     return;
                 }
             }
@@ -477,7 +473,7 @@ void tierUp(Proto *p, const uint32_t *pc) {
     p->hot = 1 << 30;
 }
 
-static inline void pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
+static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
     Proto *p = cl->p;
     if (G.nframes >= LJ_MAXFRAMES) fail("stack overflow");
     int need = 1 + nargs + (int)p->framesize;
@@ -528,7 +524,7 @@ static inline void closeAt(Value *level) {
 
 // Finish a returning frame: move n results to func+1, pad/truncate to the
 // requested count, and make the caller current.  Returns 1 at the C entry.
-static int finishFrame(Value *src, int n, int baseFrames) {
+static LJ_INLINE int finishFrame(Value *src, int n, int baseFrames) {
     Frame *f = G.frame;
     Value *func = f->func;
     int32_t want = f->nres;
@@ -746,9 +742,9 @@ L_CAT: {
 }
 
 L_ISLT: CMP_REG(0, asNum(x_) < asNum(y_));
-L_ISGE: CMP_REG(1, asNum(x_) >= asNum(y_));
+L_ISGE: CMP_REG(1, !(asNum(x_) < asNum(y_)));
 L_ISLE: CMP_REG(2, asNum(x_) <= asNum(y_));
-L_ISGT: CMP_REG(3, asNum(x_) > asNum(y_));
+L_ISGT: CMP_REG(3, !(asNum(x_) <= asNum(y_)));
 L_ISEQV: CMP_REG(4, asNum(x_) == asNum(y_));
 L_ISNEV: CMP_REG(5, asNum(x_) != asNum(y_));
 L_ISEQK: {
@@ -782,9 +778,9 @@ L_ISNEP: {
     NEXT();
 }
 L_ISLTK: CMP_K(0, asNum(x_) < asNum(y_));
-L_ISGEK: CMP_K(1, asNum(x_) >= asNum(y_));
+L_ISGEK: CMP_K(1, !(asNum(x_) < asNum(y_)));
 L_ISLEK: CMP_K(2, asNum(x_) <= asNum(y_));
-L_ISGTK: CMP_K(3, asNum(x_) > asNum(y_));
+L_ISGTK: CMP_K(3, !(asNum(x_) <= asNum(y_)));
 L_IST: if (isFalsy(R(d_))) pc++; NEXT();
 L_ISF: if (!isFalsy(R(d_))) pc++; NEXT();
 L_ISTC: R(a) = R(d_); if (isFalsy(R(d_))) pc++; NEXT();

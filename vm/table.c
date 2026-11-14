@@ -6,8 +6,6 @@
 
 #include "lj.h"
 
-// --- construction ----------------------------------------------------------
-
 static uint32_t round2(uint32_t n) {
     uint32_t cap = 1;
     while (cap < n) {
@@ -39,6 +37,7 @@ Table *newTable(void) {
     t->arr = NULL;
     t->node = NULL;
     t->meta = NULL;
+    t->mmindex = NIL;
     return t;
 }
 
@@ -58,8 +57,6 @@ Table *newTablePrealloc(uint32_t arrayHint, uint32_t hashHint) {
     }
     return t;
 }
-
-// --- lookup ----------------------------------------------------------------
 
 Value tabGet(Table *t, Value k) {
     uint32_t i;
@@ -105,7 +102,11 @@ void tabSet(Table *t, Value key, Value v) {
         }
         if (t->node) {
             Node *s = findNode(t->node, t->hmask, key);
-            if (!isNil(s->key)) { tableStore(t, &s->val, v); return; }
+            if (!isNil(s->key)) {
+                tableStore(t, &s->val, v);
+                if (key == mmName[MM_INDEX]) t->mmindex = v;
+                return;
+            }
         }
         if (ai == t->asize + 1 && !isNil(v)) {
             if (ai > t->acap) {
@@ -152,6 +153,7 @@ void tabSet(Table *t, Value key, Value v) {
     Node *s = findNode(t->node, t->hmask, k);
     if (isNil(s->key)) { tableStore(t, &s->key, k); t->hcount++; }
     tableStore(t, &s->val, v);
+    if (k == mmName[MM_INDEX]) t->mmindex = v;
 }
 
 void tabSetListPrefix(Table *t, const Value *src, int n, int stride) {
@@ -249,6 +251,9 @@ Value getmeta(Value v, int mm) {
         Table *t = (Table *)asObj(v);
         Table *meta = t->meta;
         if (!meta) return NIL;
+        // Every write to a "__index" key updates the cache, so this needs no
+        // hash probe (the absence cache covers the other metamethods).
+        if (mm == MM_INDEX) return meta->mmindex;
         int bit = mmBit(mm);
         if (bit && (meta->mmabsent & bit)) return NIL;
         Value h = tabGet(meta, mmName[mm]);

@@ -147,6 +147,7 @@ struct Table {
     Value *arr;
     Node *node;
     struct Table *meta;
+    Value mmindex;     // cached __index value; maintained by every store
 };
 
 enum { TB_SEALED = 1, TB_FROZEN = 2 };
@@ -330,11 +331,9 @@ static inline void gcSet(GCHead *parent, Value *slot, Value v) {
         gcBarrier(parent, v);
 }
 
-// Marks for the current collection.
 void gcMarkValue(Value v);
 void gcMarkObj(void *p);
 
-// Registers a C-side slot as a permanent root.
 void gcRoot(Value *slot);
 void gcAtMark(void (*fn)(void));
 void gcAtSweep(void (*fn)(void));

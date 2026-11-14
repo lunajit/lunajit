@@ -41,8 +41,6 @@ void callDepthLeave(void) {
     if (G.callDepth > 0) G.callDepth--;
 }
 
-// --- errors ----------------------------------------------------------------
-
 void throwValue(Value v) {
     if (G.errJmp) {
         G.errValue = v;
@@ -67,8 +65,6 @@ void throwValue(Value v) {
 }
 
 void fail(const char *msg) { throwValue(newStr(msg, (uint32_t)strlen(msg))); }
-
-// --- closures and upvalues -------------------------------------------------
 
 Closure *newClosure(Proto *proto) {
     size_t bytes = sizeof(Closure) + (size_t)proto->nupvals * sizeof(Upval *);
