@@ -16,10 +16,17 @@ default: test
 compat := env_var_or_default("LJ_FFI_COMPAT", "1")
 export LJ_FFI_COMPAT := compat
 
+# The opcode table lives in src/ops.lua; the C VM includes the generated
+# header (see the ISA contract in that file).  `just bootstrap` uses the plain
+# LuaJIT host instead of lde.
+ops:
+    mkdir -p vm/target
+    lde run -- genops vm/target/ops.h
+
 # Compile the Lua standard library and the compiler into binary images
 # (vm/target/*.ljbc) and emit them as one generated C file of byte arrays with
 # explicit LEN symbols (see writeImages in src/init.lua).
-stdlib:
+stdlib: ops
     mkdir -p vm/target
     lde run -- embed vm/target/images.c
 
@@ -46,7 +53,7 @@ cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fn
 # -fno-asynchronous-unwind-tables: nothing unwinds through the C frames --
 # errors are longjmp -- so the tables are dead weight, and dropping them
 # takes .eh_frame from 8 KB to 140 bytes.  This one costs nothing.
-build: stdlib
+build: ops stdlib
     mkdir -p vm/target
     gcc {{cflags}} -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
 
@@ -59,8 +66,14 @@ bootstrap-prepare:
     [ -e target/process ] || (echo "bootstrap: run 'lde sync' first" >&2; exit 1)
     [ -e target/lj ] || ln -s "$PWD/src" target/lj
 
-bootstrap-images: bootstrap-prepare
+bootstrap-images: bootstrap-prepare bootstrap-ops
     LUA_PATH='{{bootstrap_luapath}}' {{luajit}} src/init.lua embed vm/target/images.c
+
+# The bootstrap path generates ops.h with the plain LuaJIT host, like the
+# images, so it never needs lde at build time.
+bootstrap-ops: bootstrap-prepare
+    mkdir -p vm/target
+    LUA_PATH='{{bootstrap_luapath}}' {{luajit}} src/init.lua genops vm/target/ops.h
 
 bootstrap: bootstrap-images
     mkdir -p vm/target
@@ -71,7 +84,7 @@ bootstrap: bootstrap-images
 # GC_MIN_THRESHOLD=1 is not a substitute, it misses allocations below the
 # threshold (P1-34).
 # Build the collect-on-every-allocation GC-stress VM.
-build-gcstress: stdlib
+build-gcstress: ops stdlib
     mkdir -p vm/target
     gcc {{cflags}} -DLJ_GC_STRESS=1 -o {{vm_gcstress}} vm/*.c vm/target/images.c -lm {{dl}}
 
@@ -84,7 +97,7 @@ test-gcstress: build-gcstress
     LJ_VM="$PWD/{{vm_gcstress}}" LJ_GC_TEST_N=300 LJ_GC_TEST_TABLES=300 lde test -- tests/security/gc.test.lua tests/security/gc_stress.test.lua
 
 # Compile with sanitizers, for debugging the interpreter.
-debug: stdlib
+debug: ops stdlib
     mkdir -p vm/target
     clang -Wall -Wextra -std=c11 -g -O1 -DLJ_FFI_COMPAT={{compat}} -fsanitize=address,undefined -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
 
