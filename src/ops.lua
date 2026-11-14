@@ -40,7 +40,8 @@
 --              watermark, d the loop extent (first instruction after the latch); no branch.
 --   FORI a d   R[a]=idx, R[a+1]=limit, R[a+2]=step, R[a+3]=visible.  If the loop cannot run,
 --              jump to d (the exit, after FORL); else R[a+3]=R[a] and fall through.
---              Non-numbers raise.
+--              Numbers and numeric strings are accepted (coerced in place);
+--              other values raise.
 --   FORL a d   R[a] += R[a+2]; in range: R[a+3]=R[a], jump to d (body start, the instruction
 --              after FORI); else fall through.
 --   ISNEXT a d generic-for prologue; always jumps to d, the ITERC at the end of the loop body.

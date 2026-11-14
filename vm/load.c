@@ -508,7 +508,7 @@ Proto *readImage(const uint8_t *data, size_t size) {
 
 static void tagProtoRec(Proto *p, Str *name) {
     p->name = name;
-    for (uint32_t i = 0; i < p->nk; i++)
+    for (uint32_t i = 0; i <= p->nk; i++)
         if (isKind(p->k[i], O_PRO)) tagProtoRec((Proto *)asObj(p->k[i]), name);
 }
 
