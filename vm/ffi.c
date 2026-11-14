@@ -304,6 +304,12 @@ static void *openLib(const char *name) {
     void *h = NULL;
     if (!name || !strcmp(name, "c")) h = dlopen(NULL, RTLD_LAZY | RTLD_GLOBAL);
     if (!h && name) h = dlopen(name, RTLD_LAZY | RTLD_GLOBAL);
+    if (!h && name && !strchr(name, '/') && !strchr(name, '.')) {
+        static const char *FORMS[] = { "lib%s.so", "lib%s.dylib", "%s.dll" };
+        char buf[256];
+        for (int i = 0; i < 3 && !h; i++)
+            h = dlopen((snprintf(buf, sizeof buf, FORMS[i], name), buf), RTLD_LAZY | RTLD_GLOBAL);
+    }
     if (!h) {
         char msg[300];
         snprintf(msg, sizeof msg, "ffi: cannot open library '%s'", name ? name : "c");
