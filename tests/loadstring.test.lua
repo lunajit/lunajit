@@ -4,6 +4,7 @@
 
 local test = require("lde-test")
 local vm   = require("tests.support.vm")
+local process = require("process")
 
 local out = vm.out
 local p   = vm.p
@@ -232,8 +233,9 @@ test.it("load still accepts ljbc bytecode", function()
 	test.equal(out(src), "function")
 end)
 
-test.it("load of an empty string is an empty chunk, not an error", function()
-	test.equal(p("load('')"), "nil\t=(load): empty chunk")
+test.it("load of an empty string is an empty chunk", function()
+	test.equal(p("type(load(''))"), "function")
+	test.equal(out("local f = load('') f() print('ran')"), "ran")
 end)
 
 -- ============================================================================
@@ -246,7 +248,7 @@ test.it("the lj binary runs a source file without pre-compilation", function()
 	local f = assert(io.open(path, "w"))
 	f:write("print('straight from source: ' .. tostring(6 * 7))")
 	f:close()
-	local code, stdout, stderr = process.exec(VM, { path })
+	local code, stdout, stderr = process.exec(vm.binary, { path }, { env = vm.env() })
 	os.remove(path)
 	if code ~= 0 then error(stderr or "vm failed") end
 	test.equal((stdout or ""):gsub("\n$", ""), "straight from source: 42")
@@ -257,7 +259,7 @@ test.it("the lj binary reports compile errors for source files", function()
 	local f = assert(io.open(path, "w"))
 	f:write("return 1 +")
 	f:close()
-	local code, _, stderr = process.exec(VM, { path })
+	local code, _, stderr = process.exec(vm.binary, { path }, { env = vm.env() })
 	os.remove(path)
 	test.notEqual(code, 0)
 	test.includes(stderr or "", "expected expression")

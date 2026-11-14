@@ -677,7 +677,7 @@ end
 local function writeModule(name, src)
 	local dir = "target/modules"
 	mkdirp(dir .. "/" .. (name:match("(.*)/") or ""))
-	local proto = compile(parse(lex(src, name), name))
+	local proto = vm.compile(src, name)
 	local f = assert(io.open(dir .. "/" .. name .. ".ljbc", "wb"))
 	f:write(proto:bytecode())
 	f:close()

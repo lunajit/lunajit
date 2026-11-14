@@ -36,8 +36,8 @@ test.it("the command line compiles a source chunk", function()
 	-- resulting image.  The image's bytes are an interior pointer into a heap
 	-- string; under stress the read itself allocates, so the string must be
 	-- rooted or the bytes are freed mid-read ("truncated bytecode").
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = "print(1)\n" })
-	if not code then error("failed to spawn " .. VM .. ": " .. tostring(stderr)) end
+	local code, stdout, stderr = process.exec(vm.binary, { "-" }, { stdin = "print(1)\n", env = vm.env() })
+	if not code then error("failed to spawn " .. vm.binary .. ": " .. tostring(stderr)) end
 	test.equal(code, 0, "source chunk failed:\n" .. stderr)
 	test.equal((stdout or ""):gsub("\n$", ""), "1")
 end)

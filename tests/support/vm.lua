@@ -71,6 +71,9 @@ end
 ---@param env? table<string, string>
 ---@return number code, string stdout, string stderr
 function vm.run(src, env)
+	-- Tests written before this helper passed a prelude chunk as the second
+	-- argument; accept that spelling here too.
+	if type(env) == "string" then src, env = env .. src, nil end
 	return vm.exec(vm.bytecode(src), env)
 end
 
