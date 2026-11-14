@@ -137,29 +137,28 @@ function M.capturedRegs(vm, pinfo, ins, ncode)
 	return set
 end
 
---- Basic blocks: start indices in `ins`, split after terminators and jumps.
+--- Basic blocks: start indices in `ins`, split at jump targets and after
+--- terminators, compares and two-way loop ops.  `endIns` is inclusive.
 function M.blocks(ins, ncode)
-	local blocks = { { start = 1 } }
-	local inBlock = {}
+	local index = {}
+	for i = 1, ncode do index[ins[i]] = i end
+	local leader = { [1] = true }
 	for i = 1, ncode do
-		local o = ins[i]
-		local leader = i == 1 or o.target and o.target.bpc <= ncode
-		if o.target then inBlock[o.target] = true end
-		if i > 1 then
-			local p = ins[i - 1]
-			local ends = p.spec.flags.term or p.spec.c == "jmp"
-			if ends then leader = true end
-		end
-		if leader then
-			if #blocks > 0 and blocks[#blocks].start ~= i then
-				blocks[#blocks].endIns = i - 1
-				blocks[#blocks + 1] = { start = i }
-			end
+		local t = ins[i].target
+		if t and t.bpc < ncode then leader[index[t]] = true end
+		local p = ins[i]
+		if i < ncode then
+			local ends = p.spec.flags.term or p.spec.flags.pairjmp
+				or (p.spec.c == "jmp" and p.name ~= "LOOP")
+			if ends then leader[i + 1] = true end
 		end
 	end
-	blocks[#blocks].endIns = ncode
-	for _, b in ipairs(blocks) do
-		b.first, b.last = ins[b.start], ins[b.endIns]
+	local starts = {}
+	for i = 1, ncode do if leader[i] then starts[#starts + 1] = i end end
+	local blocks = {}
+	for b = 1, #starts do
+		blocks[b] = { start = starts[b], endIns = (starts[b + 1] or ncode + 1) - 1 }
+		blocks[b].first, blocks[b].last = ins[blocks[b].start], ins[blocks[b].endIns]
 	end
 	return blocks
 end

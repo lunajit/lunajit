@@ -21,6 +21,16 @@ local ANY = 0xFF
 
 local GUARD = { [T_NUM] = "GNUM", [T_TAB] = "GTAB" }
 
+--- Compare ops lower.lua can turn into F-compares once both operands are
+--- numbers.  VV forms guard `a` and `d`; K forms only `a` (the K side is a
+--- number by construction), and ISEQK/ISNEK only when their K is a number.
+local CMP_VV = { ISLT = true, ISGE = true, ISLE = true, ISGT = true, ISEQV = true, ISNEV = true }
+local CMP_K = { ISLTK = true, ISGEK = true, ISLEK = true, ISGTK = true }
+local CMP_SPEC = {}
+for name in pairs(CMP_VV) do CMP_SPEC[name] = true end
+for name in pairs(CMP_K) do CMP_SPEC[name] = true end
+CMP_SPEC.ISEQK, CMP_SPEC.ISNEK = true, true
+
 --- Baseline ops that lower.lua can turn into unchecked F-ops.
 M.ARITH_F = {
 	ADDVV = "FADD", SUBVV = "FSUB", MULVV = "FMUL", DIVVV = "FDIV",
@@ -141,10 +151,21 @@ function M.insertSpecGuards(d)
 	for i = 1, n do
 		local o = list[i]
 		if i > 1 and (leader[i] or isBlockEnd(list[i - 1])) then blockStart = i end
-		if M.ARITH_F[o.name] and o.hint & D.HNONNUM == 0 and o.pre then
-			local regs = {}
+		local regs
+		if M.ARITH_F[o.name] and o.hint & D.HNONNUM == 0 then
+			regs = {}
 			if o.spec.b == "reg" then regs[#regs + 1] = o.b end
 			if o.spec.c == "reg" and o.c ~= o.b then regs[#regs + 1] = o.c end
+		elseif CMP_SPEC[o.name] and o.hint & D.HNONNUM == 0 then
+			if CMP_VV[o.name] then
+				regs = { o.a, o.d }
+			elseif CMP_K[o.name] then
+				regs = { o.a }
+			elseif type(D.const(d, o.d)) == "number" then
+				regs = { o.a }
+			end
+		end
+		if regs and o.pre then
 			for _, r in ipairs(regs) do
 				if o.pre[r] ~= T_NUM then
 					local pos, def = i, nil
