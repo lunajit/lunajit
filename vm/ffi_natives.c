@@ -374,7 +374,8 @@ NAT_PUB(nativeFfiGc) {
     Value fin = ARG(1);
     if (!isNil(fin) && !isKind(fin, O_CLO) && !isKind(fin, O_NAT) && !isKind(fin, O_FFN))
         fail("ffi.gc: the finalizer must be a function or nil");
-    gcSet(&cdata->fin, fin);
+    if (!isNil(fin)) gcNoteFinalizer();
+    gcSet(&cdata->gc, &cdata->fin, fin);
     RET(0, ARG(0));
     return 1;
 }

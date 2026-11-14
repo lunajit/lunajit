@@ -34,7 +34,6 @@ Table *newTablePrealloc(uint32_t arraySize, uint32_t hashSize) {
         Value *arr = malloc(cap * sizeof(Value));
         if (!arr) fail("out of memory");
         gcSideAlloc((size_t)cap * sizeof(Value));
-        gcSideOwnerAdd(t);
         // No nil fill: only slots below `alen` are ever read (tabGet's array
         // fast path, tabLen, next, and the collector's mark loop all stop at
         // alen), and alen is 0 here.  Clearing the capacity was a
@@ -54,8 +53,7 @@ Table *newTablePrealloc(uint32_t arraySize, uint32_t hashSize) {
             Slot *slots = malloc(cap * sizeof(Slot));
             if (!slots) fail("out of memory");
             gcSideAlloc((size_t)cap * sizeof(Slot));
-            gcSideOwnerAdd(t);
-            for (uint32_t i = 0; i < cap; i++) slots[i].key = slots[i].val = NIL;
+                for (uint32_t i = 0; i < cap; i++) slots[i].key = slots[i].val = NIL;
             t->slots = slots;
             t->cap = cap;
         }
@@ -93,11 +91,11 @@ void tabSet(Table *t, Value key, Value v) {
         fail("attempt to add a new field to a sealed table");
     uint32_t ai;
     if (arrayKey(key, &ai)) {
-        if (ai <= t->alen) { gcSet(&t->arr[ai - 1], v); return; }
+        if (ai <= t->alen) { gcSet(&t->gc, &t->arr[ai - 1], v); return; }
         // A key already in the hash part stays there.
         if (t->n) {
             Slot *s = findSlot(t->slots, t->cap, key);
-            if (!isNil(s->key)) { gcSet(&s->val, v); return; }
+            if (!isNil(s->key)) { gcSet(&t->gc, &s->val, v); return; }
         }
         // Appending at alen+1 keeps sequential integer keys dense in the
         // array part.  Anything sparser goes to the hash part.
@@ -111,14 +109,13 @@ void tabSet(Table *t, Value key, Value v) {
                 Value *arr = realloc(t->arr, cap * sizeof(Value));
                 if (!arr) fail("out of memory");
                 gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
-                if (!t->acap) gcSideOwnerAdd(t);   // realloc grew a fresh buffer, not a live one
                 // The tail past `alen` is unreachable (see newTablePrealloc),
                 // and this branch only ever appends at alen+1, so the new slots
                 // are written before anything can read them.
                 t->arr = arr;
                 t->acap = cap;
             }
-            gcSet(&t->arr[ai - 1], v);
+            gcSet(&t->gc, &t->arr[ai - 1], v);
             t->alen = ai;
             return;
         }
@@ -132,7 +129,6 @@ void tabSet(Table *t, Value key, Value v) {
         Slot *slots = malloc(cap * sizeof(Slot));
         if (!slots) fail("out of memory");
         gcSideAlloc((size_t)cap * sizeof(Slot));
-        if (t->slots == t->small) gcSideOwnerAdd(t);   // replacing the inline slots, if any
         for (uint32_t i = 0; i < cap; i++) slots[i].key = slots[i].val = NIL;
         uint32_t n = 0;
         for (uint32_t i = 0; i < t->cap; i++) {
@@ -146,8 +142,8 @@ void tabSet(Table *t, Value key, Value v) {
         t->n = n;
     }
     Slot *s = findSlot(t->slots, t->cap, k);
-    if (isNil(s->key)) { gcSet(&s->key, k); t->n++; }
-    gcSet(&s->val, v);   // gcSet is the write-barrier hook, not ref counting
+    if (isNil(s->key)) { gcSet(&t->gc, &s->key, k); t->n++; }
+    gcSet(&t->gc, &s->val, v);   // gcSet is the write-barrier hook, not ref counting
 }
 
 void tabSetListPrefix(Table *t, const Value *src, int n, int stride) {
@@ -158,7 +154,7 @@ void tabSetListPrefix(Table *t, const Value *src, int n, int stride) {
         for (int j = 0; j < n; j++) tabSet(t, num(j + 1), src[j * stride]);
         return;
     }
-    for (int j = 0; j < n; j++) gcSet(&t->arr[j], src[j * stride]);
+    for (int j = 0; j < n; j++) gcSet(&t->gc, &t->arr[j], src[j * stride]);
     // The array is filled -- nils included -- up to n.  tabLen finds the real
     // border when the last one is nil, so reporting the filled extent is right.
     if ((uint32_t)n > t->alen) t->alen = (uint32_t)n;

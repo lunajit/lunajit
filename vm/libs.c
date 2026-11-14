@@ -27,11 +27,6 @@
 int nativeFfiArrayType(Value *args, int nargs, Value *ret);
 int nativeFfiUnion(Value *args, int nargs, Value *ret);
 
-// The collector's live-byte total (vm/gc_mark.c), for collectgarbage("count")
-// and gcinfo.  Declared here rather than in gc.h: only these two natives need
-// it.
-size_t gcTotalBytes(void);
-
 // vm/strings.c: interns the out-of-memory message early, so fail() can raise it
 // without allocating.
 void strInternOOM(void);
@@ -57,7 +52,7 @@ Value ljTypeStrs[7];
 // ctypes have their own names; every other object kind (closure, native, proto,
 // foreign function) is a "function".  The values are copies, so the names stay
 // alive through the ljTypeStrs roots.
-Value ljObjTypeName[O_UPV + 1];
+Value ljObjTypeName[O_CDV + 1];
 
 NAT(nativeType) {
     RET(0, ljTypeName(ARG(0)));
@@ -169,6 +164,7 @@ NAT(nativeSetmetatable) {
     if (t->flags & TB_FROZEN) fail("attempt to set a metatable on a frozen table");
     Value meta = ARG(1);
     t->meta = isNil(meta) ? NULL : checkTab(meta, "metatable must be a table or nil");
+    if (t->meta) gcBarrier(&t->gc, obj(t->meta));
     // An __index on _G can answer a global that has no entry of its own, so the
     // TYPEEQ cache must be dropped when the metatable changes.
     if (obj(t) == globals) globalsVersion++;
@@ -493,12 +489,10 @@ NAT(nativeTableFreeze) {
     return 1;
 }
 
-// collectgarbage(opt?): the collector's public control.  This collector is a
-// stop-the-world mark-sweep without an incremental mode, so "step" performs one
-// full collection and reports that a cycle finished; the reference
-// implementation's "stop", "restart" and pause knobs have no equivalent and are
-// rejected rather than silently ignored.  "count" is the live heap in
-// kilobytes, the same number gcinfo reports.
+// collectgarbage(opt?): the collector's public control.  "collect" and "step"
+// force a major collection; "count" reports live object and side-buffer bytes
+// in KiB.  The reference implementation's "stop", "restart" and pause knobs
+// have no equivalent and are rejected rather than silently ignored.
 NAT(nativeCollectGarbage) {
     Value opt = ARG(0);
     const char *what = "collect";
@@ -518,13 +512,6 @@ NAT(nativeCollectGarbage) {
         return 1;
     }
     fail("collectgarbage: invalid option");
-}
-
-// gcinfo(): deprecated in Lua 5.1 but still present, in whole kilobytes.
-NAT(nativeGcInfo) {
-    (void)args; (void)nargs;
-    RET(0, num((double)(gcTotalBytes() / 1024)));
-    return 1;
 }
 
 static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
@@ -553,7 +540,6 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "table", "seal", nativeTableSeal },
     { "table", "freeze", nativeTableFreeze },
     { NULL, "collectgarbage", nativeCollectGarbage },
-    { NULL, "gcinfo", nativeGcInfo },
     { NULL, "load", nativeLoad },
     { NULL, "loadbc", nativeLoadBc },
     { "ffi", "lib", nativeFfiLib },
@@ -589,7 +575,7 @@ Value openLibs(void) {
         ljTypeStrs[i] = newStr(typeNames[i].name, typeNames[i].len);
         gcRoot(&ljTypeStrs[i]);
     }
-    for (int k = 0; k <= O_UPV; k++) ljObjTypeName[k] = ljTypeStrs[6];
+    for (int k = 0; k <= O_CDV; k++) ljObjTypeName[k] = ljTypeStrs[6];
     ljObjTypeName[O_STR] = ljTypeStrs[3];
     ljObjTypeName[O_TAB] = ljTypeStrs[4];
     ljObjTypeName[O_CD] = ljTypeStrs[5];
@@ -604,13 +590,7 @@ Value openLibs(void) {
     ctInitBuiltins();
 
     Table *prims = newTable();
-    // Rooted explicitly: while the table is being filled its only reference is
-    // this C local, and every constructor below can collect.  The conservative
-    // C-stack scan finds a spilled local on the native targets but cannot see
-    // a wasm engine local, so a wasm collection here swept the primitives
-    // table and the next tabSet freed a garbage slots pointer (WASM lane
-    // report).  This is necessary on every target, not only wasm.
-    gcPushRoot(prims);
+    // `prims` is kept alive by the conservative C-stack scan while it is built.
     for (size_t i = 0; i < sizeof NATIVES / sizeof *NATIVES; i++) {
         Native *fn = newNative(NATIVES[i].fn);
         if (!strcmp(NATIVES[i].name, "pcall") || !strcmp(NATIVES[i].name, "unpack") ||
@@ -661,6 +641,5 @@ Value openLibs(void) {
     // The build's compatibility gate, so the Lua front-end loads its modules
     // only when the VM carries the matching introspection natives.
     tabSet(asObj(ffiLib), str("_compat_enabled"), boo(LJ_FFI_COMPAT));
-    gcPopRoot();
     return obj(prims);
 }

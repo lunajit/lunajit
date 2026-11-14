@@ -103,29 +103,43 @@ static inline Value numCanonical(double d) {
     return v;
 }
 
+// Object kinds.  O_FREE must stay 0 so that a zeroed slot (or a slot the sweep
+// released) is a free slot.
 enum {
-    O_STR,   // interned string
-    O_TAB,   // table
-    O_CLO,   // closure
-    O_NAT,   // native function
-    O_PRO,   // compiled prototype
-    O_FFN,   // bound foreign function
-    O_CT,    // ctype
-    O_CD,    // cdata (owned payload inline)
-    O_CDV,   // cdata reference: a typed view of someone else's memory
-    O_UPV,   // upvalue (never stored in a Value)
+    O_FREE = 0, // not an object: a free slot on a page's free list
+    O_STR,      // interned string
+    O_TAB,      // table
+    O_CLO,      // closure
+    O_NAT,      // native function
+    O_PRO,      // compiled prototype
+    O_UPV,      // upvalue (never stored in a Value)
+    O_FFN,      // bound foreign function
+    O_CT,       // ctype
+    O_CD,       // cdata (owned payload inline)
+    O_CDV,      // cdata reference: a typed view of someone else's memory
 };
 
-// Every GC-managed allocation starts with this header: a mark bit and a link in
-// the singly-linked heap list the sweep walks.
-#define OBJ_HEADER uint8_t kind; uint8_t gcMark; void *gcNext
-typedef struct { OBJ_HEADER; } Obj;
+// Every GC-managed allocation starts with this 8-byte header.  There is no
+// object link: a page enumerates its slots and the large-object array its
+// entries.  `mark` is the sticky mark bit (0 = unmarked/young, G.epoch = old);
+// `flags` holds GCF_REMEMBERED for a generational barrier entry.  `aux` is
+// scratch space (the allocator does not need it; object layouts may reuse it).
+typedef struct {
+    uint8_t kind, mark, flags, extra;
+    uint32_t aux;
+} GCHead;
 
-static inline uint8_t kindOf(Value v) { return isObj(v) ? ((Obj *)asObj(v))->kind : 0xFF; }
-static inline bool isKind(Value v, uint8_t k) { return isObj(v) && ((Obj *)asObj(v))->kind == k; }
+_Static_assert(sizeof(GCHead) == 8, "GCHead is 8 bytes");
+_Static_assert(offsetof(GCHead, aux) == 4, "GCHead.aux must sit at offset 4");
+
+// GCHead.flags bits.
+enum { GCF_REMEMBERED = 1 };
+
+static inline uint8_t kindOf(Value v) { return isObj(v) ? ((GCHead *)asObj(v))->kind : 0xFF; }
+static inline bool isKind(Value v, uint8_t k) { return isObj(v) && ((GCHead *)asObj(v))->kind == k; }
 
 typedef struct {
-    OBJ_HEADER;
+    GCHead gc;
     uint32_t len, hash;
     char *data;          // bytes; points at small[] for a short string
     char small[16];      // short strings keep their bytes here, data points at it
@@ -138,12 +152,8 @@ typedef struct { Value key, val; } Slot;
 enum { TB_SEALED = 1, TB_FROZEN = 2 };
 
 struct Table {
-    // Spelled out rather than OBJ_HEADER so flags can sit in the header padding.
-    uint8_t kind;
-    uint8_t gcMark;
-    uint8_t flags;    // TB_SEALED | TB_FROZEN
-    uint8_t gcClass;  // the collector's size class, in what is otherwise padding
-    void *gcNext;
+    GCHead gc;
+    uint8_t flags;       // TB_SEALED | TB_FROZEN
     uint32_t n, cap;     // hash part; n counts occupied slots, including nil-valued ones
     uint32_t alen, acap; // array part: keys 1..alen used, capacity acap
     Value *arr;
@@ -155,10 +165,10 @@ struct Table {
 // Layout facts, checked at compile time.  They are LP64 facts: wasm32 has
 // 4-byte pointers, so the same fields do not land at the same offsets.
 #if UINTPTR_MAX > 0xFFFFFFFFu
-_Static_assert(offsetof(Table, flags) == 2, "Table.flags must sit at offset 2");
-_Static_assert(offsetof(Table, n) == 16, "Table.n must sit at offset 16");
-_Static_assert(offsetof(Table, alen) == 24, "Table.alen must sit at offset 24");
-_Static_assert(offsetof(Table, acap) == 28, "Table.acap must sit at offset 28");
+_Static_assert(offsetof(Table, flags) == 8, "Table.flags must sit at offset 8");
+_Static_assert(offsetof(Table, n) == 12, "Table.n must sit at offset 12");
+_Static_assert(offsetof(Table, alen) == 20, "Table.alen must sit at offset 20");
+_Static_assert(offsetof(Table, acap) == 24, "Table.acap must sit at offset 24");
 _Static_assert(offsetof(Table, arr) == 32, "Table.arr must sit at offset 32");
 _Static_assert(offsetof(Table, meta) == 112, "Table.meta must sit at offset 112");
 #endif
@@ -166,7 +176,7 @@ _Static_assert(TB_FROZEN == 2 && TB_SEALED == 1,
                "TB_SEALED and TB_FROZEN values are fixed");
 
 typedef struct Proto {
-    OBJ_HEADER;
+    GCHead gc;
     uint8_t numParams, hasVararg;
     uint8_t numRegs;   // registers the chunk can touch; 0 = unknown (clear all)
     uint16_t numUpvals, numConsts, numOps;
@@ -178,14 +188,14 @@ typedef struct Proto {
 } Proto;
 
 typedef struct Upval {
-    OBJ_HEADER;
+    GCHead gc;
     Value *slot;       // points into the stack while open, at `closed` after
     Value closed;
     struct Upval *next;
 } Upval;
 
 typedef struct {
-    OBJ_HEADER;
+    GCHead gc;
     Proto *proto;
     Upval **upvals;
 } Closure;
@@ -197,12 +207,12 @@ typedef int (*NativeFn)(Value *args, int nargs, Value *ret);
 // Variables-result natives read nativeRetCap (vm/call.h); the flag lets the
 // dispatch fast path skip the global store for the fixed-result majority.
 enum { NAT_RESULT_CAP = 1 };
-typedef struct { OBJ_HEADER; NativeFn fn; uint8_t flags; } Native;
+typedef struct { GCHead gc; NativeFn fn; uint8_t flags; } Native;
 
 // A bound foreign function: the symbol and its types are resolved at bind time,
 // so a call does no parsing.  args[] holds one F_* type per parameter.
 typedef struct {
-    OBJ_HEADER;
+    GCHead gc;
     uint8_t ret;
     uint16_t nargs;
     void *fn;
@@ -222,7 +232,7 @@ enum { CT_F32, CT_F64, CT_I8, CT_U8, CT_I16, CT_U16, CT_I32, CT_U32,
 typedef struct CType CType;
 typedef struct { Str *name; uint32_t offset; const CType *type; } CField;
 struct CType {
-    OBJ_HEADER;
+    GCHead gc;
     uint8_t ct;        // CT_*
     uint16_t nfields;  // aggregate fields, or fn arguments
     uint32_t size, align;
@@ -233,7 +243,7 @@ struct CType {
 };
 
 typedef struct {
-    OBJ_HEADER;
+    GCHead gc;
     const CType *ct;
     Value fin;       // ffi.gc finalizer: a callable, or NIL
     uint8_t data[];
@@ -251,7 +261,7 @@ enum {
 };
 
 typedef struct {
-    OBJ_HEADER;
+    GCHead gc;
     const CType *ct;
     Value owner;     // the object whose storage `ptr` points into, or NIL
     uint8_t *ptr;    // start of the referenced object
@@ -259,6 +269,6 @@ typedef struct {
 } CDataRef;
 
 static inline bool isCdata(Value v) {
-    return isObj(v) && (((Obj *)asObj(v))->kind == O_CD ||
-                        ((Obj *)asObj(v))->kind == O_CDV);
+    return isObj(v) && (((GCHead *)asObj(v))->kind == O_CD ||
+                        ((GCHead *)asObj(v))->kind == O_CDV);
 }

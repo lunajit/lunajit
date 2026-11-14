@@ -32,10 +32,9 @@ extern int compiling;
 
 // The open-upvalue list of every live frame, one per frame slot, indexed by the
 // frame's offset in stack[]/REGS.  A frame's open Upvals are reachable from
-// nothing else, so the collector marks the whole array (gcMarkOpenLists).
+// nothing else, so interpMarkRoots walks the whole array.
 #define MAXFRAMES (STACK / REGS)
 extern Upval *openLists[MAXFRAMES];
-void gcMarkOpenLists(void);
 
 // Closes every open upvalue belonging to a frame at or above `stackOffset`,
 // including the lists suspended in inline-call states, and clears those
@@ -87,7 +86,7 @@ static inline bool setTabFast(Value t, Value k, Value v) {
     if (arrayKey(k, &ai)) {
         if (ai <= table->alen) {
             if (!table->meta || !isNil(table->arr[ai - 1])) {
-                gcSet(&table->arr[ai - 1], v);
+                gcSet(&table->gc, &table->arr[ai - 1], v);
                 return true;
             }
             // A nil slot behind a metatable: the key is absent, so __newindex
@@ -98,7 +97,7 @@ static inline bool setTabFast(Value t, Value k, Value v) {
         // A plain append with room in the array part needs no tabSet call:
         // extend the border exactly like tabSet's append path.
         if (!table->meta && ai == table->alen + 1 && !isNil(v) && ai <= table->acap) {
-            gcSet(&table->arr[ai - 1], v);
+            gcSet(&table->gc, &table->arr[ai - 1], v);
             table->alen = ai;
             return true;
         }
@@ -114,8 +113,8 @@ static inline bool setTabFast(Value t, Value k, Value v) {
         Value key = normKey(k);
         if (table->n >= (table->cap + 1) / 2) { tabSet(table, k, v); return true; }
         Slot *slot = findSlot(table->slots, table->cap, key);
-        if (isNil(slot->key)) { gcSet(&slot->key, key); table->n++; }
-        gcSet(&slot->val, v);
+        if (isNil(slot->key)) { gcSet(&table->gc, &slot->key, key); table->n++; }
+        gcSet(&table->gc, &slot->val, v);
         return true;
     }
     if (!isNil(tabGet(table, k))) { tabSet(table, k, v); return true; }

@@ -206,7 +206,7 @@ typedef struct {
 // CData*; an O_CDV has a different layout, so never trust the static type.
 static bool cdataView(void *o, CDataView *view) {
     if (!o) return false;
-    switch (((Obj *)o)->kind) {
+    switch (((GCHead *)o)->kind) {
     case O_CD: {
         CData *c = o;
         view->ct = c->ct;
@@ -542,7 +542,7 @@ static const CType *cdataTarget(void *o, Value k, uint8_t **out, Value *owner) {
 }
 
 bool cdataGet(CData *c, Value k, Value *out) {
-    Obj *o = (Obj *)c;
+    GCHead *o = &c->gc;
     // Owned struct/union fields are the hottest cdata access.  Go straight to
     // the field table instead of materializing the generic CDataView.
     if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
@@ -562,7 +562,7 @@ bool cdataGet(CData *c, Value k, Value *out) {
 }
 
 bool cdataSet(CData *c, Value k, Value v) {
-    Obj *o = (Obj *)c;
+    GCHead *o = &c->gc;
     if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
         isKind(k, O_STR)) {
         uint8_t *p;
@@ -630,7 +630,7 @@ static bool scalarCacheInit;
 
 static void scalarCacheMark(void) {
     for (size_t i = 0; i < SCALAR_CACHE_SIZE; i++)
-        if (scalarCache[i].v) gcMark(scalarCache[i].v);
+        if (scalarCache[i].v) gcMarkValue(scalarCache[i].v);
 }
 
 Value newScalarCdataCached(int ct, uint64_t bits) {
