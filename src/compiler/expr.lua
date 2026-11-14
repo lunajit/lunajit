@@ -35,7 +35,8 @@ local E = {
 	AND = 14, OR = 15, NOT = 16,
 }
 
-local floor = math.floor
+local rawmath = package.loaded and package.loaded["lj.rawmath"] or math
+local floor = rawmath.floor
 
 local compileExpr, compileInto, condJumps, toReg, toTemp
 local compileCallAt

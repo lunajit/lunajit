@@ -17,6 +17,11 @@ local isMultiValue = constants.isMultiValue
 
 local MULTI = expr.MULTI
 
+-- Captured from the table the standard library stashes before user code runs:
+-- user code may shadow math.floor while the compiler is compiling at run time.
+local rawmath = package.loaded and package.loaded["lj.rawmath"] or math
+local floor = rawmath.floor
+
 local function bodyReturns(block)
 	local body = block.body
 	return #body > 0 and body[#body].type == "return"
@@ -136,7 +141,7 @@ local function compileStore(f, target, valReg)
 					f.p:emit("KGET", keyReg, 0, kid)
 					f.p:emit("TSETV", valReg, treg, keyReg)
 				end
-			elseif key == math.floor(key) and key >= 0 and key <= 255 and not (key == 0 and 1 / key < 0) then
+			elseif key == floor(key) and key >= 0 and key <= 255 and not (key == 0 and 1 / key < 0) then
 				f.p:emit("TSETI", valReg, treg, key)
 			else
 				local keyReg = f:alloc()

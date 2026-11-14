@@ -75,7 +75,8 @@ function Proto:emit(name, a, b, c)
 end
 
 -- Field accessors; used by patches and the disassembler.
-local floor = math.floor
+local rawmath = package.loaded and package.loaded["lj.rawmath"] or math
+local floor = rawmath.floor
 
 function Proto:getOp(pc) return self.code[pc] % 256 end
 function Proto:getA(pc) return floor(self.code[pc] / 256) % 256 end

@@ -8,7 +8,8 @@ local ops = require("lj.ops")
 local specs = {}
 for i, op in ipairs(ops) do specs[i - 1] = op end
 
-local floor = math.floor
+local rawmath = package.loaded and package.loaded["lj.rawmath"] or math
+local floor = rawmath.floor
 local PRIM = { [0] = "nil", "false", "true" }
 
 local function constant(proto, index)
