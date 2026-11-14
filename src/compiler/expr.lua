@@ -436,9 +436,8 @@ local function log2ceil(count)
 	return exponent
 end
 
-local function compileTable(f, node)
-	local save = f.reg
-	local treg = f:alloc()
+local function compileTable(f, node, dst)
+	local treg = dst or f:alloc()
 	local fields = node.fields
 	local fieldCount = #fields
 
@@ -449,9 +448,11 @@ local function compileTable(f, node)
 	end
 	f.p:emit("TNEW", treg, arrayCount < 255 and arrayCount or 255,
 		math.min(log2ceil(hashCount), 30))
-
 	-- The leading run of positional fields is one SETLIST: values at
-	-- R[treg+1..], the starting array index in the constant operand.
+	-- R[treg+1..], the starting array index in the constant operand.  A
+	-- destination-directed build must drop f.reg to that base first: the
+	-- caller may have reserved the slot from a higher register.
+	f.reg = treg + 1
 	local prefix = 0
 	while prefix < fieldCount do
 		local field = fields[prefix + 1]
@@ -472,7 +473,6 @@ local function compileTable(f, node)
 		arrayIndex = arrayIndex + count
 		at = at + count
 	end
-	f.reg = treg + 1
 
 	for i = prefix + 1, fieldCount do
 		local field = fields[i]
@@ -768,6 +768,16 @@ compileInto = function(f, node, dst, nres)
 		end
 	elseif nodeType == "vararg" and not node.paren then
 		f.p:emit("VARG", dst, nres == MULTI and 0 or (nres == 0 and 1 or nres + 1), 0)
+	elseif nodeType == "table" then
+		-- Only a slot above the live locals can be built in place: the field
+		-- temporaries start at dst + 1.
+		if dst >= f.liveTop then
+			compileTable(f, node, dst)
+		else
+			local base = f:alloc()
+			compileTable(f, node, base)
+			f.p:emit("MOV", dst, 0, base)
+		end
 	elseif nodeType == "and" then
 		-- The value form: the left side's value is the result when falsy.
 		branchInto(f, { k = E.AND, l = compileExpr(f, node.lhs), node = node.rhs }, dst, false)
