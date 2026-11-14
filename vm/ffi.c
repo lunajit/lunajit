@@ -41,12 +41,10 @@ void ctInitBuiltins(void) {
     if (ctInit) return;
     ctInit = true;
     for (int i = 0; i < NCT; i++) {
-        ctBuiltins[i].kind = O_CT;
+        ctBuiltins[i].gc.kind = O_CT;
+        ctBuiltins[i].gc.flags = GCF_STATIC;
         ctBuiltins[i].ct = CT_DEFS[i].ct;
-        ctBuiltins[i].nfields = 0;
         ctBuiltins[i].size = CT_DEFS[i].size, ctBuiltins[i].align = CT_DEFS[i].align;
-        ctBuiltins[i].fields = NULL;
-        ctBuiltins[i].n = 0;
     }
 }
 int ctBuiltinCount(void) { return NCT; }
@@ -571,7 +569,7 @@ static inline const CType *cdataTarget(const CType *ct, uint8_t *data, Value k, 
     return NULL;
 }
 bool cdataGet(CData *c, Value k, Value *out) {
-    Obj *o = (Obj *)c;
+    GCHead *o = &c->gc;
     uint8_t *p;
     if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
         isKind(k, O_STR)) {
@@ -589,7 +587,7 @@ bool cdataGet(CData *c, Value k, Value *out) {
     return true;
 }
 bool cdataSet(CData *c, Value k, Value v) {
-    Obj *o = (Obj *)c;
+    GCHead *o = &c->gc;
     uint8_t *p;
     if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
         isKind(k, O_STR)) {
@@ -1047,7 +1045,8 @@ NAT_PUB(nativeFfiGc) {
     Value fin = ARG(1);
     if (!isNil(fin) && !isKind(fin, O_CLO) && !isKind(fin, O_NAT) && !isKind(fin, O_FFN))
         fail("ffi.gc: the finalizer must be a function or nil");
-    gcSet(&cdata->fin, fin);
+    gcFinalizerArm(cdata, !isNil(fin));
+    gcSet(&cdata->gc, &cdata->fin, fin);
     RET(0, ARG(0));
     return 1;
 }

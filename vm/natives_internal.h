@@ -16,7 +16,7 @@
 #define ARG(i) ((i) < nargs ? args[i] : NIL)
 #define RET(i, v) ret[i] = (v)
 
-// A Native is a bare OBJ_HEADER plus its function pointer.
+// A Native is a bare GCHead plus its function pointer.
 static inline Native *newNative(NativeFn fn) {
     Native *native = gcAlloc(sizeof(Native), O_NAT);
     native->fn = fn;

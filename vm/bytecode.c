@@ -6,14 +6,12 @@
 #include "gc.h"
 #include "strings.h"
 
-// readFail throws for readProto, which roots the object it is building (see
-// gcPushRoot) and has to undo that on the way out: a malformed image throws
-// part-way through and the caller may catch it.  A stale root pinpoints a dead
-// object for the rest of the process, and enough of them exhaust the root
-// stack.  `base` is the depth readProto found on entry.
+// readFail throws for readProto.  `base` is kept in the signature because the
+// reader's phases thread it through; the collector finds the proto under
+// construction on the C stack, so there is no temporary-root state to undo.
 static void readFail(size_t base, const char *msg) __attribute__((noreturn));
 static void readFail(size_t base, const char *msg) {
-    gcRootSetDepth(base);
+    (void)base;
     fail(msg);
 }
 
@@ -479,10 +477,7 @@ Proto *readImage(const uint8_t *data, size_t size) {
 }
 
 Proto *readProto(Reader *r) {
-    // The heap is left exactly as it was found, even though a malformed image
-    // makes this function throw part-way through: the temporary roots below
-    // are a stack and an unwinding caller would otherwise leave it dirty.
-    size_t rootBase = gcRootDepth();
+    size_t rootBase = 0;
     // A constant tree can nest as deep as the image says.  Recursion is the
     // simplest reader, so cap the depth rather than letting a 65535-deep
     // image overflow the C stack.
@@ -496,12 +491,10 @@ Proto *readProto(Reader *r) {
     // those allocations may collect.  A collection must never follow the
     // previous occupant's pointers out of this object.
     Proto *p = gcAllocZeroed(sizeof(Proto), O_PRO);
-    // Rooted until the caller has it.  gcAllocZeroed reserves, so no
-    // collection can happen between the allocation and this push — but every
-    // allocation after it can, and until the last field is assigned the only
-    // reference to `p` is this local, which the conservative C stack scan is
-    // not obliged to find.
-    gcPushRoot(p);
+    // The proto is only a C local until readProto returns.  The volatile
+    // pointer makes it visible to the conservative C-stack scan across every
+    // allocation below (there is no temporary-root stack any more).
+    volatile Proto *keepProto = p;
     p->numParams = r8(r);
     p->hasVararg = r8(r);
     p->numRegs = r8(r);
@@ -595,7 +588,7 @@ Proto *readProto(Reader *r) {
             }
         }
     }
-    gcPopRoot();
+    (void)keepProto;
     r->depth--;
     return p;
 }

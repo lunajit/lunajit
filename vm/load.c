@@ -63,15 +63,18 @@ Value toBytecode(Value src, Value name, Value *err) {
 // every failure path.
 static Proto *readImageSafe(Str *bytes, Value *err) {
     jmp_buf jb, *prev = errJmp;
-    size_t base = gcRootDepth();
     errJmp = &jb;
     if (setjmp(jb)) {
         errJmp = prev;
-        gcRootSetDepth(base);
         *err = errValue;
         return NULL;
     }
+    // Keep the tagged string visible to the conservative stack scan: readImage
+    // allocates while `bytes` is otherwise referenced only through its data
+    // pointer.  See the same pattern in vm/vm.c runImage.
+    volatile Str *keepBytes = bytes;
     Proto *proto = readImage((const uint8_t *)bytes->data, bytes->len);
+    (void)keepBytes;
     errJmp = prev;
     return proto;
 }
@@ -81,18 +84,14 @@ static Proto *readImageSafe(Str *bytes, Value *err) {
 // must not leave the proto's temporary root behind either.
 static Closure *closureFromProto(Proto *proto, Value *err) {
     jmp_buf jb, *prev = errJmp;
-    size_t base = gcRootDepth();
-    gcPushRoot(proto);
     errJmp = &jb;
     if (setjmp(jb)) {
         errJmp = prev;
-        gcRootSetDepth(base);
         *err = errValue;
         return NULL;
     }
     Closure *cl = newClosure(proto);
     tagProto(proto, "=(load)");
-    gcPopRoot();
     errJmp = prev;
     return cl;
 }
@@ -104,11 +103,6 @@ NAT_PUB(nativeLoad) {
     Value bc = toBytecode(ARG(0), ARG(1), &err);
     if (isNil(bc)) { RET(0, NIL); RET(1, err); return 2; }
 
-    // Rooted for the whole load: readImage allocates while reading the image
-    // out of this string, which is reachable only through a C local until the
-    // closure is returned.
-    size_t base = gcRootDepth();
-    gcPushRoot(asObj(bc));
     Value imageErr = NIL;
     Proto *proto = readImageSafe(asObj(bc), &imageErr);
     // A source chunk may itself start with the image magic (`ljb3 = 1` is
@@ -116,32 +110,24 @@ NAT_PUB(nativeLoad) {
     // malformed image keeps the verifier's message; if compiling the text also
     // fails, that image error is still the one reported.
     if (!proto && hasImageMagic(input) && looksLikeSource(input)) {
-        // The rejected image's bytes are not needed again, and the compiler is
-        // the one callee here that can still unwind: drop the root first so a
-        // longjmp out of it cannot leave the temporary-root stack dirty.
-        gcPopRoot();
         Value sourceErr = NIL;
         Value recompiled = compileSource(ARG(0), ARG(1), &sourceErr);
         if (!isNil(recompiled)) {
             bc = recompiled;
-            gcPushRoot(asObj(bc));
             proto = readImageSafe(asObj(bc), &imageErr);
         }
     }
     if (!proto) {
-        gcRootSetDepth(base);
         RET(0, NIL);
         RET(1, imageErr);
         return 2;
     }
     Closure *cl = closureFromProto(proto, &err);
     if (!cl) {
-        gcRootSetDepth(base);
         RET(0, NIL);
         RET(1, err);
         return 2;
     }
-    gcRootSetDepth(base);
     RET(0, obj(cl));
     return 1;
 }

@@ -103,7 +103,7 @@ static void dropDeadInPlace(void) {
     for (uint32_t k = 0; k < internListLen; k++) {
         Str *e = internList[k];
         if (!e) continue;
-        if (!e->gcMark) {
+        if (!gcMarked(&e->gc)) {
             internCount--;
             continue;            // drop it from the list
         }
@@ -137,7 +137,7 @@ static void sweepInterned(void) {
 static void rehashInterned(void) {
     uint32_t live = 0;
     for (uint32_t k = 0; k < internListLen; k++)
-        if (internList[k] && internList[k]->gcMark) live++;
+        if (internList[k] && gcMarked(&internList[k]->gc)) live++;
 
     // The mark bit is cleared by the sweep that follows, so read it here and
     // nowhere else.  gcMarkObj sets it for anything marking reached.
@@ -167,7 +167,7 @@ static void rehashInterned(void) {
     for (uint32_t k = 0; k < internListLen; k++) {
         Str *e = internList[k];
         if (!e) continue;
-        if (!e->gcMark) { internCount--; continue; }
+        if (!gcMarked(&e->gc)) { internCount--; continue; }
         tbl[probeEmpty(tbl, cap, e->hash)] = e;
         internList[w++] = e;
         n++;
@@ -255,7 +255,7 @@ static uint32_t hashStr(const char *s, uint32_t len) {
 static char oomText[] = "out of memory";
 __attribute__((aligned(16)))
 static Str oomString = {
-    .kind = O_STR,
+    .gc = { .kind = O_STR, .flags = GCF_STATIC },
     .len = sizeof(oomText) - 1,
     .data = oomText,
 };
@@ -312,6 +312,7 @@ Value newStr(const char *s, uint32_t len) {
         s2->data = malloc(len + 1);
         if (!s2->data) strOOM();
         gcSideAlloc(len + 1);
+        gcSideOwnerAdd(s2);
     }
     memcpy(s2->data, s, len);
     s2->data[len] = 0;

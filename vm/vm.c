@@ -132,14 +132,13 @@ static int runImage(const uint8_t *data, size_t size, const char *name, Value *a
         data = (const uint8_t *)b->data;
         size = b->len;
     }
-    // Rooted across readImage: `data` is an interior pointer into `bc`, which
-    // the conservative C-stack scan cannot recognise, and reading a compiled
-    // image allocates (and so may collect) before the proto exists.  Without
-    // this the image bytes are freed mid-read and a valid chunk fails as a
-    // truncated image -- LJ_GC_STRESS found exactly that on `print(1)`.
-    if (isObj(bc)) gcPushRoot(asObj(bc));
+    // The compiled image lives in a GC string; `data` is an interior pointer
+    // into its (malloc'd) byte buffer, which the page-wise conservative scan
+    // cannot resolve back to the Str.  A volatile Value keeps the tagged
+    // object pointer on the C stack for the duration of the read.
+    volatile Value keepImage = bc;
     Proto *proto = readImage(data, size);
-    if (isObj(bc)) gcPopRoot();
+    (void)keepImage;
     Closure *cl = newClosure(proto);
     tagProto(proto, name);
     return run(cl, args, nargs, ret, 1);
