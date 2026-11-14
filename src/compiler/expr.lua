@@ -69,12 +69,6 @@ local function loadNum(f, reg, e)
 	end
 end
 
---- Emits the positive comparison of a CMP descriptor.  `a` is the register
---- operand; `b` is a register, a constant index or a primitive code.
-local function emitCmp(f, e)
-	f.p:emit(e.op, e.a or 0, 0, e.b or 0)
-end
-
 --- The constant index of a numeric descriptor when it fits an 8-bit VK field.
 ---@return integer?
 local function numK(e)
@@ -99,7 +93,7 @@ condJumps = function(f, e, wantTrue)
 	end
 	local k = e.k
 	if k == E.CMP then
-		emitCmp(f, e)
+		f.p:emit(e.op, e.a or 0, 0, e.b or 0)
 		local jumpTrue = f.p:emit("JMP", 0, 0, 0)
 		if wantTrue then return { jumpTrue } end
 		-- The requested edge is "false", but the compare only knows how to
@@ -148,8 +142,8 @@ condJumps = function(f, e, wantTrue)
 end
 
 --- Value of an `and`/`or` expression into `reg`, with the two branches
---- writing the register directly.
-local function andInto(f, e, reg)
+--- writing the register directly.  `isOr` selects the test and its copy form.
+local function branchInto(f, e, reg, isOr)
 	local left = e.l
 	local leftReg
 	if (left.k == E.LOCAL and not f.captured[left.reg]) or left.k == E.NONRELOC then
@@ -159,30 +153,9 @@ local function andInto(f, e, reg)
 		toReg(f, left, reg)
 	end
 	if leftReg == reg then
-		f.p:emit("ISF", 0, 0, reg)
+		f.p:emit(isOr and "IST" or "ISF", 0, 0, reg)
 	else
-		f.p:emit("ISFC", reg, 0, leftReg)
-	end
-	local done = f.p:emit("JMP", 0, 0, 0)
-	local save = f.reg
-	compileInto(f, e.node, reg, 1)
-	f.reg = save
-	f.p:patchJump(done, f.p.ncode + 1)
-end
-
-local function orInto(f, e, reg)
-	local left = e.l
-	local leftReg
-	if (left.k == E.LOCAL and not f.captured[left.reg]) or left.k == E.NONRELOC then
-		leftReg = left.reg
-	else
-		leftReg = reg
-		toReg(f, left, reg)
-	end
-	if leftReg == reg then
-		f.p:emit("IST", 0, 0, reg)
-	else
-		f.p:emit("ISTC", reg, 0, leftReg)
+		f.p:emit(isOr and "ISTC" or "ISFC", reg, 0, leftReg)
 	end
 	local done = f.p:emit("JMP", 0, 0, 0)
 	local save = f.reg
@@ -225,9 +198,9 @@ toReg = function(f, e, reg)
 		local src = toTemp(f, e.e)
 		f.p:emit("NOT", reg, 0, src)
 	elseif k == E.AND then
-		andInto(f, e, reg)
+		branchInto(f, e, reg, false)
 	elseif k == E.OR then
-		orInto(f, e, reg)
+		branchInto(f, e, reg, true)
 	else
 		error("codegen: cannot materialize expression kind " .. tostring(k), 0)
 	end
@@ -402,10 +375,7 @@ local function compileIndex(f, node)
 	local save = f.reg
 	local treg = toTemp(f, compileExpr(f, node.prefix))
 	local key = constKeyOf(f, node.key)
-	if key ~= nil then
-		local desc = getField(f, treg, key)
-		if desc then return desc end
-	end
+	if key ~= nil then return getField(f, treg, key) end
 	local keyReg = toTemp(f, compileExpr(f, node.key))
 	local pc = f.p:emit("TGETV", 0, treg, keyReg)
 	f.reg = save
@@ -493,38 +463,30 @@ local function compileTable(f, node)
 			local base = f:alloc()
 			compileInto(f, field.value, base, MULTI)
 			f.p:emit("SETLIST", treg, 0, f.p:addConst(arrayIndex))
-			f.reg = treg + 1
-		elseif field.name then
+		elseif field.key and constKeyOf(f, field.key) == nil then
+			-- A computed key is compiled before the value it indexes.
+			local keyReg = toTemp(f, compileExpr(f, field.key))
 			local vreg = f:alloc()
 			compileInto(f, field.value, vreg, 1)
-			setField(f, treg, vreg, field.name)
-			f.reg = treg + 1
-		elseif field.key then
-			local keyValue = constKeyOf(f, field.key)
+			f.p:emit("TSETV", vreg, treg, keyReg)
+		else
+			local keyValue = field.name or constKeyOf(f, field.key)
+			local vreg = f:alloc()
+			compileInto(f, field.value, vreg, 1)
 			if keyValue ~= nil then
-				local vreg = f:alloc()
-				compileInto(f, field.value, vreg, 1)
 				setField(f, treg, vreg, keyValue)
 			else
-				local keyReg = toTemp(f, compileExpr(f, field.key))
-				local vreg = f:alloc()
-				compileInto(f, field.value, vreg, 1)
-				f.p:emit("TSETV", vreg, treg, keyReg)
+				if arrayIndex <= 255 then
+					f.p:emit("TSETI", vreg, treg, arrayIndex)
+				else
+					local keyReg = f:alloc()
+					f.p:emit("KGET", keyReg, 0, f.p:addConst(arrayIndex))
+					f.p:emit("TSETV", vreg, treg, keyReg)
+				end
+				arrayIndex = arrayIndex + 1
 			end
-			f.reg = treg + 1
-		else
-			local vreg = f:alloc()
-			compileInto(f, field.value, vreg, 1)
-			if arrayIndex <= 255 then
-				f.p:emit("TSETI", vreg, treg, arrayIndex)
-			else
-				local keyReg = f:alloc()
-				f.p:emit("KGET", keyReg, 0, f.p:addConst(arrayIndex))
-				f.p:emit("TSETV", vreg, treg, keyReg)
-			end
-			arrayIndex = arrayIndex + 1
-			f.reg = treg + 1
 		end
+		f.reg = treg + 1
 	end
 	-- Leave the table register reserved for the consumer.
 	f:reserve(treg + 1)
@@ -534,6 +496,37 @@ end
 -- ============================================================================
 -- Calls and safe navigation
 -- ============================================================================
+
+--- Emits `SELF`/the long-key fallback for the receiver at `recv`, plus the
+--- receiver copy at `base + 1`.
+local function emitSelf(f, base, recv, method)
+	local kid = f.p:addConst(method)
+	if kid <= 255 then
+		f.p:emit("SELF", base, recv, kid)
+		return
+	end
+	local keyReg = f:alloc()
+	f.p:emit("KGET", keyReg, 0, kid)
+	f.p:emit("TGETV", base, recv, keyReg)
+	f.p:emit("MOV", base + 1, 0, recv)
+end
+
+--- Compiles `args` into consecutive registers at `argBase`.  Returns true
+--- when the last argument expands to all results (the count goes to top).
+local function compileArgs(f, args, argBase)
+	local multi
+	for i = 1, #args do
+		local reg = argBase + i - 1
+		f:reserve(reg + 1)
+		if i == #args and isMultiValue(args[i]) then
+			compileInto(f, args[i], reg, MULTI)
+			multi = true
+		else
+			compileInto(f, args[i], reg, 1)
+		end
+	end
+	return multi
+end
 
 --- Emits the callee/arguments/call at `base`.  Returns the CALL position.
 --- `nres` is a fixed result count, MULTI, or nil to leave CALL at "all
@@ -551,15 +544,7 @@ local function compileCallAt(f, node, base, nres, tail)
 			recv = f:alloc()
 			toReg(f, receiver, recv)
 		end
-		local kid = f.p:addConst(node.method)
-		if kid <= 255 then
-			f.p:emit("SELF", base, recv, kid)
-		else
-			local keyReg = f:alloc()
-			f.p:emit("KGET", keyReg, 0, kid)
-			f.p:emit("TGETV", base, recv, keyReg)
-			f.p:emit("MOV", base + 1, 0, recv)
-		end
+		emitSelf(f, base, recv, node.method)
 		argBase = base + 2
 		f:reserve(base + 2)
 	else
@@ -567,20 +552,8 @@ local function compileCallAt(f, node, base, nres, tail)
 		argBase = base + 1
 	end
 
-	local args = node.args
-	local argCount = #args
-	local multi
-	for i = 1, argCount do
-		local reg = argBase + i - 1
-		f:reserve(reg + 1)
-		if i == argCount and isMultiValue(args[i]) then
-			compileInto(f, args[i], reg, MULTI)
-			multi = true
-		else
-			compileInto(f, args[i], reg, 1)
-		end
-	end
-	local count = multi and 0 or argCount + (node.method and 2 or 1)
+	local multi = compileArgs(f, node.args, argBase)
+	local count = multi and 0 or #node.args + (node.method and 2 or 1)
 	local pc
 	if tail then
 		pc = f.p:emit("CALLT", base, count, 0)
@@ -590,13 +563,6 @@ local function compileCallAt(f, node, base, nres, tail)
 	end
 	if entry > base + 1 then f.reg = entry else f.reg = base + 1 end
 	return pc
-end
-
---- Compiles a call expression at a fresh base and returns a CALL descriptor.
-local function compileCall(f, node)
-	local base = f:alloc()
-	local pc = compileCallAt(f, node, base, nil)
-	return { k = E.CALL, base = base, pc = pc }
 end
 
 --- Emits the body of a `?.`/`?[`/`?(` expression so that `dst` receives either
@@ -624,32 +590,14 @@ local function compileSafeAt(f, node, dst, nres)
 		-- Safe call: the callee (or method) goes in dst, the receiver after it.
 		local argBase
 		if node.method then
-			local kid = f.p:addConst(node.method)
-			if kid <= 255 then
-				f.p:emit("SELF", dst, prefix, kid)
-			else
-				local keyReg = f:alloc()
-				f.p:emit("KGET", keyReg, 0, kid)
-				f.p:emit("TGETV", dst, prefix, keyReg)
-				f.p:emit("MOV", dst + 1, 0, prefix)
-			end
+			emitSelf(f, dst, prefix, node.method)
 			argBase = dst + 2
 		else
 			f.p:emit("MOV", dst, 0, prefix)
 			argBase = dst + 1
 		end
 		f:reserve(dst + 2)
-		local multi
-		for i, arg in ipairs(node.args) do
-			local reg = argBase + i - 1
-			f:reserve(reg + 1)
-			if i == #node.args and isMultiValue(arg) then
-				compileInto(f, arg, reg, MULTI)
-				multi = true
-			else
-				compileInto(f, arg, reg, 1)
-			end
-		end
+		local multi = compileArgs(f, node.args, argBase)
 		local count = multi and 0 or #node.args + (node.method and 2 or 1)
 		local results = nres == MULTI and 0 or 2
 		if nres == 0 then results = 1 end
@@ -660,12 +608,6 @@ local function compileSafeAt(f, node, dst, nres)
 	f.p:emit("KPRI", dst, 0, 0)
 	f.p:patchJump(done, f.p.ncode + 1)
 	if entry > dst + 1 then f.reg = entry else f.reg = dst + 1 end
-end
-
-local function compileSafe(f, node)
-	local dst = f:alloc()
-	compileSafeAt(f, node, dst, 1)
-	return { k = E.NONRELOC, reg = dst }
 end
 
 --- `cond ? a : b` into `dst`.
@@ -749,27 +691,22 @@ compileExpr = function(f, node)
 	elseif nodeType == "dot" then
 		local save = f.reg
 		local treg = toTemp(f, compileExpr(f, node.prefix))
-		local kid = f.p:addConst(node.field)
-		local desc
-		if kid <= 255 then
-			desc = { k = E.RELOC, pc = f.p:emit("TGETS", 0, treg, kid) }
-		else
-			local keyReg = f:alloc()
-			f.p:emit("KGET", keyReg, 0, kid)
-			desc = { k = E.RELOC, pc = f.p:emit("TGETV", 0, treg, keyReg) }
-		end
+		local desc = getField(f, treg, node.field)
 		f.reg = save
 		return desc
 	elseif nodeType == "index" then
 		return compileIndex(f, node)
 	elseif nodeType == "call" then
-		return compileCall(f, node)
+		local base = f:alloc()
+		return { k = E.CALL, base = base, pc = compileCallAt(f, node, base, nil) }
 	elseif nodeType == "func" then
 		local child = f.compileFn(node.body, node.params, node.vararg, node.varargName, f, f.src)
-		local kid = f.p:addProto(child)
+		local kid = f.p:addConst(child)
 		return { k = E.RELOC, pc = f.p:emit("FNEW", 0, 0, kid) }
 	elseif nodeType == "safedot" or nodeType == "safeindex" or nodeType == "safecall" then
-		return compileSafe(f, node)
+		local dst = f:alloc()
+		compileSafeAt(f, node, dst, 1)
+		return { k = E.NONRELOC, reg = dst }
 	elseif nodeType == "?:" or nodeType == "??" then
 		local dst = f:alloc()
 		if nodeType == "?:" then ternaryInto(f, node, dst) else coalesceInto(f, node, dst) end
@@ -815,9 +752,9 @@ compileInto = function(f, node, dst, nres)
 		f.p:emit("VARG", dst, nres == MULTI and 0 or (nres == 0 and 1 or nres + 1), 0)
 	elseif nodeType == "and" then
 		-- The value form: the left side's value is the result when falsy.
-		andInto(f, { k = E.AND, l = compileExpr(f, node.lhs), node = node.rhs }, dst)
+		branchInto(f, { k = E.AND, l = compileExpr(f, node.lhs), node = node.rhs }, dst, false)
 	elseif nodeType == "or" then
-		orInto(f, { k = E.OR, l = compileExpr(f, node.lhs), node = node.rhs }, dst)
+		branchInto(f, { k = E.OR, l = compileExpr(f, node.lhs), node = node.rhs }, dst, true)
 	elseif nodeType == "?:" then
 		ternaryInto(f, node, dst)
 	elseif nodeType == "??" then
@@ -826,11 +763,6 @@ compileInto = function(f, node, dst, nres)
 		toReg(f, compileExpr(f, node), dst)
 	end
 	f.reg = save
-end
-
---- True when an expression may yield more than one value in a list tail.
-local function expands(node)
-	return (node.type == "call" or node.type == "vararg") and not node.paren
 end
 
 --- Compiles an expression list into `want` consecutive registers at `base`.
@@ -845,17 +777,17 @@ local function compileExprList(f, exprs, base, want, expand)
 		f:reserve(reg + 1)
 		if i > want then
 			local expr = exprs[i]
-			if expands(expr) then
+			if isMultiValue(expr) then
 				compileInto(f, expr, reg, 0)
 			else
 				toReg(f, compileExpr(f, expr), reg)
 			end
-		elseif i == count and expand and expands(exprs[i]) then
+		elseif i == count and expand and isMultiValue(exprs[i]) then
 			compileInto(f, exprs[i], reg, MULTI)
 			return
 		else
 			local nres = 1
-			local wide = i == count and want > count and expands(exprs[i])
+			local wide = i == count and want > count and isMultiValue(exprs[i])
 			if wide then nres = want - count + 1 end
 			compileInto(f, exprs[i], reg, nres)
 			-- A call or `...` compiled with an exact count already wrote (and
@@ -890,4 +822,6 @@ return {
 	toReg = toReg,
 	toTemp = toTemp,
 	concatRegs = concatRegs,
+	constKeyOf = constKeyOf,
+	setField = setField,
 }

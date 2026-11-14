@@ -74,16 +74,6 @@ function Proto:emit(name, a, b, c)
 	return n
 end
 
--- Field accessors; used by patches and the disassembler.
-local rawmath = package.loaded and package.loaded["lj.rawmath"] or math
-local floor = rawmath.floor
-
-function Proto:getOp(pc) return self.code[pc] % 256 end
-function Proto:getA(pc) return floor(self.code[pc] / 256) % 256 end
-function Proto:getB(pc) return floor(self.code[pc] / 65536) % 256 end
-function Proto:getC(pc) return floor(self.code[pc] / 16777216) end
-function Proto:getD(pc) return floor(self.code[pc] / 65536) end
-
 function Proto:patchA(pc, a)
 	local w = self.code[pc]
 	self.code[pc] = w % 256 + a * 256 + (w - w % 65536)
@@ -99,11 +89,6 @@ function Proto:patchB(pc, b)
 	self.code[pc] = w % 65536 + b * 65536 + (w - w % 16777216)
 end
 
-function Proto:patchD(pc, d)
-	local w = self.code[pc]
-	self.code[pc] = w % 65536 + d * 65536
-end
-
 --- Points the jump at `pc` to instruction `target` (1-based; `ncode + 1` is
 --- one past the end and only valid when an instruction is emitted there).
 function Proto:patchJump(pc, target)
@@ -113,11 +98,6 @@ function Proto:patchJump(pc, target)
 	end
 	local w = self.code[pc]
 	self.code[pc] = w % 65536 + d * 65536
-end
-
---- The target instruction index of the jump at `pc`.
-function Proto:jumpTarget(pc)
-	return pc + 1 + self:getD(pc) - 0x8000
 end
 
 --- Interns `value` (nil, boolean, number, string or Proto) and returns its
@@ -140,13 +120,5 @@ function Proto:addConst(value)
 	self.kmap[key] = index
 	return index
 end
-
---- Interns a nested Proto constant.
-function Proto:addProto(sub)
-	return self:addConst(sub)
-end
-
---- The constant tag of index `i` (see the T_* values above).
-function Proto:constTag(i) return self.kt[i] end
 
 return Proto

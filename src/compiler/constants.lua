@@ -65,11 +65,6 @@ local function isMultiValue(node)
 	return (nodeType == "call" or nodeType == "vararg") and not node.paren
 end
 
---- A compile-time constant usable as a table key (string or number literal).
-local function isConstKey(node)
-	return (node.type == "string" or node.type == "number") and not node.paren
-end
-
 --- Fold `node` to a Lua value, or NO_CONST when it is not a constant.
 ---@param f lj.Func
 ---@param node Node
@@ -145,6 +140,5 @@ return {
 	BINOPS = BINOPS,
 	MIRROR = MIRROR,
 	isMultiValue = isMultiValue,
-	isConstKey = isConstKey,
 	constOf = constOf,
 }

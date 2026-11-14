@@ -17,23 +17,9 @@ local isMultiValue = constants.isMultiValue
 
 local MULTI = expr.MULTI
 
--- Captured from the table the standard library stashes before user code runs:
--- user code may shadow math.floor while the compiler is compiling at run time.
-local rawmath = package.loaded and package.loaded["lj.rawmath"] or math
-local floor = rawmath.floor
-
 local function bodyReturns(block)
 	local body = block.body
 	return #body > 0 and body[#body].type == "return"
-end
-
---- The value of a constant string or number key, or nil.
-local function constKey(f, node)
-	local value = constOf(f, node)
-	if value ~= NO_CONST and (type(value) == "string" or type(value) == "number") then
-		return value
-	end
-	return nil
 end
 
 local compileStmt, compileStmts
@@ -115,43 +101,11 @@ local function compileStore(f, target, valReg)
 		else
 			f.p:emit("GSET", valReg, 0, f.p:addConst(name))
 		end
-	elseif targetType == "dot" then
+	elseif targetType == "dot" or targetType == "index" then
 		local save = f.reg
 		local treg = expr.toTemp(f, expr.compileExpr(f, target.prefix))
-		local kid = f.p:addConst(target.field)
-		if kid <= 255 then
-			f.p:emit("TSETS", valReg, treg, kid)
-		else
-			local keyReg = f:alloc()
-			f.p:emit("KGET", keyReg, 0, kid)
-			f.p:emit("TSETV", valReg, treg, keyReg)
-		end
-		f.reg = save
-	elseif targetType == "index" then
-		local save = f.reg
-		local treg = expr.toTemp(f, expr.compileExpr(f, target.prefix))
-		local key = constKey(f, target.key)
-		if key ~= nil then
-			local kid = f.p:addConst(key)
-			if type(key) == "string" then
-				if kid <= 255 then
-					f.p:emit("TSETS", valReg, treg, kid)
-				else
-					local keyReg = f:alloc()
-					f.p:emit("KGET", keyReg, 0, kid)
-					f.p:emit("TSETV", valReg, treg, keyReg)
-				end
-			elseif key == floor(key) and key >= 0 and key <= 255 and not (key == 0 and 1 / key < 0) then
-				f.p:emit("TSETI", valReg, treg, key)
-			else
-				local keyReg = f:alloc()
-				f.p:emit("KGET", keyReg, 0, kid)
-				f.p:emit("TSETV", valReg, treg, keyReg)
-			end
-		else
-			local keyReg = expr.toTemp(f, expr.compileExpr(f, target.key))
-			f.p:emit("TSETV", valReg, treg, keyReg)
-		end
+		local key = targetType == "dot" and target.field or expr.constKeyOf(f, target.key)
+		expr.setField(f, treg, valReg, key, key == nil and target.key or nil)
 		f.reg = save
 	else
 		error("codegen: cannot assign to " .. tostring(targetType), 0)

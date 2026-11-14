@@ -157,14 +157,6 @@ function Func:checkNoConstShadow(names)
 	end
 end
 
---- Resolves `name` to a local register, or to an upvalue index (0-based).
----@return integer? reg, integer? uv
-function Func:resolve(name)
-	local localVar = self.locals[name]
-	if localVar then return localVar.reg end
-	return nil, self:resolveUpvalue(name)
-end
-
 --- The index `name` has as an upvalue of this function, adding the capture to
 --- the parent when needed.  Returns nil when no enclosing function has it.
 function Func:resolveUpvalue(name)

@@ -82,8 +82,6 @@ local function validateStmts(stmts, enclosingLabels, enclosingLabelNames, params
 			recurse(stmt.type == "block" and stmt.body or stmt.body.body)
 		elseif stmt.type == "ifor" or stmt.type == "tfor" then
 			recurse(stmt.body.body, stmt.idents)
-		elseif stmt.type == "func" then
-			recurse(stmt.body.body, stmt.params)
 		elseif stmt.type == "assign" then
 			for j = 1, #stmt.exprs do
 				local expr = stmt.exprs[j]

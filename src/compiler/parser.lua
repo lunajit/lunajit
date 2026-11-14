@@ -99,9 +99,6 @@ local validate = require("lj.compiler.validate")
 ---@class Node.Ne: Node.Binary
 ---@field type "~="
 
----@class Node.Ne: Node.Binary
----@field type "~="
-
 ---@class Node.FloorDiv: Node.Binary
 ---@field type "//"
 
