@@ -3,24 +3,10 @@
 -- so the bundle must capture the unshadowed libc functions the standard
 -- library stashed as package.loaded["lj.rawmath"], never the globals.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
---- Runs `src` on the lj VM and returns stdout minus the trailing newline.
----@param src string
----@return string
-local function out(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	if not proto then error("compilation produced no chunk") end
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = proto:bytecode() })
-	if code ~= 0 then error(stderr or "vm failed") end
-	return ((stdout or ""):gsub("\n$", ""))
-end
+local out = vm.out
 
 test.it("loadstring ignores shadowed math.floor/math.ceil", function()
 	test.equal(out([==[

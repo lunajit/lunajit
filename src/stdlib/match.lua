@@ -1,9 +1,11 @@
 local libc, bufferNew, pattern, matcher, scanBytes = ...
 local byte, substring = string.byte, string.sub
-local stringBytes, subjectView, compilePattern, isLiteral =
-	pattern.stringBytes, pattern.subjectView, pattern.compilePattern, pattern.isLiteral
-local findCaptures, findPlain, captureValues, singleItemScanner =
-	matcher.findCaptures, matcher.findPlain, matcher.captureValues, matcher.singleItemScanner
+local stringBytes, subjectView, compilePattern, describe =
+	pattern.stringBytes, pattern.subjectView, pattern.compilePattern, pattern.describe
+local findCaptures, findPlain, captureValues =
+	matcher.findCaptures, matcher.findPlain, matcher.captureValues
+local packRanges, singleItem, singleCaptureItem =
+	pattern.packRanges, pattern.singleItem, pattern.singleCaptureItem
 
 local function normalizeInit(init, length)
 	init = init ?? 1
@@ -12,12 +14,17 @@ local function normalizeInit(init, length)
 	return init
 end
 
---- The plain search: memmem over the subject, with no pattern engine.  `init`
---- is already normalized to a 1-based position.
+--- The plain search: the native memmem route for the string shapes, and the
+--- pointer route for the shapes it does not represent.  `init` is normalized.
 local function findLiteral(subject, literal, init)
+	if type(subject) == "string" and type(literal) == "string" and init % 1 == 0 then
+		local from, to = scanBytes("plain", subject, literal, init)
+		if not from then return nil end
+		return from, to
+	end
 	local patternLength = #literal
 	if init > #subject + 1 or patternLength > #subject - init + 1 then return nil end
-	local base = ffi.cast(ffi.ptr, subject)
+	local base = pattern.subjectPointer(subject)
 	local start = base + (init - 1)
 	local hit = libc.memmem(start, #subject - init + 1, literal, patternLength)
 	if not hit then return nil end
@@ -32,20 +39,42 @@ end
 --- the engine reports a match there, while memmem reports none.  A fractional
 --- init also stays on the engine, where subjectView gives the matcher a
 --- 0-based byte table rather than a pointer.
-local function takeLiteralPath(subject, patternText, init)
-	return type(subject) == "string" and isLiteral(patternText)
+local function takeLiteralPath(subject, patternText, init, literal)
+	return type(subject) == "string" and literal
 		and init % 1 == 0
 		and (#patternText ~= 0 or init <= #subject + 1)
+end
+
+--- describe()'s cached pieces, with the old direct compile for a non-string
+--- pattern so that shape keeps its exact error.
+local function describePattern(patternText)
+	local literal, items, anchored, hasCaptures = describe(patternText)
+	if items then return literal, items, anchored, hasCaptures end
+	items, anchored, hasCaptures = compilePattern(stringBytes(patternText))
+	return false, items, anchored, hasCaptures
 end
 
 function string.find(subject, patternText, init, plain)
 	init = normalizeInit(init, #subject)
 	if plain then return findLiteral(subject, patternText, init) end
-	if takeLiteralPath(subject, patternText, init) then
+	local literal, items, anchored, hasCaptures = describePattern(patternText)
+	if takeLiteralPath(subject, patternText, init, literal) then
 		return findLiteral(subject, patternText, init)
 	end
+	-- One bare/'*'/'+' item (optionally wrapped in one capture) is a single
+	-- native item scan, not an engine walk.
+	local nativeView = type(subject) == "string" and init % 1 == 0
+	if nativeView then
+		local item = hasCaptures and singleCaptureItem(items) or singleItem(items)
+		if item then
+			local from, to = scanBytes("pos", subject, init, item[5], item[3],
+				packRanges(item), anchored and 1 or 0)
+			if not from then return nil end
+			if not hasCaptures then return from, to end
+			return from, to, substring(subject, from, to)
+		end
+	end
 	local subjectPointer, subjectLength = subjectView(subject, init)
-	local items, anchored, hasCaptures = compilePattern(stringBytes(patternText))
 	local from, to
 	if hasCaptures then
 		local captures
@@ -64,7 +93,8 @@ function string.match(subject, patternText, init)
 	-- The subject's length comes first, so a non-string subject fails here,
 	-- before any subject view is taken.
 	local length = #subject
-	if type(subject) == "string" and isLiteral(patternText) then
+	local literal, items, anchored, hasCaptures = describePattern(patternText)
+	if type(subject) == "string" and literal then
 		local start = normalizeInit(init, length)
 		if start % 1 == 0 and (#patternText ~= 0 or start <= length + 1) then
 			local from, to = findLiteral(subject, patternText, start)
@@ -74,8 +104,16 @@ function string.match(subject, patternText, init)
 		end
 	end
 	local start = normalizeInit(init, length)
+	if type(subject) == "string" and start % 1 == 0 then
+		local item = hasCaptures and singleCaptureItem(items) or singleItem(items)
+		if item then
+			local matched = scanBytes("str", subject, start, item[5], item[3],
+				packRanges(item), anchored and 1 or 0)
+			if matched == nil then return nil end
+			return matched
+		end
+	end
 	local subjectPointer, subjectLength = subjectView(subject, start)
-	local items, anchored, hasCaptures = compilePattern(stringBytes(patternText))
 	if not hasCaptures then
 		local from, to = findPlain(subject, subjectPointer, subjectLength, items, anchored, start)
 		if not from then return nil end
@@ -89,38 +127,25 @@ end
 
 function string.gmatch(subject, patternText)
 	-- The pattern compiles once; one of the iterators below then scans.
-	local items, anchored, hasCaptures = compilePattern(stringBytes(patternText))
+	local _, items, anchored, hasCaptures = describePattern(patternText)
 	local scanPos = 1
 	if not hasCaptures then
-		-- A single greedy class item (e.g. "[^,]+", "%d*") is scanned by the
-		-- matcher's single-item dispatcher, without walking the items or
-		-- calling the engine per match.
+		-- A single greedy class item -- "[^,]+", "%d*", "%a+" -- scans in C
+		-- through packed ranges; the iterator needs no engine walk.
 		if not anchored and #items == 1 then
 			local item = items[1]
 			local quantifier = item[5]
-			if quantifier == 2 or quantifier == 3 then
-				-- Both single-item scanners take the subject through a pointer,
-				-- so `#subject` and the cast run first and raise for a
-				-- non-string subject: a number on the length, a table on the
-				-- cast.  The C scanner below needs neither, but keeps the same
-				-- errors in the same order.
-				local subjectLength = #subject
-				local subjectPointer = pattern.subjectPointer(subject)
-				-- A one-range item -- "[^,]+", "[a-z]+", "%d*", ".+" -- is the
-				-- common tokenizer and scans a byte at a time, so it runs in C
-				-- (vm/libs.c's nativeStringScan): one call per match, which
-				-- returns the substring itself.
-				if item[4] == 1 then
-					local rangeLo, rangeHi, negated = item[1], item[2], item[3]
-					local position = 1
-					return function()
-						local piece, nextPos = scanBytes(subject, position, quantifier, negated, rangeLo, rangeHi)
-						if piece == nil then return nil end
-						position = nextPos
-						return piece
-					end
+			if (quantifier == 2 or quantifier == 3) and #item == 6 then
+				local packed = packRanges(item)
+				local negated = item[3]
+				local position = 1
+				return function()
+					local piece, nextPos = scanBytes("gmatch", subject, position,
+						quantifier, negated, packed)
+					if piece == nil then return nil end
+					position = nextPos
+					return piece
 				end
-				return singleItemScanner(subject, subjectPointer, subjectLength, item)
 			end
 		end
 		-- The generic scan reads the subject through a pointer, never a copy.
@@ -212,11 +237,28 @@ end
 
 function string.gsub(subject, patternText, replacement, limit)
 	limit = limit ?? -1
+	-- The native gsub entries take a verbatim replacement and a numeric limit;
+	-- a template ('%'), a function/table replacement, or a non-number limit
+	-- keeps the Lua walk.
+	local replacementType = type(replacement)
+	if type(subject) == "string" and type(replacement) == "string"
+		and type(limit) == "number" and not replacement:find("%", 1, true) then
+		local literal, items, anchored, hasCaptures = describePattern(patternText)
+		if not hasCaptures then
+			if literal and #patternText > 0 then
+				return scanBytes("gsubliteral", subject, patternText, replacement, limit)
+			end
+			local item = singleItem(items)
+			if item and item[5] == 0 then
+				return scanBytes("gsubitem", subject, replacement, packRanges(item),
+					item[3], anchored and 1 or 0, limit)
+			end
+		end
+	end
 	-- Classified once: the replacement kind cannot change during the scan, so
 	-- the per-match type tests and template parsing are gone.
-	local replacementType = type(replacement)
 	local subjectPointer, subjectLength = subjectView(subject, 1)
-	local items, anchored, hasCaptures = compilePattern(stringBytes(patternText))
+	local _, items, anchored, hasCaptures = describePattern(patternText)
 	local output, scanPos, count = bufferNew(#subject), 1, 0
 	local template
 	while count ~= limit do

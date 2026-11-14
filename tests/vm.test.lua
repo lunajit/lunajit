@@ -1,69 +1,15 @@
 -- End-to-end tests: source -> lexer -> parser -> codegen -> ljbc -> C VM.
 -- The binary is built by `just build`; `just test` does both.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM      = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string  ljbc image
-local function bytecode(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	if not proto then error("compilation produced no chunk") end
-	return proto:bytecode()
-end
-
----@param src string
----@return number code, string stdout, string stderr
-local function run(src)
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = bytecode(src) })
-	if not code then error("failed to spawn " .. VM .. ": " .. tostring(stderr)) end
-	return code, stdout or "", stderr or ""
-end
-
---- Everything the program wrote to stdout, minus the trailing newline.
----@param src string
----@return string
-local function out(src)
-	local code, stdout, stderr = run(src)
-	if code ~= 0 then error(stderr) end
-	return (stdout:gsub("\n$", ""))
-end
-
---- The program's first return value, coerced back into a Lua value. Strings
---- that look like numbers or literals come back as those; use out() when the
---- distinction matters.
----@param src string
----@return any
-local function eval(src)
-	local s = out(src)
-	if s == "" or s == "nil" then return nil end
-	if s == "true" then return true end
-	if s == "false" then return false end
-	return tonumber(s) or s
-end
-
---- stderr of a program that is expected to fail at runtime.
----@param src string
----@return string
-local function runtimeError(src)
-	local code, _, stderr = run(src)
-	if code == 0 then error("expected a runtime error, but the program succeeded") end
-	return stderr
-end
-
---- The message of a program that is expected to fail at compile time.
----@param src string
----@return string
-local function compileError(src)
-	local ok, err = pcall(bytecode, src)
-	if ok then error("expected a compile error, but compilation succeeded") end
-	return tostring(err)
-end
+local bytecode = vm.bytecode
+local run = vm.run
+local out = vm.out
+local eval = vm.eval
+local runtimeError = vm.runtimeError
+local compileError = vm.compileError
 
 -- ============================================================================
 -- Literals

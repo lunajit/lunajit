@@ -7,30 +7,11 @@
 -- changed the error paths: a missing capture and an unknown replacement
 -- directive now raise Lua's messages instead of printing "nil".
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM      = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string
-local function out(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = proto:bytecode() })
-	if code ~= 0 then error(stderr or "vm failed") end
-	return ((stdout or ""):gsub("\n$", ""))
-end
-
---- Runs `expr` through print() so multiple results are visible.
----@param expr string
----@param prelude? string
----@return string
-local function p(expr, prelude)
-	return out((prelude or "") .. " print(" .. expr .. ")")
-end
+local out = vm.out
+local p   = vm.p
 
 -- ============================================================================
 -- The replacement template

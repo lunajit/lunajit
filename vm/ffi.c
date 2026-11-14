@@ -3,14 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "convert.h"
-#include "error.h"
 #include "ffi.h"
-#include "gc.h"
-#include "natives_internal.h"
+#include "lj.h"
 #include "platform.h"
-#include "strings.h"
-#include "tables.h"
 // The only platform branch: independent register files (SysV, AAPCS64, LP64D).
 #if defined(_WIN32) || defined(__wasm__)
 #define LJ_FFI_PORTABLE 0
@@ -106,7 +101,7 @@ static bool sameType(const CType *a, const CType *b) {
 }
 static const CType *intern(CType *cand) {
     Table *r = registry();
-    for (uint32_t i = 0; i < r->alen; i++) {
+    for (uint32_t i = 0; i < r->asize; i++) {
         const CType *have = asObj(r->arr[i]);
         if (sameType(have, cand)) {
             // The candidate is GC-owned: clear the buffers the sweep frees.
@@ -117,7 +112,7 @@ static const CType *intern(CType *cand) {
             return have;
         }
     }
-    tabSet(r, num((double)r->alen + 1), obj(cand));
+    tabSet(r, num((double)r->asize + 1), obj(cand));
     return cand;
 }
 static CType *newCType(int kind) {
@@ -371,7 +366,7 @@ Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr, uint8_t flags) {
     r->ct = ct;
     r->owner = owner;
     r->ptr = ptr;
-    r->flags = flags;
+    r->rflags = flags;
     return obj(r);
 }
 static inline bool cdataParts(Value v, const CType **tp, uint8_t **pp, Value *owner) {
@@ -920,10 +915,10 @@ static void initArrayEntry(CData *c, Value k, Value v) {
     if (!cdataSet(c, num(d - 1), v)) fail("ffi: incompatible array element initializer");
 }
 static void initArrayFromTable(CData *c, Table *t) {
-    for (uint32_t i = 0; i < t->alen; i++)
+    for (uint32_t i = 0; i < t->asize; i++)
         if (!isNil(t->arr[i])) initArrayEntry(c, num((double)i + 1), t->arr[i]);
-    for (uint32_t i = 0; i < t->cap; i++) {
-        Value k = t->slots[i].key, v = t->slots[i].val;
+    for (uint32_t i = 0; t->node && i <= t->hmask; i++) {
+        Value k = t->node[i].key, v = t->node[i].val;
         if (!isNil(k) && !isNil(v)) initArrayEntry(c, k, v);
     }
 }
@@ -958,12 +953,12 @@ static Value constructCdata(const CType *ctype, Value init, int hasInit) {
                 const char *unknown = ctype->ct == CT_UNION
                     ? "ffi: unknown union field in constructor"
                     : "ffi: unknown struct field in constructor";
-                for (uint32_t i = 0; i < t->alen; i++) {
+                for (uint32_t i = 0; i < t->asize; i++) {
                     if (isNil(t->arr[i])) continue;
                     if (!cdataSet(cdata, num((double)i + 1), t->arr[i])) fail(unknown);
                 }
-                for (uint32_t i = 0; i < t->cap; i++) {
-                    Value k = t->slots[i].key, v = t->slots[i].val;
+                for (uint32_t i = 0; t->node && i <= t->hmask; i++) {
+                    Value k = t->node[i].key, v = t->node[i].val;
                     if (isNil(k) || isNil(v)) continue;
                     if (!cdataSet(cdata, k, v)) fail(unknown);
                 }
@@ -1103,8 +1098,8 @@ NAT_PUB(nativeFfiLib) {
     Value defs = ARG(1);
     if (!isNil(defs)) {
         Table *defsTable = checkTab(defs, "ffi.lib defs must be a table");
-        for (uint32_t i = 0; i < defsTable->cap; i++) {
-            Slot slot = defsTable->slots[i];
+        for (uint32_t i = 0; defsTable->node && i <= defsTable->hmask; i++) {
+            Node slot = defsTable->node[i];
             if (!isKind(slot.key, O_STR) ||
                 !(isKind(slot.val, O_TAB) || isKind(slot.val, O_CT))) continue;
             if (!isKind(slot.val, O_CT) || ((CType *)asObj(slot.val))->ct != CT_FN)

@@ -13,21 +13,9 @@
 -- Every child has a deadline: the old bugs were signals, which no Lua error
 -- can catch and which would otherwise hang the suite.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 local process = require("process")
-
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string  ljbc image
-local function bytecode(src)
-	local proto = compile(parse(lex(src, "<unwind>"), "<unwind>"))
-	if not proto then error("compilation produced no chunk") end
-	return proto:bytecode()
-end
 
 --- Runs a chunk in a child VM with a deadline.
 ---@param src string
@@ -36,11 +24,9 @@ end
 ---@return string stdout
 ---@return string stderr
 local function run(src, env)
-	local e = {}
-	for k, v in pairs(env or {}) do e[k] = v end
-	local code, stdout, stderr = process.exec("timeout", { "30", VM, "-" }, {
-		stdin = bytecode(src),
-		env = e,
+	local code, stdout, stderr = process.exec("timeout", { "30", vm.binary, "-" }, {
+		stdin = vm.bytecode(src, "<unwind>"),
+		env = vm.env(env),
 	})
 	return code or -1, ((stdout or ""):gsub("\n$", "")), stderr or ""
 end

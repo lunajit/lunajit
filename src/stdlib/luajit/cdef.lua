@@ -1,17 +1,11 @@
--- lj — the C declaration parser behind require("ffi.luajit") (LuaJIT's
--- ffi.cdef).  It builds ctypes ONLY through the native constructors
--- (ffi.ptr, ffi.array, ffi.struct, ffi.union, ffi.fn): the VM is the single
--- layout engine, so no size/offset arithmetic lives here.
---
--- Supported: typedefs, struct/union definitions, references and forward
--- declarations, enums, function and variable declarations, function-pointer
--- typedefs, pointers, fixed arrays T[n], parenthesized/multiple declarators,
--- const/volatile/restrict, storage classes, the basic specifiers,
--- intN_t/uintN_t/size_t/ssize_t, and integer constant expressions.  LP64.
--- Loudly rejected: bitfields, VLAs, unsized arrays, attributes/packing,
--- variadic prototypes, initializers, anonymous members, recursive or
--- incomplete aggregate use, long double/complex/vector types.  Enums lower to
--- ffi.i32 and their members become integer constants.
+-- lj — the C declaration parser behind require("ffi.luajit") (LuaJIT's ffi.cdef).  It builds ctypes ONLY through the
+-- native constructors (ffi.ptr, ffi.array, ffi.struct, ffi.union, ffi.fn): the VM is the single layout engine, so no
+-- size/offset arithmetic lives here.  Supported: typedefs, struct/union definitions, references and forward declarations,
+-- enums, function and variable declarations, function-pointer typedefs, pointers, fixed arrays T[n], parenthesized and
+-- multiple declarators, const/volatile/restrict, storage classes, the basic specifiers, intN_t/uintN_t/size_t/ssize_t,
+-- and integer constant expressions (LP64).  Loudly rejected: bitfields, VLAs, unsized arrays, attributes/packing,
+-- variadic prototypes, initializers, anonymous members, recursive or incomplete aggregate use, long double/complex/
+-- vector types.  Enums lower to ffi.i32 and their members become integer constants.
 local sub, M = string.sub, {}
 local function floor(x) local i = x - x % 1 if i > x then i = i - 1 end return i end
 local function trunc(x) local i = x - x % 1 if x < 0 and i ~= x then i = i + 1 end return i end
@@ -118,8 +112,7 @@ local function lex(src, ctx)
 			local text = sub(src, start, i - 1)
 			local nextc = sub(src, i, i)
 			if nextc == "." or nextc == "e" or nextc == "E" then
-				error(ctx .. ": floating-point constants are not supported in declarations at line "
-					.. sl .. ", column " .. sc, 0)
+				error(ctx .. ": floating-point constants are not supported in declarations at line " .. sl .. ", column " .. sc, 0)
 			end
 			local sstart = i
 			while i <= n do
@@ -162,8 +155,7 @@ function Registry:err(msg, tok)
 	error(text, 0)
 end
 function Registry:whereOf(tok)
-	if not tok then return "an unknown location" end
-	return "line " .. tok.line .. ", column " .. tok.col
+	return tok and ("line " .. tok.line .. ", column " .. tok.col) or "an unknown location"
 end
 function Registry:newDesc(canon, kind, props)
 	if self.byCanon[canon] then return self.byCanon[canon] end
@@ -174,12 +166,10 @@ function Registry:newDesc(canon, kind, props)
 end
 function Registry:initBuiltins()
 	local ffi = self.ffi
-	local order = { "f32", "f64", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64" }
 	local sizes = { f32 = 4, f64 = 8, i8 = 1, u8 = 1, i16 = 2, u16 = 2, i32 = 4, u32 = 4, i64 = 8, u64 = 8 }
-	for i = 1, #order do
-		local name = order[i]
+	for name, size in next, sizes do
 		local d = self:newDesc(name, "builtin",
-			{ ffiName = name, ctype = ffi[name], size = sizes[name], align = sizes[name], display = name })
+			{ ffiName = name, ctype = ffi[name], size = size, align = size, display = name })
 		self.builtin[name] = d
 		self.descByCtype[d.ctype] = d
 	end
@@ -212,28 +202,21 @@ function Registry:descSize(d)
 	if d.incomplete then self:err("incomplete type '" .. display(d) .. "' cannot be used here", d.where) end
 	return self.ffi.sizeof(self:ctypeOf(d))
 end
-function Registry:descAlign(d)
-	if d.kind == "func" then self:err("function type '" .. display(d) .. "' has no alignment") end
-	if d.incomplete then self:err("incomplete type '" .. display(d) .. "' cannot be used here", d.where) end
-	return self.ffi.alignof(self:ctypeOf(d))
-end
-function Registry:ptrTo(base)
-	local canon = base.canon .. " *"
+function Registry:intern(canon, fresh)
 	local d = self.byCanon[canon]
 	if d then return d end
-	d = { canon = canon, kind = "ptr", base = base, size = self.ptrSize, align = self.ptrSize }
-	self.byCanon[canon] = d
-	return d
+	fresh.canon = canon
+	self.byCanon[canon] = fresh
+	return fresh
+end
+function Registry:ptrTo(base)
+	return self:intern(base.canon .. " *",
+		{ kind = "ptr", base = base, size = self.ptrSize, align = self.ptrSize })
 end
 function Registry:arrayOf(base, n)
 	if self:isVoid(base) then self:err("an array cannot have element type void") end
 	if base.kind == "func" then self:err("an array cannot have a function element type") end
-	local canon = base.canon .. "[" .. n .. "]"
-	local d = self.byCanon[canon]
-	if d then return d end
-	d = { canon = canon, kind = "array", base = base, n = n }
-	self.byCanon[canon] = d
-	return d
+	return self:intern(base.canon .. "[" .. n .. "]", { kind = "array", base = base, n = n })
 end
 function Registry:funcOf(ret, params)
 	if ret.kind == "array" then self:err("a function cannot return an array type") end
@@ -243,12 +226,8 @@ function Registry:funcOf(ret, params)
 	end
 	local parts = {}
 	for i = 1, #params do parts[i] = params[i].canon end
-	local canon = "(" .. ret.canon .. ")(" .. join(parts, ",") .. ")"
-	local d = self.byCanon[canon]
-	if d then return d end
-	d = { canon = canon, kind = "func", ret = ret, params = params }
-	self.byCanon[canon] = d
-	return d
+	return self:intern("(" .. ret.canon .. ")(" .. join(parts, ",") .. ")",
+		{ kind = "func", ret = ret, params = params })
 end
 local function sameFields(a, b)
 	if #a ~= #b then return false end
@@ -263,8 +242,7 @@ function Registry:defineAggregate(d, fields, tok)
 	end
 	if d.fields then
 		if sameFields(d.fields, fields) then return d end
-		self:err("conflicting redefinition of " .. d.kind .. " '" .. display(d) .. "'"
-			.. " (previously defined at " .. self:whereOf(d.definedAt) .. ")", tok)
+		self:err("conflicting redefinition of " .. d.kind .. " '" .. display(d) .. "' (previously defined at " .. self:whereOf(d.definedAt) .. ")", tok)
 	end
 	d.fields = fields
 	d.incomplete = false
@@ -288,8 +266,7 @@ function Registry:ctypeOf(d, tok)
 			self:err("incomplete type '" .. display(d) .. "' cannot be used here", tok)
 		end
 		if d.materializing then
-			self:err("recursive type '" .. display(d) .. "' is not supported:"
-				.. " the VM has no forward/patch ctype primitive yet", tok)
+			self:err("recursive type '" .. display(d) .. "' is not supported: the VM has no forward/patch ctype primitive yet", tok)
 		end
 		d.materializing = true
 		local ok, res = pcall(function()
@@ -316,13 +293,10 @@ function Registry:registerTypedef(name, d, tok)
 	local existing = self.typedefs[name]
 	if existing then
 		if existing == d then return end
-		self:err("conflicting redefinition of typedef '" .. name .. "' (previously "
-			.. (self.typedefSites[name] and "defined at " .. self:whereOf(self.typedefSites[name])
-				or "a builtin type") .. ")", tok)
+		self:err("conflicting redefinition of typedef '" .. name .. "' (previously " .. (self.typedefSites[name] and "defined at " .. self:whereOf(self.typedefSites[name]) or "a builtin type") .. ")", tok)
 	end
 	if self.symbols[name] then
-		self:err("conflicting declaration of '" .. name
-			.. "': the name is already a function, variable or constant", tok)
+		self:err("conflicting declaration of '" .. name .. "': the name is already a function, variable or constant", tok)
 	end
 	self.typedefs[name] = d
 	self.typedefSites[name] = tok
@@ -339,8 +313,7 @@ function Registry:registerFunction(name, d, tok)
 	local existing = self.functions[name]
 	if existing then
 		if existing == d then return end
-		self:err("conflicting declaration of function '" .. name .. "' (previously declared at "
-			.. self:whereOf(self.symbolSites[name]) .. ")", tok)
+		self:err("conflicting declaration of function '" .. name .. "' (previously declared at " .. self:whereOf(self.symbolSites[name]) .. ")", tok)
 	end
 	self:checkSymbol(name, tok)
 	self.functions[name] = d
@@ -351,8 +324,7 @@ function Registry:registerVariable(name, d, isConst, tok)
 	local existing = self.variables[name]
 	if existing then
 		if existing.type == d and existing["const"] == isConst then return end
-		self:err("conflicting declaration of variable '" .. name .. "' (previously declared at "
-			.. self:whereOf(self.symbolSites[name]) .. ")", tok)
+		self:err("conflicting declaration of variable '" .. name .. "' (previously declared at " .. self:whereOf(self.symbolSites[name]) .. ")", tok)
 	end
 	self:checkSymbol(name, tok)
 	self.variables[name] = { type = d, ["const"] = isConst, site = tok }
@@ -367,8 +339,7 @@ function Registry:registerConstant(name, value, tok)
 	local existing = self.constants[name]
 	if existing ~= nil then
 		if existing ~= value then
-			self:err("conflicting value for enum constant '" .. name .. "' (previously "
-				.. existing .. " at " .. self:whereOf(self.constSites[name]) .. ")", tok)
+			self:err("conflicting value for enum constant '" .. name .. "' (previously " .. existing .. " at " .. self:whereOf(self.constSites[name]) .. ")", tok)
 		end
 		return
 	end
@@ -418,8 +389,7 @@ end
 function Parser:rejectUnsupported(t)
 	t = t or self:tok()
 	if t.kind == "id" and UNSUPPORTED[t.value] then
-		self:err("unsupported C construct '" .. t.value .. "' (" .. UNSUPPORTED[t.value]
-			.. " are not implemented by this front-end)", t)
+		self:err("unsupported C construct '" .. t.value .. "' (" .. UNSUPPORTED[t.value] .. " are not implemented by this front-end)", t)
 	end
 end
 function Parser:parseTail() self:rejectUnsupported(self:tok()) end
@@ -541,10 +511,7 @@ function Parser:parseDeclSpecs()
 		local t = self:tok()
 		if t.kind ~= "id" then break end
 		local w = t.value
-		if UNSUPPORTED[w] then
-			self:err("unsupported C construct '" .. w .. "' (" .. UNSUPPORTED[w]
-				.. " are not implemented by this front-end)", t)
-		end
+		if UNSUPPORTED[w] then self:rejectUnsupported(t) end
 		if w == "typedef" then
 			if spec.isTypedef then self:err("duplicate 'typedef'", t) end
 			spec.isTypedef = true
@@ -674,8 +641,7 @@ function Parser:parseFields(kind, owner)
 		local base = self:parseDeclSpecs()
 		if self:is(":") then self:err("bitfields are not supported", self:tok()) end
 		if self:is(";") then
-			self:err("anonymous struct/union members are not supported in "
-				.. (owner and display(owner) or ("this " .. kind)), self:tok())
+			self:err("anonymous struct/union members are not supported in " .. (owner and display(owner) or ("this " .. kind)), self:tok())
 		end
 		while true do
 			local nameTok = self:tok()
@@ -684,8 +650,7 @@ function Parser:parseFields(kind, owner)
 			self:parseTail()
 			if not name then self:err("a " .. kind .. " field needs a name", nameTok) end
 			if seen[name] then
-				self:err("duplicate field '" .. name .. "' in " .. kind .. " '"
-					.. (owner and display(owner) or "<anonymous>") .. "'", nameTok)
+				self:err("duplicate field '" .. name .. "' in " .. kind .. " '" .. (owner and display(owner) or "<anonymous>") .. "'", nameTok)
 			end
 			seen[name] = true
 			if ftype.kind == "func" then
@@ -731,8 +696,7 @@ function Parser:parseEnum()
 			end
 			if prev and not prev.incomplete then
 				if not same then
-					self:err("conflicting redefinition of " .. key .. " (previously defined at "
-						.. self.reg:whereOf(prev.where) .. ")", kwTok)
+					self:err("conflicting redefinition of " .. key .. " (previously defined at " .. self.reg:whereOf(prev.where) .. ")", kwTok)
 				end
 			else
 				self.reg.enums[key] = { members = members, where = kwTok }
@@ -774,8 +738,7 @@ function Parser:parseParamList()
 		elseif d.kind == "func" then d = self.reg:ptrTo(d) end
 		if self.reg:isVoid(d) then self:err("a parameter cannot have type void", specs.where) end
 		if d.kind == "struct" or d.kind == "union" then
-			self:err("by-value aggregate parameters are not supported yet ("
-				.. display(d) .. "); pass a pointer", specs.where)
+			self:err("by-value aggregate parameters are not supported yet (" .. display(d) .. "); pass a pointer", specs.where)
 		end
 		params[#params + 1] = d
 		if self:is(",") then self:advance() else break end

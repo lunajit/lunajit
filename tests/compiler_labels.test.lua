@@ -2,30 +2,10 @@
 -- function-wide label namespace resolves a sibling block's goto against the
 -- *last* definition of the name, so the first block falls into the second.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string  ljbc image
-local function bytecode(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	if not proto then error("compilation produced no chunk") end
-	return proto:bytecode()
-end
-
---- Everything the program wrote to stdout, minus the trailing newline.
----@param src string
----@return string
-local function out(src)
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = bytecode(src) })
-	if code ~= 0 then error(stderr or "vm failed") end
-	return ((stdout or ""):gsub("\n$", ""))
-end
+local out = vm.out
 
 test.it("the same forward label in sibling blocks resolves within its block", function()
 	test.equal(out([=[

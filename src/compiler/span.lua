@@ -15,13 +15,6 @@ local floor, ceil = rawmath.floor, rawmath.ceil
 local lineStartsBySrc = setmetatable({}, { __mode = "k" })
 span.lineStarts = lineStartsBySrc
 
----@param start integer
----@param finish integer
----@return Span
-function span.new(start, finish)
-	return { start, finish }
-end
-
 ---@alias LineCol { line: integer, col: integer }
 
 --- Returns the cached line-start table for `src`, building it on first use.

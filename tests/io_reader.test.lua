@@ -13,22 +13,11 @@ local function mkdirp(dir)
 end
 
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 local process = require("process")
 
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string
-local function out(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = proto:bytecode() })
-	if code ~= 0 then error(stderr or "vm failed") end
-	return ((stdout or ""):gsub("\n$", ""))
-end
+local out = vm.out
 
 local TMP = "target/modules/io_reader.txt"
 
@@ -50,7 +39,7 @@ local function withPipe(src, input)
 	local file = assert(io.open(path, "w"))
 	file:write(src)
 	file:close()
-	local code, stdout, stderr = process.exec(VM, { path }, { stdin = input })
+	local code, stdout, stderr = process.exec(vm.binary, { path }, { stdin = input, env = vm.env() })
 	if code ~= 0 then error(stderr or "vm failed") end
 	return ((stdout or ""):gsub("\n$", ""))
 end

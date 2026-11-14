@@ -13,34 +13,13 @@
 -- through the source are not observed.  Every case here is 0-based, like C and
 -- like LuaJIT's release-build array indexing.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string ljbc image
-local function bytecode(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	if not proto then error("compilation produced no chunk") end
-	return proto:bytecode()
-end
-
---- Runs a chunk and returns stdout (minus the final newline) plus stderr.
----@param src string
----@param env? table<string, string>
----@return string stdout
----@return string stderr
 local function run(src, env)
-	local code, stdout, stderr = process.exec(VM, { "-" }, {
-		stdin = bytecode(src),
-		env = env or {},
-	})
+	local code, stdout, stderr = vm.run(src, env)
 	if code ~= 0 then error("vm failed: " .. (stderr or "")) end
-	return ((stdout or ""):gsub("\n$", "")), stderr or ""
+	return (stdout:gsub("\n$", "")), stderr or ""
 end
 
 local compatEnabled = (function()

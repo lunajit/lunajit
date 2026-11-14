@@ -1,3 +1,4 @@
+local scanBytes, packRanges = ...
 local substring = string.sub
 
 --- The capture-list snapshot a retry state restores: the entry count and the
@@ -104,18 +105,26 @@ local function findCaptures(subject, subjectPointer, subjectLength, items, ancho
 			else
 				local quantifier = item[5]
 				if quantifier == 2 or quantifier == 3 then
-					-- The run of matching bytes, counted with no call per byte;
-					-- the retries are armed lazily, one frame per shorter run.
-					local rangeLo, rangeHi, negated, rangeCount, ranges = item[1], item[2], item[3], item[4], item[6]
-					local runLength = 0
-					while true do
-						local position = subjectPos + runLength
-						local current
-						if position >= 1 and position <= subjectLength then current = subjectPointer[position - 1] end
-						if not byteMatches(current, rangeLo, rangeHi, negated, rangeCount, ranges) then break end
-						runLength = runLength + 1
+					-- The run of matching bytes, counted in C; the retries are
+					-- armed lazily, one frame per shorter run.
+					local runLength
+					if type(subjectPointer) == "cdata" then
+						local from, to = scanBytes("run", subject, subjectPos, quantifier,
+							item[3], packRanges(item))
+						if not from then goto fail end
+						runLength = to - from + 1
+					else
+						local rangeLo, rangeHi, negated, rangeCount, ranges = item[1], item[2], item[3], item[4], item[6]
+						runLength = 0
+						while true do
+							local position = subjectPos + runLength
+							local current
+							if position >= 1 and position <= subjectLength then current = subjectPointer[position - 1] end
+							if not byteMatches(current, rangeLo, rangeHi, negated, rangeCount, ranges) then break end
+							runLength = runLength + 1
+						end
+						if quantifier == 3 and runLength == 0 then goto fail end
 					end
-					if quantifier == 3 and runLength == 0 then goto fail end
 					-- The earliest retry position, exclusive: '+' keeps one byte,
 					-- so its retries stop one position later.
 					local earliestRetry = quantifier == 3 ? subjectPos : subjectPos - 1
@@ -202,16 +211,24 @@ local function findPlain(subject, subjectPointer, subjectLength, items, anchored
 			else
 				local quantifier = item[5]
 				if quantifier == 2 or quantifier == 3 then
-					local rangeLo, rangeHi, negated, rangeCount, ranges = item[1], item[2], item[3], item[4], item[6]
-					local runLength = 0
-					while true do
-						local position = subjectPos + runLength
-						local current
-						if position >= 1 and position <= subjectLength then current = subjectPointer[position - 1] end
-						if not byteMatches(current, rangeLo, rangeHi, negated, rangeCount, ranges) then break end
-						runLength = runLength + 1
+					local runLength
+					if type(subjectPointer) == "cdata" then
+						local from, to = scanBytes("run", subject, subjectPos, quantifier,
+							item[3], packRanges(item))
+						if not from then goto fail end
+						runLength = to - from + 1
+					else
+						local rangeLo, rangeHi, negated, rangeCount, ranges = item[1], item[2], item[3], item[4], item[6]
+						runLength = 0
+						while true do
+							local position = subjectPos + runLength
+							local current
+							if position >= 1 and position <= subjectLength then current = subjectPointer[position - 1] end
+							if not byteMatches(current, rangeLo, rangeHi, negated, rangeCount, ranges) then break end
+							runLength = runLength + 1
+						end
+						if quantifier == 3 and runLength == 0 then goto fail end
 					end
-					if quantifier == 3 and runLength == 0 then goto fail end
 					local earliestRetry = quantifier == 3 ? subjectPos : subjectPos - 1
 					if itemPos < itemCount and subjectPos + runLength - 1 > earliestRetry then
 						local retry = { subjectPos + runLength - 1, itemPos + 1, 3, earliestRetry }
@@ -281,98 +298,8 @@ local function captureValues(subject, captures, from, to)
 	return values
 end
 
---- The three single-item gmatch scanners: a negated range, a plain range, and
---- a multi-range set, each with a greedy '*' or '+' quantifier.  One dispatcher
---- picks the closure; it returns nil for any item the scanners do not cover, so
---- gmatch falls back to the generic engine.
-local function singleItemScanner(subject, subjectPointer, subjectLength, item)
-	local quantifier = item[5]
-	if quantifier ~= 2 and quantifier ~= 3 then return nil end
-	local rangeLo, rangeHi, negated, rangeCount, ranges = item[1], item[2], item[3], item[4], item[6]
-	local scanPos = 1
-	if rangeCount == 1 and negated == 1 then
-		-- A negated range: the bytes outside [rangeLo, rangeHi].
-		return function()
-			local found
-			while scanPos <= subjectLength + 1 do
-				local runLength = 0
-				while true do
-					if scanPos + runLength > subjectLength then break end
-					local current = subjectPointer[scanPos + runLength - 1]
-					if current >= rangeLo and current <= rangeHi then break end
-					runLength = runLength + 1
-				end
-				local from = scanPos
-				if quantifier == 3 and runLength == 0 then
-					-- '+' needs at least one byte: skip and rescan.
-					scanPos = scanPos + 1
-				else
-					scanPos = scanPos + (runLength > 0 and runLength or 1)
-					found = substring(subject, from, from + runLength - 1)
-					break
-				end
-			end
-			return found
-		end
-	elseif rangeCount == 1 then
-		-- A plain range: the bytes inside [rangeLo, rangeHi].
-		return function()
-			local found
-			while scanPos <= subjectLength + 1 do
-				local runLength = 0
-				while true do
-					if scanPos + runLength > subjectLength then break end
-					local current = subjectPointer[scanPos + runLength - 1]
-					if current < rangeLo or current > rangeHi then break end
-					runLength = runLength + 1
-				end
-				local from = scanPos
-				if quantifier == 3 and runLength == 0 then
-					scanPos = scanPos + 1
-				else
-					scanPos = scanPos + (runLength > 0 and runLength or 1)
-					found = substring(subject, from, from + runLength - 1)
-					break
-				end
-			end
-			return found
-		end
-	else
-		-- A set: the first range is in rangeLo/rangeHi, the rest in `ranges`.
-		return function()
-			local found
-			while scanPos <= subjectLength + 1 do
-				local runLength = 0
-				while true do
-					if scanPos + runLength > subjectLength then break end
-					local current = subjectPointer[scanPos + runLength - 1]
-					local matches = current >= rangeLo and current <= rangeHi
-					local index = 1
-					while index < rangeCount * 2 - 2 do
-						if current >= ranges[index] and current <= ranges[index + 1] then matches = true break end
-						index = index + 2
-					end
-					if negated == 1 then matches = not matches end
-					if not matches then break end
-					runLength = runLength + 1
-				end
-				local from = scanPos
-				if quantifier == 3 and runLength == 0 then
-					scanPos = scanPos + 1
-				else
-					scanPos = scanPos + (runLength > 0 and runLength or 1)
-					found = substring(subject, from, from + runLength - 1)
-					break
-				end
-			end
-			return found
-		end
-	end
-end
-
 return {
 	findCaptures = findCaptures,
 	findPlain = findPlain,
 	captureValues = captureValues,
-	singleItemScanner = singleItemScanner,
 }

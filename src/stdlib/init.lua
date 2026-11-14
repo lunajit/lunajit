@@ -17,6 +17,7 @@ end
 
 string = raw.string
 type, next, unpack, error, pcall, load = raw.type, raw.next, raw.unpack, raw.error, raw.pcall, raw.load
+select = raw.select
 loadstring = raw.load   -- the C load accepts both ljbc images and source
 loadbc = raw.loadbc     -- like load, but returns the ljbc image
 setmetatable, getmetatable, tonumber = raw.setmetatable, raw.getmetatable, raw.tonumber
@@ -31,7 +32,7 @@ lj = { version = "0.1.0", ffi = true }
 local libc = loadModule("ffi")
 local luajitFfi = loadModule("luajit.ffi").new(raw.ffi, loadModule("luajit.cdef").new(raw.ffi))
 if compatSwitch then ffi = luajitFfi end
-loadModule("base", raw.rawtostring)
+loadModule("base", raw.rawtostring, raw)
 -- src/stdlib/base.lua also publishes the `lj` marker table; keep the FFI
 -- capability flag on the same table after that assignment.
 lj.ffi = true
@@ -40,7 +41,7 @@ loadModule("table", raw, libc, bufferNew, bufferReserve)
 loadModule("math", libc)
 loadModule("os", libc)
 local pattern = loadModule("pattern")
-local matcher = loadModule("matcher")
+local matcher = loadModule("matcher", raw._scan, pattern.packRanges)
 loadModule("string", libc, bufferNew)
 loadModule("match", libc, bufferNew, pattern, matcher, raw._scan)
 loadModule("format")

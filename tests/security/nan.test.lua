@@ -14,21 +14,8 @@
 -- input here can crash the VM.  The formatting path also avoids the undefined
 -- double->int64 cast that NaN and infinity used to reach.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
-
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string  ljbc image
-local function bytecode(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	if not proto then error("compilation produced no chunk") end
-	return proto:bytecode()
-end
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
 --- Runs a chunk in a child VM.  A signal shows up as a non-zero exit code, so
 --- every case starts by asserting `code == 0`: that is the "no crash" check.
@@ -38,13 +25,8 @@ end
 ---@return string stdout minus the trailing newline
 ---@return string stderr
 local function run(src, env)
-	local e = {}
-	for k, v in pairs(env or {}) do e[k] = v end
-	local code, stdout, stderr = process.exec(VM, { "-" }, {
-		stdin = bytecode(src),
-		env = e,
-	})
-	return code, ((stdout or ""):gsub("\n$", "")), stderr or ""
+	local code, stdout, stderr = vm.run(src, env)
+	return code, (stdout:gsub("\n$", "")), stderr
 end
 
 --- Runs the chunk and checks it against the expected text.

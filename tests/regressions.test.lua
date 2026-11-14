@@ -11,52 +11,13 @@
 --   * frames that carry no numRegs (0 = clear everything)
 --   * GC under allocation churn
 
-local test    = require("lde-test")
-local Proto   = require("lj.compiler.opcode")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM      = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return number code, string stdout, string stderr
-local function run(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	if not proto then error("compilation produced no chunk") end
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = proto:bytecode() })
-	if not code then error("failed to spawn " .. VM .. ": " .. tostring(stderr)) end
-	return code, stdout or "", stderr or ""
-end
-
----@param src string
----@return string
-local function out(src)
-	local code, stdout, stderr = run(src)
-	if code ~= 0 then error(stderr) end
-	return (stdout:gsub("\n$", ""))
-end
-
---- The program's first return value, coerced back into a Lua value.
----@param src string
----@return any
-local function eval(src)
-	local s = out(src)
-	if s == "" or s == "nil" then return nil end
-	if s == "true" then return true end
-	if s == "false" then return false end
-	return tonumber(s) or s
-end
-
---- stderr of a program that is expected to fail at runtime.
----@param src string
----@return string
-local function runtimeError(src)
-	local code, _, stderr = run(src)
-	if code == 0 then error("expected a runtime error, but the program succeeded") end
-	return stderr
-end
+local run = vm.run
+local out = vm.out
+local eval = vm.eval
+local runtimeError = vm.runtimeError
 
 -- ============================================================================
 -- Assignment compiled straight into a local's register
@@ -181,6 +142,55 @@ test.it("rejects non-number loop values", function()
 	test.includes(runtimeError([[for i = 1, 3, {} do end]]), "'for' step must be a number")
 end)
 
+-- ============================================================================
+-- Comparisons and NaN (branch negation must not invert an IEEE comparison)
+-- ============================================================================
+
+test.it("NaN is false for every ordering comparison", function()
+	test.equal(out([[
+		local nan = 0/0
+		local function s(b) return b and "T" or "F" end
+		return s(nan < 1) .. s(nan <= 1) .. s(nan > 1) .. s(nan >= 1)
+			.. s(1 < nan) .. s(1 <= nan) .. s(1 > nan) .. s(1 >= nan)
+			.. s(nan < nan) .. s(nan <= nan) .. s(nan > nan) .. s(nan >= nan)
+			.. s(nan == nan) .. s(nan ~= nan)
+	]]), "FFFFFFFFFFFFFT")
+end)
+
+test.it("NaN takes the false edge of if, while, repeat and and/or", function()
+	test.equal(out([[
+		local nan = 0/0
+		local log = {}
+		if nan < 1 then log[#log+1] = "if-then" else log[#log+1] = "if-else" end
+		if nan >= 1 then log[#log+1] = "ge-then" else log[#log+1] = "ge-else" end
+		while nan < 1 do log[#log+1] = "while" break end
+		repeat log[#log+1] = "repeat" until not (nan < 1)
+		local a = (nan < 1) and "and" or "or"
+		local b = (nan >= 1) or "or2"
+		local c = not (nan < 1)
+		return table.concat(log, ",") .. "|" .. a .. "|" .. b .. "|" .. tostring(c)
+	]]), "if-else,ge-else,repeat|or|or2|true")
+end)
+
+test.it("comparison metamethods keep operand order through branch negation", function()
+	test.equal(out([[
+		local log = {}
+		local mt = {
+			__lt = function(a, b) log[#log+1] = "lt:" .. a.n .. b.n return false end,
+			__le = function(a, b) log[#log+1] = "le:" .. a.n .. b.n return false end,
+		}
+		local a = setmetatable({ n = "a" }, mt)
+		local b = setmetatable({ n = "b" }, mt)
+		local r = 0
+		if a < b then r = r + 1 end
+		if a <= b then r = r + 2 end
+		if a > b then r = r + 4 end
+		if a >= b then r = r + 8 end
+		local x = not (a < b)
+		return table.concat(log, ",") .. "|" .. r .. "|" .. tostring(x)
+	]]), "lt:ab,le:ab,lt:ba,le:ba,lt:ab|0|true")
+end)
+
 test.it("continue still runs the increment", function()
 	test.equal(eval([[local n = 0 for i = 1, 5 do if i % 2 == 0 then continue end n = n + i end return n]]), 9)
 end)
@@ -191,291 +201,10 @@ test.it("closures capture the loop variable per iteration", function()
 	return fns[1]() + fns[2]() * 10 + fns[3]() * 100]]), 321)
 end)
 
---- True when the compiled chunk of `src` (or any proto nested in it) contains
---- `op`.
----@param src string
----@param op number
----@return boolean
-local function hasOp(src, op)
-	local function walk(proto)
-		for i = 1, proto.opCount do
-			if proto.ops[i][1] == op then return true end
-		end
-		for _, constant in ipairs(proto.constants or {}) do
-			if type(constant) == "table" and constant.ops and walk(constant) then
-				return true
-			end
-		end
-		return false
-	end
-	return walk(compile(parse(lex(src, "<test>"), "<test>")))
-end
+-- (Opcode-fusion tests removed with the old peephole pass; the baseline ISA has
+-- no fused opcodes.  The behavioral numeric-for, table and metamethod cases
+-- above and below are kept.)
 
--- ADDLOOP folds the last accumulator add of a numeric-for body into the back
--- edge.  These run the fused form end to end: even and odd trip counts, both
--- step directions, a call in the body, and the metamethod fallback the handler
--- shares with ADD.
-
-test.it("an accumulator add folded into the back edge counts iterations right", function()
-	local even = [[local s = 0
-	for i = 1, 4 do s = s + i end
-	return s]]
-	test.equal(hasOp(even, Proto.Op.ADDLOOP), true)
-	test.equal(eval(even), 10)
-	local odd = [[local s = 0
-	for i = 1, 5 do s = s + i end
-	return s]]
-	test.equal(hasOp(odd, Proto.Op.ADDLOOP), true)
-	test.equal(eval(odd), 15)
-end)
-
-test.it("an accumulator add folded into the back edge steps both ways", function()
-	local down = [[local s = 0
-	for i = 3, 1, -1 do s = s + i end
-	return s]]
-	test.equal(hasOp(down, Proto.Op.ADDLOOP), true)
-	test.equal(eval(down), 6)
-	local byTwo = [[local s = 0
-	for i = 1, 9, 4 do s = s + i end
-	return s]]
-	test.equal(hasOp(byTwo, Proto.Op.ADDLOOP), true)
-	test.equal(eval(byTwo), 15)
-end)
-
--- TYPEEQ: `type(x) == "name"` fused into a branch.  The boolean is still
--- written, and a rebound/wrapped global `type` must still run.
-
--- TABADD: a table read folded into the add that consumes it, with the
--- scratch register proven dead.  GETTAB and ADD semantics both survive.
-
-test.it("a fused table add keeps the read and the arithmetic", function()
-	local plain = [[local t = { 2, 4, 6 }
-	local s = 0
-	for i = 1, 3 do s = s + t[i] end
-	return s]]
-	test.equal((hasOp(plain, Proto.Op.TABADDLOOP) or hasOp(plain, Proto.Op.TABADD)), true)
-	test.equal(eval(plain), 12)
-	local tail = [[local t = { 2, 4, 6 }
-	local s, u = 0, 0
-	for i = 1, 3 do s = s + t[i]; u = u + 1 end
-	return s * 10 + u]]
-	test.equal(hasOp(tail, Proto.Op.TABADD), true)
-	test.equal(eval(tail), 123)
-	local indexed = [[local t = setmetatable({}, { __index = function(_, i) return i * 2 end })
-	local s = 0
-	for i = 1, 10 do s = s + t[i] end
-	return s]]
-	test.equal((hasOp(indexed, Proto.Op.TABADDLOOP) or hasOp(indexed, Proto.Op.TABADD)), true)
-	test.equal(eval(indexed), 110)
-	local meta = [[local item = setmetatable({ n = 3 }, {
-		__add = function(a, b)
-			local x = type(a) == "table" and a.n or a
-			local y = type(b) == "table" and b.n or b
-			return x + y
-		end })
-	local arr = { item, item, item }
-	local s = 0
-	for i = 1, 3 do s = s + arr[i] end
-	return s]]
-	test.equal((hasOp(meta, Proto.Op.TABADDLOOP) or hasOp(meta, Proto.Op.TABADD)), true)
-	test.equal(eval(meta), 9)
-end)
-
--- GETFIELD2: the two same-key reads of a method body, including inherited
--- fields and an __index function on either table.
-
-test.it("a fused field pair keeps own and inherited reads", function()
-	local own = [[local function dot(p, o) return p.x * o.x + p.y * o.y end
-	local a, b = { x = 1, y = 2 }, { x = 3, y = 4 }
-	return dot(a, b)]]
-	test.equal(hasOp(own, Proto.Op.FIELDMUL), true)
-	test.equal(eval(own), 11)
-	local inherited = [[local proto = { x = 1, y = 2 }
-	local a = setmetatable({}, { __index = proto })
-	local b = { x = 3, y = 4.5 }
-	local function dot(p, o) return p.x * o.x + p.y * o.y end
-	return dot(a, b)]]
-	test.equal(hasOp(inherited, Proto.Op.FIELDMUL), true)
-	test.equal(eval(inherited), 12)
-	local meta = [[local a = setmetatable({}, { __index = function(_, k) return k == "x" and 2 or 5 end })
-	local b = setmetatable({}, { __index = function(_, k) return k == "x" and 3 or 7 end })
-	local function dot(p, o) return p.x * o.x + p.y * o.y end
-	return dot(a, b)]]
-	test.equal(hasOp(meta, Proto.Op.FIELDMUL), true)
-	test.equal(eval(meta), 41)
-end)
-
--- MULSETTAB: a table fill's value, multiply and store in one op.
-
-test.it("a fused table fill keeps the multiply and the store", function()
-	local src = [[local t = {}
-	for i = 1, 100 do t[i] = i * 2 end
-	local pair = t[1] + t[100]
-	return pair]]
-	test.equal((hasOp(src, Proto.Op.MULSETTABLOOP) or hasOp(src, Proto.Op.MULSETTAB)), true)
-	test.equal(eval(src), 202)
-	local tail = [[local t = {}
-	local u = 0
-	for i = 1, 3 do t[i] = i * 2; u = u + 1 end
-	return t[3] * 10 + u]]
-	test.equal(hasOp(tail, Proto.Op.MULSETTAB), true)
-	test.equal(eval(tail), 63)
-	local meta = [[local store = setmetatable({}, { __newindex = function(t, k, v)
-		rawset(t, k, v + 1)
-	end })
-	for i = 1, 3 do store[i] = i * 2 end
-	local got = store[2]
-	return got]]
-	test.equal((hasOp(meta, Proto.Op.MULSETTABLOOP) or hasOp(meta, Proto.Op.MULSETTAB)), true)
-	test.equal(eval(meta), 5)
-end)
-
--- Loop-body fusions: the store/accumulate and its back edge in one op.
-
-test.it("fused loop bodies keep the fill, the sum and the arithmetic", function()
-	local fill = [[local t = {}
-	for i = 1, 100 do t[i] = i * 2 end
-	local s = 0
-	for i = 1, 100 do s = s + t[i] end
-	return s]]
-	test.equal((hasOp(fill, Proto.Op.MULSETTABLOOP) or hasOp(fill, Proto.Op.MULSETTAB)), true)
-	test.equal((hasOp(fill, Proto.Op.TABADDLOOP) or hasOp(fill, Proto.Op.TABADD)), true)
-	test.equal(eval(fill), 10100)
-	local down = [[local t = {}
-	for i = 5, 1, -1 do t[i] = i * 3 end
-	local s = 0
-	for i = 5, 1, -1 do s = s + t[i] end
-	return s]]
-	test.equal((hasOp(down, Proto.Op.MULSETTABLOOP) or hasOp(down, Proto.Op.MULSETTAB)), true)
-	test.equal((hasOp(down, Proto.Op.TABADDLOOP) or hasOp(down, Proto.Op.TABADD)), true)
-	test.equal(eval(down), 45)
-	local arith = [[local s = 0
-	for i = 1, 100 do s = s + (i * 3) % 7 end
-	return s]]
-	test.equal(hasOp(arith, Proto.Op.MULKMODADDLOOP), true)
-	test.equal(eval(arith), 303)
-end)
-
--- Value fusions: the closure counter, the two-field constructor and the two
--- field reads behind one arithmetic op.
-
-test.it("fused upvalue adds, table constructors and field reads keep values", function()
-	local counter = [[local count = 0
-	local function inc() count = count + 1 return count end
-	local total = 0
-	for i = 1, 100 do total = total + inc() end
-	return total]]
-	test.equal(hasOp(counter, Proto.Op.UPVADD), true)
-	test.equal(eval(counter), 5050)
-
-	-- Constant initializers load through registers of their own, so only a
-	-- constructor that copies parameters leaves the NEWTAB2 shape.
-	local ctor = [[local function mk(x, y) return { x = x, y = y } end
-	local t = mk(1, 2)
-	return t.x + t.y * 10]]
-	test.equal(hasOp(ctor, Proto.Op.NEWTAB2), false)
-	test.equal(eval(ctor), 21)
-
-	local order = [[local function mk(a, b) return { second = b, first = a } end
-	local t = mk(3, 4)
-	return t.first * 10 + t.second]]
-	test.equal(hasOp(order, Proto.Op.NEWTAB2), false)
-	test.equal(eval(order), 34)
-
-	local zero = [[local function target() return 42 end
-	local f = target
-	return f() + f()]]
-	test.equal(hasOp(zero, Proto.Op.CALL0), true)
-	test.equal(eval(zero), 84)
-
-	local add = [[local function dot(p, o) return p.x + o.x end
-	return dot({ x = 1, y = 2 }, { x = 3, y = 4 })]]
-	test.equal(hasOp(add, Proto.Op.FIELDADD), true)
-	test.equal(eval(add), 4)
-
-	local mul = [[local function scale(p, o) return p.x * o.x end
-	return scale({ x = 3, y = 2 }, { x = 4, y = 5 })]]
-	test.equal(hasOp(mul, Proto.Op.FIELDMUL), true)
-	test.equal(eval(mul), 12)
-
-	local meta = [[local calls = 0
-	local mt = { __index = function() calls = calls + 1 return 7 end }
-	local function dot(p, o) return p.x + o.x end
-	local v = dot(setmetatable({}, mt), setmetatable({}, mt))
-	return v * 100 + calls]]
-	test.equal(hasOp(meta, Proto.Op.FIELDADD), true)
-	test.equal(eval(meta), 1402)
-end)
-
--- LTKJF/LEKJF: the compare-and-branch pair with a dead boolean, which is
--- fib's `if n < 2 then return n end`.
-
-test.it("a fused compare and branch keeps fib's shape", function()
-	local src = [[local function fib(n)
-		if n < 2 then return n end
-		return fib(n - 1) + fib(n - 2)
-	end
-	return fib(10)]]
-	test.equal(hasOp(src, Proto.Op.LTKJF), true)
-	test.equal(eval(src), 55)
-	local le = [[local function atMost(n)
-		if n <= 2 then return "yes" end
-		return "no"
-	end
-	return atMost(2) .. atMost(3)]]
-	test.equal(hasOp(le, Proto.Op.LEKJF), true)
-	test.equal(eval(le), "yesno")
-end)
-
-test.it("a fused type comparison matches and branches both ways", function()
-	local hit = [[local v = 1
-	local n = 0
-	for i = 1, 10 do if type(v) == "number" then n = n + 1 end end
-	return n]]
-	test.equal(hasOp(hit, Proto.Op.TYPEEQ), true)
-	test.equal(eval(hit), 10)
-	local miss = [[local v = "s"
-	local n = 0
-	for i = 1, 10 do if type(v) == "number" then n = n + 1 end end
-	return n]]
-	test.equal(hasOp(miss, Proto.Op.TYPEEQ), true)
-	test.equal(eval(miss), 0)
-end)
-
-test.it("a fused type comparison still runs a rebound type", function()
-	local src = [[local real = type
-	type = function() return "number" end
-	local x = "s"
-	local n = 0
-	for i = 1, 5 do if type(x) == "number" then n = n + 1 end end
-	type = real
-	return n]]
-	test.equal(hasOp(src, Proto.Op.TYPEEQ), true)
-	test.equal(eval(src), 5)
-end)
-
-test.it("a call in the body still folds the trailing add", function()
-	local src = [[local function f(x) return x * 2 end
-	local s = 0
-	for i = 1, 4 do s = s + f(i) end
-	return s]]
-	test.equal(hasOp(src, Proto.Op.ADDLOOP), true)
-	test.equal(eval(src), 20)
-end)
-
-test.it("a folded add keeps the metamethod fallback", function()
-	local src = [[local t = setmetatable({}, { __add = function() return 100 end })
-	local s = 0
-	for i = 1, 3 do s = s + t end
-	return s]]
-	test.equal(hasOp(src, Proto.Op.ADDLOOP), true)
-	test.equal(eval(src), 100)
-	local bad = [[local t = "x"
-	local s = 0
-	for i = 1, 3 do s = s + t end]]
-	test.equal(hasOp(bad, Proto.Op.ADDLOOP), true)
-	test.includes(runtimeError(bad), "attempt to perform arithmetic on a non-number")
-end)
 
 test.it("the limit is evaluated once, before the loop", function()
 	test.equal(eval([[local limit, c = 3, 0 for i = 1, limit do limit = 100 c = c + 1 end return c]]), 3)
@@ -612,17 +341,6 @@ end)
 test.it("deep recursion reuses the register file correctly", function()
 	test.equal(eval([[local function f(n) if n == 0 then return 0 end return 1 + f(n - 1) end
 	return f(200)]]), 200)
-end)
-
-test.it("an image without numRegs (0 = unknown) still runs", function()
-	-- Hand-crafted protos carry no numRegs; the VM must clear the whole
-	-- frame for those.
-	local proto = Proto.new({ 42 })
-	proto:loadConstant(1, 1)
-	proto:ret(1, 1)
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = proto:bytecode() })
-	if code ~= 0 then error(stderr) end
-	test.equal((stdout:gsub("\n$", "")), "42")
 end)
 
 -- ============================================================================

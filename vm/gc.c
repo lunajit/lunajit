@@ -1,20 +1,14 @@
-// lj — the garbage collector.  Generational non-moving mark/sweep: 64 KiB
-// pages, one size class each, plus an address-sorted large-object array.
-// mark == gcEpoch is old/marked, 0 is young; a major flips 1<->2 and queues all
-// pages, a minor marks roots plus the remembered set and queues young pages.
-// Sweep is lazy per page.  The C stack is scanned conservatively (registers via
-// setjmp); interpMarkRoots() supplies the interpreter's precise roots.
-// The API in gc.h is stable for the phase 2/4 cutovers.
+// lj — generational non-moving mark/sweep: 64 KiB pages, sticky marks, lazy
+// per-page sweep, conservative C-stack scan plus precise interpreter roots.
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include "call.h"
-#include "error.h"
-#include "gc.h"
-#include "interp.h"
-size_t scratchDepthSave(void);
-void scratchDepthRestore(size_t depth);
+#include "lj.h"
+
+// The pooled scratch depth pcall/finalizer recovery checkpoints (vm/func.c).
+size_t ljScratchDepth(void);
+void ljScratchRestore(size_t depth);
 #define NCLASS 12
 #define PAGE_SHIFT 16
 #define PAGE_BYTES ((size_t)1 << PAGE_SHIFT)
@@ -148,20 +142,18 @@ static void releaseFields(GCHead *o) {
     case O_TAB: {
         Table *t = (Table *)o;
         if (t->arr) { gcSideFree((size_t)t->acap * sizeof(Value)); free(t->arr); }
-        if (t->slots && t->slots != t->small) { gcSideFree((size_t)t->cap * sizeof(Slot)); free(t->slots); }
+        if (t->node) { gcSideFree((size_t)(t->hmask + 1) * sizeof(Node)); free(t->node); }
         break;
     }
-    case O_STR: {
-        Str *str = (Str *)o;
-        if (str->data && str->data != str->small) { gcSideFree((size_t)str->len + 1); free(str->data); }
+    case O_STR: break;   // inline bytes are part of the slot
+    case O_PRO: {
+        Proto *p = (Proto *)o;
+        free(p->uvdesc); free(p->k); free(p->code); free(p->hint);
+        free(p->lines); free(p->cols); free(p->cfb);
         break;
     }
-    case O_PRO:
-        free(((Proto *)o)->upvals); free(((Proto *)o)->consts); free(((Proto *)o)->code);
-        free(((Proto *)o)->lines); free(((Proto *)o)->cols);
-        break;
     case O_CT: free(((CType *)o)->fields); free(((CType *)o)->sig); break;
-    default: break;   // O_CLO, O_NAT, O_UPV, O_FFN, O_CD, O_CDV
+    default: break;   // inline payloads: O_CLO, O_NAT, O_UPV, O_FFN, O_CD, O_CDV
     }
 }
 static void pageSweep(Page *p) {
@@ -193,8 +185,7 @@ static void pageSweep(Page *p) {
             if (o->mark == gcEpoch) { live |= (uint64_t)1 << b; continue; }
             uint8_t k = o->kind;
             if (k == O_PRO || k == O_CT ||
-                (k == O_TAB && (((Table *)o)->arr || ((Table *)o)->slots != ((Table *)o)->small)) ||
-                (k == O_STR && ((Str *)o)->data && ((Str *)o)->data != ((Str *)o)->small))
+                (k == O_TAB && (((Table *)o)->arr || ((Table *)o)->node)))
                 releaseFields(o);
             liveBytes -= p->slot;
             o->kind = O_FREE; o->mark = o->flags = 0;
@@ -305,26 +296,31 @@ static void markChildren(GCHead *o) {
     case O_TAB: {
         Table *t = (Table *)o;
         if (t->meta) gcMarkObj(t->meta);
-        // Only slots below alen are written; the tail may hold garbage.
-        for (uint32_t i = 0; i < t->alen; i++) gcMarkValue(t->arr[i]);
-        for (uint32_t i = 0; i < t->cap; i++) { gcMarkValue(t->slots[i].key); gcMarkValue(t->slots[i].val); }
+        gcMarkValue(t->mmindex);
+        for (uint32_t i = 0; i < t->asize; i++) gcMarkValue(t->arr[i]);
+        for (uint32_t i = 0; t->node && i <= t->hmask; i++) {
+            gcMarkValue(t->node[i].key); gcMarkValue(t->node[i].val);
+        }
         break;
     }
     case O_CLO: {
         Closure *cl = (Closure *)o;
-        if (!cl->proto) break;
-        gcMarkObj(cl->proto);
-        for (int i = 0; i < cl->proto->numUpvals; i++) gcMarkObj(cl->upvals[i]);
+        if (!cl->p) break;
+        gcMarkObj(cl->p);
+        for (uint32_t i = 0; i < cl->p->nupvals; i++) gcMarkObj(cl->uv[i]);
         break;
     }
-    case O_PRO:
-        if (((Proto *)o)->consts)
-            for (int i = 0; i <= ((Proto *)o)->numConsts; i++) gcMarkValue(((Proto *)o)->consts[i]);
+    case O_PRO: {
+        Proto *p = (Proto *)o;
+        if (p->name) gcMarkObj(p->name);
+        for (uint32_t i = 0; i <= p->nk; i++) gcMarkValue(p->k[i]);
+        if (p->cfb) for (uint32_t i = 0; i < p->ncallsites; i++) gcMarkValue(p->cfb[i]);
         break;
+    }
     case O_UPV: {
         Upval *u = (Upval *)o;
-        if (u->slot == &u->closed) gcMarkValue(u->closed);
-        else if (u->next) gcMarkObj(u->next);
+        if (u->v == &u->closed) gcMarkValue(u->closed);
+        if (u->next) gcMarkObj(u->next);
         break;
     }
     case O_CT: {
@@ -393,6 +389,7 @@ static void (*shutdownFns[16])(void); static int shutdownFnCount;
 void gcAtMark(void (*fn)(void)) { if (markHookCount == 16) fail("gc: too many mark hooks"); markHooks[markHookCount++] = fn; }
 void gcAtSweep(void (*fn)(void)) { if (sweepHookCount == 8) fail("gc: too many sweep hooks"); sweepHooks[sweepHookCount++] = fn; }
 void gcAtShutdown(void (*fn)(void)) { if (shutdownFnCount == 16) fail("gc: too many shutdown hooks"); shutdownFns[shutdownFnCount++] = fn; }
+
 typedef struct FinNode { Value fin, target; struct FinNode *next; } FinNode;
 static FinNode *finQueue;
 static bool queueFinalizer(GCHead *o) {
@@ -428,14 +425,24 @@ void gcDrainFinalizers(void) {
     while (finQueue) {
         FinNode *node = finQueue;
         Value arg = node->target, r = NIL;
-        jmp_buf jb, *prev = errJmp;
-        ErrFrame *savedFrames = errTop;
-        size_t savedTop = stackTop, savedScratch = scratchDepthSave();
-        int savedDepth = callDepth;
-        errJmp = &jb;
+        jmp_buf jb, *prev = G.errJmp;
+        Value *savedTop = G.top;
+        int savedFrames = G.nframes;
+        int savedDepth = G.callDepth;
+        size_t savedScratch = ljScratchDepth();
+        G.errJmp = &jb;
         if (!setjmp(jb)) call(node->fin, &arg, 1, &r, 0);
-        else { errTop = savedFrames; closeUpvalsFrom(savedTop); stackTop = savedTop; }
-        errJmp = prev; callDepth = savedDepth; scratchDepthRestore(savedScratch);
+        else {
+            G.errJmp = prev;
+            closeUpvals(savedTop);
+            G.top = savedTop;
+            G.nframes = savedFrames;
+            G.frame = savedFrames ? &G.frames[savedFrames - 1] : NULL;
+            G.callDepth = savedDepth;
+            ljScratchRestore(savedScratch);
+            G.errValue = NIL;
+        }
+        G.errJmp = prev;
         FinNode **link = &finQueue;
         while (*link != node) link = &(*link)->next;
         *link = node->next; free(node);

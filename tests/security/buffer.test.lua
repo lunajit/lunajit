@@ -5,22 +5,17 @@
 -- block.  These children run with a deadline: a regression that corrupts the
 -- heap or hangs is a test failure, not a suite hang.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 local process = require("process")
-
-local VM      = os.getenv("LJ_VM") or "vm/target/lj"
 
 --- Compiles and runs `src`, returning stdout without the final newline.  A
 --- non-zero exit (including a signal or the timeout) fails the test.
 ---@param src string
 ---@return string
 local function out(src)
-	local proto = compile(parse(lex(src, "<security>"), "<security>"))
-	local code, stdout, stderr = process.exec("timeout", { "5", VM, "-" },
-		{ stdin = proto:bytecode() })
+	local code, stdout, stderr = process.exec("timeout", { "5", vm.binary, "-" },
+		{ stdin = vm.bytecode(src, "<security>"), env = vm.env() })
 	if code ~= 0 then
 		error("vm failed (exit " .. tostring(code) .. "): " .. tostring(stderr))
 	end

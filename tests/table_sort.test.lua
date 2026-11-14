@@ -6,23 +6,9 @@
 -- sorted by the host.
 
 local test = require("lde-test")
-local lex = require("lj.compiler.lexer")
-local parse = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local vm   = require("tests.support.vm")
 
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
-
---- Compiles `source` and runs it on the VM, returning stdout without the
---- trailing newline.
----@param source string
----@return string
-local function out(source)
-	local proto = compile(parse(lex(source, "<test>"), "<test>"))
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = proto:bytecode() })
-	if code ~= 0 then error(stderr or "vm failed") end
-	return ((stdout or ""):gsub("\n$", ""))
-end
+local out = vm.out
 
 --- Deterministic pseudo-random values, generated identically here and inside
 --- the VM program below.  Park-Miller keeps every intermediate below 2^53, so

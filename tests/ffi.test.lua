@@ -1,30 +1,11 @@
 -- The native ffi API (vm/ffi.c): ffi.lib() / lib:bind(), the native
 -- constructors, cdata access and calls into libc/libm through ffiCall.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
-local VM      = os.getenv("LJ_VM") or "vm/target/lj"
-
----@param src string
----@return string
-local function out(src)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = proto:bytecode() })
-	if code ~= 0 then error(stderr or "vm failed") end
-	return ((stdout or ""):gsub("\n$", ""))
-end
-
---- Runs `expr` through print() so multiple results are visible.
----@param expr string
----@param prelude? string
----@return string
-local function p(expr, prelude)
-	return out((prelude or "") .. " print(" .. expr .. ")")
-end
+local out = vm.out
+local p   = vm.p
 
 -- The one machine-code test below writes x86-64 bytes and calls them, so it is
 -- only meaningful on an x86-64 target VM.  Probe the VM (`ffi.arch`), not the

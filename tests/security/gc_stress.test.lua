@@ -8,23 +8,16 @@
 -- Run under stress with the VM rebuilt from the same sources and:
 --   LJ_VM=vm/target/lj-gcstress lde test -- tests/security/gc_stress.test.lua
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 local process = require("process")
-
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
 
 --- Runs a chunk on the lj VM.
 ---@param src string
 ---@return number? code, string stdout, string stderr
 local function run(src)
-	local proto = compile(parse(lex(src, "<gc-stress>"), "<gc-stress>"))
-	if not proto then error("compilation produced no chunk") end
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = proto:bytecode() })
-	if not code then error("failed to spawn " .. VM .. ": " .. tostring(stderr)) end
-	return code, stdout or "", stderr or ""
+	local code, stdout, stderr = vm.run(src)
+	return code, (stdout:gsub("\n$", "")), stderr
 end
 
 --- Runs a chunk that is expected to succeed and returns trimmed stdout.
@@ -43,8 +36,8 @@ test.it("the command line compiles a source chunk", function()
 	-- resulting image.  The image's bytes are an interior pointer into a heap
 	-- string; under stress the read itself allocates, so the string must be
 	-- rooted or the bytes are freed mid-read ("truncated bytecode").
-	local code, stdout, stderr = process.exec(VM, { "-" }, { stdin = "print(1)\n" })
-	if not code then error("failed to spawn " .. VM .. ": " .. tostring(stderr)) end
+	local code, stdout, stderr = process.exec(vm.binary, { "-" }, { stdin = "print(1)\n", env = vm.env() })
+	if not code then error("failed to spawn " .. vm.binary .. ": " .. tostring(stderr)) end
 	test.equal(code, 0, "source chunk failed:\n" .. stderr)
 	test.equal((stdout or ""):gsub("\n$", ""), "1")
 end)

@@ -1,0 +1,135 @@
+// lj — process entry: embedded images, globals, env configuration, the CLI.
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "lj.h"
+
+extern const unsigned char LJ_IMG_STDLIB[];
+extern const uint32_t LJ_IMG_STDLIB_LEN;
+extern const unsigned char LJ_IMG_COMPILER[];
+extern const uint32_t LJ_IMG_COMPILER_LEN;
+
+static int loadingBundle;
+
+static uint8_t *readAll(FILE *f, size_t *outLen) {
+    size_t cap = 1 << 16, len = 0;
+    uint8_t *buf = malloc(cap);
+    if (!buf) { fputs("lj: out of memory\n", stderr); exit(1); }
+    for (;;) {
+        if (len == cap) {
+            cap *= 2;
+            uint8_t *grown = realloc(buf, cap);
+            if (!grown) { fputs("lj: out of memory\n", stderr); exit(1); }
+            buf = grown;
+        }
+        size_t n = fread(buf + len, 1, cap - len, f);
+        len += n;
+        if (n == 0) break;
+    }
+    *outLen = len;
+    return buf;
+}
+
+static int envInt(const char *name, int fallback) {
+    const char *s = getenv(name);
+    if (!s || !*s) return fallback;
+    char *end;
+    long v = strtol(s, &end, 10);
+    if (end == s) return fallback;
+    return (int)v;
+}
+
+// Run one image (or source through the embedded compiler).
+static int runImage(const uint8_t *data, size_t size, const char *name,
+                    Value *args, int nargs, Value *ret) {
+    Value bc = NIL;
+    Value err = NIL;
+    if (size < 4 || memcmp(data, "ljb4", 4) != 0) {
+        Value src = newStr((const char *)data, (uint32_t)size);
+        bc = toBytecode(src, str(name), &err);
+        if (isNil(bc)) throwValue(err);
+        Str *s = (Str *)asObj(bc);
+        data = (const uint8_t *)s->data;
+        size = s->len;
+    }
+    // Keep the compiled source image (a GC string) alive across readImage.
+    volatile Value keepBc = bc;
+    Proto *proto = readImage(data, size);
+    tagProto(proto, name);
+    Closure *cl = newClosure(proto);
+    int n = call(obj(cl), args, nargs, ret, 1);
+    (void)keepBc;
+    return n;
+}
+
+static int runEmbedded(const uint8_t *data, size_t size, const char *name,
+                       Value *args, int nargs, Value *ret) {
+    return runImage(data, size, name, args, nargs, ret);
+}
+
+void loadCompilerBundle(void) {
+    if (!isNil(G.compilerFn) || loadingBundle) return;
+    loadingBundle = 1;
+    Value ret = NIL;
+    runEmbedded(LJ_IMG_COMPILER, (size_t)LJ_IMG_COMPILER_LEN, "<compiler>", NULL, 0, &ret);
+    if (!isNil(ret)) G.compilerFn = ret;
+    loadingBundle = 0;
+}
+
+int main(int argc, char **argv) {
+    const char *path = argc > 1 ? argv[1] : "-";
+    size_t size;
+    uint8_t *data;
+    if (!strcmp(path, "-")) {
+        data = readAll(stdin, &size);
+    } else {
+        FILE *f = fopen(path, "rb");
+        if (!f) { perror(path); return 1; }
+        data = readAll(f, &size);
+        fclose(f);
+    }
+
+    G.tier = envInt("LJ_TIER", 2);
+    if (G.tier < 0) G.tier = 0;
+    if (G.tier > 2) G.tier = 2;
+    G.hot = envInt("LJ_HOT", LJ_HOT_DEFAULT);
+    if (G.hot < 1) G.hot = 1;
+    G.hot2 = envInt("LJ_HOT2", LJ_HOT2_DEFAULT);
+    if (G.hot2 < 1) G.hot2 = 1;
+    G.jitLog = envInt("LJ_JITLOG", 0) != 0;
+
+    gcInit(&argc);
+    G.top = G.stack;
+    G.globals = obj(newTable());
+    G.nextFn = NIL;
+    G.ipairsAux = NIL;
+    G.compilerFn = NIL;
+    G.errValue = NIL;
+    gcRoot(&G.globals);
+    gcRoot(&G.nextFn);
+    gcRoot(&G.ipairsAux);
+    gcRoot(&G.compilerFn);
+    gcRoot(&G.errValue);
+
+    Value prims = openLibs();
+    gcRoot(&prims);
+
+    // LJ_COMPAT is read exactly once, here, and handed to the stdlib chunk as
+    // its second argument: `luajit` switches require("ffi") to the LuaJIT
+    // front-end (src/stdlib/luajit/ffi.lua).  Nothing else reads the variable.
+    const char *compat = getenv("LJ_COMPAT");
+    Value stdlibArgs[2] = { prims, boo(compat && !strcmp(compat, "luajit")) };
+
+    Value ret = NIL;
+    runEmbedded(LJ_IMG_STDLIB, (size_t)LJ_IMG_STDLIB_LEN, "src/stdlib/init.lua",
+                stdlibArgs, 2, &ret);
+    if (runImage(data, size, path, NULL, 0, &ret) > 0) {
+        writeValue(stdout, ret);
+        putchar('\n');
+    }
+    free(data);
+    gcShutdown();
+    return 0;
+}

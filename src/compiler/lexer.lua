@@ -182,7 +182,6 @@ function Lexer:consumeExponent(markers)
 	self.ptr = self.ptr + 1
 	local sign = self:byteAt(self.ptr)
 	if sign == 43 or sign == 45 then self.ptr = self.ptr + 1 end
-	local digitsStart = self.ptr
 	self:consumeWhile(function(d) return isDecimalDigit(d) or d == 95 end)
 end
 

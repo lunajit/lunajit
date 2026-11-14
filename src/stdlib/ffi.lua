@@ -1,9 +1,7 @@
---- The native FFI surface is the VM's `ffi` table (vm/ffi.c): types, the
---- constructors ffi.ptr/array/struct/union/fn, ffi.lib/:bind, ffi.cast,
---- ffi.typeof, ffi.sizeof/alignof/offsetof, ffi.copy/fill/string/gc/addr.
---- This module only binds the one libc handle the standard library shares
---- (math, os, io, string, buffer); lj links libc and libm, so the process
---- namespace has every symbol.
+--- The native FFI surface is the VM's `ffi` table (vm/ffi.c): types, the constructors ffi.ptr/array/struct/union/fn,
+--- ffi.lib/:bind, ffi.cast, ffi.typeof, ffi.sizeof/alignof/offsetof, ffi.copy/fill/string/gc/addr.  This module only
+--- binds the one libc handle the standard library shares (math, os, io, string, buffer); lj links libc and libm, so
+--- the process namespace has every symbol.
 local libc = ffi.lib("c", {
 	-- math
 	floor = ffi.fn({ ffi.f64 }, ffi.f64), ceil = ffi.fn({ ffi.f64 }, ffi.f64),
@@ -41,16 +39,10 @@ local libc = ffi.lib("c", {
 	-- GNU libc's byte search; the explicit lengths are safe for NUL bytes.
 	memmem  = ffi.fn({ ffi.ptr, ffi.u64, ffi.ptr, ffi.u64 }, ffi.ptr),
 })
-
---- The native constructors live on the `ffi` table (vm/ffi.c); these two are
---- the pure-Lua shapes of the same operations.
-function ffi.cast(ct, value)
-	return ct(value)
-end
-
+--- The native constructors live on the `ffi` table (vm/ffi.c); these two are the pure-Lua shapes of the same operations.
+function ffi.cast(ct, value) return ct(value) end
 function ffi.istype(ct, value)
 	local ok, got = pcall(ffi.typeof, value)
 	return ok and got == ct
 end
-
 return libc

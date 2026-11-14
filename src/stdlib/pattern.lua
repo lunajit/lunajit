@@ -5,10 +5,20 @@ local byte = string.byte
 -- one per call.
 local BYTE_POINTER_TYPE = ffi.ptr(ffi.u8)
 
+-- The last subject string and its byte pointer.  Casting a string to a pointer
+-- is the most expensive part of a short pattern call, and callers usually pass
+-- the same subject repeatedly.  The cached string key keeps the bytes alive
+-- for as long as the pointer is cached, so the pointer can never dangle.
+local lastSubject, lastSubjectPointer
+
 --- The subject as an ffi byte pointer.  Kept separate from subjectView so
 --- gmatch's single-item scanners get the same cached pointer type.
 local function subjectPointer(subject)
-	return ffi.cast(BYTE_POINTER_TYPE, subject)
+	if subject ~= lastSubject then
+		lastSubjectPointer = ffi.cast(BYTE_POINTER_TYPE, subject)
+		lastSubject = subject
+	end
+	return lastSubjectPointer
 end
 
 --- Decodes a string into an array of its bytes: string.byte returns at most
@@ -233,10 +243,77 @@ local function isLiteral(patternText)
 	return true
 end
 
+-- Programs repeat a handful of pattern strings, and decoding + compiling one
+-- per call was the largest part of a short match.  One bounded cache entry
+-- holds the literal answer and the compiled items; dropping the whole map at
+-- the limit keeps memory bounded.
+local CACHE_LIMIT = 64
+local describeCache, describeCount = {}, 0
+
+--- The cache entry pieces for `patternText`, or nil for a non-string.
+--- Returns literal, items, anchored, hasCaptures.
+local function describe(patternText)
+	if type(patternText) ~= "string" then return nil end
+	local entry = describeCache[patternText]
+	if entry then
+		return entry.literal, entry.items, entry.anchored, entry.hasCaptures
+	end
+	local items, anchored, hasCaptures = compilePattern(stringBytes(patternText))
+	local literal = isLiteral(patternText)
+	if describeCount >= CACHE_LIMIT then describeCache = {} describeCount = 0 end
+	describeCache[patternText] = {
+		literal = literal, items = items, anchored = anchored, hasCaptures = hasCaptures,
+	}
+	describeCount = describeCount + 1
+	return literal, items, anchored, hasCaptures
+end
+
+-- Packed class ranges and the single-item shapes the native scanner handles.
+local char, concat = string.char, table.concat
+
+local function packRanges(item)
+	if item.packed then return item.packed end
+	local bytes = { item[1], item[2] }
+	local extra = item[6]
+	for index = 1, #extra do bytes[index + 2] = extra[index] end
+	local parts = {}
+	for index = 1, #bytes, 32 do
+		local last = index + 31 < #bytes and index + 31 or #bytes
+		parts[#parts + 1] = char(unpack(bytes, index, last))
+	end
+	item.packed = concat(parts)
+	return item.packed
+end
+
+--- A pattern that is one bare, '*' or '+' range item: the native one-item
+--- scan can answer find/match without walking the engine.
+local function singleItem(items)
+	if #items ~= 1 then return nil end
+	local item = items[1]
+	if #item ~= 6 then return nil end
+	local quantifier = item[5]
+	if quantifier == 0 or quantifier == 2 or quantifier == 3 then return item end
+	return nil
+end
+
+--- The item inside `(<item>)`, when the capture covers the whole pattern.
+local function singleCaptureItem(items)
+	if #items ~= 3 then return nil end
+	local opened, item, closed = items[1], items[2], items[3]
+	if opened[1] ~= 5 or closed[1] ~= 6 or #item ~= 6 then return nil end
+	local quantifier = item[5]
+	if quantifier == 0 or quantifier == 2 or quantifier == 3 then return item end
+	return nil
+end
+
 return {
 	stringBytes = stringBytes,
 	subjectPointer = subjectPointer,
 	subjectView = subjectView,
 	compilePattern = compilePattern,
 	isLiteral = isLiteral,
+	describe = describe,
+	packRanges = packRanges,
+	singleItem = singleItem,
+	singleCaptureItem = singleCaptureItem,
 }

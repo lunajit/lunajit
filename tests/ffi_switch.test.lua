@@ -1,26 +1,17 @@
 -- require("ffi") resolution: the native table by default, the LuaJIT-shaped
--- front-end when LJ_COMPAT=luajit (read once in vm/vm.c).  require("ffi.luajit")
+-- front-end when LJ_COMPAT=luajit (read once in vm/main.c).  require("ffi.luajit")
 -- always works, whatever the switch says.
 
-local test    = require("lde-test")
-local lex     = require("lj.compiler.lexer")
-local parse   = require("lj.compiler.parser")
-local compile = require("lj.compiler.codegen")
-local process = require("process")
-
-local VM = os.getenv("LJ_VM") or "vm/target/lj"
+local test = require("lde-test")
+local vm   = require("tests.support.vm")
 
 ---@param src string
 ---@param env? table<string, string>
 ---@return string
 local function run(src, env)
-	local proto = compile(parse(lex(src, "<test>"), "<test>"))
-	local code, stdout, stderr = process.exec(VM, { "-" }, {
-		stdin = proto:bytecode(),
-		env = env or {},
-	})
+	local code, stdout, stderr = vm.run(src, env)
 	if code ~= 0 then error(stderr or "vm failed") end
-	return ((stdout or ""):gsub("\n$", ""))
+	return (stdout:gsub("\n$", ""))
 end
 
 test.it("LJ_COMPAT=luajit resolves require('ffi') to the LuaJIT front-end", function()

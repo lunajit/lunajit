@@ -1,55 +1,36 @@
 local floor = math.floor
 local byte, char, substring = string.byte, string.char, string.sub
 local rep = string.rep
-
--- Single-character digit renderings, so building a hex number does not allocate
--- a one-character substring per digit.
+-- Single-character digit renderings, so building a hex number does not allocate a one-character substring per digit.
 local hexLowerCase = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f" }
 local hexUpperCase = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F" }
-
--- Padding runs are short in practice; one shared run per fill character keeps
--- the common case a single substring instead of a string.rep call.
+-- Padding runs are short in practice; one shared run per fill character keeps the common case a single substring
+-- instead of a string.rep call.
 local PAD_CACHE = 256
 local spaceRun = rep(" ", PAD_CACHE)
 local zeroRun = rep("0", PAD_CACHE)
-
 local function pad(text, width, leftAligned, zeroPadded)
 	local fillCount = width - #text
 	if fillCount <= 0 then return text end
-	local run, single
-	if leftAligned or not zeroPadded then
-		run, single = spaceRun, " "
-	else
-		run, single = zeroRun, "0"
-	end
+	local space = leftAligned or not zeroPadded
+	local run, single = space and spaceRun or zeroRun, space and " " or "0"
 	local fill
-	if fillCount <= PAD_CACHE then
-		fill = substring(run, 1, fillCount)
-	else
-		fill = rep(single, fillCount)
-	end
+	if fillCount <= PAD_CACHE then fill = substring(run, 1, fillCount) else fill = rep(single, fillCount) end
 	if leftAligned then return text .. fill end
 	return fill .. text
 end
-
 local function toHex(value, upper)
 	if value == 0 then return "0" end
-	local digits = upper and hexUpperCase or hexLowerCase
-	value = floor(value)
-	-- Fill a small buffer least-significant digit first, then emit it backwards.
-	-- That avoids prepending onto a growing string for every digit.
-	local chars, count = {}, 0
+	local digits, chars, value = upper and hexUpperCase or hexLowerCase, {}, floor(value)
+	-- Least-significant digit first, then emit backwards: no prepending per digit.
 	while value > 0 do
-		local digit = value % 16
-		count += 1
-		chars[count] = digits[digit + 1]
+		chars[#chars + 1] = digits[value % 16 + 1]
 		value = floor(value / 16)
 	end
 	local out = ""
-	for index = count, 1, -1 do out ..= chars[index] end
+	for index = #chars, 1, -1 do out ..= chars[index] end
 	return out
 end
-
 function string.format(format, ...values)
 	local out, index, argIndex = "", 1, 1
 	while index <= #format do
@@ -61,14 +42,12 @@ function string.format(format, ...values)
 			out ..= substring(format, start, index - 1)
 			continue
 		end
-
 		index += 1
 		if byte(format, index) == 37 then
 			out ..= "%"
 			index += 1
 			continue
 		end
-
 		local leftAligned, zeroPadded = false, false
 		while byte(format, index) == 45 or byte(format, index) == 48 do
 			if byte(format, index) == 45 then leftAligned = true else zeroPadded = true end
@@ -88,12 +67,10 @@ function string.format(format, ...values)
 				index += 1
 			end
 		end
-
 		local spec = substring(format, index, index)
 		index += 1
 		local value = values[argIndex]
 		argIndex += 1
-
 		local text
 		if spec == "s" then
 			text = tostring(value)
