@@ -67,25 +67,6 @@ static void poolStr(Reader *r, uint16_t index, const uint8_t **out, uint32_t *le
     readFail(r, "bad string index");
 }
 
-static inline void needReg(Reader *r, uint32_t reg, uint32_t frames) {
-    if (reg >= frames) readFail(r, "register out of range");
-}
-
-static inline void needK(Reader *r, uint32_t k, Proto *p) {
-    if (k > p->nk) readFail(r, "constant index out of range");
-}
-static inline void needKNonNil(Reader *r, uint32_t k, Proto *p) {
-    if (k < 1 || k > p->nk) readFail(r, "constant index out of range");
-}
-
-static void badField(Reader *r, const char *field, uint32_t op, uint32_t pc) __attribute__((noreturn));
-static void badField(Reader *r, const char *field, uint32_t op, uint32_t pc) {
-    char msg[96];
-    snprintf(msg, sizeof msg, "unused %s operand (op %u pc %u)", field, op, pc);
-    readFail(r, msg);
-}
-
-
 // Operand-mode validation shared by the image verifier and vm.install.  A
 // NULL payload/xk means "image"; frames is the RBO frame size for runtime
 // programs.  Returns 1 or 0 with a message.
@@ -221,7 +202,6 @@ static void verifyProto(Reader *r, Proto *p) {
         uint32_t b = (ins >> 16) & 0xFF;
         uint32_t c = (ins >> 24) & 0xFF;
         uint32_t d = ins >> 16;
-        int hasd = (oi->b == LJ_MODE_NONE && oi->c != LJ_MODE_NONE);
 
         OpCtx oc = { p, p->ncode, p->framesize, 0, NULL, NULL };
         char vmsg[96];
@@ -300,7 +280,6 @@ int verifyRbo(Proto *p, Rbo *r, char *msg, size_t cap) {
         const OpInfo *oi = &opInfo[op];
         uint32_t a = (ins >> 8) & 0xFF, b = (ins >> 16) & 0xFF, c = (ins >> 24) & 0xFF;
         uint32_t d = ins >> 16;
-        int hasd = (oi->b == LJ_MODE_NONE && oi->c != LJ_MODE_NONE);
         uint32_t mapv = r->map[i];
         if (mapv & 0x80000000u) { snprintf(msg, cap, "inline map unsupported at %u", i); goto bad; }
         if (mapv >= p->ncode) { snprintf(msg, cap, "map out of range at %u", i); goto bad; }

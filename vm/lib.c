@@ -6,8 +6,8 @@
 //   code/hints(fn)->u32[] 1-based; k(fn)->K[1..nk]; cfb(fn)->Value[1..ncallsites]
 //   proto(fn|proto)->{numparams,isvararg,framesize,nupvals,uvdesc,nested,lines,cols,name,chunk,ncode,nk,recompiles}
 //   rbo(fn)->nil|{code,map,hint,xk,osr,framesize,deopts,prev}
-//   install(fn,code,map,xk,osr,framesize[,hint])->true|false,err; hint is an optional
-//   per-word u32 array and may be nil/omitted
+//   install(fn,code,map,xk,osr,framesize)->true|false,err; the ownership hint
+//   array is allocated zeroed and filled by TGETH/TSETH
 //   natives=[native Value -> id 0..9]; jit=false; onhot(fn); log(s) writes s+"\n" to stderr;
 //   layout and rt are empty until phase 6; mcode is absent until phase 6.
 // XK is 0-based (XK[0]=nil; the Lua xk array supplies XK[1..]); map/osr/xk/framesize encoding is
@@ -73,18 +73,8 @@ static Value protoTable(Proto *p) {
         uv = obj(ut);
     }
     tabSet(t, str("uvdesc"), uv);
-    Value lines = NIL, cols = NIL;
-    if (p->lines && p->ncode) {
-        Table *lt = newTablePrealloc(p->ncode, 0), *ct = newTablePrealloc(p->ncode, 0);
-        for (uint32_t i = 0; i < p->ncode; i++) {
-            tabSet(lt, num(i + 1), num(p->lines[i]));
-            tabSet(ct, num(i + 1), num(p->cols ? p->cols[i] : 0));
-        }
-        lines = obj(lt);
-        cols = obj(ct);
-    }
-    tabSet(t, str("lines"), lines);
-    tabSet(t, str("cols"), cols);
+    tabSet(t, str("lines"), p->lines ? u32Array(p->lines, p->ncode) : NIL);
+    tabSet(t, str("cols"), p->cols ? u32Array(p->cols, p->ncode) : NIL);
     tabSet(t, str("name"), p->name ? obj(p->name) : NIL);
     tabSet(t, str("chunk"), p->name ? obj(p->name) : NIL);
     return obj(t);
@@ -187,9 +177,8 @@ NAT(nativeVmInstall) {
     if (!isKind(ARG(0), O_CLO)) return installBad(ret, "vm.install expects a function");
     cl = (Closure *)asObj(ARG(0));
     p = cl->p;
-    // The one signature from PLAN, plus an optional per-word hint array:
-    // fn, code, map, xk, osr, framesize, hint?
-    Value hintA = ARG(6), xkA = ARG(3), osrA = ARG(4), fsA = ARG(5);
+    // PLAN's signature: fn, code, map, xk, osr, framesize.
+    Value xkA = ARG(3), osrA = ARG(4), fsA = ARG(5);
     if (!isNum(fsA)) return installBad(ret, "vm.install framesize must be a number");
     double fdv = asNum(fsA);
     if (!(fdv >= 1.0 && fdv <= 250.0) || (double)(uint32_t)fdv != fdv)
@@ -202,13 +191,6 @@ NAT(nativeVmInstall) {
     uint32_t mlen = installLen(ARG(2), 1u << 20, "vm.install map", msg, sizeof msg);
     if (mlen == UINT32_MAX) return installBad(ret, msg);
     if (mlen != ncode) return installBad(ret, "vm.install map length mismatch");
-    uint32_t hlen = 0;
-    if (isNil(hintA)) hlen = ncode;
-    else {
-        hlen = installLen(hintA, 1u << 20, "vm.install hint", msg, sizeof msg);
-        if (hlen == UINT32_MAX) return installBad(ret, msg);
-        if (hlen != ncode) return installBad(ret, "vm.install hint length mismatch");
-    }
     uint32_t xlen = 0;
     if (!isNil(xkA)) {
         if (!isKind(xkA, O_TAB)) return installBad(ret, "vm.install xk is not an array");
@@ -234,8 +216,6 @@ NAT(nativeVmInstall) {
     }
     if (!readU32s((Table *)asObj(ARG(1)), code, ncode, "code", msg, sizeof msg) ||
         !readU32s((Table *)asObj(ARG(2)), map, ncode, "map", msg, sizeof msg))
-        goto reject;
-    if (!isNil(hintA) && !readU32s((Table *)asObj(hintA), hint, ncode, "hint", msg, sizeof msg))
         goto reject;
 
     xk[0] = NIL;

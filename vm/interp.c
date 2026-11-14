@@ -780,28 +780,28 @@ int interpLoop(int baseFrames) {
         Value x_ = R(a), y_ = R(d_); \
         int cond_; \
         if (isNum(x_) && isNum(y_)) cond_ = (expr); \
-        else { SAVEPC(); cond_ = cmpSlow(op, x_, y_); } \
+        else { SAVEPC(); p->hint[HINT()] |= HNONNUM; cond_ = cmpSlow(op, x_, y_); } \
         if (cond_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
 #define CMP_K(op, expr) do { \
         Value x_ = R(a), y_ = p->k[d_]; \
         int cond_; \
         if (isNum(x_) && isNum(y_)) cond_ = (expr); \
-        else { SAVEPC(); cond_ = cmpSlow(op, x_, y_); } \
+        else { SAVEPC(); p->hint[HINT()] |= HNONNUM; cond_ = cmpSlow(op, x_, y_); } \
         if (cond_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
 #define CMP_NOT_REG(op, expr) do { \
         Value x_ = R(a), y_ = R(d_); \
         int skip_; \
         if (isNum(x_) && isNum(y_)) skip_ = (expr); \
-        else { SAVEPC(); skip_ = cmpSlow(op, x_, y_); } \
+        else { SAVEPC(); p->hint[HINT()] |= HNONNUM; skip_ = cmpSlow(op, x_, y_); } \
         if (!skip_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
 #define CMP_NOT_K(op, expr) do { \
         Value x_ = R(a), y_ = p->k[d_]; \
         int skip_; \
         if (isNum(x_) && isNum(y_)) skip_ = (expr); \
-        else { SAVEPC(); skip_ = cmpSlow(op, x_, y_); } \
+        else { SAVEPC(); p->hint[HINT()] |= HNONNUM; skip_ = cmpSlow(op, x_, y_); } \
         if (!skip_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
 
@@ -894,8 +894,11 @@ L_ISEQK: {
     Value x = R(a), y = p->k[d_];
     int cond;
     if (isNum(x) && isNum(y)) cond = asNum(x) == asNum(y);
-    else if (isCdata(x) || isCdata(y)) { SAVEPC(); cond = valueEq(x, y); }
-    else cond = x == y;
+    else {
+        SAVEPC();
+        p->hint[HINT()] |= HNONNUM;
+        cond = (isCdata(x) || isCdata(y)) ? valueEq(x, y) : (x == y);
+    }
     if (!cond) pc++;
     NEXT();
 }
@@ -903,8 +906,11 @@ L_ISNEK: {
     Value x = R(a), y = p->k[d_];
     int cond;
     if (isNum(x) && isNum(y)) cond = asNum(x) != asNum(y);
-    else if (isCdata(x) || isCdata(y)) { SAVEPC(); cond = !valueEq(x, y); }
-    else cond = x != y;
+    else {
+        SAVEPC();
+        p->hint[HINT()] |= HNONNUM;
+        cond = (isCdata(x) || isCdata(y)) ? !valueEq(x, y) : (x != y);
+    }
     if (!cond) pc++;
     NEXT();
 }
