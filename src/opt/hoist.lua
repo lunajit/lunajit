@@ -94,13 +94,14 @@ local function canHoist(d, r, want, startI, endI, bodyStart)
 end
 
 --- Splices the hoistable guards of one loop and records its OSR entry.
+---
+--- Besides moving in-loop guards, every loop gets a preheader guard for each
+--- register whose type at the loop body start is already proven NUM or TAB:
+--- baseline execution does not run the RBO guard that proved it, so an OSR
+--- entry (the interpreter jumping into this code mid-loop) has to re-check the
+--- registers the lowered ops rely on.
 local function hoistLoop(d, loop)
-	if loop.kind == "iter" then
-		-- The body is only ever entered through its ITERL back-edge, so a
-		-- preheader would rerun every iteration; nothing to gain.
-		d.osr[#d.osr + 1] = { base = loop.bodyStart.pc, key = loop.bodyStart.pc }
-		return
-	end
+	local mapPc = loop.kind == "loop" and loop.header.pc or loop.bodyStart.pc
 	local idx = indexList(d)
 	local startI = idx[loop.bodyStart] or idx[loop.header]
 	local endI
@@ -112,77 +113,85 @@ local function hoistLoop(d, loop)
 	if not startI or not endI or endI < startI then return end
 
 	local hoistReg, hoistMask = {}, {}
-	for i = startI, endI do
-		local g = d.ins[i]
-		local want = GUARD_MASK[g.name]
-		if want and g.pre then
-			for _, r in ipairs(guardRegs(g)) do
-				if not hoistReg[r] and canHoist(d, r, want, startI, endI, loop.bodyStart) then
-					hoistReg[r], hoistMask[r] = true, want
+	if loop.kind ~= "iter" then
+		-- A generic-for body is only entered through its ITERL back-edge, so a
+		-- hoisted guard would also be checked every iteration; keep those
+		-- in place and only add the OSR guards below.
+		for i = startI, endI do
+			local g = d.ins[i]
+			local want = GUARD_MASK[g.name]
+			if want and g.pre then
+				for _, r in ipairs(guardRegs(g)) do
+					if not hoistReg[r] and canHoist(d, r, want, startI, endI, loop.bodyStart) then
+						hoistReg[r], hoistMask[r] = true, want
+					end
 				end
 			end
 		end
 	end
-	if next(hoistReg) == nil then
-		d.osr[#d.osr + 1] = { base = loop.bodyStart.pc, key = loop.bodyStart.pc }
-		return
-	end
-	-- A guard placed before a LOOP header cannot map to the body start: that
-	-- pc follows the header.  The LOOP pre-state is identical (LOOP writes
-	-- nothing), so the guard maps there and a failure simply re-runs LOOP.
-	local mapPc = loop.kind == "loop" and loop.header.pc or loop.bodyStart.pc
 
-	-- One guard per hoisted register, in the preheader.
 	local pre = {}
+	local function addPre(r, name)
+		if pre[r] then return end
+		pre[r] = { name = name, spec = D.BYNAME[name], a = r,
+			bpc = mapPc, pc = mapPc, hint = 0, role = "pre", key = mapPc }
+	end
 	for i = startI, endI do
 		local g = d.ins[i]
 		local want = GUARD_MASK[g.name]
 		if want then
 			for _, r in ipairs(guardRegs(g)) do
-				if hoistReg[r] and hoistMask[r] == want and not pre[r] then
-					pre[r] = { name = g.name == "GNUM2" and "GNUM" or g.name,
-						spec = D.BYNAME[g.name == "GNUM2" and "GNUM" or g.name],
-						a = r, bpc = mapPc, pc = mapPc, hint = 0,
-						role = "pre", key = mapPc }
+				if hoistReg[r] and hoistMask[r] == want then
+					addPre(r, g.name == "GNUM2" and "GNUM" or g.name)
 				end
 			end
 		end
 	end
-
-	-- Drop the in-loop copies (splitting a partially hoisted GNUM2).
-	local list = {}
-	for i = 1, #d.ins do
-		local o = d.ins[i]
-		local want = GUARD_MASK[o.name]
-		local keep = true
-		if want then
-			local regs = guardRegs(o)
-			local kept = {}
-			for _, r in ipairs(regs) do
-				if not (hoistReg[r] and hoistMask[r] == want) then kept[#kept + 1] = r end
-			end
-			if #kept == #regs then
-				keep = true
-			elseif #kept == 0 then
-				keep = false
-			elseif o.name ~= "GNUM2" then
-				keep = false
-			elseif #kept == 1 then
-				o.name, o.spec = "GNUM", D.BYNAME.GNUM
-				o.a, o.b, o.c = kept[1], 0, 0
-				keep = true
-			else
-				o.a, o.b, o.c = kept[1], kept[1], kept[2]
-				keep = true
-			end
+	local entry = loop.bodyStart.pre
+	if entry then
+		for r = 0, d.proto.framesize - 1 do
+			if entry[r] == T_NUM then addPre(r, "GNUM")
+			elseif entry[r] == T_TAB then addPre(r, "GTAB") end
 		end
-		if keep then list[#list + 1] = o end
 	end
-	d.ins = list
 
-	-- Insert the preheader immediately before the body start (FOR/ITER) or
-	-- before the LOOP header, so the first iteration falls through it while
-	-- later entries land after it.
+	-- Drop the in-loop copies of hoisted guards (splitting a GNUM2).
+	if next(hoistReg) then
+		local list = {}
+		for i = 1, #d.ins do
+			local o = d.ins[i]
+			local want = GUARD_MASK[o.name]
+			local keep = true
+			if want then
+				local regs = guardRegs(o)
+				local kept = {}
+				for _, r in ipairs(regs) do
+					if not (hoistReg[r] and hoistMask[r] == want) then kept[#kept + 1] = r end
+				end
+				if #kept == #regs then
+					keep = true
+				elseif #kept == 0 then
+					keep = false
+				elseif o.name ~= "GNUM2" then
+					keep = false
+				elseif #kept == 1 then
+					o.name, o.spec = "GNUM", D.BYNAME.GNUM
+					o.a, o.b, o.c = kept[1], 0, 0
+					keep = true
+				else
+					o.a, o.b, o.c = kept[1], kept[1], kept[2]
+					keep = true
+				end
+			end
+			if keep then list[#list + 1] = o end
+		end
+		d.ins = list
+	end
+
+	-- Insert the preheader before the body start (FOR/ITER) or before the LOOP
+	-- header, so the first iteration falls through it while later entries land
+	-- after it.  ITERL is the only entry into a generic-for body, so retarget
+	-- it at the preheader instead.
 	local idx2 = indexList(d)
 	local at = idx2[loop.kind == "loop" and loop.header or loop.bodyStart]
 	if not at then return end
@@ -192,6 +201,7 @@ local function hoistLoop(d, loop)
 	for j = #guards, 1, -1 do
 		table.insert(d.ins, at, guards[j])
 	end
+	if loop.kind == "iter" and guards[1] then loop.latch.target = guards[1] end
 	d.osr[#d.osr + 1] = { base = loop.bodyStart.pc, key = mapPc }
 end
 

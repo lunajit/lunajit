@@ -152,6 +152,33 @@ test.it("OSR into a numeric for loop with table state", function()
 	test.equal(tiers(src, "10"), "5000350000")
 end)
 
+test.it("OSR re-checks a type fact proven by a guard before the loop", function()
+	-- The load before the loop made the TGETS hint numeric, so the body's
+	-- multiply lowers to an unchecked F-op.  The last call loads a string after
+	-- nine numeric ones; the OSR safety guard must deopt and let the baseline
+	-- raise the interpreter's arithmetic error instead of multiplying garbage.
+	local src = [[
+		local t = { x = 1 }
+		local function f(n)
+			local x = t.x
+			local s = 0
+			for i = 1, n do s = s + x * 2 end
+			return s
+		end
+		for k = 1, 9 do f(10) end
+		t.x = "s"
+		local ok, err = pcall(f, 10)
+		print(ok, tostring(err):find("arithmetic", 1, true) ~= nil)
+	]]
+	local code0, out0 = vm.run(src, { LJ_TIER = "0" })
+	local code1, out1, err1 = vm.run(src, { LJ_TIER = "1", LJ_HOT = "10", LJ_JITLOG = "1" })
+	test.equal(code0, 0)
+	test.equal(code1, 0, err1)
+	test.equal(out1, out0)
+	test.equal(out1:gsub("\n$", ""), "false\ttrue")
+	test.equal(has(err1, "deopt"), true, err1)
+end)
+
 test.it("a monomorphic callee that is replaced later deopts and calls the new one", function()
 	local src = [[
 		local f = function(x) return x + 1 end

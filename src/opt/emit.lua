@@ -108,9 +108,6 @@ function M.run(d)
 			if prev ~= o.op or o.bpc ~= prev.bpc + 1 then
 				error("selfcheck: hint guard map")
 			end
-		elseif o.role == "spec" then
-			local nx = list[i + 1]
-			if nx ~= o.op or nx.bpc ~= o.bpc then error("selfcheck: spec guard map") end
 		elseif o.role == "pre" then
 			if o.bpc ~= o.key then error("selfcheck: preheader map") end
 		elseif o.role == "fun" then
@@ -159,7 +156,7 @@ function M.run(d)
 		end
 	end
 
-	local ok, err = d.vm.install(d.fn, code, map, nil, xk, d.proto.framesize, osr)
+	local ok, err = d.vm.install(d.fn, code, map, xk, osr, d.proto.framesize)
 	if ok ~= true then return false, err or "install rejected" end
 	return true
 end

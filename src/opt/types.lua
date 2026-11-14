@@ -83,33 +83,12 @@ local function constMask(v)
 	return ANY
 end
 
---- The guards to insert before `o` for an arithmetic op whose hint shows only
---- numbers.  Only ops with an F-op equivalent are worth guarding.
-local function arithGuards(o)
-	if not M.ARITH_F[o.name] or o.hint & D.HNONNUM ~= 0 then return nil end
-	local regs = {}
-	if o.spec.b == "reg" then regs[#regs + 1] = o.b end
-	if o.spec.c == "reg" and o.c ~= regs[1] then regs[#regs + 1] = o.c end
-	if #regs == 0 then return nil end
-	if #regs == 1 then return { { name = "GNUM", a = regs[1] } } end
-	return { { name = "GNUM2", a = regs[1], b = regs[1], c = regs[2] } }
-end
-
---- Splices the pass-1 guards into the instruction list.
-function M.insertGuards(d)
+--- Splices the load-hint guards (after the load): a single-bit hint is a
+--- speculation only worth relying on with an explicit check.
+function M.insertHintGuards(d)
 	local list = {}
 	for i = 1, d.ncode do
 		local o = d.ins[i]
-		local guards = arithGuards(o)
-		if guards then
-			for _, gs in ipairs(guards) do
-				local g = newIns(gs.name, o.bpc)
-				g.a, g.b, g.c = gs.a, gs.b, gs.c
-				g.role, g.op = "spec", o
-				list[#list + 1] = g
-			end
-			o.speculate = true
-		end
 		list[#list + 1] = o
 		local t = D.loadType(o)
 		local guard = t and GUARD[t]
@@ -127,6 +106,97 @@ function M.insertGuards(d)
 	end
 	list[#list + 1] = d.END
 	d.ins = list
+end
+
+local function writesReg(o, r)
+	if not o.writes then return false end
+	for _, w in ipairs(o.writes) do
+		if w[1] == r then return true end
+	end
+	return false
+end
+
+local function isBlockEnd(o)
+	return o.spec.flags.term or o.spec.flags.pairjmp
+		or (o.spec.c == "jmp" and o.name ~= "LOOP")
+end
+
+--- Guards the arithmetic feedback asks for, placed where their check is
+--- cheapest: immediately after the defining instruction when it is in the same
+--- basic block (so the check still dominates every use), otherwise before the
+--- arithmetic op.  A register the analysis already proves numeric needs none.
+function M.insertSpecGuards(d)
+	local list = d.ins
+	local n = #list - 1
+	local index = {}
+	for i = 1, n do index[list[i]] = i end
+	local leader = { [1] = true }
+	for i = 1, n do
+		local t = list[i].target
+		if t and t ~= d.END and index[t] then leader[index[t]] = true end
+	end
+
+	local reqs = {} -- insertion position (1-based old index) -> { bpc, regs }
+	local blockStart = 1
+	for i = 1, n do
+		local o = list[i]
+		if i > 1 and (leader[i] or isBlockEnd(list[i - 1])) then blockStart = i end
+		if M.ARITH_F[o.name] and o.hint & D.HNONNUM == 0 and o.pre then
+			local regs = {}
+			if o.spec.b == "reg" then regs[#regs + 1] = o.b end
+			if o.spec.c == "reg" and o.c ~= o.b then regs[#regs + 1] = o.c end
+			for _, r in ipairs(regs) do
+				if o.pre[r] ~= T_NUM then
+					local pos, def = i, nil
+					for j = i - 1, blockStart, -1 do
+						if writesReg(list[j], r) then def = j break end
+					end
+					if def then
+						-- Never split a compare from its JMP.
+						if not list[def].spec.flags.pairjmp then pos = def + 1 end
+					end
+					local e = reqs[pos]
+					if not e then
+						e = { bpc = (def and pos == def + 1) and (list[def].bpc + 1) or o.bpc, regs = {} }
+						reqs[pos] = e
+					end
+					e.regs[r] = true
+				end
+			end
+		end
+	end
+
+	local out = {}
+	for i = 1, n + 1 do
+		local e = reqs[i]
+		if e then
+			local regs = {}
+			for r in pairs(e.regs) do regs[#regs + 1] = r end
+			table.sort(regs)
+			local j = 1
+			while j <= #regs do
+				local g
+				if j + 2 <= #regs then
+					g = newIns("GNUM2", e.bpc)
+					g.a, g.b, g.c = regs[j], regs[j + 1], regs[j + 2]
+					j = j + 3
+				elseif j + 1 <= #regs then
+					g = newIns("GNUM2", e.bpc)
+					g.a, g.b, g.c = regs[j], regs[j + 1], regs[j + 1]
+					j = j + 2
+				else
+					g = newIns("GNUM", e.bpc)
+					g.a = regs[j]
+					j = j + 1
+				end
+				g.role = "num"
+				out[#out + 1] = g
+			end
+		end
+		if i <= n then out[#out + 1] = list[i] end
+	end
+	out[#out + 1] = d.END
+	d.ins = out
 end
 
 --- Successors and the per-edge out state.  `pre` is the in state; returns a
@@ -149,7 +219,7 @@ local function transfer(d, o, pre, nxt, idx)
 	elseif name == "NOT" then W(o.a, T_BOOL)
 	elseif name == "UNM" then W(o.a, pre[o.d] == T_NUM and T_NUM or ANY)
 	elseif name == "LEN" then W(o.a, ANY)
-	elseif name == "BNOT" then W(o.a, T_NUM)
+	elseif name == "BNOT" then W(o.a, pre[o.d] == T_NUM and T_NUM or ANY)
 	elseif ARITH[name] then
 		if o.speculate then W(o.a, T_NUM)
 		elseif o.spec.c == "kn" or o.spec.b == "kn" then
@@ -158,7 +228,14 @@ local function transfer(d, o, pre, nxt, idx)
 		else
 			W(o.a, pre[o.b] == T_NUM and pre[o.c] == T_NUM and T_NUM or ANY)
 		end
-	elseif BIT[name] then W(o.a, T_NUM)
+	elseif BIT[name] then
+		-- bitResult returns a cdata when either operand is one, a number only
+		-- when both are numbers (the K operand of a VK form is always a number).
+		local ok
+		if o.spec.c == "kn" then ok = pre[o.b] == T_NUM
+		elseif o.spec.b == "reg" then ok = pre[o.b] == T_NUM and pre[o.c] == T_NUM
+		else ok = pre[o.c] == T_NUM end
+		W(o.a, ok and T_NUM or ANY)
 	elseif name == "CAT" then W(o.a, ANY)
 	elseif name == "TNEW" then W(o.a, T_TAB)
 	elseif name == "UGET" then W(o.a, loadMask(o))
@@ -290,8 +367,22 @@ function M.analyze(d)
 	end
 end
 
+--- Arithmetic ops whose hint never saw a non-number will be guarded (their
+--- register operands are checked before the op), so their result is numeric
+--- even before the guards are placed.  Marking that up front keeps later
+--- analysis from asking for guards on an earlier result of the same chain.
+local function markSpeculate(d)
+	for i = 1, d.ncode do
+		local o = d.ins[i]
+		if M.ARITH_F[o.name] and o.hint & D.HNONNUM == 0 then o.speculate = true end
+	end
+end
+
 function M.run(d)
-	M.insertGuards(d)
+	markSpeculate(d)
+	M.insertHintGuards(d)
+	M.analyze(d)
+	M.insertSpecGuards(d)
 	M.analyze(d)
 end
 
