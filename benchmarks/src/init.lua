@@ -55,6 +55,11 @@ usage: lde -C ./benchmarks run -- [options]
   --record / --no-record write benchmarks/web/data (default record)
   --help, -h             this text
 
+  gate <run.json>       score a recorded run instead of measuring (see
+                         benchmarks/src/gate.lua): --base, --target, --groups,
+                         --only-portable51, --exempt, --max-geomean,
+                         --max-variant, --min-frac-under
+
 Cases live in benchmarks/src/cases/<group>/<name>.lua and return metadata
 plus one or more variants; see benchmarks/CONTRACT.md.
 
@@ -207,7 +212,16 @@ end
 
 -- ---------------------------------------------------------------- main
 
-local opts = parseArgs(arg or { ... })
+local argv = arg or { ... }
+-- `gate` scores a recorded run against another platform; it measures nothing
+-- and writes nothing, so it dispatches before the measuring CLI parses.
+if argv[1] == "gate" then
+	local gateArgs = {}
+	for i = 2, #argv do gateArgs[#gateArgs + 1] = argv[i] end
+	os.exit(require("bench.gate").main(gateArgs))
+end
+
+local opts = parseArgs(argv)
 if opts.help then
 	usage()
 	os.exit(0)
