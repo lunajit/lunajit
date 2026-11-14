@@ -122,8 +122,9 @@ enum {
 // Every GC-managed allocation starts with this 8-byte header.  There is no
 // object link: a page enumerates its slots and the large-object array its
 // entries.  `mark` is the sticky mark bit (0 = unmarked/young, G.epoch = old);
-// `flags` holds GCF_REMEMBERED for a generational barrier entry.  `aux` is
-// scratch space (the allocator does not need it; object layouts may reuse it).
+// `flags` holds GCF_REMEMBERED (barrier), GCF_LARGE (malloc'd large object)
+// and GCF_STATIC (immortal object outside the heap).  `aux` stores the large
+// object's requested size; nothing else currently uses it.
 typedef struct {
     uint8_t kind, mark, flags, extra;
     uint32_t aux;
@@ -133,7 +134,7 @@ _Static_assert(sizeof(GCHead) == 8, "GCHead is 8 bytes");
 _Static_assert(offsetof(GCHead, aux) == 4, "GCHead.aux must sit at offset 4");
 
 // GCHead.flags bits.
-enum { GCF_REMEMBERED = 1 };
+enum { GCF_REMEMBERED = 1, GCF_LARGE = 2, GCF_STATIC = 4, GCF_FINLIST = 8 };
 
 static inline uint8_t kindOf(Value v) { return isObj(v) ? ((GCHead *)asObj(v))->kind : 0xFF; }
 static inline bool isKind(Value v, uint8_t k) { return isObj(v) && ((GCHead *)asObj(v))->kind == k; }

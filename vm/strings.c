@@ -255,7 +255,7 @@ static uint32_t hashStr(const char *s, uint32_t len) {
 static char oomText[] = "out of memory";
 __attribute__((aligned(16)))
 static Str oomString = {
-    .gc = { .kind = O_STR },
+    .gc = { .kind = O_STR, .flags = GCF_STATIC },
     .len = sizeof(oomText) - 1,
     .data = oomText,
 };
@@ -312,6 +312,7 @@ Value newStr(const char *s, uint32_t len) {
         s2->data = malloc(len + 1);
         if (!s2->data) strOOM();
         gcSideAlloc(len + 1);
+        gcSideOwnerAdd(s2);
     }
     memcpy(s2->data, s, len);
     s2->data[len] = 0;

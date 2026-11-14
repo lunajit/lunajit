@@ -15,6 +15,10 @@
 //   void gcMarkValue(Value v);
 //   void gcMarkObj(void *o);
 //   void gcBarrier(GCHead *parent, Value child);
+
+// The object just acquired a malloc'd side buffer; its page then needs the
+// normal per-slot sweep (no wholesale dead-page recycle).
+void gcSideOwnerAdd(void *obj);
 //   void *gcAlloc(size_t size, uint8_t kind);
 //   void *gcAllocZeroed(size_t size, uint8_t kind);
 //
@@ -28,10 +32,10 @@
 // scan cannot resolve, so the few readers keep a volatile tagged reference
 // live across the read (vm/vm.c runImage, vm/load.c readImageSafe).
 //
-// Automatic trigger: a minor when gcDebt exceeds max(4 MiB, live/4), a major
-// when the retained set has doubled since the last major.  4 MiB, not 1 MiB:
-// the smaller floor made small-object churn collect ten times as often as the
-// old 64k-object trigger for no throughput gain.
+// Automatic trigger: a minor when gcDebt exceeds max(8 MiB, live/4), a major
+// when the retained set has doubled since the last major.  8 MiB measured
+// fastest on gc/churn: 1 MiB collected ten times as often for no gain, and 16 MiB
+// raised the footprint enough to lose locality.
 
 #pragma once
 
@@ -80,10 +84,14 @@ static inline bool gcMarked(const GCHead *o) { return o->mark == gcEpoch; }
 // records an old parent that starts pointing at a young object; every table
 // store, closed-upvalue store and cdata finalizer store goes through here.
 void gcBarrier(GCHead *parent, Value child);
+
+// The object just acquired a malloc'd side buffer; its page then needs the
+// normal per-slot sweep (no wholesale dead-page recycle).
+void gcSideOwnerAdd(void *obj);
 static inline void gcSet(GCHead *parent, Value *slot, Value v) {
     *slot = v;
     // Most stores are into young objects, which the next minor marks anyway.
-    if (parent->mark == gcEpoch && isObj(v) && !gcMarked((GCHead *)asObj(v)))
+    if (isObj(v) && __builtin_expect(parent->mark == gcEpoch, 0))
         gcBarrier(parent, v);
 }
 
@@ -104,10 +112,9 @@ void gcAtMark(void (*fn)(void));
 // intern table drops entries marking did not reach here.
 void gcAtSweep(void (*fn)(void));
 
-// Finalizer support: the ffi sets the flag when arming a finalizer so the
-// collector need not scan the heap when none exists.
-extern bool gcHasFinalizers;
-void gcNoteFinalizer(void);
+// Finalizer support: ffi.gc arms/disarms an entry in the collector's dense
+// cdata-finalizer list, so a collection with no armed finalizers scans nothing.
+void gcFinalizerArm(CData *c, bool armed);
 
 // Runs every queued finalizer under a protected call, ignoring errors.  Called
 // when a frame returns to an empty stack and during gcShutdown.

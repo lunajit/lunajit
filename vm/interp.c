@@ -141,33 +141,6 @@ void closeUpvalsFrom(size_t stackOffset) {
     }
 }
 
-// The interpreter's precise roots.  gc.c calls this once per collection; phase
-// 2 replaces this one body with its own frame layout.  Everything here is
-// non-allocating: the collector may call it in the middle of a mark.
-void interpMarkRoots(void) {
-    // Every live register slot.  frameUsed keeps dead tails cleared; a stale
-    // Value here would pin arbitrary objects for an extra cycle.
-    for (size_t i = 0; i < stackTop; i++) gcMarkValue(stack[i]);
-
-    // Running and suspended interpreted frames: their closures and the
-    // upvalue-list heads that live in the CallState slots rather than in the
-    // running frame's publication cell.
-    for (ErrFrame *f = errTop; f; f = f->prev) gcMarkObj(f->cl);
-    size_t slots = (stackTop + REGS - 1) / REGS;
-    if (slots > MAXFRAMES) slots = MAXFRAMES;
-    for (size_t i = 0; i < slots; i++) {
-        CallState *s = &callStates[i];
-        gcMarkObj(s->cl);
-        gcMarkObj(s->ef.cl);
-        gcMarkObj(s->open);
-    }
-
-    // Open upvalue lists of every frame.  An Upval on one is reachable from
-    // nothing else while it is open.
-    for (size_t i = 0; i < MAXFRAMES; i++)
-        for (Upval *u = openLists[i]; u; u = u->next)
-            gcMarkObj(u);
-}
 // One `x <op> K[k]` step as an expression, following ARITHK exactly: the
 // numeric fast path, then coerce (which also covers cdata operands, whose
 // result arithResult wraps), then the metamethod.  The metamethod index lines
@@ -1635,4 +1608,32 @@ static Value tabIndexSlow(Value t, Value k) {
 
 static void tabSetSlow(Value t, Value k, Value v) {
     if (!setTabFast(t, k, v)) newindex(t, k, v);
+}
+
+// The interpreter's precise roots.  gc.c calls this once per collection; phase
+// 2 replaces this one body with its own frame layout.  Everything here is
+// non-allocating: the collector may call it in the middle of a mark.
+void interpMarkRoots(void) {
+    // Every live register slot.  frameUsed keeps dead tails cleared; a stale
+    // Value here would pin arbitrary objects for an extra cycle.
+    for (size_t i = 0; i < stackTop; i++) gcMarkValue(stack[i]);
+
+    // Running and suspended interpreted frames: their closures and the
+    // upvalue-list heads that live in the CallState slots rather than in the
+    // running frame's publication cell.
+    for (ErrFrame *f = errTop; f; f = f->prev) gcMarkObj(f->cl);
+    size_t slots = (stackTop + REGS - 1) / REGS;
+    if (slots > MAXFRAMES) slots = MAXFRAMES;
+    for (size_t i = 0; i < slots; i++) {
+        CallState *s = &callStates[i];
+        gcMarkObj(s->cl);
+        gcMarkObj(s->ef.cl);
+        gcMarkObj(s->open);
+    }
+
+    // Open upvalue lists of every frame.  An Upval on one is reachable from
+    // nothing else while it is open.
+    for (size_t i = 0; i < MAXFRAMES; i++)
+        for (Upval *u = openLists[i]; u; u = u->next)
+            gcMarkObj(u);
 }

@@ -34,6 +34,7 @@ Table *newTablePrealloc(uint32_t arraySize, uint32_t hashSize) {
         Value *arr = malloc(cap * sizeof(Value));
         if (!arr) fail("out of memory");
         gcSideAlloc((size_t)cap * sizeof(Value));
+        gcSideOwnerAdd(t);
         // No nil fill: only slots below `alen` are ever read (tabGet's array
         // fast path, tabLen, next, and the collector's mark loop all stop at
         // alen), and alen is 0 here.  Clearing the capacity was a
@@ -109,6 +110,7 @@ void tabSet(Table *t, Value key, Value v) {
                 Value *arr = realloc(t->arr, cap * sizeof(Value));
                 if (!arr) fail("out of memory");
                 gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
+                if (!t->acap) gcSideOwnerAdd(t);   // first malloc'd array
                 // The tail past `alen` is unreachable (see newTablePrealloc),
                 // and this branch only ever appends at alen+1, so the new slots
                 // are written before anything can read them.
