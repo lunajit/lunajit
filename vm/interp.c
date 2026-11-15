@@ -1,15 +1,10 @@
-// lj — the T0 bytecode interpreter: computed-goto dispatch over 32-bit words.
-// Lua frames live in G.stack; hint words hold operand payloads and type masks.
+// lj — the T0 interpreter: computed-goto dispatch; frames in G.stack; hint ICs in Proto.hint.
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "lj.h"
-
-#ifdef LJ_OPCOUNT
-extern uint64_t ljOpCount[256];
-#endif
 
 // The dispatch helpers are inline fast paths around out-of-line slow ones.
 #if defined(__GNUC__)
@@ -48,22 +43,16 @@ static inline uint32_t typeBit(Value v) {
     return 0;
 }
 
-static inline void recordType(Proto *p, uint32_t i, Value v) {
+static inline void recordTypeIndex(Proto *p, uint32_t i, Value v) {
+    if (!G.feedback) return;
     if (p->pflags & PF_NOOPT) return;
-    if (!G.tier) return;
+    if (G.frame && G.frame->inrbo) return;  // feedback belongs to baseline pcs
     uint32_t bit = typeBit(v) << 24;
-    if (bit && !(p->hint[i] & bit)) p->hint[i] |= bit;
+    if (!bit) return;
+    uint32_t *hp = &p->hint[i], h = *hp;
+    if (!(h & bit)) *hp = h | bit;
 }
 
-static inline void callSite(Proto *p, uint32_t i, Value fn) {
-    if (p->pflags & PF_NOOPT) return;
-    if (!G.tier || !p->cfb) return;
-    uint32_t ci = p->hint[i] & 0xFFFFFFu;
-    if (ci < p->ncallsites) {
-        Value prev = p->cfb[ci];
-        if (prev != fn) p->cfb[ci] = isNil(prev) ? fn : FALSE;
-    }
-}
 
 // arithResult/bitResult index: ADD, SUB, MUL, DIV, IDIV, MOD, POW.
 enum { A_ADD, A_SUB, A_MUL, A_DIV, A_IDIV, A_MOD, A_POW };
@@ -100,7 +89,7 @@ static inline double arith(double x, double y, int kind) {
 }
 
 static inline Value arithSlow(Proto *p, uint32_t i, int kind, Value x, Value y) {
-    p->hint[i] |= HNONNUM;
+    if (!G.frame || !G.frame->inrbo) p->hint[i] |= HNONNUM;
     double a, b;
     if (coerce(x, &a) && coerce(y, &b))
         return arithResult(x, y, kind, arith(a, b, kind));
@@ -109,7 +98,7 @@ static inline Value arithSlow(Proto *p, uint32_t i, int kind, Value x, Value y) 
 }
 
 static inline Value bitSlow(Proto *p, uint32_t i, int op, Value x, Value y) {
-    p->hint[i] |= HNONNUM;
+    if (!G.frame || !G.frame->inrbo) p->hint[i] |= HNONNUM;
     int64_t a = cdataToI64(x, "attempt to perform bitwise op on a non-number");
     int64_t b = cdataToI64(y, "attempt to perform bitwise op on a non-number");
     int64_t r;
@@ -273,8 +262,7 @@ static Value lenValue(Value x) {
     return NIL;
 }
 
-// A `ffi.ptr(ffi.u8)` indexed by an integer reads one byte: one load, no
-// per-byte CDataRef allocation.
+// A `ffi.ptr(ffi.u8)` indexed by an integer reads one byte with no CDataRef allocation.
 static inline bool getByteCdata(Value t, Value k, Value *out) {
     if (!isKind(t, O_CD) || !isNum(k)) return false;
     CData *cdata = (CData *)asObj(t);
@@ -340,8 +328,9 @@ static LJ_INLINE void setIndex(Value t, Value k, Value v) {
 }
 
 // Constant-string get/set with the per-pc slot cache; hits are revalidated.
-static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t i, Value t, Value key) {
-    uint32_t h = p->hint[i];
+// The _H forms let an RBO frame use its ownership hint array.
+static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key) {
+    uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         Value v = tabGetRaw(tab, key);
@@ -349,22 +338,22 @@ static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t i, Value t, Value key
             if (!isNil(v) && tab->node) {
                 Node *n = findNode(tab->node, tab->hmask, key);
                 if (n->key == key && !isNil(n->val))
-                    p->hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
+                    hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
             }
-            recordType(p, i, v);
+            recordTypeIndex(p, i, v);
             return v;
         }
         // One-level __index table, the instance -> class shape.
         Value mm = getmeta(t, MM_INDEX);
-        if (isNil(mm)) { recordType(p, i, NIL); return NIL; }
+        if (isNil(mm)) { recordTypeIndex(p, i, NIL); return NIL; }
         if (isKind(mm, O_TAB)) {
             Table *it = (Table *)asObj(mm);
             v = tabGetRaw(it, key);
-            if (!isNil(v) || !it->meta) { recordType(p, i, v); return v; }
+            if (!isNil(v) || !it->meta) { recordTypeIndex(p, i, v); return v; }
         }
         if (isKind(mm, O_CLO) || isKind(mm, O_NAT) || isKind(mm, O_FFN)) {
             v = call1(mm, t, key);
-            recordType(p, i, v);
+            recordTypeIndex(p, i, v);
             return v;
         }
     }
@@ -374,31 +363,32 @@ static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t i, Value t, Value key
         if (tab->node) {
             Node *n = findNode(tab->node, tab->hmask, key);
             if (n->key == key && !isNil(n->val))
-                p->hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
+                hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
         }
     }
-    recordType(p, i, v);
+    recordTypeIndex(p, i, v);
     return v;
 }
 
-static LJ_INLINE Value getStrHint(Proto *p, uint32_t i, Value t, Value key) {
-    uint32_t h = p->hint[i];
+static LJ_INLINE Value getStrHint(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key) {
+    uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         uint32_t slot = h & 0xFFFFFFu;
         if (slot && tab->node && slot - 1 <= tab->hmask) {
             Node *n = &tab->node[slot - 1];
             if (n->key == key && !isNil(n->val)) {
-                recordType(p, i, n->val);
+                recordTypeIndex(p, i, n->val);
                 return n->val;
             }
         }
     }
-    return getStrHintSlow(p, i, t, key);
+    return getStrHintSlow(p, hint, i, t, key);
 }
 
-static LJ_NOINLINE void setStrHintSlow(Proto *p, uint32_t i, Value t, Value key, Value v) {
-    uint32_t h = p->hint[i];
+static LJ_NOINLINE void setStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
+    (void)p;
+    uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         uint32_t slot = h & 0xFFFFFFu;
@@ -416,7 +406,7 @@ static LJ_NOINLINE void setStrHintSlow(Proto *p, uint32_t i, Value t, Value key,
                 if (tab->node) {
                     Node *n = findNode(tab->node, tab->hmask, key);
                     if (n->key == key && !isNil(n->val))
-                        p->hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
+                        hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
                 }
                 return;
             }
@@ -425,8 +415,8 @@ static LJ_NOINLINE void setStrHintSlow(Proto *p, uint32_t i, Value t, Value key,
     newindex(t, key, v);
 }
 
-static LJ_INLINE void setStrHint(Proto *p, uint32_t i, Value t, Value key, Value v) {
-    uint32_t h = p->hint[i];
+static LJ_INLINE void setStrHint(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
+    uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         if ((tab->tflags & (TB_SEALED | TB_FROZEN)) == 0) {
@@ -444,21 +434,55 @@ static LJ_INLINE void setStrHint(Proto *p, uint32_t i, Value t, Value key, Value
                 if (tab->node) {
                     Node *n = findNode(tab->node, tab->hmask, key);
                     if (n->key == key && !isNil(n->val))
-                        p->hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
+                        hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
                 }
                 return;
             }
         }
     }
-    setStrHintSlow(p, i, t, key, v);
+    setStrHintSlow(p, hint, i, t, key, v);
 }
+
+static LJ_NOINLINE void recordTypeAt(Proto *p, const uint32_t *at, Value v) {
+    if (p->pflags & PF_NOOPT) return;
+    Frame *fr = G.frame;
+    if (fr && fr->inrbo) return;
+    uint32_t i = (uint32_t)(at - p->code);
+    uint32_t bit = typeBit(v) << 24;
+    if (!bit) return;
+    uint32_t *hp = &p->hint[i], h = *hp;
+    if (!(h & bit)) *hp = h | bit;
+}
+// The flag is global, so a declined proto must also be filtered here: it keeps
+// executing at tier 1 and would otherwise enter the outlined collector on every
+// table get / upvalue read.  recordTypeAt re-checks; this only saves the call.
+#define recordType(p, at, v) do { \
+    if (__builtin_expect(G.feedback, 0) && !((p)->pflags & PF_NOOPT)) \
+        recordTypeAt((p), (at), (v)); \
+} while (0)
+
+static LJ_NOINLINE void callSiteAt(Proto *p, const uint32_t *at, Value fn) {
+    if (p->pflags & PF_NOOPT || !p->cfb) return;
+    Frame *fr = G.frame;
+    if (fr && fr->inrbo) return;
+    uint32_t ci = p->hint[(uint32_t)(at - p->code)] & 0xFFFFFFu;
+    if (ci < p->ncallsites) {
+        Value prev = p->cfb[ci];
+        if (prev != fn) p->cfb[ci] = isNil(prev) ? fn : FALSE;
+    }
+}
+#define callSite(p, at, fn) do { \
+    if (__builtin_expect(G.feedback, 0) && !((p)->pflags & PF_NOOPT)) \
+        callSiteAt((p), (at), (fn)); \
+} while (0)
 
 void interpMarkRoots(void) {
     // Scan every live frame's window: G.top can sit below a caller's end.
     Value *end = G.top;
-    if (G.nframes) {
-        Frame *topf = &G.frames[G.nframes - 1];
-        Value *fend = topf->base + topf->cl->p->framesize;
+    for (int i = 0; i < G.nframes; i++) {
+        Frame *fr = &G.frames[i];
+        uint32_t fsz = fr->inrbo && fr->rbo ? fr->rbo->framesize : fr->cl->p->framesize;
+        Value *fend = fr->base + fsz;
         if (fend > end) end = fend;
     }
     if (end > G.stack + LJ_STACK) end = G.stack + LJ_STACK;
@@ -469,19 +493,159 @@ void interpMarkRoots(void) {
     gcMarkValue(G.ipairsAux);
     gcMarkValue(G.compilerFn);
     gcMarkValue(G.errValue);
+    gcMarkValue(G.vmTable);
+    gcMarkValue(G.optHook);
+    gcMarkValue(G.optLog);
+    for (int i = 0; i < 10; i++) gcMarkValue(G.intrFns[i]);
     for (Upval *u = G.openupval; u; u = u->next) gcMarkObj(u);
 }
 
-void tierUp(Proto *p, const uint32_t *pc) {
-    if (p->pflags & PF_NOOPT) return;
-    if (G.jitLog) {
-        uint32_t at = pc >= p->code && pc < p->code + p->ncode ? (uint32_t)(pc - p->code) : 0;
-        unsigned line = p->lines && at < p->ncode ? p->lines[at] : 0;
-        fprintf(stderr, "rbo fail %s:%u no rbo\n", p->name ? p->name->data : "?", line);
-    }
-    // Phase 5 replaces this with the RBO pipeline; tier up once until then.
-    p->hot = 1 << 30;
+// Returns the RBO entry for a baseline body start, or NULL.
+static const uint32_t *osrTarget(Proto *p, uint32_t basePc) {
+    Rbo *r = p->rbo;
+    if (!r || !r->osr) return NULL;
+    for (uint32_t i = 0; i < r->nosr; i += 2)
+        if (r->osr[i] == basePc) return r->code + r->osr[i + 1];
+    return NULL;
 }
+
+// Leave RBO at the map-linked baseline pc.  A guard miss keeps the program
+// installed; the 33rd miss retires it and re-arms the hot counter, and the
+// third retirement gives up on the proto.
+static void rboDeopt(Frame *f, uint32_t rpc) {
+    Proto *p = f->cl->p;
+    Rbo *r = f->rbo;
+    uint32_t bpc = r->map[rpc] & 0x7FFFFFFFu;
+    f->pc = p->code + bpc;
+    f->inrbo = 0;
+    f->rbo = NULL;
+    G.top = f->base + p->framesize;
+    r->deopts++;
+    if (G.jitLog) {
+        unsigned line = p->lines && bpc < p->ncode ? p->lines[bpc] : 0;
+        fprintf(stderr, "deopt %s:%u rbopc=%u\n", p->name ? p->name->data : "?", line, rpc);
+    }
+    if (r->deopts <= 32) return;
+    if (p->rbo == r) {
+        p->rbo = NULL;
+        r->prev = p->rboOld;
+        p->rboOld = r;
+        if (p->recompiles < 255) p->recompiles++;
+        if (p->recompiles >= 3) p->pflags |= PF_NOOPT;
+        else {
+            int32_t h = G.hot > 0 ? G.hot : 128;
+            for (int i = 0; i < p->recompiles && h < (1 << 29); i++) h <<= 1;
+            p->hot = h;
+        }
+    }
+}
+
+void tierUp(Proto *p, const uint32_t *pc) {
+    // Feedback is armed by the hot countdown of the proto about to tier up.
+    // The optimizer bundle and its hook are Lua and push frames of their own,
+    // so they can re-arm it; a declined proto that left the flag set would pay
+    // an outlined collector on every table get / upvalue read for the rest of
+    // the process.  Every exit below either leaves this clear or follows a run
+    // of Lua code with a fresh clear of its own.
+    G.feedback = 0;
+    if (G.tierPaused) return;
+    if (p->pflags & PF_NOOPT) return;
+    if (p->rbo) return;  // phase 5 has no JIT; already optimized
+    uint32_t at = pc >= p->code && pc < p->code + p->ncode ? (uint32_t)(pc - p->code) : 0;
+    volatile unsigned line = p->lines && at < p->ncode ? p->lines[at] : 0;
+    if (G.tier < 1) { p->pflags |= PF_NOOPT; G.feedback = 0; return; }
+    if (G.tierBusy) return;  // hook is already running higher on this stack
+    int ready = 1;
+    const char *why = NULL;
+    if (G.optState == 0) {
+        // The bundle itself runs Lua; its frames must start above this frame's
+        // live registers, not at a G.top left low by an earlier call.
+        Value *ot = G.top;
+        uint32_t fs = G.frame->inrbo && G.frame->rbo
+                    ? G.frame->rbo->framesize : G.frame->cl->p->framesize;
+        if (G.frame->base + fs > G.top) G.top = G.frame->base + fs;
+        loadOptBundle();
+        G.feedback = 0;  // the bundle's own frames ran Lua and may have set it
+        G.top = ot;
+    }
+    if (G.optState != 1) { ready = 0; why = "opt bundle missing"; }
+    else if (isNil(G.optHook)) { ready = 0; why = "no hook"; }
+    if (!ready) {
+        if (G.jitLog) fprintf(stderr, "rbo fail %s:%u %s\n", p->name ? p->name->data : "?", line, why);
+        p->pflags |= PF_NOOPT;
+        G.feedback = 0;
+        return;
+    }
+
+    // The hook (and the bundle itself) must not leave the interpreter halfway
+    // through a frame: save everything a Lua call can disturb.
+    jmp_buf jb, *prev = G.errJmp;
+    Value *savedTop = G.top;
+    Frame *savedFrame = G.frame;
+    // A hot back-edge may have G.top below the loop's live registers (the
+    // result convention of an earlier call); the hook's frame must start
+    // above them or it would overwrite loop state.
+    uint32_t sfsz = savedFrame->inrbo && savedFrame->rbo
+                  ? savedFrame->rbo->framesize : savedFrame->cl->p->framesize;
+    if (savedFrame->base + sfsz > G.top) G.top = savedFrame->base + sfsz;
+    int savedFrames = G.nframes, savedDepth = G.callDepth;
+    size_t savedScratch = ljScratchDepth();
+    Value savedErr = G.errValue;
+    G.errValue = NIL;
+    G.optLog = NIL;
+    G.errJmp = &jb;
+    G.tierBusy = 1;
+    int ok = 0;
+    Value args[2] = { obj(G.frame->cl), num((double)at) };
+    Value hookRes = NIL;
+    if (!setjmp(jb)) {
+        callBound(G.optHook, args, 2, &hookRes, 1, 1);
+        ok = 1;
+    } else {
+        G.errValue = NIL;
+    }
+    G.errJmp = prev;
+    G.tierBusy = 0;
+    G.feedback = 0;  // the hook ran Lua and may have re-armed collection
+    G.top = savedTop;
+    G.frame = savedFrame;
+    G.nframes = savedFrames;
+    G.callDepth = savedDepth;
+    ljScratchRestore(savedScratch);
+    G.errValue = savedErr;
+    if (!ok) {
+        if (G.jitLog) fprintf(stderr, "rbo fail %s:%u error\n", p->name ? p->name->data : "?", line);
+        p->pflags |= PF_NOOPT;
+        G.feedback = 0;
+        return;
+    }
+    if (!p->rbo) {
+        const char *reason = !isNil(G.optLog) && isKind(G.optLog, O_STR)
+                           ? ((Str *)asObj(G.optLog))->data : "no install";
+        if (G.jitLog) fprintf(stderr, "rbo fail %s:%u %s\n", p->name ? p->name->data : "?", line, reason);
+        p->pflags |= PF_NOOPT;
+        G.feedback = 0;
+        return;
+    }
+    if (G.jitLog) fprintf(stderr, "rbo ok %s:%u\n", p->name ? p->name->data : "?", line);
+    p->hot = G.tier >= 2 ? G.hot2 : (1 << 30);
+}
+
+static LJ_NOINLINE void pushFrameTier(Proto *p, Frame *f, Value *base) {
+    int32_t h = --p->hot;
+    if (G.tier && h <= LJ_FEEDBACK_WINDOW) G.feedback = 1;
+    if (h <= 0) tierUp(p, p->code);
+    if (p->rbo) {
+        Rbo *r = p->rbo;
+        if (base + r->framesize > G.stack + LJ_STACK) fail("stack overflow");
+        f->inrbo = 1;
+        f->rbo = r;
+        f->pc = r->code;
+        f->framesize = r->framesize;
+        G.top = base + r->framesize;
+    }
+}
+
 
 static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
     Proto *p = cl->p;
@@ -514,10 +678,11 @@ static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nre
     f->func = func;
     f->nres = nres;
     f->inrbo = 0;
+    f->framesize = p->framesize;
     G.frame = f;
     G.top = base + p->framesize;
 
-    if (!(p->pflags & PF_NOOPT) && --p->hot <= 0) tierUp(p, p->code);
+    if (!(p->pflags & PF_NOOPT)) pushFrameTier(p, f, base);
 }
 
 int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
@@ -526,8 +691,7 @@ int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
     return interpLoop(baseFrames);
 }
 
-// The open-upvalue list is sorted by descending stack address; one compare
-// decides whether anything closes at this level on every return.
+// One sorted list, descending by stack address; one compare decides whether anything closes.
 static inline void closeAt(Value *level) {
     if (G.openupval && G.openupval->v >= level) closeUpvals(level);
 }
@@ -549,18 +713,20 @@ static LJ_INLINE int finishFrame(Value *src, int n, int baseFrames) {
     }
     Frame *caller = &G.frames[G.nframes - 1];
     G.frame = caller;
+    uint32_t cfsz = caller->framesize;
     if (want >= 0) {
         for (int i = n; i < want; i++) func[i] = NIL;
-        G.top = caller->base + caller->cl->p->framesize;
+        G.top = caller->base + cfsz;
     } else {
         G.top = func + n;
     }
     // Fixed one-result CALL feedback in the caller's hint slot.
-    if (G.tier && caller->pc && (int)(caller->pc - caller->cl->p->code) >= 0) {
+    if (G.feedback && !caller->inrbo && caller->pc &&
+        !(caller->cl->p->pflags & PF_NOOPT) &&
+        (int)(caller->pc - caller->cl->p->code) >= 0) {
         uint32_t ins = *caller->pc;
         if ((ins & 0xFF) == OP_CALL && ((ins >> 24) & 0xFF) == 2)
-            recordType(caller->cl->p, (uint32_t)(caller->pc - caller->cl->p->code),
-                       func[0]);
+            recordType(caller->cl->p, caller->pc, func[0]);
     }
     return 0;
 }
@@ -568,39 +734,9 @@ static LJ_INLINE int finishFrame(Value *src, int n, int baseFrames) {
 int interpLoop(int baseFrames) {
     static void *disp[256] = {
         [OP__MAX ... 255] = &&L_BAD,
-        [OP_MOV] = &&L_MOV, [OP_KGET] = &&L_KGET, [OP_KSHORT] = &&L_KSHORT,
-        [OP_KPRI] = &&L_KPRI, [OP_KNIL] = &&L_KNIL,
-        [OP_NOT] = &&L_NOT, [OP_UNM] = &&L_UNM, [OP_LEN] = &&L_LEN, [OP_BNOT] = &&L_BNOT,
-        [OP_ADDVV] = &&L_ADDVV, [OP_SUBVV] = &&L_SUBVV, [OP_MULVV] = &&L_MULVV,
-        [OP_DIVVV] = &&L_DIVVV, [OP_MODVV] = &&L_MODVV, [OP_POWVV] = &&L_POWVV,
-        [OP_IDIVVV] = &&L_IDIVVV,
-        [OP_ADDVK] = &&L_ADDVK, [OP_SUBVK] = &&L_SUBVK, [OP_MULVK] = &&L_MULVK,
-        [OP_DIVVK] = &&L_DIVVK, [OP_MODVK] = &&L_MODVK, [OP_POWVK] = &&L_POWVK,
-        [OP_IDIVVK] = &&L_IDIVVK, [OP_SUBKV] = &&L_SUBKV, [OP_DIVKV] = &&L_DIVKV,
-        [OP_BANDVV] = &&L_BANDVV, [OP_BORVV] = &&L_BORVV, [OP_BXORVV] = &&L_BXORVV,
-        [OP_SHLVV] = &&L_SHLVV, [OP_SHRVV] = &&L_SHRVV, [OP_SARVV] = &&L_SARVV,
-        [OP_BANDVK] = &&L_BANDVK, [OP_BORVK] = &&L_BORVK, [OP_BXORVK] = &&L_BXORVK,
-        [OP_SHLVK] = &&L_SHLVK, [OP_SHRVK] = &&L_SHRVK, [OP_SARVK] = &&L_SARVK,
-        [OP_CAT] = &&L_CAT,
-        [OP_ISLT] = &&L_ISLT, [OP_ISGE] = &&L_ISGE, [OP_ISLE] = &&L_ISLE,
-        [OP_ISGT] = &&L_ISGT, [OP_ISEQV] = &&L_ISEQV, [OP_ISNEV] = &&L_ISNEV,
-        [OP_ISEQK] = &&L_ISEQK, [OP_ISNEK] = &&L_ISNEK, [OP_ISEQP] = &&L_ISEQP,
-        [OP_ISNEP] = &&L_ISNEP, [OP_ISLTK] = &&L_ISLTK, [OP_ISGEK] = &&L_ISGEK,
-        [OP_ISLEK] = &&L_ISLEK, [OP_ISGTK] = &&L_ISGTK,
-        [OP_IST] = &&L_IST, [OP_ISF] = &&L_ISF, [OP_ISTC] = &&L_ISTC, [OP_ISFC] = &&L_ISFC,
-        [OP_JMP] = &&L_JMP, [OP_LOOP] = &&L_LOOP, [OP_FORI] = &&L_FORI,
-        [OP_FORL] = &&L_FORL, [OP_ISNEXT] = &&L_ISNEXT, [OP_ITERC] = &&L_ITERC,
-        [OP_ITERL] = &&L_ITERL,
-        [OP_TNEW] = &&L_TNEW, [OP_GGET] = &&L_GGET, [OP_GSET] = &&L_GSET,
-        [OP_TGETV] = &&L_TGETV, [OP_TGETS] = &&L_TGETS, [OP_TGETI] = &&L_TGETI,
-        [OP_TSETV] = &&L_TSETV, [OP_TSETS] = &&L_TSETS, [OP_TSETI] = &&L_TSETI,
-        [OP_SELF] = &&L_SELF, [OP_SETLIST] = &&L_SETLIST,
-        [OP_UGET] = &&L_UGET, [OP_USET] = &&L_USET, [OP_UCLO] = &&L_UCLO,
-        [OP_FNEW] = &&L_FNEW,
-        [OP_CALL] = &&L_CALL, [OP_CALLT] = &&L_CALLT, [OP_RET] = &&L_RET,
-        [OP_RET0] = &&L_RET0, [OP_RET1] = &&L_RET1, [OP_VARG] = &&L_VARG,
-        [OP_VARGT] = &&L_VARGT,
-        [OP_ITERN] = &&L_ITERN, [OP_ITERI] = &&L_ITERI,
+#define ENTRY(name, ...) [OP_##name] = &&L_##name,
+        LJ_OPS(ENTRY)
+#undef ENTRY
     };
 
     Frame *f = G.frame;
@@ -611,47 +747,66 @@ int interpLoop(int baseFrames) {
 
     for (;;) {
     uint32_t ins;
-    uint32_t a, d_;
+    uint32_t a;
     int ca, cnargs;
     int32_t cwant;
 
 #define R(n) (base[(n)])
+#define FSZ() (f->framesize)
 #define SAVEPC() (f->pc = pc - 1)
-#ifdef LJ_OPCOUNT
-#define OPCOUNT() (ljOpCount[ins & 0xFF]++)
-#else
-#define OPCOUNT() ((void)0)
-#endif
-#define NEXT() do { ins = *pc++; a = (ins >> 8) & 0xFF; d_ = ins >> 16; \
-                    OPCOUNT(); \
+#define RESUME() (f->pc + 1)
+#define NEXT() do { ins = *pc++; a = (ins >> 8) & 0xFF; \
                     goto *disp[ins & 0xFF]; } while (0)
+#define d_ (ins >> 16)
 #define BREG ((ins >> 16) & 0xFF)
 #define CREG ((ins >> 24) & 0xFF)
-#define HINT() ((uint32_t)((pc - 1) - p->code))
-#define ARITH_VV(mm, kind, expr) do { \
-        Value x_ = R(BREG), y_ = R(CREG); \
+#define HINT() (f->inrbo ? RBOPC() : (uint32_t)((pc - 1) - p->code))
+#define HINTP() (f->inrbo ? f->rbo->hint : p->hint)
+#define RBOPC() ((uint32_t)((pc - 1) - f->rbo->code))
+#define RBOFAIL() do { rboDeopt(f, RBOPC()); pc = f->pc; NEXT(); } while (0)
+#define FVV(expr) do { Value x_ = R(BREG), y_ = R(CREG); R(a) = num(expr); NEXT(); } while (0)
+#define FVK(expr) do { Value x_ = R(BREG), y_ = p->k[CREG]; R(a) = num(expr); NEXT(); } while (0)
+#define FKV(expr) do { Value x_ = p->k[BREG], y_ = R(CREG); R(a) = num(expr); NEXT(); } while (0)
+#define FPAIR(cond) do { \
+        if (!(cond)) pc++; \
+        else { uint32_t j_ = *pc; \
+               if (((j_ >> 8) & 0xFF) == 0) \
+                   pc += 1 + (int32_t)(j_ >> 16) - 0x8000; } \
+        NEXT(); } while (0)
+// At a back-edge: enter RBO if one is installed for the taken body start;
+// otherwise count down and try to install one, then retry the OSR lookup.
+#define LATCH(targetExpr) do { \
+    if (!(p->pflags & PF_NOOPT)) { \
+        Rbo *r_ = p->rbo; \
+        if (!r_) { \
+            int32_t h_ = --p->hot; \
+            if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
+            if (h_ <= 0) { \
+                tierUp(p, pc - 1); \
+                r_ = p->rbo; \
+                if (r_ && !f->inrbo) { \
+                    const uint32_t *o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
+                    if (o_) { f->inrbo = 1; f->rbo = r_; f->pc = o_; \
+                              G.top = base + r_->framesize; pc = o_; NEXT(); } \
+                } \
+            } \
+        } else if (!f->inrbo) { \
+            const uint32_t *o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
+            if (o_) { f->inrbo = 1; f->rbo = r_; f->pc = o_; \
+                      G.top = base + r_->framesize; pc = o_; NEXT(); } \
+            int32_t h_ = --p->hot; \
+            if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
+            if (h_ <= 0) tierUp(p, pc - 1); \
+        } \
+    } \
+} while (0)
+#define ARITH(kind, expr, X, Y) do { \
+        Value x_ = (X), y_ = (Y); \
         if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
         else { SAVEPC(); R(a) = arithSlow(p, HINT(), kind, x_, y_); } \
         NEXT(); } while (0)
-#define ARITH_VK(mm, kind, expr) do { \
-        Value x_ = R(BREG), y_ = p->k[CREG]; \
-        if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
-        else { SAVEPC(); R(a) = arithSlow(p, HINT(), kind, x_, y_); } \
-        NEXT(); } while (0)
-#define ARITH_KV(mm, kind, expr) do { \
-        Value x_ = p->k[BREG], y_ = R(CREG); \
-        if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
-        else { SAVEPC(); R(a) = arithSlow(p, HINT(), kind, x_, y_); } \
-        NEXT(); } while (0)
-#define BIT_VV(op, expr) do { \
-        Value x_ = R(BREG), y_ = R(CREG); \
-        if (isNum(x_) && isNum(y_)) { \
-            int64_t ix_ = (int64_t)asNum(x_), iy_ = (int64_t)asNum(y_); \
-            R(a) = bitResult(x_, y_, (expr)); \
-        } else { SAVEPC(); R(a) = bitSlow(p, HINT(), op, x_, y_); } \
-        NEXT(); } while (0)
-#define BIT_VK(op, expr) do { \
-        Value x_ = R(BREG), y_ = p->k[CREG]; \
+#define BIT(op, expr, X, Y) do { \
+        Value x_ = (X), y_ = (Y); \
         if (isNum(x_) && isNum(y_)) { \
             int64_t ix_ = (int64_t)asNum(x_), iy_ = (int64_t)asNum(y_); \
             R(a) = bitResult(x_, y_, (expr)); \
@@ -661,38 +816,23 @@ int interpLoop(int baseFrames) {
         uint32_t j_ = *pc; \
         if (((j_ >> 8) & 0xFF) == 0) { pc += 1 + (int32_t)(j_ >> 16) - 0x8000; NEXT(); } \
     } while (0)
-#define CMP_REG(op, expr) do { \
-        Value x_ = R(a), y_ = R(d_); \
+#define CMP(op, expr, Y) do { \
+        Value x_ = R(a), y_ = (Y); \
         int cond_; \
         if (isNum(x_) && isNum(y_)) cond_ = (expr); \
-        else { SAVEPC(); cond_ = cmpSlow(op, x_, y_); } \
+        else { SAVEPC(); if (!f->inrbo) p->hint[HINT()] |= HNONNUM; cond_ = cmpSlow(op, x_, y_); } \
         if (cond_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
-#define CMP_K(op, expr) do { \
-        Value x_ = R(a), y_ = p->k[d_]; \
-        int cond_; \
-        if (isNum(x_) && isNum(y_)) cond_ = (expr); \
-        else { SAVEPC(); cond_ = cmpSlow(op, x_, y_); } \
-        if (cond_) ENTER_PAIR(); else pc++; \
-        NEXT(); } while (0)
-#define CMP_NOT_REG(op, expr) do { \
-        Value x_ = R(a), y_ = R(d_); \
+#define CMP_NOT(op, expr, Y) do { \
+        Value x_ = R(a), y_ = (Y); \
         int skip_; \
         if (isNum(x_) && isNum(y_)) skip_ = (expr); \
-        else { SAVEPC(); skip_ = cmpSlow(op, x_, y_); } \
-        if (!skip_) ENTER_PAIR(); else pc++; \
-        NEXT(); } while (0)
-#define CMP_NOT_K(op, expr) do { \
-        Value x_ = R(a), y_ = p->k[d_]; \
-        int skip_; \
-        if (isNum(x_) && isNum(y_)) skip_ = (expr); \
-        else { SAVEPC(); skip_ = cmpSlow(op, x_, y_); } \
+        else { SAVEPC(); if (!f->inrbo) p->hint[HINT()] |= HNONNUM; skip_ = cmpSlow(op, x_, y_); } \
         if (!skip_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
 
     ins = *pc++;
     a = (ins >> 8) & 0xFF;
-    d_ = ins >> 16;
     goto *disp[ins & 0xFF];
 
 L_BAD:
@@ -727,41 +867,41 @@ L_BNOT: {
     if (isNum(x)) R(a) = bitResult(x, x, ~(int64_t)asNum(x));
     else {
         SAVEPC();
-        p->hint[HINT()] |= HNONNUM;
+        if (!f->inrbo) p->hint[HINT()] |= HNONNUM;
         R(a) = bitResult(x, x, ~cdataToI64(x, "attempt to complement a non-number"));
     }
     NEXT();
 }
 
-L_ADDVV: ARITH_VV(MM_ADD, A_ADD, asNum(x_) + asNum(y_));
-L_SUBVV: ARITH_VV(MM_SUB, A_SUB, asNum(x_) - asNum(y_));
-L_MULVV: ARITH_VV(MM_MUL, A_MUL, asNum(x_) * asNum(y_));
-L_DIVVV: ARITH_VV(MM_DIV, A_DIV, asNum(x_) / asNum(y_));
-L_MODVV: ARITH_VV(MM_MOD, A_MOD, modDouble(asNum(x_), asNum(y_)));
-L_POWVV: ARITH_VV(MM_POW, A_POW, pow(asNum(x_), asNum(y_)));
-L_IDIVVV: ARITH_VV(MM_IDIV, A_IDIV, floor(asNum(x_) / asNum(y_)));
-L_ADDVK: ARITH_VK(MM_ADD, A_ADD, asNum(x_) + asNum(y_));
-L_SUBVK: ARITH_VK(MM_SUB, A_SUB, asNum(x_) - asNum(y_));
-L_MULVK: ARITH_VK(MM_MUL, A_MUL, asNum(x_) * asNum(y_));
-L_DIVVK: ARITH_VK(MM_DIV, A_DIV, asNum(x_) / asNum(y_));
-L_MODVK: ARITH_VK(MM_MOD, A_MOD, modDouble(asNum(x_), asNum(y_)));
-L_POWVK: ARITH_VK(MM_POW, A_POW, pow(asNum(x_), asNum(y_)));
-L_IDIVVK: ARITH_VK(MM_IDIV, A_IDIV, floor(asNum(x_) / asNum(y_)));
-L_SUBKV: ARITH_KV(MM_SUB, A_SUB, asNum(x_) - asNum(y_));
-L_DIVKV: ARITH_KV(MM_DIV, A_DIV, asNum(x_) / asNum(y_));
+L_ADDVV: ARITH(A_ADD, asNum(x_) + asNum(y_), R(BREG), R(CREG));
+L_SUBVV: ARITH(A_SUB, asNum(x_) - asNum(y_), R(BREG), R(CREG));
+L_MULVV: ARITH(A_MUL, asNum(x_) * asNum(y_), R(BREG), R(CREG));
+L_DIVVV: ARITH(A_DIV, asNum(x_) / asNum(y_), R(BREG), R(CREG));
+L_MODVV: ARITH(A_MOD, modDouble(asNum(x_), asNum(y_)), R(BREG), R(CREG));
+L_POWVV: ARITH(A_POW, pow(asNum(x_), asNum(y_)), R(BREG), R(CREG));
+L_IDIVVV: ARITH(A_IDIV, floor(asNum(x_) / asNum(y_)), R(BREG), R(CREG));
+L_ADDVK: ARITH(A_ADD, asNum(x_) + asNum(y_), R(BREG), p->k[CREG]);
+L_SUBVK: ARITH(A_SUB, asNum(x_) - asNum(y_), R(BREG), p->k[CREG]);
+L_MULVK: ARITH(A_MUL, asNum(x_) * asNum(y_), R(BREG), p->k[CREG]);
+L_DIVVK: ARITH(A_DIV, asNum(x_) / asNum(y_), R(BREG), p->k[CREG]);
+L_MODVK: ARITH(A_MOD, modDouble(asNum(x_), asNum(y_)), R(BREG), p->k[CREG]);
+L_POWVK: ARITH(A_POW, pow(asNum(x_), asNum(y_)), R(BREG), p->k[CREG]);
+L_IDIVVK: ARITH(A_IDIV, floor(asNum(x_) / asNum(y_)), R(BREG), p->k[CREG]);
+L_SUBKV: ARITH(A_SUB, asNum(x_) - asNum(y_), p->k[BREG], R(CREG));
+L_DIVKV: ARITH(A_DIV, asNum(x_) / asNum(y_), p->k[BREG], R(CREG));
 
-L_BANDVV: BIT_VV(0, ix_ & iy_);
-L_BORVV: BIT_VV(1, ix_ | iy_);
-L_BXORVV: BIT_VV(2, ix_ ^ iy_);
-L_SHLVV: BIT_VV(3, (int64_t)((uint64_t)ix_ << (iy_ & 63)));
-L_SHRVV: BIT_VV(4, (int64_t)((uint64_t)ix_ >> (iy_ & 63)));
-L_SARVV: BIT_VV(5, ix_ >> (iy_ & 63));
-L_BANDVK: BIT_VK(0, ix_ & iy_);
-L_BORVK: BIT_VK(1, ix_ | iy_);
-L_BXORVK: BIT_VK(2, ix_ ^ iy_);
-L_SHLVK: BIT_VK(3, (int64_t)((uint64_t)ix_ << (iy_ & 63)));
-L_SHRVK: BIT_VK(4, (int64_t)((uint64_t)ix_ >> (iy_ & 63)));
-L_SARVK: BIT_VK(5, ix_ >> (iy_ & 63));
+L_BANDVV: BIT(0, ix_ & iy_, R(BREG), R(CREG));
+L_BORVV: BIT(1, ix_ | iy_, R(BREG), R(CREG));
+L_BXORVV: BIT(2, ix_ ^ iy_, R(BREG), R(CREG));
+L_SHLVV: BIT(3, (int64_t)((uint64_t)ix_ << (iy_ & 63)), R(BREG), R(CREG));
+L_SHRVV: BIT(4, (int64_t)((uint64_t)ix_ >> (iy_ & 63)), R(BREG), R(CREG));
+L_SARVV: BIT(5, ix_ >> (iy_ & 63), R(BREG), R(CREG));
+L_BANDVK: BIT(0, ix_ & iy_, R(BREG), p->k[CREG]);
+L_BORVK: BIT(1, ix_ | iy_, R(BREG), p->k[CREG]);
+L_BXORVK: BIT(2, ix_ ^ iy_, R(BREG), p->k[CREG]);
+L_SHLVK: BIT(3, (int64_t)((uint64_t)ix_ << (iy_ & 63)), R(BREG), p->k[CREG]);
+L_SHRVK: BIT(4, (int64_t)((uint64_t)ix_ >> (iy_ & 63)), R(BREG), p->k[CREG]);
+L_SARVK: BIT(5, ix_ >> (iy_ & 63), R(BREG), p->k[CREG]);
 
 L_CAT: {
     SAVEPC();
@@ -769,18 +909,21 @@ L_CAT: {
     NEXT();
 }
 
-L_ISLT: CMP_REG(0, asNum(x_) < asNum(y_));
-L_ISGE: CMP_NOT_REG(0, asNum(x_) < asNum(y_));
-L_ISLE: CMP_REG(2, asNum(x_) <= asNum(y_));
-L_ISGT: CMP_NOT_REG(2, asNum(x_) <= asNum(y_));
-L_ISEQV: CMP_REG(4, asNum(x_) == asNum(y_));
-L_ISNEV: CMP_REG(5, asNum(x_) != asNum(y_));
+L_ISLT: CMP(0, asNum(x_) < asNum(y_), R(d_));
+L_ISGE: CMP_NOT(0, asNum(x_) < asNum(y_), R(d_));
+L_ISLE: CMP(2, asNum(x_) <= asNum(y_), R(d_));
+L_ISGT: CMP_NOT(2, asNum(x_) <= asNum(y_), R(d_));
+L_ISEQV: CMP(4, asNum(x_) == asNum(y_), R(d_));
+L_ISNEV: CMP(5, asNum(x_) != asNum(y_), R(d_));
 L_ISEQK: {
     Value x = R(a), y = p->k[d_];
     int cond;
     if (isNum(x) && isNum(y)) cond = asNum(x) == asNum(y);
-    else if (isCdata(x) || isCdata(y)) { SAVEPC(); cond = valueEq(x, y); }
-    else cond = x == y;
+    else {
+        SAVEPC();
+        if (!f->inrbo) p->hint[HINT()] |= HNONNUM;
+        cond = (isCdata(x) || isCdata(y)) ? valueEq(x, y) : (x == y);
+    }
     if (!cond) pc++;
     NEXT();
 }
@@ -788,8 +931,11 @@ L_ISNEK: {
     Value x = R(a), y = p->k[d_];
     int cond;
     if (isNum(x) && isNum(y)) cond = asNum(x) != asNum(y);
-    else if (isCdata(x) || isCdata(y)) { SAVEPC(); cond = !valueEq(x, y); }
-    else cond = x != y;
+    else {
+        SAVEPC();
+        if (!f->inrbo) p->hint[HINT()] |= HNONNUM;
+        cond = (isCdata(x) || isCdata(y)) ? !valueEq(x, y) : (x != y);
+    }
     if (!cond) pc++;
     NEXT();
 }
@@ -805,10 +951,10 @@ L_ISNEP: {
     if (!cond) pc++;
     NEXT();
 }
-L_ISLTK: CMP_K(0, asNum(x_) < asNum(y_));
-L_ISGEK: CMP_NOT_K(0, asNum(x_) < asNum(y_));
-L_ISLEK: CMP_K(2, asNum(x_) <= asNum(y_));
-L_ISGTK: CMP_NOT_K(2, asNum(x_) <= asNum(y_));
+L_ISLTK: CMP(0, asNum(x_) < asNum(y_), p->k[d_]);
+L_ISGEK: CMP_NOT(0, asNum(x_) < asNum(y_), p->k[d_]);
+L_ISLEK: CMP(2, asNum(x_) <= asNum(y_), p->k[d_]);
+L_ISGTK: CMP_NOT(2, asNum(x_) <= asNum(y_), p->k[d_]);
 L_IST: if (isFalsy(R(d_))) pc++; NEXT();
 L_ISF: if (!isFalsy(R(d_))) pc++; NEXT();
 L_ISTC: R(a) = R(d_); if (isFalsy(R(d_))) pc++; NEXT();
@@ -821,7 +967,7 @@ L_JMP: {
 }
 L_LOOP: {
     // Hot count and OSR point only.  d is the loop extent, never taken.
-    if (!(p->pflags & PF_NOOPT) && --p->hot <= 0) tierUp(p, pc - 1);
+    LATCH(pc);
     NEXT();
 }
 L_FORI: {
@@ -836,7 +982,8 @@ L_FORI: {
     R(a + 2) = num(step);
     int run = (step > 0) ? (init <= limit) : (init >= limit);
     if (!run) pc += (int32_t)d_ - 0x8000;
-    else R(a + 3) = num(init);
+    else { R(a + 3) = num(init);
+}
     NEXT();
 }
 L_FORL: {
@@ -844,19 +991,21 @@ L_FORL: {
     double idx = asNum(R(a)) + step;
     double limit = asNum(R(a + 1));
     R(a) = num(idx);
-    int run = (step > 0) ? (idx <= limit) : (idx >= limit);
-    if (run) {
-        R(a + 3) = num(idx);
-        if (!(p->pflags & PF_NOOPT) && --p->hot <= 0) tierUp(p, pc - 1);
-        pc += (int32_t)d_ - 0x8000;
+    if (step > 0) {
+        if (__builtin_expect(idx > limit, 0)) NEXT();
+    } else {
+        if (__builtin_expect(idx < limit, 0)) NEXT();
     }
+    R(a + 3) = num(idx);
+    LATCH(pc + ((int32_t)d_ - 0x8000));
+    pc += (int32_t)d_ - 0x8000;
     NEXT();
 }
 L_ISNEXT: {
     uint32_t *target = (uint32_t *)(pc + ((int32_t)d_ - 0x8000));
     uint32_t tin = *target;
     uint32_t top_ = tin & 0xFF;
-    int can = a >= 3 && a < p->framesize;
+    int can = a >= 3 && a < FSZ();
     Value iter = can ? R(a - 3) : NIL;
     if (can && top_ == OP_ITERC && iter == G.nextFn && isKind(R(a - 2), O_TAB) &&
         isNil(R(a - 1)) && (((tin >> 16) & 0xFF) <= 3)) {
@@ -881,16 +1030,17 @@ L_ITERC: {
     ca = (int)a;
     cnargs = 2;
     cwant = (int32_t)((ins >> 16) & 0xFF) - 1;
-    callSite(p, HINT(), R(ca));
+    callSite(p, pc - 1, R(ca));
     goto doCall;
 }
 L_ITERL: {
     if (!isNil(R(a))) {
         // ITERN/ITERI keep their own control slot; only generic ITERC copies
         // the first result back as the next control.
-        uint32_t prevop = (pc - 2 >= p->code) ? (pc[-2] & 0xFF) : 0;
+        uint32_t at = f->inrbo ? RBOPC() : (uint32_t)((pc - 1) - p->code);
+        uint32_t prevop = at ? (pc[-2] & 0xFF) : 0;
         if (prevop != OP_ITERN && prevop != OP_ITERI) R(a - 1) = R(a);
-        if (!(p->pflags & PF_NOOPT) && --p->hot <= 0) tierUp(p, pc - 1);
+        LATCH(pc + ((int32_t)d_ - 0x8000));
         pc += (int32_t)d_ - 0x8000;
     }
     NEXT();
@@ -903,30 +1053,30 @@ L_TNEW: {
 }
 L_GGET: {
     SAVEPC();
-    R(a) = getStrHint(p, HINT(), G.globals, p->k[d_]);
+    R(a) = getStrHint(p, HINTP(), HINT(), G.globals, p->k[d_]);
     NEXT();
 }
 L_GSET: {
     SAVEPC();
-    setStrHint(p, HINT(), G.globals, p->k[d_], R(a));
+    setStrHint(p, HINTP(), HINT(), G.globals, p->k[d_], R(a));
     NEXT();
 }
 L_TGETV: {
     Value t = R(BREG), k = R(CREG);
     SAVEPC();
     R(a) = getIndex(t, k);
-    recordType(p, HINT(), R(a));
+    recordType(p, pc - 1, R(a));
     NEXT();
 }
 L_TGETS: {
     SAVEPC();
-    R(a) = getStrHint(p, HINT(), R(BREG), p->k[CREG]);
+    R(a) = getStrHint(p, HINTP(), HINT(), R(BREG), p->k[CREG]);
     NEXT();
 }
 L_TGETI: {
     SAVEPC();
     R(a) = getIndex(R(BREG), num((double)CREG));
-    recordType(p, HINT(), R(a));
+    recordType(p, pc - 1, R(a));
     NEXT();
 }
 L_TSETV: {
@@ -938,7 +1088,7 @@ L_TSETV: {
 }
 L_TSETS: {
     SAVEPC();
-    setStrHint(p, HINT(), R(BREG), p->k[CREG], R(a));
+    setStrHint(p, HINTP(), HINT(), R(BREG), p->k[CREG], R(a));
     NEXT();
 }
 L_TSETI: {
@@ -950,7 +1100,7 @@ L_TSETI: {
 L_SELF: {
     Value receiver = R(BREG);
     SAVEPC();
-    Value fn = getStrHint(p, HINT(), receiver, p->k[CREG]);
+    Value fn = getStrHint(p, HINTP(), HINT(), receiver, p->k[CREG]);
     R(a) = fn;
     R(a + 1) = receiver;
     NEXT();
@@ -964,11 +1114,172 @@ L_SETLIST: {
     NEXT();
 }
 
+// ---- RBO ownership handlers: guards deopt on the first miss --------------
+
+L_GNUM: if (!isNum(R(a))) RBOFAIL(); NEXT();
+L_GNUM2: if (!isNum(R(a)) || !isNum(R(BREG)) || !isNum(R(CREG))) RBOFAIL(); NEXT();
+L_GSTR: if (!isKind(R(a), O_STR)) RBOFAIL(); NEXT();
+L_GTAB: if (!isKind(R(a), O_TAB)) RBOFAIL(); NEXT();
+L_GNOMT: {
+    Value v = R(a);
+    if (!isKind(v, O_TAB) || ((Table *)asObj(v))->meta) RBOFAIL();
+    NEXT();
+}
+L_GVAL: if (R(a) != f->rbo->xk[d_]) RBOFAIL(); NEXT();
+L_GFUN: {
+    Value v = R(a), want = f->rbo->xk[d_];
+    if (!isKind(v, O_CLO) || !isKind(want, O_CLO) ||
+        ((Closure *)asObj(v))->p != ((Closure *)asObj(want))->p) RBOFAIL();
+    NEXT();
+}
+L_GCT: {
+    const CType *ct = cdataType(R(a));
+    if (!ct || ct != (const CType *)asObj(f->rbo->xk[d_])) RBOFAIL();
+    NEXT();
+}
+
+L_FADD: FVV(asNum(x_) + asNum(y_));
+L_FSUB: FVV(asNum(x_) - asNum(y_));
+L_FMUL: FVV(asNum(x_) * asNum(y_));
+L_FDIV: FVV(asNum(x_) / asNum(y_));
+L_FMOD: FVV(modDouble(asNum(x_), asNum(y_)));
+L_FPOW: FVV(pow(asNum(x_), asNum(y_)));
+L_FUNM: R(a) = num(-asNum(R(d_))); NEXT();
+L_FADDK: FVK(asNum(x_) + asNum(y_));
+L_FSUBK: FVK(asNum(x_) - asNum(y_));
+L_FMULK: FVK(asNum(x_) * asNum(y_));
+L_FDIVK: FVK(asNum(x_) / asNum(y_));
+L_FMODK: FVK(modDouble(asNum(x_), asNum(y_)));
+L_FSUBKV: FKV(asNum(x_) - asNum(y_));
+L_FDIVKV: FKV(asNum(x_) / asNum(y_));
+
+L_FLT: FPAIR(asNum(R(a)) < asNum(R(d_)));
+L_FGE: FPAIR(!(asNum(R(a)) < asNum(R(d_))));
+L_FLE: FPAIR(asNum(R(a)) <= asNum(R(d_)));
+L_FGT: FPAIR(!(asNum(R(a)) <= asNum(R(d_))));
+L_FEQ: FPAIR(asNum(R(a)) == asNum(R(d_)));
+L_FNE: FPAIR(asNum(R(a)) != asNum(R(d_)));
+L_FLTK: FPAIR(asNum(R(a)) < asNum(p->k[d_]));
+L_FGEK: FPAIR(!(asNum(R(a)) < asNum(p->k[d_])));
+L_FLEK: FPAIR(asNum(R(a)) <= asNum(p->k[d_]));
+L_FGTK: FPAIR(!(asNum(R(a)) <= asNum(p->k[d_])));
+L_FEQK: FPAIR(asNum(R(a)) == asNum(p->k[d_]));
+L_FNEK: FPAIR(asNum(R(a)) != asNum(p->k[d_]));
+
+L_TGETA: {
+    // b is guard-proven a table and c a number (TGETV was renamed here by the
+    // type analysis); a guard miss deopts before this handler.
+    Table *tab = (Table *)asObj(R(BREG));
+    Value k = R(CREG);
+    uint32_t i;
+    if (arrayKey(k, &i) && i <= tab->asize) {
+        Value v = tab->arr[i - 1];
+        // A present array slot bypasses __index; a hole must not.
+        if (!isNil(v) || !tab->meta) { R(a) = v; NEXT(); }
+    }
+    SAVEPC();
+    R(a) = getIndex(R(BREG), k);
+    NEXT();
+}
+L_TSETA: {
+    // As TGETA: proven table + number key.  Frozen/sealed tables and any
+    // metatable take the generic path; an existing in-range slot is stored with
+    // the GC barrier, and a non-nil append inside the array capacity extends
+    // asize exactly as tabSet does.
+    Table *tab = (Table *)asObj(R(BREG));
+    Value k = R(CREG), v = R(a);
+    uint32_t i;
+    if (!tab->meta && !tab->tflags && arrayKey(k, &i)) {
+        if (i <= tab->asize) {
+            tableStore(tab, &tab->arr[i - 1], v);
+            NEXT();
+        }
+        if (i == tab->asize + 1 && !isNil(v) && i <= tab->acap) {
+            tableStore(tab, &tab->arr[i - 1], v);
+            tab->asize = i;
+            NEXT();
+        }
+    }
+    SAVEPC();
+    setIndex(R(BREG), k, v);
+    NEXT();
+}
+// TGETH/TSETH are reached only with a statically proven table: the preceding
+// GTAB guard (or a TNEW/guard fact) carries the runtime check and a miss
+// deopts before the handler.  The string-slot IC lives in the RBO hint array.
+L_TGETH: {
+    Table *tab = (Table *)asObj(R(BREG));
+    uint32_t rp = RBOPC(), slot = f->rbo->hint[rp] & 0xFFFFFFu;
+    Value key = p->k[CREG];
+    if (slot && tab->node && slot - 1 <= tab->hmask) {
+        Node *n = &tab->node[slot - 1];
+        if (n->key == key && !isNil(n->val)) { R(a) = n->val; NEXT(); }
+    }
+    SAVEPC();
+    R(a) = getStrHintSlow(p, f->rbo->hint, rp, R(BREG), key);
+    NEXT();
+}
+L_TSETH: {
+    Table *tab = (Table *)asObj(R(BREG));
+    uint32_t rp = RBOPC(), slot = f->rbo->hint[rp] & 0xFFFFFFu;
+    Value key = p->k[CREG], v = R(a);
+    if ((tab->tflags & (TB_SEALED | TB_FROZEN)) == 0 &&
+        slot && tab->node && slot - 1 <= tab->hmask) {
+        Node *n = &tab->node[slot - 1];
+        if (n->key == key && !isNil(n->val)) {
+            tableStore(tab, &n->val, v);
+            if (key == mmName[MM_INDEX]) tab->mmindex = v;
+            NEXT();
+        }
+    }
+    SAVEPC();
+    setStrHintSlow(p, f->rbo->hint, rp, R(BREG), key, v);
+    NEXT();
+}
+L_TGETH2: {
+    uint32_t rp = RBOPC(), kidx = *pc;
+    SAVEPC();
+    Value v = getStrHint(p, f->rbo->hint, rp, R(BREG), p->k[CREG]);
+    R(a) = getStrHint(p, f->rbo->hint, rp + 1, v, p->k[kidx]);
+    pc++;
+    NEXT();
+}
+L_GCALL: {
+    uint32_t kidx = *pc;
+    Value key = p->k[kidx];
+    R(a) = getStrHint(p, HINTP(), HINT(), G.globals, key);
+    pc++;
+    ca = (int)a;
+    cnargs = BREG ? (int)BREG - 1 : (int)(G.top - (base + a + 1));
+    cwant = CREG ? (int32_t)CREG - 1 : -1;
+    goto doCall;
+}
+L_CALLL: {
+    if (!isKind(R(a), O_CLO)) RBOFAIL();
+    ca = (int)a;
+    cnargs = BREG ? (int)BREG - 1 : (int)(G.top - (base + a + 1));
+    cwant = CREG ? (int32_t)CREG - 1 : -1;
+    goto doCall;
+}
+L_INTR: {
+    int id = (int)CREG;
+    if (R(a) != G.intrFns[id]) RBOFAIL();
+    ca = (int)a;
+    cnargs = BREG ? (int)BREG - 1 : (int)(G.top - (base + a + 1));
+    Value res = NIL;
+    if (ljRboIntrinsic(id, base + a + 1, cnargs, &res) < 0) RBOFAIL();
+    R(a) = res;
+    G.top = base + FSZ();
+    NEXT();
+}
+L_CDGET: L_CDSET: RBOFAIL();  // CDGET/CDSET are phase 7; deopt if seen
+L_MOV2: R(a) = R(d_); R(a + 1) = R(d_ + 1); NEXT();
+
 L_UGET: {
     Upval *u = cl->uv[d_];
     Value v = *u->v;
     R(a) = v;
-    recordType(p, HINT(), v);
+    recordType(p, pc - 1, v);
     NEXT();
 }
 L_USET: {
@@ -997,7 +1308,7 @@ L_CALL: {
     cnargs = ((ins >> 16) & 0xFF) ? (int)((ins >> 16) & 0xFF) - 1
                                   : (int)(G.top - (base + a + 1));
     cwant = ((ins >> 24) & 0xFF) ? (int32_t)((ins >> 24) & 0xFF) - 1 : -1;
-    callSite(p, HINT(), R(ca));
+    callSite(p, pc - 1, R(ca));
     goto doCall;
 }
 
@@ -1019,7 +1330,7 @@ doCall: {
     if (cap < 0) cap = 0;
     int got;
     Value *argEnd = base + ca + 1 + cnargs;
-    Value *newTop = base + p->framesize;
+    Value *newTop = base + FSZ();
     if (argEnd > newTop) newTop = argEnd;
     G.top = newTop;
     if (isKind(fn, O_NAT)) {
@@ -1033,12 +1344,12 @@ doCall: {
         G.top = base + ca + got;
         if ((ins & 0xFF) == OP_ITERL) { /* unreachable */ }
         if ((ins & 0xFF) == OP_CALL && got > 0)
-            recordType(p, HINT(), base[ca]);
+            recordType(p, pc - 1, base[ca]);
     } else {
         for (int i = got; i < cwant; i++) base[ca + i] = NIL;
-        G.top = base + p->framesize;
+        G.top = base + FSZ();
         if ((ins & 0xFF) == OP_CALL && cwant == 1)
-            recordType(p, HINT(), base[ca]);
+            recordType(p, pc - 1, base[ca]);
     }
     NEXT();
 }
@@ -1051,7 +1362,7 @@ L_CALLT: {
     Value *func = f->func;
     Value *oldbase = base;
     int olda = (int)a;
-    callSite(p, HINT(), fn);
+    callSite(p, pc - 1, fn);
     closeAt(base);
     G.nframes--;
     G.frame = G.nframes ? &G.frames[G.nframes - 1] : NULL;
@@ -1074,7 +1385,7 @@ L_CALLT: {
     // Same as doCall: the native's args are in the abandoned window and must
     // stay below top, including a b=0 list past framesize.
     Value *argEnd = oldbase + olda + 1 + nargs;
-    Value *newTop = oldbase + p->framesize;
+    Value *newTop = oldbase + FSZ();
     if (argEnd > newTop) newTop = argEnd;
     G.top = newTop;
     if (isKind(fn, O_NAT)) {
@@ -1091,12 +1402,12 @@ L_CALLT: {
     }
     Frame *caller = &G.frames[G.nframes - 1];
     G.frame = caller;
-    G.top = want < 0 ? func + got : caller->base + caller->cl->p->framesize;
+    G.top = want < 0 ? func + got : caller->base + (caller->inrbo && caller->rbo ? caller->rbo->framesize : caller->cl->p->framesize);
     f = caller;
     cl = f->cl;
     p = cl->p;
     base = f->base;
-    pc = f->pc + 1;
+    pc = RESUME();
     continue;
 }
 
@@ -1109,19 +1420,19 @@ L_RET: {
     cl = f->cl;
     p = cl->p;
     base = f->base;
-    pc = f->pc + 1;
+    pc = RESUME();
     continue;
 }
 L_RET0: {
     closeAt(base);
     if (finishFrame(base + a, 0, baseFrames)) return 0;
-    f = G.frame; cl = f->cl; p = cl->p; base = f->base; pc = f->pc + 1;
+    f = G.frame; cl = f->cl; p = cl->p; base = f->base; pc = RESUME();
     continue;
 }
 L_RET1: {
     closeAt(base);
     if (finishFrame(base + a, 1, baseFrames)) return 1;
-    f = G.frame; cl = f->cl; p = cl->p; base = f->base; pc = f->pc + 1;
+    f = G.frame; cl = f->cl; p = cl->p; base = f->base; pc = RESUME();
     continue;
 }
 L_VARG: {
@@ -1133,7 +1444,7 @@ L_VARG: {
     uint32_t n = want < (uint32_t)nva ? want : (uint32_t)nva;
     for (uint32_t i = 0; i < n; i++) {
         R(a + i) = src[i];
-        recordType(p, HINT(), src[i]);
+        recordType(p, pc - 1, src[i]);
     }
     if (!((ins >> 16) & 0xFF)) {
         G.top = base + a + nva;
@@ -1174,7 +1485,7 @@ L_ITERN: {
         uint32_t j = i > t->asize ? (i - t->asize - 1) : 0;
         for (; j <= t->hmask; j++) {
             Node *n = &t->node[j];
-            if (!isNil(n->key) && !isNil(n->val)) {
+            if (!isNil(n->key) && !isNil(n->val) && !shadowedHashKey(t, n->key)) {
                 key = n->key;
                 val = n->val;
                 nextctrl = t->asize + 1 + j;
@@ -1187,7 +1498,7 @@ L_ITERN: {
         R(a) = key;
         R(a + 1) = val;
         R(a - 1) = num((double)nextctrl);
-        recordType(p, HINT(), val);
+        recordType(p, pc - 1, val);
     } else {
         R(a) = NIL;
         R(a + 1) = NIL;
@@ -1209,7 +1520,7 @@ L_ITERI: {
         R(a) = num(i);
         R(a + 1) = v;
         R(a - 1) = num(i);
-        recordType(p, HINT(), v);
+        recordType(p, pc - 1, v);
     }
     NEXT();
 }
@@ -1222,22 +1533,15 @@ L_GENITER: {
     int want = (int)((ins >> 16) & 0xFF) - 1;
     if (want < 0) want = 0;
     SAVEPC();
-    G.top = base + p->framesize;
+    G.top = base + FSZ();
     int got = callBound(fn, args, 2, base + a, want, want);
     for (int i = got; i < want; i++) base[a + i] = NIL;
-    G.top = base + p->framesize;
+    // ITERL skips the generic control copy for ITERN/ITERI, so the fallback
+    // has to perform it here or the next iteration would reuse the old control
+    // and call the iterator with the same arguments forever.
+    R(a - 1) = R(a);
+    G.top = base + FSZ();
     NEXT();
 }
 }   // for (;;)
-
-#undef R
-#undef SAVEPC
-#undef NEXT
-#undef HINT
-#undef ARITH_VV
-#undef ARITH_VK
-#undef ARITH_KV
-#undef BIT_VV
-#undef BIT_VK
-#undef CMP_REG
 }

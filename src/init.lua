@@ -133,10 +133,10 @@ local function genops(out)
 		["_"] = "LJ_MODE_NONE", dst = "LJ_MODE_DST", reg = "LJ_MODE_REG", base = "LJ_MODE_BASE",
 		k = "LJ_MODE_K", kn = "LJ_MODE_KN", ks = "LJ_MODE_KS", kp = "LJ_MODE_KP",
 		lit = "LJ_MODE_LIT", jmp = "LJ_MODE_JMP", uv = "LJ_MODE_UV", proto = "LJ_MODE_PROTO",
-		cnt = "LJ_MODE_CNT",
+		cnt = "LJ_MODE_CNT", xk = "LJ_MODE_XK",
 	}
 	local flagOrder = { { "pairjmp", "LJ_OPF_PAIRJMP" }, { "rbo", "LJ_OPF_RBO" },
-		{ "term", "LJ_OPF_TERM" }, { "call", "LJ_OPF_CALL" } }
+		{ "term", "LJ_OPF_TERM" }, { "call", "LJ_OPF_CALL" }, { "wide", "LJ_OPF_WIDE" } }
 	local rows = {}
 	for i, op in ipairs(ops) do
 		local flags = {}
@@ -159,12 +159,14 @@ local function genops(out)
 // Operand modes; src/ops.lua is the normative description.
 typedef enum {
 	LJ_MODE_NONE = 0, LJ_MODE_DST, LJ_MODE_REG, LJ_MODE_BASE, LJ_MODE_K, LJ_MODE_KN,
-	LJ_MODE_KS, LJ_MODE_KP, LJ_MODE_LIT, LJ_MODE_JMP, LJ_MODE_UV, LJ_MODE_PROTO, LJ_MODE_CNT
+	LJ_MODE_KS, LJ_MODE_KP, LJ_MODE_LIT, LJ_MODE_JMP, LJ_MODE_UV, LJ_MODE_PROTO, LJ_MODE_CNT,
+	LJ_MODE_XK
 } LjOpMode;
 #define LJ_OPF_PAIRJMP 0x01u  // must be followed by JMP
 #define LJ_OPF_RBO     0x02u  // runtime-only micro-op; images reject it
 #define LJ_OPF_TERM    0x04u  // never falls through
 #define LJ_OPF_CALL    0x08u  // call site: the loader assigns a cfb index
+#define LJ_OPF_WIDE    0x10u  // RBO only: the next u32 word is a payload
 #define LJ_OPS(OP) \
 ]])
 	f:write(table.concat(rows, " \\\n"))
@@ -177,14 +179,12 @@ end
 --- `luajit.cdef`/`luajit.ffi` are the LuaJIT-shaped front-end; it is always
 --- bundled and reachable as require("ffi.luajit"), and the VM's LJ_COMPAT
 --- switch decides whether require("ffi") resolves to it.
-local STDLIB_MODULES = { "ffi", "luajit.cdef", "luajit.ffi" }
-for _, mod in ipairs({
+local STDLIB_MODULES = {
+	"ffi", "luajit.cdef", "luajit.ffi",
 	"base", "buffer", "table", "math", "os",
 	"pattern", "matcher", "string", "match", "format", "bit",
 	"stream", "io", "package",
-}) do
-	STDLIB_MODULES[#STDLIB_MODULES + 1] = mod
-end
+}
 
 --- Bundles the standard library into a single chunk that, when run on the lj
 --- VM, installs every global: each module goes into package.preload, and
@@ -240,6 +240,29 @@ end
 	return table.concat(parts)
 end
 
+--- The optimizer bundle: `lj.ops` plus every src/opt module, ending in
+--- src/opt/init.lua, which receives `vm` as its argument.
+local OPT_MODULES = {
+	"decode", "types", "hoist", "lower", "emit", "init",
+}
+
+---@return string source of the optimizer bundle
+local function optBundle()
+	local parts = { "-- The lj RBO optimizer, bundled into one chunk; generated, do not edit.\n" }
+	parts[#parts + 1] = "package = package or { preload = {} }\n"
+	parts[#parts + 1] = "package.preload['lj.ops'] = function()\n" .. readFile("src/ops.lua") .. "\nend\n"
+	for _, mod in ipairs(OPT_MODULES) do
+		parts[#parts + 1] = "package.preload['lj.opt." .. mod .. "'] = function()\n"
+		parts[#parts + 1] = readFile("src/opt/" .. mod .. ".lua")
+		parts[#parts + 1] = "\nend\n"
+	end
+	parts[#parts + 1] = [=[
+local vm = ...
+require("lj.opt.init")(vm)
+]=]
+	return table.concat(parts)
+end
+
 --- Compiles the standard library bundle (run before the user's chunk) and the
 --- compiler bundle (loaded on demand for load()/loadstring()) into the images
 --- the VM embeds.
@@ -248,31 +271,31 @@ local function embed(out)
 	writeImages({
 		{ name = "STDLIB", bytes = compileSource(stdlibBundle(), "<stdlib>"):bytecode({ debug = false }) },
 		{ name = "COMPILER", bytes = compileSource(compilerBundle(), "<compiler>"):bytecode({ debug = false }) },
+		{ name = "OPT", bytes = compileSource(optBundle(), "<opt>"):bytecode({ debug = false }) },
 	}, out)
 end
 
 local args = { ... }
 
-if #args == 0 then
+--- Subcommands that take one file argument.
+local COMMANDS = {
+	run = runFile,
+	compile = compileFile,
+	embed = embed,
+	genops = genops,
+	dis = function(path) print(protoOf(path):disasm(path)) end,
+	["bundle-compiler"] = function(path) writeFile(path, compilerBundle()) end,
+}
+
+local command = args[1]
+if command == nil then
 	usage()
-elseif args[1] == "compile" then
-	if #args < 2 then usage() end
-	compileFile(args[2])
-elseif args[1] == "embed" then
-	if #args < 2 then usage() end
-	embed(args[2])
-elseif args[1] == "genops" then
-	if #args < 2 then usage() end
-	genops(args[2])
-elseif args[1] == "bundle-compiler" then
-	if #args < 2 then usage() end
-	writeFile(args[2], compilerBundle())
-elseif args[1] == "dis" then
-	if #args < 2 then usage() end
-	print(protoOf(args[2]):disasm(args[2]))
-elseif args[1] == "run" then
-	if #args < 2 then usage() end
-	runFile(args[2])
 else
-	runFile(args[1])
+	local handler = COMMANDS[command]
+	if handler then
+		if args[2] == nil then usage() end
+		handler(args[2])
+	else
+		runFile(command)
+	end
 end

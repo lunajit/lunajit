@@ -223,7 +223,7 @@ void scalarStoreU64(uint8_t *p, int ct, uint64_t x) {
     default: break;
     }
 }
-void scalarStoreI64(uint8_t *p, int ct, int64_t x) { scalarStoreU64(p, ct, (uint64_t)x); }
+
 void scalarStore(uint8_t *p, int ct, double d) {
     if (ct == CT_F32) { float x = (float)d; memcpy(p, &x, 4); return; }
     if (ct == CT_F64) { memcpy(p, &d, 8); return; }
@@ -361,12 +361,11 @@ Value newScalarCdata(int ct, uint64_t bits) {
     scalarStoreU64(((CData *)asObj(v))->data, ct, bits);
     return v;
 }
-Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr, uint8_t flags) {
+Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr) {
     CDataRef *r = gcAllocZeroed(sizeof(CDataRef), O_CDV);
     r->ct = ct;
     r->owner = owner;
     r->ptr = ptr;
-    r->rflags = flags;
     return obj(r);
 }
 static inline bool cdataParts(Value v, const CType **tp, uint8_t **pp, Value *owner) {
@@ -392,16 +391,6 @@ void *valueToPtr(Value v) {
     if (isNil(v)) return NULL;
     if (isKind(v, O_STR)) return ((Str *)asObj(v))->data;
     if (isKind(v, O_FFN)) return ((FFun *)asObj(v))->fn;
-    if (isKind(v, O_CD)) {
-        CData *c = asObj(v);
-        if (c->ct->ct == CT_PTR) {
-            void *p;
-            memcpy(&p, c->data, PTR_BYTES);
-            return p;
-        }
-        if (c->ct->ct == CT_STRUCT || c->ct->ct == CT_ARRAY || c->ct->ct == CT_UNION)
-            return c->data;
-    }
     if (isCdata(v)) return cdataToAddress(v);
     return (void *)(uintptr_t)ffiNumToU64(toNum(
         v, "ffi: a pointer must be a string, cdata, number or nil"));
@@ -409,9 +398,8 @@ void *valueToPtr(Value v) {
 static inline Value elemLoad(Value owner, const CType *t, const uint8_t *p) {
     switch (t->ct) {
     case CT_STRUCT: case CT_UNION:
-        return newCdataRef(t, owner, (uint8_t *)p, CDREF_FIELD);
     case CT_ARRAY:
-        return newCdataRef(t, owner, (uint8_t *)p, CDREF_ARRAY);
+        return newCdataRef(t, owner, (uint8_t *)p);
     case CT_PTR: {
         void *ptr;
         memcpy(&ptr, p, PTR_BYTES);
@@ -441,14 +429,10 @@ static double valueAsDouble(Value v) {
     }
     return toNum(v, "ffi: a number expected for this field");
 }
-static const uint8_t *cdataBytes(Value v, const CType *ct) {
-    if (cdataType(v) == ct) return cdataPtr(v);
-    return NULL;
-}
 static inline void elemStore(const CType *t, uint8_t *p, Value v) {
     switch (t->ct) {
     case CT_STRUCT: case CT_UNION: case CT_ARRAY: {
-        const uint8_t *src = cdataBytes(v, t);
+        const uint8_t *src = cdataType(v) == t ? cdataPtr(v) : NULL;
         if (!src) fail(t->ct == CT_STRUCT ? "ffi: incompatible struct field assignment"
                          : t->ct == CT_UNION ? "ffi: incompatible union field assignment"
                          : "ffi: incompatible array field assignment");
@@ -488,7 +472,7 @@ static inline void elemStore(const CType *t, uint8_t *p, Value v) {
     case CT_STR: fail("ffi: a str field is not a C object type"); return;
     default:
         if (isCdata(v) && ctIsInt(cdataType(v)->ct))
-            scalarStoreI64(p, t->ct, scalarLoadI64(cdataPtr(v), cdataType(v)->ct));
+            scalarStoreU64(p, t->ct, (uint64_t)scalarLoadI64(cdataPtr(v), cdataType(v)->ct));
         else
             scalarStore(p, t->ct, valueAsDouble(v));
         return;
@@ -563,38 +547,30 @@ static inline const CType *cdataTarget(const CType *ct, uint8_t *data, Value k, 
     if (ct->ct == CT_STRUCT || ct->ct == CT_UNION) return structField(ct, k, data, out);
     return NULL;
 }
-bool cdataGet(CData *c, Value k, Value *out) {
-    GCHead *o = &c->gc;
-    uint8_t *p;
-    if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
+// Resolve one cdata/cdata-ref field or element access: the element type, its
+// address, and the owner that keeps a reference alive.  NULL means no such key.
+static const CType *cdataLocate(CData *c, Value k, uint8_t **p, Value *owner) {
+    if (c->gc.kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
         isKind(k, O_STR)) {
-        const CType *t = structField(c->ct, k, c->data, &p);
-        if (!t) return false;
-        *out = elemLoad(obj(c), t, p);
-        return true;
+        *owner = obj(c);
+        return structField(c->ct, k, c->data, p);
     }
     const CType *ct;
+    if (!cdataParts(obj(c), &ct, p, owner)) return NULL;
+    return cdataTarget(ct, *p, k, p);
+}
+bool cdataGet(CData *c, Value k, Value *out) {
+    uint8_t *p;
     Value owner;
-    if (!cdataParts(obj(c), &ct, &p, &owner)) return false;
-    const CType *t = cdataTarget(ct, p, k, &p);
+    const CType *t = cdataLocate(c, k, &p, &owner);
     if (!t) return false;
     *out = elemLoad(owner, t, p);
     return true;
 }
 bool cdataSet(CData *c, Value k, Value v) {
-    GCHead *o = &c->gc;
     uint8_t *p;
-    if (o->kind == O_CD && (c->ct->ct == CT_STRUCT || c->ct->ct == CT_UNION) &&
-        isKind(k, O_STR)) {
-        const CType *t = structField(c->ct, k, c->data, &p);
-        if (!t) return false;
-        elemStore(t, p, v);
-        return true;
-    }
-    const CType *ct;
     Value owner;
-    if (!cdataParts(obj(c), &ct, &p, &owner)) return false;
-    const CType *t = cdataTarget(ct, p, k, &p);
+    const CType *t = cdataLocate(c, k, &p, &owner);
     if (!t) return false;
     elemStore(t, p, v);
     return true;
@@ -612,7 +588,7 @@ void cdataInit(CData *c, Value v) {
         } else {
             int64_t i = strtoll(s->data, &end, 0);
             if (end == s->data || *end != 0) fail("ffi: a number expected");
-            scalarStoreI64(c->data, t->ct, i);
+            scalarStoreU64(c->data, t->ct, (uint64_t)i);
         }
         return;
     }
@@ -626,26 +602,17 @@ static const uint8_t *scalarPayload(Value v, const CType **tp, const char *what)
     *tp = t;
     return cdataPtr(v);
 }
-int64_t cdataToI64(Value v, const char *what) {
+static uint64_t cdataToBits(Value v, const char *what, bool isSigned) {
     const CType *t;
     const uint8_t *p = scalarPayload(v, &t, what);
-    if (p) return scalarLoadI64(p, t->ct);
-    if (isNum(v)) return ffiNumToI64(asNum(v));
+    if (p) return isSigned ? (uint64_t)scalarLoadI64(p, t->ct) : scalarLoadU64(p, t->ct);
+    if (isNum(v)) return isSigned ? (uint64_t)ffiNumToI64(asNum(v)) : ffiNumToU64(asNum(v));
     double d;
-    if (coerce(v, &d)) return ffiNumToI64(d);
-    fail(what);
-    return 0;
+    if (!coerce(v, &d)) fail(what);
+    return isSigned ? (uint64_t)ffiNumToI64(d) : ffiNumToU64(d);
 }
-uint64_t cdataToU64(Value v, const char *what) {
-    const CType *t;
-    const uint8_t *p = scalarPayload(v, &t, what);
-    if (p) return scalarLoadU64(p, t->ct);
-    if (isNum(v)) return ffiNumToU64(asNum(v));
-    double d;
-    if (coerce(v, &d)) return ffiNumToU64(d);
-    fail(what);
-    return 0;
-}
+int64_t cdataToI64(Value v, const char *what) { return (int64_t)cdataToBits(v, what, true); }
+uint64_t cdataToU64(Value v, const char *what) { return cdataToBits(v, what, false); }
 static bool cdataIsInt(Value v) {
     const CType *t = cdataType(v);
     return t && ctIsInt(t->ct);
@@ -919,7 +886,7 @@ static void initArrayFromTable(CData *c, Table *t) {
         if (!isNil(t->arr[i])) initArrayEntry(c, num((double)i + 1), t->arr[i]);
     for (uint32_t i = 0; t->node && i <= t->hmask; i++) {
         Value k = t->node[i].key, v = t->node[i].val;
-        if (!isNil(k) && !isNil(v)) initArrayEntry(c, k, v);
+        if (!isNil(k) && !isNil(v) && !shadowedHashKey(t, k)) initArrayEntry(c, k, v);
     }
 }
 static Value constructCdata(const CType *ctype, Value init, int hasInit) {
@@ -932,7 +899,7 @@ static Value constructCdata(const CType *ctype, Value init, int hasInit) {
     CData *cdata = asObj(cdataValue);
     if (ctype->ct == CT_STRUCT || ctype->ct == CT_ARRAY || ctype->ct == CT_UNION) {
         if (!hasInit) return cdataValue;
-        const uint8_t *src = cdataBytes(init, ctype);
+        const uint8_t *src = cdataType(init) == ctype ? cdataPtr(init) : NULL;
         if (src) {
             memcpy(cdata->data, src, ctype->size);
             return cdataValue;
@@ -959,7 +926,7 @@ static Value constructCdata(const CType *ctype, Value init, int hasInit) {
                 }
                 for (uint32_t i = 0; t->node && i <= t->hmask; i++) {
                     Value k = t->node[i].key, v = t->node[i].val;
-                    if (isNil(k) || isNil(v)) continue;
+                    if (isNil(k) || isNil(v) || shadowedHashKey(t, k)) continue;
                     if (!cdataSet(cdata, k, v)) fail(unknown);
                 }
             }

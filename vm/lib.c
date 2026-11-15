@@ -1,18 +1,387 @@
-// lj — the C natives behind the standard library.  openLibs builds the
-// primitive table; src/stdlib/init.lua decides what becomes public.
-
+// lj — the C natives; openLibs builds the primitive table, the stdlib publishes what is public.
+//
+// Phase-5 RBO vm table (private to the opt image; src/opt owns the optimizer, this file its
+// natives).  The opt image (LJ_IMG_OPT, entry src/opt/init.lua) is loaded lazily on the first
+// tierUp with LJ_TIER >= 1, receives vm as its chunk argument and calls vm.onhot(handler).
+//   code/hints(fn)->u32[] 1-based; k(fn)->K[1..nk]; cfb(fn)->Value[1..ncallsites]
+//   proto(fn|proto)->{numparams,isvararg,framesize,nupvals,uvdesc,nested,lines,cols,name,chunk,ncode,nk,recompiles}
+//   rbo(fn)->nil|{code,map,hint,xk,osr,framesize,deopts,prev}
+//   install(fn,code,map,xk,osr,framesize)->true|false,err; the ownership hint
+//   array is allocated zeroed and filled by TGETH/TSETH
+//   natives=[native Value -> id 0..9]; jit=false; onhot(fn); log(s) records the
+//   decline reason for the LJ_JITLOG "rbo fail" line;
+//   layout and rt are empty until phase 6; mcode is absent until phase 6.
+// XK is 0-based (XK[0]=nil; the Lua xk array supplies XK[1..]); map/osr/xk/framesize encoding is
+// in src/ops.lua.  install validates modes/ranges (RBO ops allowed), map length==code length,
+// normal map entries<ncode, XK kinds per op, framesize>=Proto.framesize and <=250, then moves the
+// old Rbo to rboOld.  tierUp calls handler(fn,pc) under pcall with G.tierBusy=1 and sets PF_NOOPT
+// on error; LJ_JITLOG logs "rbo ok/fail <chunk>:<line> [reason]" and
+// "deopt <chunk>:<line> rbopc=<n>"; 32 deopts clear p->rbo, bump recompiles and set
+// p->hot = threshold << recompiles; 3 recompiles set PF_NOOPT.
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "lj.h"
 
-// The old fixed native result bound; retained as a local buffer size, not a
-// result limit (nativeRetCap states the real capacity at each call).
+// Old fixed native result bound; now only a local buffer size (nativeRetCap is authoritative).
 #define LJ_NRET 256
+
+// ---- phase 5: the private vm table used by the RBO image -----------------
 
 Value ljTypeStrs[7];
 Value ljObjTypeName[O_CDV + 1];
+
+static Value u32Array(const uint32_t *a, uint32_t n) {
+    Table *t = newTablePrealloc(n, 0);
+    for (uint32_t i = 0; i < n; i++) tabSet(t, num(i + 1), num(a[i]));
+    return obj(t);
+}
+
+static Value valueArray(const Value *a, uint32_t n) {
+    Table *t = newTablePrealloc(n, 0);
+    for (uint32_t i = 0; i < n; i++) tabSet(t, num(i + 1), a[i]);
+    return obj(t);
+}
+
+static Closure *argClosure(Value v, const char *what) {
+    if (!isKind(v, O_CLO)) fail(what);
+    return (Closure *)asObj(v);
+}
+
+static Proto *argProto(Value v, const char *what) {
+    if (isKind(v, O_CLO)) return ((Closure *)asObj(v))->p;
+    if (isKind(v, O_PRO)) return (Proto *)asObj(v);
+    fail(what);
+}
+
+static Value protoNested(Proto *p);
+
+static Value protoTable(Proto *p) {
+    Table *t = newTablePrealloc(12, 0);
+    tabSet(t, str("numparams"), num(p->numparams));
+    tabSet(t, str("isvararg"), num(p->isvararg));
+    tabSet(t, str("framesize"), num(p->framesize));
+    tabSet(t, str("nupvals"), num(p->nupvals));
+    tabSet(t, str("nk"), num(p->nk));
+    tabSet(t, str("ncode"), num(p->ncode));
+    tabSet(t, str("recompiles"), num(p->recompiles));
+    tabSet(t, str("nested"), p->k ? (Value)protoNested(p) : obj(newTable()));
+    Value uv = NIL;
+    if (p->uvdesc && p->nupvals) {
+        Table *ut = newTablePrealloc(p->nupvals, 0);
+        for (uint32_t i = 0; i < p->nupvals; i++) tabSet(ut, num(i + 1), num(p->uvdesc[i]));
+        uv = obj(ut);
+    }
+    tabSet(t, str("uvdesc"), uv);
+    tabSet(t, str("lines"), p->lines ? u32Array(p->lines, p->ncode) : NIL);
+    tabSet(t, str("cols"), p->cols ? u32Array(p->cols, p->ncode) : NIL);
+    tabSet(t, str("name"), p->name ? obj(p->name) : NIL);
+    tabSet(t, str("chunk"), p->name ? obj(p->name) : NIL);
+    return obj(t);
+}
+
+static Value protoNested(Proto *p) {
+    Table *t = newTablePrealloc(p->nk, 0);
+    uint32_t n = 0;
+    for (uint32_t i = 1; i <= p->nk; i++)
+        if (isKind(p->k[i], O_PRO)) tabSet(t, num(++n), p->k[i]);
+    return obj(t);
+}
+
+static Value rboTable(Proto *p) {
+    Rbo *r = p->rbo;
+    if (!r) return NIL;
+    Table *t = newTablePrealloc(10, 0);
+    tabSet(t, str("code"), u32Array(r->code, r->ncode));
+    tabSet(t, str("map"), u32Array(r->map, r->ncode));
+    tabSet(t, str("hint"), u32Array(r->hint, r->ncode));
+    tabSet(t, str("xk"), r->nxk > 1 ? valueArray(r->xk + 1, r->nxk - 1) : obj(newTable()));
+    tabSet(t, str("osr"), r->osr ? u32Array(r->osr, r->nosr * 2) : obj(newTable()));
+    tabSet(t, str("framesize"), num(r->framesize));
+    tabSet(t, str("deopts"), num(r->deopts));
+    tabSet(t, str("prev"), r->prev ? TRUE : FALSE);
+    return obj(t);
+}
+
+NAT(nativeVmCode) {
+    Proto *p = argClosure(ARG(0), "vm.code expects a function")->p;
+    RET(0, u32Array(p->code, p->ncode));
+    return 1;
+}
+
+NAT(nativeVmHints) {
+    Proto *p = argClosure(ARG(0), "vm.hints expects a function")->p;
+    RET(0, u32Array(p->hint, p->ncode));
+    return 1;
+}
+
+NAT(nativeVmK) {
+    Proto *p = argClosure(ARG(0), "vm.k expects a function")->p;
+    RET(0, p->nk ? valueArray(p->k + 1, p->nk) : obj(newTable()));
+    return 1;
+}
+
+NAT(nativeVmCfb) {
+    Proto *p = argClosure(ARG(0), "vm.cfb expects a function")->p;
+    RET(0, p->ncallsites ? valueArray(p->cfb, p->ncallsites) : obj(newTable()));
+    return 1;
+}
+
+NAT(nativeVmProto) {
+    RET(0, protoTable(argProto(ARG(0), "vm.proto expects a function or proto")));
+    return 1;
+}
+
+NAT(nativeVmRbo) {
+    RET(0, rboTable(argClosure(ARG(0), "vm.rbo expects a function")->p));
+    return 1;
+}
+
+// Return false, err for a rejected RBO without unwinding the optimizer.
+static int installBad(Value *ret, const char *msg) {
+    RET(0, FALSE);
+    RET(1, newStr(msg, (uint32_t)strlen(msg)));
+    return 2;
+}
+
+static uint32_t installLen(Value v, uint32_t limit, const char *what, char *msg, size_t cap) {
+    if (!isKind(v, O_TAB)) { snprintf(msg, cap, "%s is not an array", what); return UINT32_MAX; }
+    double n = tabLen((Table *)asObj(v));
+    if (!(n >= 0.0) || n > (double)limit) { snprintf(msg, cap, "%s length out of range", what); return UINT32_MAX; }
+    return (uint32_t)n;
+}
+
+static int readU32s(Table *t, uint32_t *out, uint32_t n, const char *what,
+                    char *msg, size_t cap) {
+    for (uint32_t i = 0; i < n; i++) {
+        Value v = tabGet(t, num(i + 1));
+        double d = isNum(v) ? asNum(v) : -1;
+        if (!(d >= 0 && d <= 4294967295.0) || (double)(uint32_t)d != d) {
+            snprintf(msg, cap, "vm.install %s[%u] is not a u32", what, i + 1);
+            return 0;
+        }
+        out[i] = (uint32_t)d;
+    }
+    return 1;
+}
+
+NAT(nativeVmInstall) {
+    uint32_t ncode = 0, framesize = 0, nosr = 0;
+    uint32_t *code = NULL, *map = NULL, *hint = NULL, *osr = NULL;
+    Value *xk = NULL;
+    Rbo *nr = NULL;
+    char msg[160];
+    msg[0] = 0;
+    if (!isKind(ARG(0), O_CLO)) return installBad(ret, "vm.install expects a function");
+    Proto *p = ((Closure *)asObj(ARG(0)))->p;
+    // PLAN's signature: fn, code, map, xk, osr, framesize.
+    Value xkA = ARG(3), osrA = ARG(4), fsA = ARG(5);
+    if (!isNum(fsA)) return installBad(ret, "vm.install framesize must be a number");
+    double fdv = asNum(fsA);
+    if (!(fdv >= 1.0 && fdv <= 250.0) || (double)(uint32_t)fdv != fdv)
+        return installBad(ret, "vm.install framesize out of range");
+    framesize = (uint32_t)fdv;
+    if (framesize < p->framesize) return installBad(ret, "vm.install framesize below proto frame");
+    ncode = installLen(ARG(1), 1u << 20, "vm.install code", msg, sizeof msg);
+    if (ncode == UINT32_MAX) return installBad(ret, msg);
+    if (ncode == 0) return installBad(ret, "vm.install empty code");
+    uint32_t mlen = installLen(ARG(2), 1u << 20, "vm.install map", msg, sizeof msg);
+    if (mlen == UINT32_MAX) return installBad(ret, msg);
+    if (mlen != ncode) return installBad(ret, "vm.install map length mismatch");
+    uint32_t xlen = 0;
+    if (!isNil(xkA)) {
+        if (!isKind(xkA, O_TAB)) return installBad(ret, "vm.install xk is not an array");
+        double dn = tabLen((Table *)asObj(xkA));
+        if (dn < 0 || dn > (double)(1u << 20)) return installBad(ret, "vm.install xk length");
+        xlen = (uint32_t)dn;
+    }
+    if (!isNil(osrA)) {
+        uint32_t olen = installLen(osrA, 1u << 20, "vm.install osr", msg, sizeof msg);
+        if (olen == UINT32_MAX) return installBad(ret, msg);
+        if (olen & 1) return installBad(ret, "vm.install osr must hold pairs");
+        nosr = olen / 2;
+    }
+    code = malloc((size_t)ncode * sizeof *code);
+    map = malloc((size_t)ncode * sizeof *map);
+    hint = calloc(ncode, sizeof *hint);
+    nr = calloc(1, sizeof *nr);
+    xk = calloc((size_t)xlen + 1, sizeof *xk);
+    if (nosr) osr = malloc((size_t)nosr * 2 * sizeof *osr);
+    if (!code || !map || !hint || !nr || !xk || (nosr && !osr)) {
+        snprintf(msg, sizeof msg, "out of memory");
+        goto reject;
+    }
+    if (!readU32s((Table *)asObj(ARG(1)), code, ncode, "code", msg, sizeof msg) ||
+        !readU32s((Table *)asObj(ARG(2)), map, ncode, "map", msg, sizeof msg))
+        goto reject;
+
+    xk[0] = NIL;
+    if (xlen) {
+        Table *xt = (Table *)asObj(xkA);
+        for (uint32_t i = 1; i <= xlen; i++) xk[i] = tabGet(xt, num(i));
+    }
+    if (nosr) {
+        Table *ot = (Table *)asObj(osrA);
+        uint32_t prevBase = 0, prevRbo = 0;
+        for (uint32_t i = 0; i < nosr; i++) {
+            Value bv = tabGet(ot, num(i * 2 + 1)), rv = tabGet(ot, num(i * 2 + 2));
+            if (!isNum(bv) || !isNum(rv) || asNum(bv) < 0 || asNum(rv) < 0 ||
+                asNum(bv) >= (double)ncode || asNum(rv) >= (double)ncode ||
+                (double)(uint32_t)asNum(bv) != asNum(bv) ||
+                (double)(uint32_t)asNum(rv) != asNum(rv) ||
+                (i && ((uint32_t)asNum(bv) <= prevBase || (uint32_t)asNum(rv) <= prevRbo))) {
+                snprintf(msg, sizeof msg, "vm.install bad osr pair %u", i + 1);
+                goto reject;
+            }
+            prevBase = (uint32_t)asNum(bv);
+            prevRbo = (uint32_t)asNum(rv);
+            osr[i * 2] = prevBase;
+            osr[i * 2 + 1] = prevRbo;
+        }
+    }
+    nr->code = code;
+    nr->map = map;
+    nr->hint = hint;
+    nr->ncode = ncode;
+    nr->xk = xk;
+    nr->nxk = xlen + 1;
+    nr->osr = osr;
+    nr->nosr = nosr;
+    nr->framesize = framesize;
+    if (verifyRbo(p, nr, msg, sizeof msg) < 0) goto reject;
+    code = NULL; map = NULL; hint = NULL; xk = NULL; osr = NULL;
+    Rbo *old = p->rbo;
+    if (old) {
+        old->prev = p->rboOld;
+        p->rboOld = old;
+    }
+    p->rbo = nr;
+    nr = NULL;
+    RET(0, TRUE);
+    return 1;
+reject:
+    free(code); free(map); free(hint); free(xk); free(osr); free(nr);
+    return installBad(ret, msg[0] ? msg : "vm.install rejected");
+}
+
+NAT(nativeVmOnhot) {
+    (void)ret;
+    G.optHook = ARG(0);
+    return 0;
+}
+
+NAT(nativeVmLog) {
+    (void)ret;
+    Str *s = checkStr(ARG(0), "vm.log expects a string");
+    G.optLog = obj(s);
+    return 0;
+}
+
+static int nativeStringSub(Value *args, int nargs, Value *ret);
+static int nativeStringByte(Value *args, int nargs, Value *ret);
+
+// Intrinsic recognition: callers prove the callee syntactically; the handler
+// checks identity again before skipping the CALL machinery.
+int ljRboIntrinsic(int id, Value *args, int nargs, Value *ret) {
+    switch (id) {
+    case 0: {  // string.byte(s, i)
+        if (nargs < 1 || !isKind(args[0], O_STR)) return -1;
+        if (nargs > 1 && !isNil(args[1]) && !isNum(args[1])) return -1;
+        int cap = G.nativeRetCap;
+        G.nativeRetCap = 1;
+        int got = nativeStringByte(args, nargs, ret);
+        G.nativeRetCap = cap;
+        if (!got) ret[0] = NIL;
+        return 1;
+    }
+    case 1: case 2: case 3: {  // math.floor/ceil/sqrt
+        if (nargs < 1 || !isNum(args[0])) return -1;
+        double x = asNum(args[0]);
+        ret[0] = num(id == 1 ? floor(x) : id == 2 ? ceil(x) : sqrt(x));
+        return 1;
+    }
+    case 4: {  // math.abs
+        if (nargs < 1 || !isNum(args[0])) return -1;
+        double x = asNum(args[0]);
+        ret[0] = num(x < 0 ? -x : x);
+        return 1;
+    }
+    case 5: case 6: {  // math.min/max(x, y)
+        if (nargs != 2 || !isNum(args[0]) || !isNum(args[1])) return -1;
+        double x = asNum(args[0]), y = asNum(args[1]);
+        ret[0] = num(id == 5 ? (y < x ? y : x) : (y > x ? y : x));
+        return 1;
+    }
+    case 7:  // type(v)
+        if (nargs < 1) return -1;
+        ret[0] = ljTypeName(args[0]);
+        return 1;
+    case 8: {  // string.sub(s, i, j)
+        if (nargs < 1 || !isKind(args[0], O_STR)) return -1;
+        if (nargs > 1 && !isNil(args[1]) && !isNum(args[1])) return -1;
+        if (nargs > 2 && !isNil(args[2]) && !isNum(args[2])) return -1;
+        if (nargs > 1 && asNum(args[1]) != asNum(args[1])) return -1;
+        if (nargs > 2 && asNum(args[2]) != asNum(args[2])) return -1;
+        nativeStringSub(args, nargs, ret);
+        return 1;
+    }
+    case 9: {  // select('#', ...)
+        if (nargs < 1 || !isKind(args[0], O_STR)) return -1;
+        Str *s = (Str *)asObj(args[0]);
+        if (s->len != 1 || s->data[0] != '#') return -1;
+        ret[0] = num((double)(nargs - 1));
+        return 1;
+    }
+    default: return -1;
+    }
+}
+
+// The value -> id map for intrinsic identity (also captured in G.intrFns).
+void ljBuildNatives(Value vm) {
+    if (!isKind(vm, O_TAB) || !isKind(G.globals, O_TAB)) return;
+    Table *vmt = (Table *)asObj(vm);
+    Table *nats = newTable();
+    tabSet(vmt, str("natives"), obj(nats));
+    Table *gl = (Table *)asObj(G.globals);
+    Value sv = tabGet(gl, str("string")), mv = tabGet(gl, str("math"));
+    Table *st = isKind(sv, O_TAB) ? (Table *)asObj(sv) : NULL;
+    Table *mt = isKind(mv, O_TAB) ? (Table *)asObj(mv) : NULL;
+    Value fns[10];
+    fns[0] = st ? tabGet(st, str("byte")) : NIL;
+    fns[1] = mt ? tabGet(mt, str("floor")) : NIL;
+    fns[2] = mt ? tabGet(mt, str("ceil")) : NIL;
+    fns[3] = mt ? tabGet(mt, str("sqrt")) : NIL;
+    fns[4] = mt ? tabGet(mt, str("abs")) : NIL;
+    fns[5] = mt ? tabGet(mt, str("min")) : NIL;
+    fns[6] = mt ? tabGet(mt, str("max")) : NIL;
+    fns[7] = tabGet(gl, str("type"));
+    fns[8] = st ? tabGet(st, str("sub")) : NIL;
+    fns[9] = tabGet(gl, str("select"));
+    for (int i = 0; i < 10; i++) {
+        G.intrFns[i] = fns[i];
+        if (!isNil(fns[i])) tabSet(nats, fns[i], num(i));
+    }
+}
+
+Value ljOpenVmTable(void) {
+    Table *vm = newTablePrealloc(12, 0);
+    tabSet(vm, str("code"), obj(newNative(nativeVmCode)));
+    tabSet(vm, str("hints"), obj(newNative(nativeVmHints)));
+    tabSet(vm, str("k"), obj(newNative(nativeVmK)));
+    tabSet(vm, str("cfb"), obj(newNative(nativeVmCfb)));
+    tabSet(vm, str("proto"), obj(newNative(nativeVmProto)));
+    tabSet(vm, str("rbo"), obj(newNative(nativeVmRbo)));
+    tabSet(vm, str("install"), obj(newNative(nativeVmInstall)));
+    tabSet(vm, str("onhot"), obj(newNative(nativeVmOnhot)));
+    tabSet(vm, str("log"), obj(newNative(nativeVmLog)));
+    tabSet(vm, str("natives"), obj(newTable()));
+    tabSet(vm, str("jit"), FALSE);
+    tabSet(vm, str("layout"), obj(newTable()));
+    tabSet(vm, str("rt"), obj(newTable()));
+    G.vmTable = obj(vm);
+    return G.vmTable;
+}
 
 NAT(nativeType) {
     RET(0, ljTypeName(ARG(0)));
@@ -75,6 +444,19 @@ NAT(nativeTonumber) {
     return 1;
 }
 
+// The next live hash node at or after `slot`; writes key/value to ret.
+static int nextHashNode(Table *t, uint32_t slot, Value *ret) {
+    for (; slot <= t->hmask; slot++) {
+        Node *n = &t->node[slot];
+        if (isNil(n->key) || isNil(n->val) || shadowedHashKey(t, n->key)) continue;
+        ret[0] = n->key;
+        ret[1] = n->val;
+        return 2;
+    }
+    ret[0] = NIL;
+    return 1;
+}
+
 // next(t, k): array part, then hash slots, skipping nil-valued entries.
 NAT(nativeNext) {
     Table *t = checkTab(ARG(0), "next expects a table");
@@ -87,16 +469,8 @@ NAT(nativeNext) {
             at = ai;
         } else {
             if (!t->node) { RET(0, NIL); return 1; }
-            uint32_t slot = (uint32_t)(findNode(t->node, t->hmask, normKey(k)) - t->node) + 1;
-            for (; slot <= t->hmask; slot++) {
-                Node *n = &t->node[slot];
-                if (isNil(n->key) || isNil(n->val)) continue;
-                RET(0, n->key);
-                RET(1, n->val);
-                return 2;
-            }
-            RET(0, NIL);
-            return 1;
+            uint32_t slot = (uint32_t)(findNode(t->node, t->hmask, normKey(k)) - t->node);
+            return nextHashNode(t, slot + 1, ret);
         }
     }
     for (; at < t->asize; at++) {
@@ -105,15 +479,7 @@ NAT(nativeNext) {
         RET(1, t->arr[at]);
         return 2;
     }
-    if (t->node) {
-        for (uint32_t slot = 0; slot <= t->hmask; slot++) {
-            Node *n = &t->node[slot];
-            if (isNil(n->key) || isNil(n->val)) continue;
-            RET(0, n->key);
-            RET(1, n->val);
-            return 2;
-        }
-    }
+    if (t->node) return nextHashNode(t, 0, ret);
     RET(0, NIL);
     return 1;
 }
@@ -278,6 +644,22 @@ static void concatAppend(char **buf, uint64_t *len, uint64_t *cap, const char *s
     }
     memcpy(*buf + *len, src, n);
     *len += n;
+}
+
+// Append one table.concat element; non-strings format into elemBuf (32 bytes).
+static inline __attribute__((always_inline))
+void concatElement(char **buf, uint64_t *len, uint64_t *cap, Value v, char *elemBuf) {
+    const char *elem;
+    uint32_t elemLength;
+    if (isKind(v, O_STR)) {
+        Str *s = (Str *)asObj(v);
+        elem = s->data;
+        elemLength = s->len;
+    } else {
+        elem = toStr(v, elemBuf, &elemLength);
+        if (elemLength >= 32) elemLength = 31;
+    }
+    concatAppend(buf, len, cap, elem, elemLength);
 }
 
 // Pattern scans for the Lua matcher; class ranges arrive packed as byte pairs.
@@ -492,25 +874,13 @@ NAT(nativeTableConcat) {
     char *out = malloc((size_t)capacity);
     if (!out) fail("out of memory");
     char elemBuf[32];
-    Value v;
     if (first >= 1 && last >= first && last <= (double)t->asize &&
         first == floor(first) && last == floor(last)) {
         uint32_t i = (uint32_t)first, end = (uint32_t)last;
         for (; i <= end; i++) {
             if (i != (uint32_t)first && separatorLength)
                 concatAppend(&out, &length, &capacity, separator, separatorLength);
-            v = t->arr[i - 1];
-            const char *elem;
-            uint32_t elemLength;
-            if (isKind(v, O_STR)) {
-                Str *s = (Str *)asObj(v);
-                elem = s->data;
-                elemLength = s->len;
-            } else {
-                elem = toStr(v, elemBuf, &elemLength);
-                if (elemLength >= (uint32_t)sizeof elemBuf) elemLength = sizeof elemBuf - 1;
-            }
-            concatAppend(&out, &length, &capacity, elem, elemLength);
+            concatElement(&out, &length, &capacity, t->arr[i - 1], elemBuf);
         }
     } else {
         double index = first;
@@ -518,18 +888,7 @@ NAT(nativeTableConcat) {
             for (;;) {
                 if (index != first && separatorLength)
                     concatAppend(&out, &length, &capacity, separator, separatorLength);
-                v = tabGet(t, num(index));
-                const char *elem;
-                uint32_t elemLength;
-                if (isKind(v, O_STR)) {
-                    Str *s = (Str *)asObj(v);
-                    elem = s->data;
-                    elemLength = s->len;
-                } else {
-                    elem = toStr(v, elemBuf, &elemLength);
-                    if (elemLength >= (uint32_t)sizeof elemBuf) elemLength = sizeof elemBuf - 1;
-                }
-                concatAppend(&out, &length, &capacity, elem, elemLength);
+                concatElement(&out, &length, &capacity, tabGet(t, num(index)), elemBuf);
                 index += 1;
                 if (!(index <= last)) break;
             }
@@ -560,6 +919,7 @@ NAT(nativeTableClone) {
     if (t->node) {
         for (uint32_t i = 0; i <= t->hmask; i++) {
             if (isNil(t->node[i].key) || isNil(t->node[i].val)) continue;
+            if (shadowedHashKey(t, t->node[i].key)) continue;
             tabSet(copy, t->node[i].key, t->node[i].val);
         }
     }
@@ -721,5 +1081,6 @@ Value openLibs(void) {
     Value arch = str("wasm32");
 #endif
     tabSet((Table *)asObj(ffiLib), str("arch"), arch);
+    ljOpenVmTable();
     return obj(prims);
 }

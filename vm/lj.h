@@ -11,23 +11,13 @@
 
 #include "platform.h"
 
-// Boundary asserts are opt-in (-DLJ_VALUE_ASSERTS=1); default off.
-#ifndef LJ_VALUE_ASSERTS
-#define LJ_VALUE_ASSERTS 0
-#endif
-
 #define LJ_STACK      (1u << 20)   // total register stack slots
 #define LJ_MAXFRAMES  65536        // interpreted frames
 #define LJ_HOT_DEFAULT  200
+// Collect type/call feedback only in the last stretch before tier-up.  A huge
+// LJ_HOT ("never tier") then costs no feedback work on the interpreter path.
+#define LJ_FEEDBACK_WINDOW 4096
 #define LJ_HOT2_DEFAULT 2000
-
-// The JIT is x86-64 SysV only.  Phase 2 has no machine-code backend; the macro
-// exists so tierUp and the stdlib can ask.
-#if defined(__x86_64__) && (defined(__linux__) || defined(__APPLE__))
-#define LJ_JIT 1
-#else
-#define LJ_JIT 0
-#endif
 
 typedef uint64_t Value;
 
@@ -67,23 +57,8 @@ static inline double numCanonicalDouble(double d) {
     return ljIsNaN(d) ? asNum(NUM_CANON_NAN) : d;
 }
 
-static inline bool ljValueValid(Value v) {
-    if (isNum(v)) return !ljIsNaN(asNum(v)) || v == NUM_CANON_NAN;
-    if (v == NIL || v == FALSE || v == TRUE) return true;
-    return isObj(v) && asObj(v) != NULL;
-}
-
-#if LJ_VALUE_ASSERTS
-#include <assert.h>
-#define LJ_VALUE_ASSERT(v) assert(ljValueValid(v))
-#else
-#define LJ_VALUE_ASSERT(v) ((void)0)
-#endif
-
 static inline Value numCanonical(double d) {
-    Value v = num(numCanonicalDouble(d));
-    LJ_VALUE_ASSERT(v);
-    return v;
+    return num(numCanonicalDouble(d));
 }
 
 enum {
@@ -97,7 +72,6 @@ typedef struct GCHead {
     uint8_t kind;      // O_*
     uint8_t mark;      // sticky epoch mark (0 = young, gcEpoch = old)
     uint8_t flags;     // GCF_*
-    uint8_t extra;     // spare
     uint32_t aux;      // large-object requested size
 } GCHead;
 
@@ -110,7 +84,7 @@ _Static_assert(sizeof(GCHead) == 8, "GCHead is 8 bytes");
         GCHead head; \
         GCHead gc; \
         struct { \
-            uint8_t kind, mark, flags, extra; \
+            uint8_t kind, mark, flags; \
             uint32_t aux; \
         }; \
     }
@@ -166,7 +140,21 @@ typedef struct Proto {
     struct Rbo *rbo, *rboOld;
 } Proto;
 
-enum { PF_NOOPT = 1, PF_HASFNEW = 2 };
+enum { PF_NOOPT = 1 };
+
+// An installed RBO program.  Owned by its Proto: retired versions stay on
+// `prev`/Proto.rboOld while frames may still run them, and are freed with the Proto.
+struct Rbo {
+    uint32_t *code, *map, *hint;
+    uint32_t ncode;            // code words, including wide payload words
+    Value *xk;
+    uint32_t nxk;              // XK[0] is NIL
+    uint32_t *osr;             // flat baseline-body-start, rbo-entry pairs
+    uint32_t nosr;
+    uint32_t framesize;
+    uint32_t deopts;
+    struct Rbo *prev;
+};
 
 typedef struct Upval {
     OBJ_HEADER;
@@ -183,7 +171,7 @@ typedef struct Closure {
 
 typedef int (*NativeFn)(Value *args, int nargs, Value *ret);
 
-typedef struct { OBJ_HEADER; NativeFn fn; uint8_t nflags; } Native;
+typedef struct { OBJ_HEADER; NativeFn fn; } Native;
 
 // A bound foreign function: resolved at bind time.
 typedef struct {
@@ -220,19 +208,11 @@ typedef struct {
     uint8_t data[];
 } CData;
 
-enum {
-    CDREF_READONLY = 1,
-    CDREF_EXTERNAL = 2,
-    CDREF_ARRAY    = 4,
-    CDREF_FIELD    = 8
-};
-
 typedef struct {
     OBJ_HEADER;
     const CType *ct;
     Value owner;
     uint8_t *ptr;
-    uint8_t rflags;
 } CDataRef;
 
 static inline bool isCdata(Value v) {
@@ -251,6 +231,8 @@ typedef struct Frame {
     Value *func;
     int32_t nres;      // requested results; -1 = all
     uint8_t inrbo;
+    uint32_t framesize; // effective register file for this frame
+    struct Rbo *rbo;   // the RBO this frame executes while inrbo; may be retired
 } Frame;
 
 typedef struct GState {
@@ -264,13 +246,19 @@ typedef struct GState {
     Upval *openupval;            // sorted by stack address, descending
     Value nextFn, ipairsAux, compilerFn;
 
+    Value vmTable, optHook, optLog;  // private optimizer interface
+    Value intrFns[10];               // native identity per INTR id
+    int optState;                    // 0 unloaded, 1 loaded, 2 disabled
+
     jmp_buf *errJmp;
     Value errValue;
 
     int callDepth;
-    int nativeRetCap;            // result capacity at the current native call
+    int nativeRetCap;                // result capacity at the current native call
+    int tierPaused;                  // no tier-up while an image initializes
     int tier, hot, hot2, jitLog;
     int tierBusy;
+    int feedback;                    // collect hints/cfb: only near tier-up
 } GState;
 
 extern GState G;
@@ -360,6 +348,12 @@ static inline bool arrayKey(Value k, uint32_t *out) {
     return true;
 }
 
+// True when the array part owns `k`; a hash node with that key is stale.
+static inline bool shadowedHashKey(Table *t, Value k) {
+    uint32_t ai;
+    return arrayKey(k, &ai) && ai <= t->asize;
+}
+
 static inline uint32_t hashValue(Value k) {
     if (isKind(k, O_STR)) return ((Str *)asObj(k))->hash;
     uint64_t x = k;
@@ -376,10 +370,7 @@ static inline Node *findNode(Node *node, uint32_t hmask, Value k) {
 
 static inline Value tabGetRaw(Table *t, Value k) {
     uint32_t i;
-    if (arrayKey(k, &i) && i <= t->asize) {
-        Value v = t->arr[i - 1];
-        if (!isNil(v)) return v;
-    }
+    if (arrayKey(k, &i) && i <= t->asize) return t->arr[i - 1];
     if (!t->node || isNil(k)) return NIL;
     return findNode(t->node, t->hmask, normKey(k))->val;
 }
@@ -415,8 +406,13 @@ Upval *findUpval(Value *slot);
 void closeUpvals(Value *level);
 int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres);
 int interpLoop(int baseFrames);
-void interpMarkRoots(void);
 void tierUp(Proto *p, const uint32_t *pc);
+int verifyRbo(Proto *p, Rbo *r, char *msg, size_t cap);
+Value ljOpenVmTable(void);
+void ljBuildNatives(Value vm);
+int ljRboIntrinsic(int id, Value *args, int nargs, Value *ret);
+// main.c: loads the RBO bundle on first tier-up; sets G.optState.
+void loadOptBundle(void);
 
 int call(Value fn, Value *args, int nargs, Value *ret, int nres);
 int callBound(Value fn, Value *args, int nargs, Value *ret, int nres, int cap);
@@ -466,6 +462,5 @@ void ljScratchRestore(size_t depth);
 static inline Native *newNative(NativeFn fn) {
     Native *n = gcAlloc(sizeof(Native), O_NAT);
     n->fn = fn;
-    n->nflags = 0;
     return n;
 }

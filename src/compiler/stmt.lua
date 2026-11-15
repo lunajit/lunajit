@@ -51,14 +51,9 @@ end
 -- Locals and assignment
 -- ============================================================================
 
-local function localNames(vars)
-	local names = {}
-	for i, var in ipairs(vars) do names[i] = var.value end
-	return names
-end
-
 local function compileLocal(f, stmt)
-	local names = localNames(stmt.vars)
+	local names = {}
+	for i, var in ipairs(stmt.vars) do names[i] = var.value end
 	f:checkNoConstShadow(names)
 	local count = #names
 	local base = f:allocN(count)
@@ -87,9 +82,6 @@ local function compileStore(f, target, valReg)
 		local name = target.value
 		local localVar = f:localOf(name)
 		if localVar then
-			if localVar.const or localVar.loop then
-				error("cannot assign to const variable '" .. name .. "'", 0)
-			end
 			if localVar.reg ~= valReg then f.p:emit("MOV", localVar.reg, 0, valReg) end
 			return
 		end
@@ -376,8 +368,6 @@ local function compileReturn(f, stmt)
 	expr.compileExprList(f, exprs, base, count, true)
 	if multi then
 		f.p:emit("RET", base, 0, 0)
-	elseif count == 1 then
-		f.p:emit("RET1", base, 0, 0)
 	else
 		f.p:emit("RET", base, 0, count + 1)
 	end

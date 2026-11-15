@@ -29,6 +29,25 @@ static Value *allocArray(uint32_t cap) {
     return arr;
 }
 
+static void dropCoveredHashValues(Table *t, uint32_t upTo);
+
+// Grow the array part to hold `need` (the callers check need > t->acap),
+// doubling from the current capacity.
+static inline __attribute__((always_inline)) void arrayReserve(Table *t, uint32_t need) {
+    uint32_t cap = t->acap ? t->acap : 1;
+    while (cap < need) {
+        if (cap > UINT32_MAX / 2) fail("table too large");
+        cap *= 2;
+    }
+    Value *arr = realloc(t->arr, (size_t)cap * sizeof(Value));
+    if (!arr) fail("out of memory");
+    gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
+    if (!t->acap) gcSideOwnerAdd(t);
+    t->arr = arr;
+    t->acap = cap;
+    if (t->node) dropCoveredHashValues(t, t->asize);
+}
+
 Table *newTable(void) {
     Table *t = gcAlloc(sizeof(Table), O_TAB);
     t->tflags = t->mmabsent = 0;
@@ -59,21 +78,17 @@ Table *newTablePrealloc(uint32_t arrayHint, uint32_t hashHint) {
 
 Value tabGet(Table *t, Value k) {
     uint32_t i;
-    if (arrayKey(k, &i) && i <= t->asize) {
-        Value v = t->arr[i - 1];
-        if (!isNil(v)) return v;
-    }
+    if (arrayKey(k, &i) && i <= t->asize) return t->arr[i - 1];
     if (!t->node || isNil(k)) return NIL;
     return findNode(t->node, t->hmask, normKey(k))->val;
 }
 
 static bool tabHas(Table *t, Value k) {
     uint32_t ai;
-    if (arrayKey(k, &ai)) {
-        if (ai <= t->asize) return true;
-        if (!t->node || isNil(k)) return false;
-        return !isNil(findNode(t->node, t->hmask, normKey(k))->key);
-    }
+    // An in-range integer key counts as present even over a hole: sealed
+    // tables reject only *new* fields, and the hole is still part of the key
+    // space the array border reserves.
+    if (arrayKey(k, &ai) && ai <= t->asize) return true;
     if (!t->node || isNil(k)) return false;
     return !isNil(findNode(t->node, t->hmask, normKey(k))->key);
 }
@@ -82,6 +97,23 @@ static void dropAbsentCache(Table *t, Value key) {
     if (isKind(key, O_STR)) {
         Str *s = (Str *)asObj(key);
         if (s->len >= 2 && s->data[0] == '_' && s->data[1] == '_') t->mmabsent = 0;
+    }
+}
+
+static void clearNodeValue(Table *t, Node *n) {
+    if (!isNil(n->val)) tableStore(t, &n->val, NIL);
+}
+
+// Drop live values for numeric hash keys now inside the array border.  Only
+// slow paths that extend the border or rebuild the hash call this; the node
+// keys stay as tombstones so linear probing remains valid.
+static void dropCoveredHashValues(Table *t, uint32_t upTo) {
+    if (!t->node) return;
+    for (uint32_t i = 0; i <= t->hmask; i++) {
+        Value k = t->node[i].key;
+        if (isNil(k) || isNil(t->node[i].val)) continue;
+        uint32_t ai;
+        if (arrayKey(k, &ai) && ai <= upTo) clearNodeValue(t, &t->node[i]);
     }
 }
 
@@ -102,27 +134,21 @@ void tabSet(Table *t, Value key, Value v) {
         if (t->node) {
             Node *s = findNode(t->node, t->hmask, key);
             if (!isNil(s->key)) {
-                tableStore(t, &s->val, v);
-                if (key == mmName[MM_INDEX]) t->mmindex = v;
-                return;
+                // A non-nil append moves the key into the array part, which
+                // then owns it; the hash node stays as an inert tombstone.
+                if (ai == t->asize + 1 && !isNil(v)) clearNodeValue(t, s);
+                else {
+                    tableStore(t, &s->val, v);
+                    if (key == mmName[MM_INDEX]) t->mmindex = v;
+                    return;
+                }
             }
         }
         if (ai == t->asize + 1 && !isNil(v)) {
-            if (ai > t->acap) {
-                uint32_t cap = t->acap ? t->acap : 1;
-                while (cap < ai) {
-                    if (cap > UINT32_MAX / 2) fail("table too large");
-                    cap *= 2;
-                }
-                Value *arr = realloc(t->arr, (size_t)cap * sizeof(Value));
-                if (!arr) fail("out of memory");
-                gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
-                if (!t->acap) gcSideOwnerAdd(t);
-                t->arr = arr;
-                t->acap = cap;
-            }
+            if (ai > t->acap) arrayReserve(t, ai);
             tableStore(t, &t->arr[ai - 1], v);
             t->asize = ai;
+            if (t->node) dropCoveredHashValues(t, ai);
             return;
         }
     }
@@ -133,10 +159,24 @@ void tabSet(Table *t, Value key, Value v) {
         uint32_t ncap = cap ? cap * 2 : 8;
         if (ncap > UINT32_MAX / 2) fail("table too large");
         Node *nodes = allocNodes(ncap);
+        uint32_t live = 0;
         if (t->node) {
-            for (uint32_t i = 0; i <= t->hmask; i++) {
-                if (isNil(t->node[i].key) || isNil(t->node[i].val)) continue;
-                *findNode(nodes, ncap - 1, t->node[i].key) = t->node[i];
+            // Copy live nodes.  With an array border, numeric keys inside it
+            // are dead: the array slot is authoritative, so drop them here
+            // instead of carrying the value forward.
+            if (t->asize == 0) {
+                for (uint32_t i = 0; i <= t->hmask; i++) {
+                    if (isNil(t->node[i].key) || isNil(t->node[i].val)) continue;
+                    *findNode(nodes, ncap - 1, t->node[i].key) = t->node[i];
+                    live++;
+                }
+            } else {
+                for (uint32_t i = 0; i <= t->hmask; i++) {
+                    if (isNil(t->node[i].key) || isNil(t->node[i].val)) continue;
+                    if (shadowedHashKey(t, t->node[i].key)) continue;
+                    *findNode(nodes, ncap - 1, t->node[i].key) = t->node[i];
+                    live++;
+                }
             }
             gcSideFree((size_t)cap * sizeof(Node));
             free(t->node);
@@ -145,9 +185,7 @@ void tabSet(Table *t, Value key, Value v) {
         }
         t->node = nodes;
         t->hmask = ncap - 1;
-        t->hcount = 0;
-        for (uint32_t i = 0; i <= t->hmask; i++)
-            if (!isNil(t->node[i].key)) t->hcount++;
+        t->hcount = live;
     }
     Node *s = findNode(t->node, t->hmask, k);
     if (isNil(s->key)) { tableStore(t, &s->key, k); t->hcount++; }
@@ -163,6 +201,7 @@ void tabSetListPrefix(Table *t, const Value *src, int n, int stride) {
     }
     for (int j = 0; j < n; j++) tableStore(t, &t->arr[j], src[j * stride]);
     if ((uint32_t)n > t->asize) t->asize = (uint32_t)n;
+    if (t->node) dropCoveredHashValues(t, t->asize);
 }
 
 // SETLIST writes a constructor batch; unlike tabSet, a nil in the middle
@@ -174,24 +213,13 @@ void tabSetList(Table *t, uint32_t start, const Value *src, int n, int stride) {
     if (start < 1) fail("bad SETLIST start index");
     uint64_t lastIdx = (uint64_t)start + count - 1;
     if (lastIdx > UINT32_MAX) fail("table too large");
-    if (lastIdx > t->acap) {
-        uint32_t cap = t->acap ? t->acap : 1;
-        while (cap < lastIdx) {
-            if (cap > UINT32_MAX / 2) fail("table too large");
-            cap *= 2;
-        }
-        Value *arr = realloc(t->arr, (size_t)cap * sizeof(Value));
-        if (!arr) fail("out of memory");
-        gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
-        if (!t->acap) gcSideOwnerAdd(t);
-        t->arr = arr;
-        t->acap = cap;
-    }
+    if (lastIdx > t->acap) arrayReserve(t, (uint32_t)lastIdx);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t idx = start + i;   // 1-based index
         tableStore(t, &t->arr[idx - 1], src[i * stride]);
     }
     if ((uint32_t)lastIdx > t->asize) t->asize = (uint32_t)lastIdx;
+    if (t->node) dropCoveredHashValues(t, t->asize);
 }
 
 double tabLen(Table *t) {

@@ -1,5 +1,3 @@
--- Only the primitives table is needed now: the ffi/buffer arguments init.lua still passes are a leftover of the Lua
--- concat that moved into C.
 local raw = ...
 table = {
 	unpack = unpack,

@@ -58,7 +58,7 @@ local MULTI_PUNCT = {
 local PUNCT_CHARS = "{}[]();,*=:+-/%&|^~!<>?#."
 local SINGLE_PUNCT = {}
 for i = 1, #PUNCT_CHARS do SINGLE_PUNCT[sub(PUNCT_CHARS, i, i)] = true end
-local function posOf(tok, ctx)
+local function posOf(tok)
 	local where = " at line " .. tok.line .. ", column " .. tok.col
 	if tok.kind == "eof" then return where .. " (at end of input)" end
 	return where .. " (near '" .. tostring(tok.value) .. "')"
@@ -151,7 +151,7 @@ local Registry = {}; Registry.__index = Registry
 local function display(d) return d.display or d.canon end
 function Registry:err(msg, tok)
 	local text = (self.ctx or "ffi.compat") .. ": " .. msg
-	if tok then text = text .. posOf(tok, self.ctx) end
+	if tok then text = text .. posOf(tok) end
 	error(text, 0)
 end
 function Registry:whereOf(tok)
@@ -166,21 +166,18 @@ function Registry:newDesc(canon, kind, props)
 end
 function Registry:initBuiltins()
 	local ffi = self.ffi
-	local sizes = { f32 = 4, f64 = 8, i8 = 1, u8 = 1, i16 = 2, u16 = 2, i32 = 4, u32 = 4, i64 = 8, u64 = 8 }
+	-- size is also the alignment, except for the two non-numeric builtins.
+	local sizes = {
+		f32 = 4, f64 = 8, i8 = 1, u8 = 1, i16 = 2, u16 = 2, i32 = 4, u32 = 4, i64 = 8, u64 = 8,
+		void = 0, bool = 1,
+	}
 	for name, size in next, sizes do
-		local d = self:newDesc(name, "builtin",
-			{ ffiName = name, ctype = ffi[name], size = size, align = size, display = name })
+		local d = self:newDesc(name, "builtin", { ffiName = name, ctype = ffi[name], size = size,
+			align = name == "void" and 1 or size, display = name })
 		self.builtin[name] = d
 		self.descByCtype[d.ctype] = d
 	end
-	local void = self:newDesc("void", "builtin",
-		{ ffiName = "void", ctype = ffi.void, size = 0, align = 1, display = "void" })
-	self.builtin.void = void
-	self.descByCtype[ffi.void] = void
-	local bool = self:newDesc("bool", "builtin",
-		{ ffiName = "bool", ctype = ffi.bool, size = 1, align = 1, display = "bool" })
-	self.builtin.bool = bool
-	self.descByCtype[ffi.bool] = bool
+	local void = self.builtin.void
 	-- The unrefined ffi.ptr type has no C spelling (C pointers have a base).
 	self.genericPtr = self:newDesc("<generic ptr>", "ptr",
 		{ base = void, size = self.ptrSize, align = self.ptrSize, display = "void *", ctype = ffi.ptr })

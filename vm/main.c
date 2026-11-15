@@ -10,8 +10,10 @@ extern const unsigned char LJ_IMG_STDLIB[];
 extern const uint32_t LJ_IMG_STDLIB_LEN;
 extern const unsigned char LJ_IMG_COMPILER[];
 extern const uint32_t LJ_IMG_COMPILER_LEN;
+extern const unsigned char LJ_IMG_OPT[];
+extern const uint32_t LJ_IMG_OPT_LEN;
 
-static int loadingBundle;
+static int loadingBundle, loadingOpt;
 
 static uint8_t *readAll(FILE *f, size_t *outLen) {
     size_t cap = 1 << 16, len = 0;
@@ -41,9 +43,13 @@ static int envInt(const char *name, int fallback) {
     return (int)v;
 }
 
-// Run one image (or source through the embedded compiler).
+// Run one image (or source through the embedded compiler).  Bootstrap images
+// run before the stdlib's globals exist, so `paused` keeps their own hot loops
+// from installing RBO mid-load.
 static int runImage(const uint8_t *data, size_t size, const char *name,
-                    Value *args, int nargs, Value *ret) {
+                    Value *args, int nargs, Value *ret, int paused) {
+    int savedTierPaused = G.tierPaused;
+    if (paused) G.tierPaused = 1;
     Value bc = NIL;
     Value err = NIL;
     if (size < 4 || memcmp(data, "ljb4", 4) != 0) {
@@ -61,21 +67,51 @@ static int runImage(const uint8_t *data, size_t size, const char *name,
     Closure *cl = newClosure(proto);
     int n = call(obj(cl), args, nargs, ret, 1);
     (void)keepBc;
+    G.tierPaused = savedTierPaused;
     return n;
-}
-
-static int runEmbedded(const uint8_t *data, size_t size, const char *name,
-                       Value *args, int nargs, Value *ret) {
-    return runImage(data, size, name, args, nargs, ret);
 }
 
 void loadCompilerBundle(void) {
     if (!isNil(G.compilerFn) || loadingBundle) return;
     loadingBundle = 1;
     Value ret = NIL;
-    runEmbedded(LJ_IMG_COMPILER, (size_t)LJ_IMG_COMPILER_LEN, "<compiler>", NULL, 0, &ret);
+    runImage(LJ_IMG_COMPILER, (size_t)LJ_IMG_COMPILER_LEN, "<compiler>", NULL, 0, &ret, 1);
     if (!isNil(ret)) G.compilerFn = ret;
     loadingBundle = 0;
+}
+
+// First tier-up: build the native identity map, then run the opt bundle with
+// the vm table as its argument.  The hook it installs via vm.onhot arms RBO.
+// Runs inside tierUp's protected call, so a broken bundle disables tiering.
+void loadOptBundle(void) {
+    if (G.optState || loadingOpt) return;
+    G.optState = 2;  // stay disabled unless the bundle installs a hook
+    loadingOpt = 1;
+    jmp_buf jb, *prev = G.errJmp;
+    Value *savedTop = G.top;
+    Frame *savedFrame = G.frame;
+    int savedFrames = G.nframes, savedDepth = G.callDepth;
+    size_t savedScratch = ljScratchDepth();
+    Value savedErr = G.errValue;
+    G.errValue = NIL;
+    G.errJmp = &jb;
+    int ok = 0;
+    if (!setjmp(jb)) {
+        Value ret = NIL;
+        runImage(LJ_IMG_OPT, (size_t)LJ_IMG_OPT_LEN, "<opt>", &G.vmTable, 1, &ret, 1);
+        ok = 1;
+    } else {
+        G.errValue = NIL;
+    }
+    G.errJmp = prev;
+    G.top = savedTop;
+    G.frame = savedFrame;
+    G.nframes = savedFrames;
+    G.callDepth = savedDepth;
+    ljScratchRestore(savedScratch);
+    G.errValue = savedErr;
+    loadingOpt = 0;
+    if (ok && !isNil(G.optHook)) G.optState = 1;
 }
 
 int main(int argc, char **argv) {
@@ -107,11 +143,21 @@ int main(int argc, char **argv) {
     G.ipairsAux = NIL;
     G.compilerFn = NIL;
     G.errValue = NIL;
+    G.vmTable = NIL;
+    G.optHook = NIL;
+    G.optLog = NIL;
+    G.optState = 0;
+    G.feedback = 0;
+    for (int i = 0; i < 10; i++) G.intrFns[i] = NIL;
     gcRoot(&G.globals);
     gcRoot(&G.nextFn);
     gcRoot(&G.ipairsAux);
     gcRoot(&G.compilerFn);
     gcRoot(&G.errValue);
+    gcRoot(&G.vmTable);
+    gcRoot(&G.optHook);
+    gcRoot(&G.optLog);
+    for (int i = 0; i < 10; i++) gcRoot(&G.intrFns[i]);
 
     Value prims = openLibs();
     gcRoot(&prims);
@@ -123,9 +169,14 @@ int main(int argc, char **argv) {
     Value stdlibArgs[2] = { prims, boo(compat && !strcmp(compat, "luajit")) };
 
     Value ret = NIL;
-    runEmbedded(LJ_IMG_STDLIB, (size_t)LJ_IMG_STDLIB_LEN, "src/stdlib/init.lua",
-                stdlibArgs, 2, &ret);
-    if (runImage(data, size, path, NULL, 0, &ret) > 0) {
+    G.tierPaused = 1;
+    runImage(LJ_IMG_STDLIB, (size_t)LJ_IMG_STDLIB_LEN, "src/stdlib/init.lua",
+            stdlibArgs, 2, &ret, 1);
+    // Capture intrinsic identities from the freshly installed stdlib, before
+    // user code can reassign any of them.
+    ljBuildNatives(G.vmTable);
+    G.tierPaused = 0;
+    if (runImage(data, size, path, NULL, 0, &ret, 0) > 0) {
         writeValue(stdout, ret);
         putchar('\n');
     }

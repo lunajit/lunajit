@@ -139,7 +139,7 @@ typedef struct {
 } OomStr;
 __attribute__((aligned(16)))
 static OomStr oomStorage = {
-    { O_STR, 0, 0, 0, 0 },
+    { O_STR, 0, 0, 0 },
     sizeof(oomText) - 1, 0, "out of memory"
 };
 

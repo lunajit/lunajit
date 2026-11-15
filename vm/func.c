@@ -27,17 +27,18 @@
 
 GState G;
 
-#ifdef LJ_OPCOUNT
-#include <stdio.h>
-uint64_t ljOpCount[256];
-#endif
-
 void callDepthEnter(void) {
     if (++G.callDepth > LJ_CCALL_LIMIT) fail("stack overflow");
 }
 
 void callDepthLeave(void) {
     if (G.callDepth > 0) G.callDepth--;
+}
+
+static const uint32_t *framePc(Frame *f) {
+    if (!f->inrbo || !f->rbo || !f->pc) return f->pc;
+    uint32_t rp = (uint32_t)(f->pc - f->rbo->code);
+    return f->cl->p->code + (f->rbo->map[rp] & 0x7FFFFFFFu);
 }
 
 void throwValue(Value v) {
@@ -52,7 +53,8 @@ void throwValue(Value v) {
     for (int i = G.nframes - 1; i >= 0; i--) {
         Frame *f = &G.frames[i];
         Proto *p = f->cl->p;
-        int pc = f->pc ? (int)(f->pc - p->code) : -1;
+        const uint32_t *fpc = framePc(f);
+        int pc = fpc ? (int)(fpc - p->code) : -1;
         const char *name = p->name ? p->name->data : "?";
         if (p->lines && pc >= 0 && (uint32_t)pc < p->ncode && p->lines[pc])
             fprintf(stderr, "  at %s:%u:%u\n", name, p->lines[pc],
@@ -180,10 +182,6 @@ static int callRec(Value fn, Value *args, int nargs, Value *ret, int nres, int c
     if (isKind(fn, O_FFN)) {
         int r = ffiCall((FFun *)asObj(fn), args, nargs, nres == 0 ? NULL : ret);
         return nres == 0 ? 0 : r;
-    }
-    if (isKind(fn, O_CT)) {
-        // A ctype is callable through its shared metatable's __call.
-        return callMeta(fn, args, nargs, ret, nres, cap, hops);
     }
     return callMeta(fn, args, nargs, ret, nres, cap, hops);
 }

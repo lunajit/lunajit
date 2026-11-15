@@ -24,14 +24,8 @@ static const OpInfo opInfo[] = {
 #undef OP
 };
 
-static void readFail(Reader *r, const char *msg) __attribute__((noreturn));
-static void readFail(Reader *r, const char *msg) {
-    (void)r;
-    fail(msg);
-}
-
 static uint8_t r8(Reader *r) {
-    if (r->p >= r->end) readFail(r, "truncated bytecode");
+    if (r->p >= r->end) fail("truncated bytecode");
     return *r->p++;
 }
 static uint16_t r16(Reader *r) {
@@ -49,305 +43,307 @@ static uint32_t rvar(Reader *r) {
         v |= (uint32_t)(b & 0x7F) << shift;
         if (!(b & 0x80)) return v;
     }
-    readFail(r, "bad debug info");
+    fail("bad debug info");
 }
 static int32_t unzig(uint32_t v) { return (int32_t)(v >> 1) ^ -(int32_t)(v & 1); }
 
 static void poolStr(Reader *r, uint16_t index, const uint8_t **out, uint32_t *len) {
-    if (!r->pool || index == 0 || index > r->poolCount) readFail(r, "bad string index");
+    if (!r->pool || index == 0 || index > r->poolCount) fail("bad string index");
     const uint8_t *p = r->pool;
     for (uint16_t i = 1; i <= r->poolCount; i++) {
-        if (p + 2 > r->poolEnd) readFail(r, "truncated string table");
+        if (p + 2 > r->poolEnd) fail("truncated string table");
         uint16_t n = (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
         p += 2;
-        if (p + n > r->poolEnd) readFail(r, "truncated string table");
+        if (p + n > r->poolEnd) fail("truncated string table");
         if (i == index) { *out = p; *len = n; return; }
         p += n;
     }
-    readFail(r, "bad string index");
+    fail("bad string index");
 }
 
-static inline void needReg(Reader *r, uint32_t reg, uint32_t frames) {
-    if (reg >= frames) readFail(r, "register out of range");
+// Operand-mode validation shared by the image verifier and vm.install.  A
+// NULL payload/xk means "image"; frames is the RBO frame size for runtime
+// programs.  Returns 1 or 0 with a message.
+typedef struct {
+    Proto *p;
+    uint32_t ncode, frames, nxk;
+    const uint8_t *payload;
+    const Value *xk;
+} OpCtx;
+
+static int checkOperands(OpCtx *v, uint32_t i, uint32_t ins, char *msg, size_t cap) {
+    uint32_t op = ins & 0xFF;
+    const OpInfo *oi = &opInfo[op];
+    uint32_t a = (ins >> 8) & 0xFF, b = (ins >> 16) & 0xFF, c = (ins >> 24) & 0xFF;
+    uint32_t d = ins >> 16;
+    int hasd = (oi->b == LJ_MODE_NONE && oi->c != LJ_MODE_NONE);
+#define BAD(...) do { snprintf(msg, cap, __VA_ARGS__); return 0; } while (0)
+#define UNUSED(field, val) do { if (val) BAD("unused " field " operand (op %u pc %u)", op, i); } while (0)
+#define NEEDREG(x) do { if ((x) >= v->frames) BAD("register out of range"); } while (0)
+#define NEEDK(x) do { if ((x) > v->p->nk) BAD("constant index out of range"); } while (0)
+#define NEEDKN(x) do { NEEDK(x); if ((x) < 1 || !isNum(v->p->k[x])) BAD("constant is not a number"); } while (0)
+#define NEEDKS(x) do { NEEDK(x); if ((x) < 1 || !isKind(v->p->k[x], O_STR)) BAD("constant is not a string"); } while (0)
+#define NEEDKP(x) do { if ((x) > 2) BAD("bad primitive"); } while (0)
+#define NEEDUV(x) do { if ((x) >= v->p->nupvals) BAD("bad upvalue index"); } while (0)
+#define NEEDPROTO(x) do { NEEDK(x); if ((x) < 1 || !isKind(v->p->k[x], O_PRO)) BAD("constant is not a proto"); } while (0)
+#define NEEDJMP(x) do { \
+        int64_t t = (int64_t)i + 1 + ((int32_t)(x) - 0x8000); \
+        if (t < 0 || t >= (int64_t)v->ncode) BAD("branch target out of range"); \
+        if (v->payload && v->payload[t]) BAD("branch into payload at %u", i); \
+    } while (0)
+#define NEEDXK(x) do { if ((x) >= v->nxk) BAD("xk out of range at %u", i); } while (0)
+#define CHECKMODE(m, x) do { switch (m) { \
+    case LJ_MODE_REG: NEEDREG(x); break; \
+    case LJ_MODE_BASE: if ((x) > v->frames) BAD("base out of range"); break; \
+    case LJ_MODE_K: NEEDK(x); break; \
+    case LJ_MODE_KN: NEEDKN(x); break; \
+    case LJ_MODE_KS: NEEDKS(x); break; \
+    case LJ_MODE_KP: NEEDKP(x); break; \
+    case LJ_MODE_UV: NEEDUV(x); break; \
+    case LJ_MODE_PROTO: NEEDPROTO(x); break; \
+    case LJ_MODE_JMP: NEEDJMP(x); break; \
+    case LJ_MODE_XK: NEEDXK(x); break; \
+    default: break; } } while (0)
+
+    if (oi->a == LJ_MODE_NONE) UNUSED("A", a);
+    else if (oi->a == LJ_MODE_DST || oi->a == LJ_MODE_REG) NEEDREG(a);
+    else if (oi->a == LJ_MODE_BASE) {
+        int wide = (op == OP_JMP || op == OP_UCLO || op == OP_LOOP);
+        if (wide ? a > v->frames : a >= v->frames) BAD("base register out of range");
+    } else if (oi->a != LJ_MODE_NONE) BAD("bad A mode");
+
+    if (hasd) {
+        CHECKMODE(oi->c, d);
+        if (oi->b != LJ_MODE_NONE) BAD("bad AD operand shape");
+    } else {
+        if (oi->b == LJ_MODE_NONE) UNUSED("B", b);
+        else CHECKMODE(oi->b, b);
+        if (oi->c == LJ_MODE_NONE) UNUSED("C", c);
+        else CHECKMODE(oi->c, c);
+    }
+#undef BAD
+#undef UNUSED
+#undef NEEDREG
+#undef NEEDK
+#undef NEEDKN
+#undef NEEDKS
+#undef NEEDKP
+#undef NEEDUV
+#undef NEEDPROTO
+#undef NEEDJMP
+#undef NEEDXK
+#undef CHECKMODE
+    return 1;
 }
 
-static inline void needK(Reader *r, uint32_t k, Proto *p) {
-    if (k > p->nk) readFail(r, "constant index out of range");
+// Opcode-specific operand rules shared by images and RBO programs.
+static int checkSpecial(Proto *p, uint32_t i, uint32_t op,
+                        uint32_t a, uint32_t b, uint32_t c, uint32_t d,
+                        uint32_t fs, char *msg, size_t cap) {
+#define BAD(...) do { snprintf(msg, cap, __VA_ARGS__); return 0; } while (0)
+    switch (op) {
+    case OP_KNIL: if (d < a || d >= fs) BAD("KNIL range at %u", i); break;
+    case OP_CAT: if (b > c || c >= fs) BAD("CAT range at %u", i); break;
+    case OP_CALL: case OP_CALLT:
+        if (a >= fs) BAD("call base at %u", i);
+        if (b && a + b > fs) BAD("call args at %u", i);
+        if (op == OP_CALL && c > 1 && a + c - 2 >= fs) BAD("call results at %u", i);
+        break;
+    case OP_RET:
+        if (a > fs) BAD("RET base at %u", i);
+        if (d && a + d - 1 > fs) BAD("RET results at %u", i);
+        break;
+    case OP_RET1: if (a >= fs) BAD("RET1 register at %u", i); break;
+    case OP_VARG: if (a >= fs || (b && a + b - 1 > fs)) BAD("VARG range at %u", i); break;
+    case OP_SETLIST: {
+        if (a >= fs || (b && a + b > fs)) BAD("SETLIST range at %u", i);
+        double st = isNum(p->k[c]) ? asNum(p->k[c]) : 0;
+        if (!(st >= 1.0 && st <= 4294967295.0) || (double)(uint32_t)st != st)
+            BAD("SETLIST start at %u", i);
+        break;
+    }
+    case OP_ITERC:
+        if (a < 3 || a >= fs || b < 2 || a + b - 2 >= fs || c != 3) BAD("ITERC range at %u", i);
+        break;
+    case OP_SELF: if (a + 1 >= fs || b >= fs) BAD("SELF range at %u", i); break;
+    case OP_TNEW: if (c > 20) BAD("TNEW hint at %u", i); break;
+    case OP_ISEQP: case OP_ISNEP: if (d > 2) BAD("bad primitive at %u", i); break;
+    case OP_ISEQK: case OP_ISNEK:
+        if (d < 1 || d > p->nk || !(isNum(p->k[d]) || isKind(p->k[d], O_STR)))
+            BAD("comparison K at %u", i);
+        break;
+    case OP_KGET:
+        if (d <= p->nk && isKind(p->k[d], O_PRO)) BAD("KGET proto at %u", i);
+        break;
+    default: break;
+    }
+#undef BAD
+    return 1;
 }
-static inline void needKNonNil(Reader *r, uint32_t k, Proto *p) {
-    if (k < 1 || k > p->nk) readFail(r, "constant index out of range");
-}
-
-static void badField(Reader *r, const char *field, uint32_t op, uint32_t pc) __attribute__((noreturn));
-static void badField(Reader *r, const char *field, uint32_t op, uint32_t pc) {
-    char msg[96];
-    snprintf(msg, sizeof msg, "unused %s operand (op %u pc %u)", field, op, pc);
-    readFail(r, msg);
-}
-
-static void verifyProto(Reader *r, Proto *p) {
-    if (p->framesize > 250) readFail(r, "frame too large");
-    if (p->numparams > p->framesize) readFail(r, "parameters exceed frame");
-    if (p->isvararg > 1) readFail(r, "bad vararg flag");
-    if (p->ncode == 0) readFail(r, "empty code");
-
+static void verifyProto(Proto *p) {
     for (uint32_t i = 0; i < p->ncode; i++) {
         uint32_t ins = p->code[i];
         uint32_t op = ins & 0xFF;
-        if (op >= OP_COUNT) readFail(r, "bad opcode");
+        if (op >= OP_COUNT) fail("bad opcode");
         const OpInfo *oi = &opInfo[op];
-        if (oi->flags & LJ_OPF_RBO) readFail(r, "runtime-only opcode in image");
+        if (oi->flags & LJ_OPF_RBO) fail("runtime-only opcode in image");
         uint32_t a = (ins >> 8) & 0xFF;
         uint32_t b = (ins >> 16) & 0xFF;
         uint32_t c = (ins >> 24) & 0xFF;
         uint32_t d = ins >> 16;
-        int hasd = (oi->b == LJ_MODE_NONE && oi->c != LJ_MODE_NONE);
 
-        if (oi->a == LJ_MODE_NONE) {
-            if (a != 0) badField(r, "A", op, i);
-        } else if (oi->a == LJ_MODE_K || oi->a == LJ_MODE_KN ||
-                   oi->a == LJ_MODE_KS || oi->a == LJ_MODE_KP ||
-                   oi->a == LJ_MODE_LIT || oi->a == LJ_MODE_JMP ||
-                   oi->a == LJ_MODE_UV || oi->a == LJ_MODE_PROTO ||
-                   oi->a == LJ_MODE_CNT) {
-            readFail(r, "bad A mode");
-        } else if (oi->a == LJ_MODE_DST || oi->a == LJ_MODE_REG) {
-            needReg(r, a, p->framesize);
-        } else if (oi->a == LJ_MODE_BASE) {
-            int wide = (op == OP_JMP || op == OP_UCLO || op == OP_LOOP);
-            if (wide ? (a > p->framesize) : (a >= p->framesize))
-                readFail(r, "base register out of range");
-        }
-
-        if (hasd) {
-            switch (oi->c) {
-            case LJ_MODE_REG: needReg(r, d, p->framesize); break;
-            case LJ_MODE_BASE:
-                if (d > p->framesize) readFail(r, "base out of range");
-                break;
-            case LJ_MODE_K:
-                needK(r, d, p);
-                break;
-            case LJ_MODE_KN:
-                needKNonNil(r, d, p);
-                if (!isNum(p->k[d])) readFail(r, "constant is not a number");
-                break;
-            case LJ_MODE_KS:
-                needKNonNil(r, d, p);
-                if (!isKind(p->k[d], O_STR)) readFail(r, "constant is not a string");
-                break;
-            case LJ_MODE_KP:
-                if (d > 2) readFail(r, "bad primitive");
-                break;
-            case LJ_MODE_UV:
-                if (d >= p->nupvals) readFail(r, "bad upvalue index");
-                break;
-            case LJ_MODE_PROTO:
-                needKNonNil(r, d, p);
-                if (!isKind(p->k[d], O_PRO)) readFail(r, "constant is not a proto");
-                break;
-            case LJ_MODE_JMP: {
-                int64_t target = (int64_t)i + 1 + ((int32_t)d - 0x8000);
-                if (target < 0 || target >= (int64_t)p->ncode)
-                    readFail(r, "branch target out of range");
-                break;
-            }
-            case LJ_MODE_CNT:
-            case LJ_MODE_LIT:
-            case LJ_MODE_NONE:
-            case LJ_MODE_DST:
-                break;
-            }
-            if (oi->b != LJ_MODE_NONE) readFail(r, "bad AD operand shape");
-        } else {
-            if (oi->b == LJ_MODE_NONE) {
-                if (b != 0) badField(r, "B", op, i);
-            } else {
-                switch (oi->b) {
-                case LJ_MODE_REG: needReg(r, b, p->framesize); break;
-                case LJ_MODE_BASE:
-                    if (b > p->framesize) readFail(r, "base out of range");
-                    break;
-                case LJ_MODE_K: needK(r, b, p); break;
-                case LJ_MODE_KN:
-                    needKNonNil(r, b, p);
-                    if (!isNum(p->k[b])) readFail(r, "constant is not a number");
-                    break;
-                case LJ_MODE_KS:
-                    needKNonNil(r, b, p);
-                    if (!isKind(p->k[b], O_STR)) readFail(r, "constant is not a string");
-                    break;
-                case LJ_MODE_KP: if (b > 2) readFail(r, "bad primitive"); break;
-                case LJ_MODE_UV: if (b >= p->nupvals) readFail(r, "bad upvalue index"); break;
-                case LJ_MODE_PROTO:
-                    needKNonNil(r, b, p);
-                    if (!isKind(p->k[b], O_PRO)) readFail(r, "constant is not a proto");
-                    break;
-                case LJ_MODE_JMP: {
-                    int64_t target = (int64_t)i + 1 + ((int32_t)b - 0x8000);
-                    if (target < 0 || target >= (int64_t)p->ncode)
-                        readFail(r, "branch target out of range");
-                    break;
-                }
-                default: break;
-                }
-            }
-            if (oi->c == LJ_MODE_NONE) {
-                if (c != 0) badField(r, "C", op, i);
-            } else {
-                switch (oi->c) {
-                case LJ_MODE_REG: needReg(r, c, p->framesize); break;
-                case LJ_MODE_BASE:
-                    if (c > p->framesize) readFail(r, "base out of range");
-                    break;
-                case LJ_MODE_K: needK(r, c, p); break;
-                case LJ_MODE_KN:
-                    needKNonNil(r, c, p);
-                    if (!isNum(p->k[c])) readFail(r, "constant is not a number");
-                    break;
-                case LJ_MODE_KS:
-                    needKNonNil(r, c, p);
-                    if (!isKind(p->k[c], O_STR)) readFail(r, "constant is not a string");
-                    break;
-                case LJ_MODE_KP: if (c > 2) readFail(r, "bad primitive"); break;
-                case LJ_MODE_UV: if (c >= p->nupvals) readFail(r, "bad upvalue index"); break;
-                case LJ_MODE_PROTO:
-                    needKNonNil(r, c, p);
-                    if (!isKind(p->k[c], O_PRO)) readFail(r, "constant is not a proto");
-                    break;
-                case LJ_MODE_JMP: {
-                    int64_t target = (int64_t)i + 1 + ((int32_t)c - 0x8000);
-                    if (target < 0 || target >= (int64_t)p->ncode)
-                        readFail(r, "branch target out of range");
-                    break;
-                }
-                default: break;
-                }
-            }
-            if (oi->c == LJ_MODE_CNT && c == 0) {
-                // 0 is the "to top / all" spelling only where the op allows it.
-            }
-        }
-
+        OpCtx oc = { p, p->ncode, p->framesize, 0, NULL, NULL };
+        char vmsg[96];
+        if (!checkOperands(&oc, i, ins, vmsg, sizeof vmsg)) fail(vmsg);
         if (oi->flags & LJ_OPF_PAIRJMP) {
             if (i + 2 >= p->ncode || (p->code[i + 1] & 0xFF) != OP_JMP)
-                readFail(r, "comparison not followed by JMP");
+                fail("comparison not followed by JMP");
         }
 
+        char smsg[96];
+        if (!checkSpecial(p, i, op, a, b, c, d, p->framesize, smsg, sizeof smsg))
+            fail(smsg);
         switch (op) {
-        case OP_KNIL:
-            if (d < a || d >= p->framesize) readFail(r, "KNIL range");
-            break;
-        case OP_CAT:
-            if (b > c || c >= p->framesize) readFail(r, "CAT range");
-            break;
-        case OP_CALL:
-            if (a >= p->framesize) readFail(r, "CALL base");
-            if (b && a + b > p->framesize) readFail(r, "CALL args");
-            if (c > 1 && a + c - 2 >= p->framesize) readFail(r, "CALL results");
-            break;
-        case OP_CALLT:
-            if (a >= p->framesize) readFail(r, "CALLT base");
-            if (b && a + b > p->framesize) readFail(r, "CALLT args");
-            break;
-        case OP_RET:
-            if (a > p->framesize) readFail(r, "RET base");
-            if (d && a + d - 1 > p->framesize) readFail(r, "RET results");
-            break;
-        case OP_RET1:
-            if (a >= p->framesize) readFail(r, "RET1 register");
-            break;
-        case OP_VARG:
-            if (a >= p->framesize) readFail(r, "VARG base");
-            if (b && a + b - 1 > p->framesize) readFail(r, "VARG results");
-            break;
-        case OP_SETLIST: {
-            if (a >= p->framesize) readFail(r, "SETLIST base");
-            if (b && a + b > p->framesize) readFail(r, "SETLIST range");
-            double start = asNum(p->k[c]);
-            if (!(start >= 1.0 && start <= 4294967295.0) || (double)(uint32_t)start != start)
-                readFail(r, "SETLIST start index");
-            break;
-        }
-        case OP_ITERC:
-            if (a < 3 || a >= p->framesize) readFail(r, "ITERC base");
-            if (b < 2 || a + b - 2 >= p->framesize) readFail(r, "ITERC results");
-            if (c != 3) readFail(r, "ITERC args");
-            break;
-        case OP_SELF:
-            if (a + 1 >= p->framesize || b >= p->framesize) readFail(r, "SELF range");
-            break;
-        case OP_TNEW:
-            if (c > 20) readFail(r, "TNEW hint");
-            break;
-        case OP_ISEQP:
-        case OP_ISNEP:
-            if (d > 2) readFail(r, "bad primitive");
-            break;
-        case OP_ISEQK:
-        case OP_ISNEK:
-            if (d < 1 || d > p->nk ||
-                !(isNum(p->k[d]) || isKind(p->k[d], O_STR)))
-                readFail(r, "comparison constant is not a string or number");
-            break;
-        case OP_KGET:
-            if (d <= p->nk && isKind(p->k[d], O_PRO)) readFail(r, "KGET of a proto");
-            break;
         case OP_ISNEXT: {
-            if (a < 3 || a >= p->framesize) readFail(r, "ISNEXT base");
+            if (a < 3 || a >= p->framesize) fail("ISNEXT base");
             int64_t target = (int64_t)i + 1 + ((int32_t)d - 0x8000);
-            if (target <= (int64_t)i || target >= (int64_t)p->ncode)
-                readFail(r, "ISNEXT target");
+            if (target <= (int64_t)i || target >= (int64_t)p->ncode) fail("ISNEXT target");
             uint32_t t = p->code[target];
-            if ((t & 0xFF) != OP_ITERC || ((t >> 8) & 0xFF) != a ||
-                ((t >> 16) & 0xFF) > 3)
-                readFail(r, "ISNEXT target is not ITERC");
+            // b is the ITERC's result count.  More than two visible variables
+            // only rule out the ITERN/ITERI rewrite; the generic path handles
+            // any count, so the target itself is valid.
+            if ((t & 0xFF) != OP_ITERC || ((t >> 8) & 0xFF) != a)
+                fail("ISNEXT target is not ITERC");
             break;
         }
         case OP_FORI: {
-            if (a + 3 >= p->framesize) readFail(r, "for base");
+            if (a + 3 >= p->framesize) fail("for base");
             int64_t target = (int64_t)i + 1 + ((int32_t)d - 0x8000);
-            if (target < 1 || target > (int64_t)p->ncode) readFail(r, "FORI target");
+            if (target < 1 || target > (int64_t)p->ncode) fail("FORI target");
             uint32_t t = p->code[target - 1];
-            if ((t & 0xFF) != OP_FORL || ((t >> 8) & 0xFF) != a)
-                readFail(r, "FORI/FORL pairing");
+            if ((t & 0xFF) != OP_FORL || ((t >> 8) & 0xFF) != a) fail("FORI/FORL pairing");
             break;
         }
         case OP_FORL: {
-            if (a + 3 >= p->framesize) readFail(r, "for base");
+            if (a + 3 >= p->framesize) fail("for base");
             int64_t target = (int64_t)i + 1 + ((int32_t)d - 0x8000);
-            if (target < 1 || target > (int64_t)p->ncode) readFail(r, "FORL target");
+            if (target < 1 || target > (int64_t)p->ncode) fail("FORL target");
             uint32_t t = p->code[target - 1];
-            if ((t & 0xFF) != OP_FORI || ((t >> 8) & 0xFF) != a)
-                readFail(r, "FORL/FORI pairing");
+            if ((t & 0xFF) != OP_FORI || ((t >> 8) & 0xFF) != a) fail("FORL/FORI pairing");
             break;
         }
         case OP_ITERL: {
-            if (a < 3 || a >= p->framesize) readFail(r, "ITERL base");
+            if (a < 3 || a >= p->framesize) fail("ITERL base");
             int64_t target = (int64_t)i + 1 + ((int32_t)d - 0x8000);
-            if (target < 0 || target >= (int64_t)p->ncode) readFail(r, "ITERL target");
+            if (target < 0 || target >= (int64_t)p->ncode) fail("ITERL target");
             break;
         }
-        case OP_ISLTK: case OP_ISGEK: case OP_ISLEK: case OP_ISGTK:
-            // Number K verified by the mode; ordering comparisons may still
-            // invoke metamethods at run time.
-            break;
         default: break;
         }
+    }
+    if (!(opInfo[p->code[p->ncode - 1] & 0xFF].flags & LJ_OPF_TERM))
+        fail("code does not end in a terminator");
+}
 
-        // Call sites get consecutive cfb indexes in the hint payload.
-        if (oi->flags & LJ_OPF_CALL) {
-            uint32_t ci = p->hint[i] & 0xFFFFFFu;
-            if (ci >= p->ncallsites) readFail(r, "call-site index");
+
+
+
+// Validate an RBO program against the proto it belongs to.  Unlike the image
+// verifier this allows the runtime-only ops; it returns 0 or -1 with a message.
+int verifyRbo(Proto *p, Rbo *r, char *msg, size_t cap) {
+    uint32_t n = r->ncode, fs = r->framesize;
+    if (n == 0) { snprintf(msg, cap, "empty RBO code"); return -1; }
+    if (fs > 250) { snprintf(msg, cap, "RBO frame too large"); return -1; }
+    if (fs < p->framesize) { snprintf(msg, cap, "RBO frame smaller than proto frame"); return -1; }
+    uint8_t *payload = calloc(n, 1);
+    if (!payload) { snprintf(msg, cap, "out of memory"); return -1; }
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t ins = r->code[i], op = ins & 0xFF;
+        if (op >= OP_COUNT) { snprintf(msg, cap, "bad RBO opcode %u at %u", op, i); goto bad; }
+        if (opInfo[op].flags & LJ_OPF_WIDE) {
+            if (i + 1 >= n) { snprintf(msg, cap, "truncated wide op at %u", i); goto bad; }
+            payload[i + 1] = 1;
+            i++;
         }
     }
-
-    if (!(opInfo[p->code[p->ncode - 1] & 0xFF].flags & LJ_OPF_TERM))
-        readFail(r, "code does not end in a terminator");
+    for (uint32_t i = 0; i < n; i++) {
+        if (payload[i]) continue;
+        uint32_t ins = r->code[i], op = ins & 0xFF;
+        const OpInfo *oi = &opInfo[op];
+        uint32_t a = (ins >> 8) & 0xFF, b = (ins >> 16) & 0xFF, c = (ins >> 24) & 0xFF;
+        uint32_t d = ins >> 16;
+        uint32_t mapv = r->map[i];
+        if (mapv & 0x80000000u) { snprintf(msg, cap, "inline map unsupported at %u", i); goto bad; }
+        if (mapv >= p->ncode) { snprintf(msg, cap, "map out of range at %u", i); goto bad; }
+        OpCtx oc = { p, n, fs, r->nxk, payload, r->xk };
+        if (!checkOperands(&oc, i, ins, msg, cap)) goto bad;
+#define FAILAT(...) do { snprintf(msg, cap, __VA_ARGS__); goto bad; } while (0)
+        if (oi->flags & LJ_OPF_PAIRJMP) {
+            if (i + 2 > n || payload[i + 1] || (r->code[i + 1] & 0xFF) != OP_JMP)
+                FAILAT("compare not followed by JMP at %u", i);
+        }
+        if (oi->flags & LJ_OPF_WIDE) {
+            uint32_t w = r->code[i + 1];
+            if (w < 1 || w > p->nk || !isKind(p->k[w], O_STR))
+                FAILAT("bad payload K at %u", i);
+            if (r->map[i + 1] != mapv)
+                FAILAT("payload map mismatch at %u", i);
+        }
+        if (!checkSpecial(p, i, op, a, b, c, d, fs, msg, cap)) goto bad;
+        switch (op) {
+        case OP_CALLL: case OP_GCALL:
+            if (a >= fs) FAILAT("call base at %u", i);
+            if (b && a + b > fs) FAILAT("call args at %u", i);
+            if (c > 1 && a + c - 2 >= fs) FAILAT("call results at %u", i);
+            break;
+        case OP_ITERN: case OP_ITERI:
+            if (a < 3 || a >= fs) FAILAT("iterator base at %u", i);
+            break;
+        case OP_MOV2:
+            if (a + 1 >= fs || d + 1 >= fs) FAILAT("MOV2 range at %u", i);
+            break;
+        case OP_INTR:
+            if (a >= fs || (b && a + b > fs) || c > 9) FAILAT("INTR range/id at %u", i);
+            break;
+        case OP_GVAL:
+            if (d >= r->nxk) FAILAT("GVAL xk at %u", i);
+            break;
+        case OP_GFUN:
+            if (d < 1 || d >= r->nxk || !isKind(r->xk[d], O_CLO)) FAILAT("GFUN xk at %u", i);
+            break;
+        case OP_GCT:
+            if (d < 1 || d >= r->nxk || !isKind(r->xk[d], O_CT)) FAILAT("GCT xk at %u", i);
+            break;
+        case OP_CDGET: case OP_CDSET: {
+            if (c >= r->nxk || !isKind(r->xk[c], O_TAB)) FAILAT("CD descriptor at %u", i);
+            Table *dt = (Table *)asObj(r->xk[c]);
+            Value off = tabGet(dt, str("offset")), ct = tabGet(dt, str("ct"));
+            if (!isNum(off) || !isKind(ct, O_CT)) FAILAT("CD descriptor shape at %u", i);
+            break;
+        }
+        default: break;
+        }
+#undef FAILAT
+    }
+    for (uint32_t i = 0; i < r->nosr; i++)
+        if (r->osr[i * 2 + 1] < n && payload[r->osr[i * 2 + 1]]) {
+            snprintf(msg, cap, "osr entry is a payload word");
+            goto bad;
+        }
+    if (payload[n - 1]) { snprintf(msg, cap, "code ends in payload"); goto bad; }
+    if (!(opInfo[r->code[n - 1] & 0xFF].flags & LJ_OPF_TERM)) {
+        snprintf(msg, cap, "RBO does not end in a terminator");
+        goto bad;
+    }
+    free(payload);
+    return 0;
+bad:
+    free(payload);
+    return -1;
 }
 
 static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, int isRoot) {
-    if (++r->depth > MAX_PROTO_DEPTH) readFail(r, "proto nesting too deep");
+    if (++r->depth > MAX_PROTO_DEPTH) fail("proto nesting too deep");
 
     uint8_t numparams = r8(r);
     uint8_t isvararg = r8(r);
@@ -356,10 +352,10 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
     uint16_t nk = r16(r);
     uint32_t ncode = r32(r);
 
-    if (framesize > 250 || numparams > framesize) readFail(r, "bad frame size");
-    if (isvararg > 1) readFail(r, "bad vararg flag");
-    if (isRoot && nupvals != 0) readFail(r, "root proto has upvalues");
-    if (ncode == 0 || ncode > MAX_IMAGE_CODE) readFail(r, "bad code length");
+    if (framesize > 250 || numparams > framesize) fail("bad frame size");
+    if (isvararg > 1) fail("bad vararg flag");
+    if (isRoot && nupvals != 0) fail("root proto has upvalues");
+    if (ncode == 0 || ncode > MAX_IMAGE_CODE) fail("bad code length");
 
     Proto *p = gcAllocZeroed(sizeof(Proto), O_PRO);
     p->numparams = numparams;
@@ -373,20 +369,20 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
 
     if (nupvals) {
         p->uvdesc = malloc((size_t)nupvals * sizeof(int16_t));
-        if (!p->uvdesc) readFail(r, "out of memory");
+        if (!p->uvdesc) fail("out of memory");
         for (uint32_t j = 0; j < nupvals; j++) {
             int16_t v = (int16_t)r16(r);
             p->uvdesc[j] = v;
             if (v >= 0) {
-                if ((uint32_t)v >= parentFrames) readFail(r, "upvalue captures a bad slot");
+                if ((uint32_t)v >= parentFrames) fail("upvalue captures a bad slot");
             } else if ((uint32_t)(-v - 1) >= parentUps) {
-                readFail(r, "upvalue references a bad parent upvalue");
+                fail("upvalue references a bad parent upvalue");
             }
         }
     }
 
     p->k = calloc((size_t)nk + 1, sizeof(Value));
-    if (!p->k) readFail(r, "out of memory");
+    if (!p->k) fail("out of memory");
     p->k[0] = NIL;   // K[0] is the implicit nil constant
     for (uint32_t i = 1; i <= nk; i++) {
         uint8_t tag = r8(r);
@@ -415,24 +411,24 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
             p->k[i] = obj(child);
             break;
         }
-        default: readFail(r, "bad constant tag");
+        default: fail("bad constant tag");
         }
     }
 
     p->code = malloc((size_t)ncode * sizeof(uint32_t));
     p->hint = calloc(ncode, sizeof(uint32_t));
-    if (!p->code || !p->hint) readFail(r, "out of memory");
+    if (!p->code || !p->hint) fail("out of memory");
     for (uint32_t i = 0; i < ncode; i++) p->code[i] = r32(r);
 
     if (r->debug) {
         p->lines = calloc(ncode, sizeof(uint32_t));
         p->cols = calloc(ncode, sizeof(uint32_t));
-        if (!p->lines || !p->cols) readFail(r, "out of memory");
+        if (!p->lines || !p->cols) fail("out of memory");
         uint32_t at = 0;
         int32_t line = 0, col = 0;
         while (at < ncode) {
             uint32_t count = rvar(r);
-            if (count == 0 || at + count > ncode) readFail(r, "bad debug run");
+            if (count == 0 || at + count > ncode) fail("bad debug run");
             line += unzig(rvar(r));
             col += unzig(rvar(r));
             for (uint32_t j = 0; j < count; j++) {
@@ -454,14 +450,11 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
     p->ncallsites = calls;
     if (calls) {
         p->cfb = malloc((size_t)calls * sizeof(Value));
-        if (!p->cfb) readFail(r, "out of memory");
+        if (!p->cfb) fail("out of memory");
         for (uint32_t i = 0; i < calls; i++) p->cfb[i] = NIL;
     }
 
-    verifyProto(r, p);
-
-    for (uint32_t i = 0; i < ncode; i++)
-        if ((p->code[i] & 0xFF) == OP_FNEW) p->pflags |= PF_HASFNEW;
+    verifyProto(p);
 
     r->depth--;
     return p;
@@ -472,21 +465,21 @@ Proto *readImage(const uint8_t *data, size_t size) {
     memset(&r, 0, sizeof r);
     r.p = data;
     r.end = data + size;
-    if (size < 6 || memcmp(data, "ljb4", 4) != 0) readFail(&r, "not an ljb4 image");
+    if (size < 6 || memcmp(data, "ljb4", 4) != 0) fail("not an ljb4 image");
     r.p += 4;
     uint8_t flags = r8(&r);
-    if (flags & ~1u) readFail(&r, "bad image flags");
+    if (flags & ~1u) fail("bad image flags");
     r.debug = flags & 1;
     r.poolCount = r16(&r);
     r.pool = r.p;
     for (uint32_t i = 0; i < r.poolCount; i++) {
         uint16_t len = r16(&r);
-        if (r.p + len > r.end) readFail(&r, "truncated string table");
+        if (r.p + len > r.end) fail("truncated string table");
         r.p += len;
     }
     r.poolEnd = r.p;
     Proto *root = readProto(&r, 0, 0, 1);
-    if (r.p != r.end) readFail(&r, "trailing image bytes");
+    if (r.p != r.end) fail("trailing image bytes");
     return root;
 }
 
@@ -532,7 +525,9 @@ Value toBytecode(Value src, Value name, Value *err) {
     return compileSource(src, name, err);
 }
 
-static Proto *readImageSafe(Str *bytes, Value *err) {
+// readImage, newClosure and tagProto under one protected region: the image's
+// constants point into `bytes`, and a malformed image or OOM is a Lua error.
+static Closure *loadImage(Str *bytes, Value *err) {
     jmp_buf jb, *prev = G.errJmp;
     G.errJmp = &jb;
     if (setjmp(jb)) {
@@ -540,24 +535,8 @@ static Proto *readImageSafe(Str *bytes, Value *err) {
         *err = G.errValue;
         return NULL;
     }
-    // The result's constants point into this string; the tagged Value keeps
-    // the image alive if the compiler does not keep the argument live.
     volatile Value keep = obj(bytes);
     Proto *proto = readImage((const uint8_t *)bytes->data, bytes->len);
-    (void)keep;
-    G.errJmp = prev;
-    return proto;
-}
-
-static Closure *closureFromProto(Proto *proto, Value *err) {
-    jmp_buf jb, *prev = G.errJmp;
-    G.errJmp = &jb;
-    if (setjmp(jb)) {
-        G.errJmp = prev;
-        *err = G.errValue;
-        return NULL;
-    }
-    volatile Proto *keep = proto;
     Closure *cl = newClosure(proto);
     tagProto(proto, "=(load)");
     (void)keep;
@@ -574,25 +553,19 @@ int nativeLoad(Value *args, int nargs, Value *ret) {
 
     volatile Value keepBc = bc;
     Value imageErr = NIL;
-    Proto *proto = readImageSafe((Str *)asObj(bc), &imageErr);
-    if (!proto && hasImageMagic(input) && looksLikeSource(input)) {
+    Closure *cl = loadImage((Str *)asObj(bc), &imageErr);
+    if (!cl && hasImageMagic(input) && looksLikeSource(input)) {
         Value sourceErr = NIL;
         Value recompiled = compileSource(ARG(0), ARG(1), &sourceErr);
         if (!isNil(recompiled)) {
             bc = recompiled;
             keepBc = bc;
-            proto = readImageSafe((Str *)asObj(bc), &imageErr);
+            cl = loadImage((Str *)asObj(bc), &imageErr);
         }
     }
-    if (!proto) {
-        RET(0, NIL);
-        RET(1, imageErr);
-        return 2;
-    }
-    Closure *cl = closureFromProto(proto, &err);
     if (!cl) {
         RET(0, NIL);
-        RET(1, err);
+        RET(1, imageErr);
         return 2;
     }
     (void)keepBc;
