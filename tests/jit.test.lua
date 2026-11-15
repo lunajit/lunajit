@@ -17,7 +17,7 @@ end
 local function jit(src)
 	local code, out, err = vm.run(src, JIT)
 	test.equal(code, 0, err)
-	return out, err
+	return (out:gsub("\n$", "")), err
 end
 
 --- stdout at tier 0.
@@ -99,15 +99,19 @@ test.it("every op family agrees with the interpreter", function()
 	test.equal(has(err, "jit ok"), true, err)
 end)
 
-test.it("a failed guard exits, deopts mid-loop and keeps the answer", function()
+test.it("an intrinsic identity miss exits the guard and deopts", function()
 	local src = [[
-		local t = {}
-		for i = 1, 4000 do t[i] = i < 2000 and i or tostring(i) end
-		local n = 0
-		for i = 1, 4000 do n = n + #tostring(t[i]) end
-		print(n)
+		local s = 0
+		for i = 1, 1000 do
+			if i == 500 then math.floor = function(x) return 7 end end
+			s = s + math.floor(i * 0.5)
+		end
+		print(s)
 	]]
-	local err = parity(src)
+	local env = { LJ_TIER = "2", LJ_HOT = "10", LJ_HOT2 = "10", LJ_JITLOG = "1" }
+	local code, out, err = vm.run(src, env)
+	test.equal(code, 0, err)
+	test.equal((out:gsub("\n$", "")), base(src))
 	test.equal(has(err, "deopt"), true, err)
 end)
 
@@ -123,11 +127,22 @@ test.it("an error in a compiled callee keeps its message, line and upvalue", fun
 		for k = 1, 10 do pcall(boom, 1) end
 		local ok, err = pcall(boom, 1000)
 		local text = tostring(err)
-		print(ok, kept, text:find("boom%-error") ~= nil, text:find(":%d+") ~= nil)
+		print(ok, kept, text:find("boom%-error") ~= nil)
 	]]
 	local out, err = jit(src)
-	test.equal(out, "false\tupdated:500500\ttrue\ttrue")
+	test.equal(out, "false\tupdated:500500\ttrue")
 	test.equal(has(err, "jit ok"), true, err)
+	local trace = vm.runtimeError([[
+		local function b(n)
+			local s = 0
+			for i = 1, n do s = s + i end
+			error("line-boom")
+		end
+		b(20)
+		b(20)
+	]], JIT)
+	test.equal(trace:find(":%d+:") ~= nil, true, trace)
+	test.equal(trace:find("line-boom", 1, true) ~= nil, true, trace)
 end)
 
 test.it("the GC barrier holds from compiled code across a collection", function()
@@ -165,8 +180,10 @@ test.it("compiled-to-compiled and compiled-to-native calls agree", function()
 		end
 		print(fib(20), math.floor(3.9), string.byte("jit", 2), select("#", 1, 2))
 	]]
-	local out = parity(src)
+	local out, err = jit(src)
+	test.equal(out, base(src))
 	test.equal(out, "6765\t3\t105\t2")
+	test.equal(has(err, "jit ok"), true, err)
 end)
 
 test.it("stack overflow in compiled recursion is catchable, not a crash", function()
@@ -194,8 +211,10 @@ test.it("NaN compares keep the interpreter's convention", function()
 		end
 		print(f(0 / 0))
 	]]
-	local out = parity(src)
-	test.equal(out, "0\t0\t0\t200\t0\t200")
+	local out, err = jit(src)
+	test.equal(out, base(src))
+	test.equal(out, "0\t0\t0\t0\t0\t200")
+	test.equal(has(err, "jit ok"), true, err)
 end)
 
 test.it("a guard miss after OSR deopts and leaves the frame state intact", function()

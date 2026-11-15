@@ -325,6 +325,12 @@ function emitBit(o, opName, mode, insn)
 end
 function emitCall(aReg, bEnc, cEnc, rpc)
 	local a = J.a
+	if bEnc == 0 or cEnc == 0 then
+		savec(rpc)
+		a:mov(rdi, r12); a:mov(rsi, rbx); a:mov(rdx, aReg); a:mov(rcx, bEnc); a:mov(r8, cEnc)
+		callRt("call")
+		return
+	end
 	local slow, done = newLabel("cl_slow"), newLabel("cl_done")
 	savec(rpc)
 	a:mov(rdi, r12); a:mov(rsi, rbx); a:mov(rdx, aReg); a:mov(rcx, bEnc); a:mov(r8, cEnc)
@@ -384,6 +390,7 @@ end
 function emitTGetA(o)
 	local a = J.a
 	local slow, done = newLabel("tga_s"), newLabel("tga_d")
+	local hit = newLabel("tga_h")
 	a:mov(r8, mem(rbx, 8 * o.b)); a:mov(r9, mem(rbx, 8 * o.c))
 	needKind(r8, lay("O_TAB"), slow)
 	a:mov(r10, r8); a:band(r10, mem(rsp, S_PAYL))
@@ -706,14 +713,7 @@ T.BXORVK = function(o) emitBit(o, "BIT_BXOR", "vk", "bxor") end
 T.SHLVK = function(o) emitBit(o, "BIT_SHL", "vk", "shl") end
 T.SHRVK = function(o) emitBit(o, "BIT_SHR", "vk", "shr") end
 T.SARVK = function(o) emitBit(o, "BIT_SAR", "vk", "sar") end
-T.CAT = function(o)
-	local a = J.a
-	savec(o.rpc)
-	a:mov(rdi, mem(rsp, S_PROTO)); a:mov(rsi, o.rpc); a:mov(rdx, rbx)
-	a:mov(rcx, o.b); a:mov(r8, o.c)
-	callRt("concat")
-	storeValue(o.a, rax)
-end
+T.CAT = function(o) exitAt(o) end
 T.ISLT = function(o) emitCmpNum(o, "lt", "CMP_LT", "vv") end
 T.ISGE = function(o) emitCmpNum(o, "ge", "CMP_GE", "vv") end
 T.ISLE = function(o) emitCmpNum(o, "le", "CMP_LE", "vv") end
@@ -971,7 +971,7 @@ T.GCT = function(o)
 	a:movzxb(rdx, mem(rax, lay("GCHead.kind"))); a:cmp(rdx, lay("O_CD")); a:je(getct)
 	a:cmp(rdx, lay("O_CDV")); a:jne(bad)
 	a:mov(rax, mem(rax, lay("CDataRef.ct")))
-	local got = newLabel("gcg")
+	local got, getct = newLabel("gcg"), newLabel("gct")
 	a:jmp(got)
 	bind(getct)
 	a:mov(rax, mem(rax, lay("CData.ct")))
@@ -1132,9 +1132,12 @@ local function pickCache()
 		if FREAD[name] then
 			local s = o.spec
 			if s.a == "reg" then use[o.a] = (use[o.a] or 0) + 1 end
-			if s.b == "reg" then use[o.b] = (use[o.b] or 0) + 1 end
-			if s.c == "reg" then use[o.c] = (use[o.c] or 0) + 1 end
-			if s.d == "reg" then use[o.d] = (use[o.d] or 0) + 1 end
+			if s.ad then
+				if s.c == "reg" then use[o.d] = (use[o.d] or 0) + 1 end
+			else
+				if s.b == "reg" then use[o.b] = (use[o.b] or 0) + 1 end
+				if s.c == "reg" then use[o.c] = (use[o.c] or 0) + 1 end
+			end
 		end
 	end
 	local cand = {}
