@@ -1198,27 +1198,73 @@ L_FEQK: FPAIR(asNum(R(a)) == asNum(p->k[d_]));
 L_FNEK: FPAIR(asNum(R(a)) != asNum(p->k[d_]));
 
 L_TGETA: {
+    // b is guard-proven a table and c a number (TGETV was renamed here by the
+    // type analysis); a guard miss deopts before this handler.
+    Table *tab = (Table *)asObj(R(BREG));
+    Value k = R(CREG);
+    uint32_t i;
+    if (arrayKey(k, &i) && i <= tab->asize) {
+        Value v = tab->arr[i - 1];
+        // A present array slot bypasses __index; a hole must not.
+        if (!isNil(v) || !tab->meta) { R(a) = v; NEXT(); }
+    }
     SAVEPC();
-    R(a) = getIndex(R(BREG), R(CREG));
+    R(a) = getIndex(R(BREG), k);
     NEXT();
 }
 L_TSETA: {
-    Value t = R(BREG), k = R(CREG), v = R(a);
-    if (setIndexFast(t, k, v)) NEXT();
+    // As TGETA: proven table + number key.  Frozen/sealed tables and any
+    // metatable take the generic path; an existing in-range slot is stored with
+    // the GC barrier, and a non-nil append inside the array capacity extends
+    // asize exactly as tabSet does.
+    Table *tab = (Table *)asObj(R(BREG));
+    Value k = R(CREG), v = R(a);
+    uint32_t i;
+    if (!tab->meta && !tab->tflags && arrayKey(k, &i)) {
+        if (i <= tab->asize) {
+            tableStore(tab, &tab->arr[i - 1], v);
+            NEXT();
+        }
+        if (i == tab->asize + 1 && !isNil(v) && i <= tab->acap) {
+            tableStore(tab, &tab->arr[i - 1], v);
+            tab->asize = i;
+            NEXT();
+        }
+    }
     SAVEPC();
-    setIndex(t, k, v);
+    setIndex(R(BREG), k, v);
     NEXT();
 }
+// TGETH/TSETH are reached only with a statically proven table: the preceding
+// GTAB guard (or a TNEW/guard fact) carries the runtime check and a miss
+// deopts before the handler.  The string-slot IC lives in the RBO hint array.
 L_TGETH: {
-    if (!isKind(R(BREG), O_TAB)) RBOFAIL();
+    Table *tab = (Table *)asObj(R(BREG));
+    uint32_t rp = RBOPC(), slot = f->rbo->hint[rp] & 0xFFFFFFu;
+    Value key = p->k[CREG];
+    if (slot && tab->node && slot - 1 <= tab->hmask) {
+        Node *n = &tab->node[slot - 1];
+        if (n->key == key && !isNil(n->val)) { R(a) = n->val; NEXT(); }
+    }
     SAVEPC();
-    R(a) = getStrHint(p, f->rbo->hint, RBOPC(), R(BREG), p->k[CREG]);
+    R(a) = getStrHintSlow(p, f->rbo->hint, rp, R(BREG), key);
     NEXT();
 }
 L_TSETH: {
-    if (!isKind(R(BREG), O_TAB)) RBOFAIL();
+    Table *tab = (Table *)asObj(R(BREG));
+    uint32_t rp = RBOPC(), slot = f->rbo->hint[rp] & 0xFFFFFFu;
+    Value key = p->k[CREG], v = R(a);
+    if ((tab->tflags & (TB_SEALED | TB_FROZEN)) == 0 &&
+        slot && tab->node && slot - 1 <= tab->hmask) {
+        Node *n = &tab->node[slot - 1];
+        if (n->key == key && !isNil(n->val)) {
+            tableStore(tab, &n->val, v);
+            if (key == mmName[MM_INDEX]) tab->mmindex = v;
+            NEXT();
+        }
+    }
     SAVEPC();
-    setStrHint(p, f->rbo->hint, RBOPC(), R(BREG), p->k[CREG], R(a));
+    setStrHintSlow(p, f->rbo->hint, rp, R(BREG), key, v);
     NEXT();
 }
 L_TGETH2: {
