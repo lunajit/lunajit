@@ -6,6 +6,8 @@
 
 #include "lj.h"
 
+extern const unsigned char LJ_IMG_JIT[];
+extern const uint32_t LJ_IMG_JIT_LEN;
 extern const unsigned char LJ_IMG_STDLIB[];
 extern const uint32_t LJ_IMG_STDLIB_LEN;
 extern const unsigned char LJ_IMG_COMPILER[];
@@ -98,6 +100,11 @@ void loadOptBundle(void) {
     int ok = 0;
     if (!setjmp(jb)) {
         Value ret = NIL;
+        // The machine-code backend's modules live in their own image: tier 1
+        // must not decode them, and tier 2 needs their preloads registered
+        // before the opt bundle requires "lj.jit".
+        if (LJ_JIT && G.tier >= 2)
+            runImage(LJ_IMG_JIT, (size_t)LJ_IMG_JIT_LEN, "<jit>", NULL, 0, &ret, 1);
         runImage(LJ_IMG_OPT, (size_t)LJ_IMG_OPT_LEN, "<opt>", &G.vmTable, 1, &ret, 1);
         ok = 1;
     } else {

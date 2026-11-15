@@ -308,7 +308,7 @@ C natives (in `vm/lib.c`):
 
 ### Build and images
 - `src/ops.lua` → `lde run -- genops vm/target/ops.h` (X-macro `OP(name, modeA, modeB, modeC, flags)` plus `OP_COUNT`).
-- Three images: `stdlib.ljbc`, `compiler.ljbc`, `opt.ljbc` (src/opt plus src/jit; the JIT modules are only required when `vm.jit`).
+- Four images: `stdlib.ljbc`, `compiler.ljbc`, `opt.ljbc` (src/opt) and `jit.ljbc` (src/jit). Tier 0 loads only the stdlib image, tier 1 adds the compiler image on `load()` and the opt image on the first tier-up; the JIT image is run only when `vm.jit` is true and before the opt bundle, so `require("lj.jit")` finds its preloads. Nothing at tier 0/1 decodes or retains src/jit: the heap at tier 1 matches the pre-JIT baseline.
 - All images are embedded raw as C arrays in the generated `vm/target/images.c` (`const unsigned char LJ_IMG_STDLIB[]` + `_LEN`). Delete the `.incbin`/ELF/Mach-O/PE/wasm emitters, `vm/inflate.c`, and `LJ_EMBED_RAW`.
 - Build: `cc -std=c11 -O2 -Wall -Wextra -Wno-array-bounds -fno-asynchronous-unwind-tables vm/*.c vm/target/images.c -lm -ldl` (`-ldl` on Linux only). The `-O2` rationale comment in the Justfile stays.
 - Runtime env knobs (the complete set; all others are deleted):

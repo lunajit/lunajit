@@ -1081,10 +1081,22 @@ end)
 
 test.it("a covered hash shadow is released on rehash", function()
 	-- t[4] first stores a large value in the hash part; the appends grow the
-	-- array border over that key, and t[4] = 4 overwrites it.  The stale hash
-	-- node must not keep the old value alive: a rehash drops nodes the array
-	-- part owns, and the collector then frees the value.
+	-- array border over that key, and t[4] = 4 overwrites the array slot.  The
+	-- stale hash node must not keep the old value alive: a rehash drops nodes
+	-- the array part owns, and the collector then frees the value.
+	--
+	-- lj has no weak tables or finalizers, so the evidence is memory, measured
+	-- against a baseline from *before* the table exists: the 20000-element
+	-- table is ~160 KB, so a residue above the 64 KB margin means the node kept
+	-- it.  This does not depend on *when* the node is dropped, so an
+	-- implementation that releases it earlier still passes.  The child runs at
+	-- tier 0 on purpose: the property lives in the table and the collector, and
+	-- the optimizer bundle a tier-up loads (plus tier 2's JIT memory) would
+	-- swamp a byte-count comparison with allocations made after the baseline.
 	test.equal(out([[
+		collectgarbage("collect")
+		collectgarbage("collect")
+		local base = collectgarbage("count")
 		local t = {}
 		local big = {}
 		for i = 1, 20000 do big[i] = i end
@@ -1094,15 +1106,12 @@ test.it("a covered hash shadow is released on rehash", function()
 		t[2] = 2
 		t[3] = 3
 		t[4] = 4
-		collectgarbage("collect")
-		collectgarbage("collect")
-		local before = collectgarbage("count")
 		for i = 1, 40 do t["k" .. i] = i end
 		collectgarbage("collect")
 		collectgarbage("collect")
-		local after = collectgarbage("count")
-		print(after < before - 64 and "released" or "held")
-	]]), "released")
+		print(collectgarbage("count") < base + 64 and "released" or "held")
+		print(t[1] == 1 and t[4] == 4 and t.k40 == 40 and #t == 4 and "state ok" or "state broken")
+	]], { LJ_TIER = "0" }), "released\nstate ok")
 end)
 
 -- ============================================================================
