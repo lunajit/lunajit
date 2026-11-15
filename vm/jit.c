@@ -178,8 +178,8 @@ static void jitLayout(Table *t) {
 #define RT(k, f) tabSet(rt, str(k), num((double)(uintptr_t)(f)))
 
 static void jitRt(Table *rt) {
-    RT("arith", ljRtArith); RT("cmp", ljRtCmp);
-    RT("len", ljRtLen); RT("bitResult", bitResult);
+    RT("arith", ljRtArith); RT("bit", ljRtBit); RT("cmp", ljRtCmp);
+    RT("concat", ljRtConcat); RT("len", ljRtLen); RT("bitResult", bitResult);
     RT("getIndex", ljRtIndex); RT("setIndex", ljRtNewindex);
     RT("getStr", ljRtGetStr); RT("setStr", ljRtSetStr);
     RT("setList", ljRtSetList); RT("fori", ljRtFori); RT("unm", ljRtUnm);

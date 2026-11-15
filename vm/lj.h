@@ -441,18 +441,19 @@ int ljRtEnter(void *addr, Value *base);
 void ljJitTierUp(Proto *p, uint32_t at);
 
 // The interpreter's out-of-line slow paths, exported to machine code (the
-// vm.rt table; vm/jit.c section 4).  Signatures are part of that contract.
-// concatRange and bitSlow stay file-local: exposing them makes the interpreter
-// slower (vm/jit.c section 4 explains), so machine code exits at CAT and calls
-// bitResult for the int64 result of a BIT op.
+// vm.rt table; vm/jit.c section 4).  The bodies live in vm/rt.h and are also
+// compiled into vm/rt.c, which defines these; interp.c keeps its own inlined
+// copies so its codegen is untouched.
 Value ljRtArith(Proto *p, uint32_t i, int kind, Value x, Value y);
+Value ljRtBit(Proto *p, uint32_t i, int op, Value x, Value y);
 int ljRtCmp(int op, Value x, Value y);
+Value ljRtConcat(Proto *p, uint32_t hint, Value *base, uint32_t b, uint32_t c);
+Value ljRtLen(Value x);
 Value ljRtIndex(Value t, Value k);
 void ljRtNewindex(Value t, Value k, Value v);
-double ljRtMod(double x, double y);
-Value ljRtLen(Value x);
 Value ljRtGetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key);
 void ljRtSetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v);
+double ljRtMod(double x, double y);
 // interp.c: the call helpers, FNEW and the two op helpers machine code uses.
 int ljRtCall(GState *g, Value *base, int a, int b, int c);
 void *ljRtCallPrep(GState *g, Value *base, int a, int b, int c);
