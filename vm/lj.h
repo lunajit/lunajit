@@ -431,6 +431,9 @@ void closeUpvals(Value *level);
 int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres);
 int interpLoop(int baseFrames);
 void tierUp(Proto *p, const uint32_t *pc);
+// interp.c: run a tiering hook protected and leave the interrupted frame as it
+// was; returns 1 when the hook returned, 0 when it raised (PLAN.md R3/R4).
+int ljHookCall(Value hook, Value *args, int nargs);
 // jit.c: publishes vm.jit/vm.layout/vm.rt and the JIT natives when the backend
 // is built; a no-op while LJ_JIT is 0 or the runtime tier is below 2.
 void ljJitInit(Value vm);

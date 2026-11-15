@@ -123,6 +123,46 @@ static void rboDeopt(Frame *f, uint32_t rpc) {
     }
 }
 
+// Run a tiering hook under the discipline tierUp describes: the interrupt
+// saved, a protected call, everything a Lua call can move restored.  Returns 1
+// when the hook returned, 0 when it raised.
+int ljHookCall(Value hook, Value *args, int nargs) {
+    jmp_buf jb, *prev = G.errJmp;
+    Value *savedTop = G.top;
+    Frame *savedFrame = G.frame;
+    // A hot back-edge may have G.top below the loop's live registers (the
+    // result convention of an earlier call); the hook's frame must start above
+    // them or it would overwrite loop state.
+    uint32_t fs = savedFrame->inrbo && savedFrame->rbo ? savedFrame->rbo->framesize
+                                                      : savedFrame->cl->p->framesize;
+    if (savedFrame->base + fs > G.top) G.top = savedFrame->base + fs;
+    int savedFrames = G.nframes, savedDepth = G.callDepth;
+    size_t savedScratch = ljScratchDepth();
+    Value savedErr = G.errValue;
+    G.errValue = NIL;
+    G.optLog = NIL;
+    G.errJmp = &jb;
+    G.tierBusy = 1;
+    int ok = 0;
+    if (!setjmp(jb)) {
+        Value res = NIL;
+        callBound(hook, args, nargs, &res, 0, 0);
+        ok = 1;
+    } else {
+        G.errValue = NIL;
+    }
+    G.errJmp = prev;
+    G.tierBusy = 0;
+    G.feedback = 0;  // the hook ran Lua and may have re-armed collection
+    G.top = savedTop;
+    G.frame = savedFrame;
+    G.nframes = savedFrames;
+    G.callDepth = savedDepth;
+    ljScratchRestore(savedScratch);
+    G.errValue = savedErr;
+    return ok;
+}
+
 void tierUp(Proto *p, const uint32_t *pc) {
     // Feedback is armed by the hot countdown of the proto about to tier up.
     // The optimizer bundle and its hook are Lua and push frames of their own,
@@ -175,41 +215,9 @@ void tierUp(Proto *p, const uint32_t *pc) {
     }
 
     // The hook (and the bundle itself) must not leave the interpreter halfway
-    // through a frame: save everything a Lua call can disturb.
-    jmp_buf jb, *prev = G.errJmp;
-    Value *savedTop = G.top;
-    Frame *savedFrame = G.frame;
-    // A hot back-edge may have G.top below the loop's live registers (the
-    // result convention of an earlier call); the hook's frame must start
-    // above them or it would overwrite loop state.
-    uint32_t sfsz = savedFrame->inrbo && savedFrame->rbo
-                  ? savedFrame->rbo->framesize : savedFrame->cl->p->framesize;
-    if (savedFrame->base + sfsz > G.top) G.top = savedFrame->base + sfsz;
-    int savedFrames = G.nframes, savedDepth = G.callDepth;
-    size_t savedScratch = ljScratchDepth();
-    Value savedErr = G.errValue;
-    G.errValue = NIL;
-    G.optLog = NIL;
-    G.errJmp = &jb;
-    G.tierBusy = 1;
-    int ok = 0;
+    // through a frame, so ljHookCall saves and restores everything.
     Value args[2] = { obj(G.frame->cl), num((double)at) };
-    Value hookRes = NIL;
-    if (!setjmp(jb)) {
-        callBound(G.optHook, args, 2, &hookRes, 1, 1);
-        ok = 1;
-    } else {
-        G.errValue = NIL;
-    }
-    G.errJmp = prev;
-    G.tierBusy = 0;
-    G.feedback = 0;  // the hook ran Lua and may have re-armed collection
-    G.top = savedTop;
-    G.frame = savedFrame;
-    G.nframes = savedFrames;
-    G.callDepth = savedDepth;
-    ljScratchRestore(savedScratch);
-    G.errValue = savedErr;
+    int ok = ljHookCall(G.optHook, args, 2);
     if (!ok) {
         if (G.jitLog) fprintf(stderr, "rbo fail %s:%u error\n", p->name ? p->name->data : "?", line);
         p->pflags |= PF_NOOPT;
