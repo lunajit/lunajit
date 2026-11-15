@@ -11,6 +11,12 @@
 
 #include "platform.h"
 
+// The T2 method JIT exists only on x86-64 SysV (PLAN.md "T2 JIT"); -DLJ_JIT=0
+// forces it out of a build.  The contract lives at the top of vm/jit.c.
+#ifndef LJ_JIT
+#define LJ_JIT (LJ_ARCH_X86_64 && (LJ_OS_LINUX || LJ_OS_MACOS) && LJ_ABI_SYSV64)
+#endif
+
 #define LJ_STACK      (1u << 20)   // total register stack slots
 #define LJ_MAXFRAMES  65536        // interpreted frames
 #define LJ_HOT_DEFAULT  200
@@ -123,6 +129,12 @@ enum {
     MMB_LEN = 16, MMB_ARITH = 32, MMB_CONCAT = 64, MMB_CMP = 128
 };
 
+// Helper-kind arguments shared with the JIT's vm.rt table (vm/jit.c section 4):
+// arithSlow's kind, bitSlow's op and cmpSlow's op are these numbers.
+enum { A_ADD, A_SUB, A_MUL, A_DIV, A_IDIV, A_MOD, A_POW };
+enum { CMP_LT, CMP_GE, CMP_LE, CMP_GT, CMP_EQ, CMP_NE };
+enum { BIT_BAND, BIT_BOR, BIT_BXOR, BIT_SHL, BIT_SHR, BIT_SAR };
+
 typedef struct Rbo Rbo;   // phase 5; declared so Proto can name it
 
 typedef struct Proto {
@@ -153,6 +165,14 @@ struct Rbo {
     uint32_t nosr;
     uint32_t framesize;
     uint32_t deopts;
+    // Phase 6 (vm/jit.c sections 1 and 6).  mcode is the machine-code body,
+    // allocated in executable memory and never freed; mosr holds one machine
+    // entry per osr pair (NULL: that loop keeps running in the interpreter) and
+    // is freed with the Rbo; nojit is the PF_NOOPT analogue for a declined or
+    // failed compile (never retried for this Rbo).
+    void *mcode;
+    void **mosr;
+    uint8_t nojit;
     struct Rbo *prev;
 };
 
@@ -407,6 +427,12 @@ void closeUpvals(Value *level);
 int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres);
 int interpLoop(int baseFrames);
 void tierUp(Proto *p, const uint32_t *pc);
+// jit.c: publishes vm.jit/vm.layout/vm.rt and the JIT natives when the backend
+// is built; a no-op while LJ_JIT is 0 or the backend is not yet implemented.
+void ljJitInit(Value vm);
+// jit.c: enter machine code at addr (an Rbo.mcode or Rbo.mosr entry) through
+// the registered entry stub; returns the body's eax (see vm/jit.c section 5).
+int ljRtEnter(void *addr, Value *base);
 int verifyRbo(Proto *p, Rbo *r, char *msg, size_t cap);
 Value ljOpenVmTable(void);
 void ljBuildNatives(Value vm);

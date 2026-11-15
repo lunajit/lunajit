@@ -153,7 +153,7 @@ static void releaseFields(GCHead *o) {
         while (r || (r = p->rboOld)) {
             Rbo *next = r->prev;
             free(r->code); free(r->map); free(r->hint);
-            free(r->xk); free(r->osr); free(r);
+            free(r->xk); free(r->osr); free(r->mosr); free(r);
             if (r == p->rboOld) p->rboOld = NULL;
             r = next;
         }

@@ -9,8 +9,9 @@
 //   install(fn,code,map,xk,osr,framesize)->true|false,err; the ownership hint
 //   array is allocated zeroed and filled by TGETH/TSETH
 //   natives=[native Value -> id 0..9]; jit=false; onhot(fn); log(s) records the
-//   decline reason for the LJ_JITLOG "rbo fail" line;
-//   layout and rt are empty until phase 6; mcode is absent until phase 6.
+//   decline reason for the LJ_JITLOG "rbo fail"/"jit fail" line;
+//   layout and rt are empty here and are filled by jit.c (phase 6; the
+//   contract is at the top of vm/jit.c); mcode is absent until phase 6.
 // XK is 0-based (XK[0]=nil; the Lua xk array supplies XK[1..]); map/osr/xk/framesize encoding is
 // in src/ops.lua.  install validates modes/ranges (RBO ops allowed), map length==code length,
 // normal map entries<ncode, XK kinds per op, framesize>=Proto.framesize and <=250, then moves the
@@ -380,6 +381,9 @@ Value ljOpenVmTable(void) {
     tabSet(vm, str("layout"), obj(newTable()));
     tabSet(vm, str("rt"), obj(newTable()));
     G.vmTable = obj(vm);
+    // Phase 6: jit.c replaces vm.jit/vm.layout/vm.rt and adds vm.onjit,
+    // vm.enter and vm.mcode once the backend exists (vm/jit.c section 1).
+    ljJitInit(G.vmTable);
     return G.vmTable;
 }
 

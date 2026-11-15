@@ -54,8 +54,7 @@ static inline void recordTypeIndex(Proto *p, uint32_t i, Value v) {
 }
 
 
-// arithResult/bitResult index: ADD, SUB, MUL, DIV, IDIV, MOD, POW.
-enum { A_ADD, A_SUB, A_MUL, A_DIV, A_IDIV, A_MOD, A_POW };
+// arithResult/bitResult index: ADD, SUB, MUL, DIV, IDIV, MOD, POW (A_* in lj.h).
 
 static const int MM_OF_ARITH[] = {
     MM_ADD, MM_SUB, MM_MUL, MM_DIV, MM_IDIV, MM_MOD, MM_POW

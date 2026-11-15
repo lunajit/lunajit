@@ -130,6 +130,7 @@ int main(int argc, char **argv) {
     G.tier = envInt("LJ_TIER", 2);
     if (G.tier < 0) G.tier = 0;
     if (G.tier > 2) G.tier = 2;
+    if (!LJ_JIT && G.tier > 1) G.tier = 1;  // no machine-code backend here
     G.hot = envInt("LJ_HOT", LJ_HOT_DEFAULT);
     if (G.hot < 1) G.hot = 1;
     G.hot2 = envInt("LJ_HOT2", LJ_HOT2_DEFAULT);
