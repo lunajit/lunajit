@@ -221,6 +221,12 @@ if argv[1] == "gate" then
 	os.exit(require("bench.gate").main(gateArgs))
 end
 
+if argv[1] == "instr" then
+	local instrArgs = {}
+	for i = 2, #argv do instrArgs[#instrArgs + 1] = argv[i] end
+	os.exit(require("bench.instr").main(instrArgs))
+end
+
 local opts = parseArgs(argv)
 if opts.help then
 	usage()
