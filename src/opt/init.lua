@@ -14,6 +14,25 @@ local lower = require("lj.opt.lower")
 local fuse = require("lj.opt.fuse")
 local emit = require("lj.opt.emit")
 
+--- Ops that replace a baseline op with a cheaper RBO form.  Guards alone only
+--- add work, so a body containing none of these must stay at the baseline.
+local GAIN = {}
+for _, name in ipairs({
+	"FADD", "FSUB", "FMUL", "FDIV", "FMOD", "FPOW", "FUNM",
+	"FADDK", "FSUBK", "FMULK", "FDIVK", "FMODK", "FSUBKV", "FDIVKV",
+	"FLT", "FGE", "FLE", "FGT", "FEQ", "FNE",
+	"FLTK", "FGEK", "FLEK", "FGTK", "FEQK", "FNEK",
+	"TGETA", "TSETA", "TGETH", "TSETH", "CALLL", "INTR",
+	"GCALL", "TGETH2", "MOV2", "CDGET", "CDSET",
+}) do GAIN[name] = true end
+
+local function specializes(d)
+	for i = 1, #d.ins do
+		if GAIN[d.ins[i].name] then return true end
+	end
+	return false
+end
+
 --- Runs the whole pipeline for one proto.
 ---@param vm table
 ---@param fn function
@@ -26,6 +45,7 @@ local function optimize(vm, fn)
 	hoist.run(d)
 	lower.run(d)
 	fuse.run(d)
+	if not specializes(d) then return false, "no gain" end
 	return emit.run(d)
 end
 

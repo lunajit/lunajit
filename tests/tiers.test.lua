@@ -264,6 +264,27 @@ test.it("a generic-for loop over mixed values matches", function()
 	test.equal(tiers(src, "10"), vm.out(src, { LJ_TIER = "0" }))
 end)
 
+test.it("a body with only guards is not installed at all", function()
+	-- The array read cannot be specialized (the table comes from an upvalue
+	-- inside the loop, and no in-loop hint guard is placed), so the only RBO
+	-- ops would be preheader guards.  That body is strictly more work than the
+	-- interpreter, so it must be declined with "no gain" and stay baseline.
+	local src = [[
+		local t = { 10, 20, 30, 40 }
+		local function f(n)
+			local s = 0
+			for i = 1, n do s = s + t[i] end
+			return s
+		end
+		print(f(100000))
+	]]
+	local code, out, err = vm.run(src, { LJ_TIER = "1", LJ_HOT = "10", LJ_JITLOG = "1" })
+	test.equal(code, 0, err)
+	test.equal(out:gsub("\n$", ""), "1000000")
+	test.equal(has(err, "no gain"), true, err)
+	test.equal(has(err, "rbo ok"), false, err)
+end)
+
 test.it("a closure writing a captured register through a call is not miscompiled", function()
 	local src = [[
 		local x = 1
