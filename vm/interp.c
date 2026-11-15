@@ -257,6 +257,14 @@ static LJ_NOINLINE int popJitReturn(Frame *f, int n) {
     Value *func = f->func;
     int32_t want = f->nres;
     G.nframes--;
+    if (!G.nframes) {
+        // The bottom frame returned to its C caller: nothing is live, so leave
+        // the register top and the finalizer queue as finishFrame would.
+        G.frame = NULL;
+        G.top = func + (want >= 0 && n < want ? want : n);
+        gcDrainFinalizers();
+        return n;
+    }
     Frame *caller = &G.frames[G.nframes - 1];
     G.frame = caller;
     if (want >= 0) {
@@ -1194,7 +1202,11 @@ L_CALLT: {
         // sit at func+1, so move them down out of the abandoned window.
         if (nargs > 0) memmove(func + 1, oldbase + olda + 1, (size_t)nargs * sizeof(Value));
         *func = fn;
-        pushFrame((Closure *)asObj(fn), func, nargs, want, 1);
+        int st = pushFrame((Closure *)asObj(fn), func, nargs, want, 1);
+        // A compiled tail callee may already have run to completion (and popped
+        // its frame).  When it replaced the resumed boundary frame, the resume
+        // is done; otherwise continue in the frame that called the tail frame.
+        if (st >= 0 && G.nframes == baseFrames) return st;
         f = G.frame;
         cl = f->cl;
         p = cl->p;
