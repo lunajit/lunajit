@@ -454,6 +454,8 @@ void ljRtNewindex(Value t, Value k, Value v);
 Value ljRtGetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key);
 void ljRtSetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v);
 double ljRtMod(double x, double y);
+int ljRtItern(GState *g, Value *base, uint32_t a);
+int ljRtIteri(GState *g, Value *base, uint32_t a);
 // interp.c: the call helpers, FNEW and the two op helpers machine code uses.
 int ljRtCall(GState *g, Value *base, int a, int b, int c);
 void *ljRtCallPrep(GState *g, Value *base, int a, int b, int c);

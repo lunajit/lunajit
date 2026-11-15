@@ -29,3 +29,11 @@ void ljRtSetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value 
     setStrHintSlow(p, hint, i, t, key, v);
 }
 double ljRtMod(double x, double y) { return modDouble(x, y); }
+int ljRtItern(GState *g, Value *base, uint32_t a) {
+    (void)g;
+    return iterN(base, a) != 0;
+}
+int ljRtIteri(GState *g, Value *base, uint32_t a) {
+    (void)g;
+    return iterI(base, a) != 0;
+}

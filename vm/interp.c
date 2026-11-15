@@ -435,10 +435,11 @@ void ljRtSetList(GState *g, Value *base, uint32_t a, uint32_t c, int n) {
     tabSetList(t, start, base + a + 1, n, 1);
 }
 
-// Resume the top frame in the interpreter and run it to completion.
+// Resume the top frame in the interpreter and run it to completion.  G.top is
+// left exactly as machine code left it: an exit can come from an op that needs
+// the live-water mark (CALLT with b = 0 reads the multret argument count from
+// it), so resetting it to base + framesize would lose the count.
 int ljRtResumeTop(GState *g) {
-    Frame *f = g->frame;
-    if (f->inrbo && f->rbo) g->top = f->base + f->rbo->framesize;
     return interpLoop(g->nframes - 1);
 }
 
@@ -1301,62 +1302,17 @@ L_VARGT: {
 }
 
 L_ITERN: {
-    Value tv = R(a - 2);
-    if (!isKind(tv, O_TAB)) goto L_GENITER;
-    Table *t = (Table *)asObj(tv);
-    Value cv = R(a - 1);
-    if (!isNil(cv) && !isNum(cv)) goto L_GENITER;
-    uint32_t ctrl = isNil(cv) ? 0 : (uint32_t)asNum(cv);
-    uint32_t i = ctrl + 1;
-    uint32_t nextctrl = ctrl;
-    Value key = NIL, val = NIL;
-    int found = 0;
-    if (i < 1) i = 1;
-    for (; i <= t->asize; i++) {
-        Value v = t->arr[i - 1];
-        if (!isNil(v)) { key = num(i); val = v; nextctrl = i; found = 1; break; }
-    }
-    if (!found && t->node) {
-        uint32_t j = i > t->asize ? (i - t->asize - 1) : 0;
-        for (; j <= t->hmask; j++) {
-            Node *n = &t->node[j];
-            if (!isNil(n->key) && !isNil(n->val) && !shadowedHashKey(t, n->key)) {
-                key = n->key;
-                val = n->val;
-                nextctrl = t->asize + 1 + j;
-                found = 1;
-                break;
-            }
-        }
-    }
-    if (found) {
-        R(a) = key;
-        R(a + 1) = val;
-        R(a - 1) = num((double)nextctrl);
-        recordType(p, pc - 1, val);
-    } else {
-        R(a) = NIL;
-        R(a + 1) = NIL;
-    }
+    int st_ = iterN(base, a);
+    if (!st_) goto L_GENITER;
+    if (st_ == 1) recordType(p, pc - 1, R(a + 1));
     NEXT();
 }
 
 L_ITERI: {
-    Value tv = R(a - 2);
-    Value cv = R(a - 1);
-    if (!isKind(tv, O_TAB) || (!isNil(cv) && !isNum(cv))) goto L_GENITER;
-    double i = (isNil(cv) ? 0 : asNum(cv)) + 1;
     SAVEPC();
-    Value v = getIndex(tv, num(i));
-    if (isNil(v)) {
-        R(a) = NIL;
-        R(a + 1) = NIL;
-    } else {
-        R(a) = num(i);
-        R(a + 1) = v;
-        R(a - 1) = num(i);
-        recordType(p, pc - 1, v);
-    }
+    int st_ = iterI(base, a);
+    if (!st_) goto L_GENITER;
+    if (st_ == 1) recordType(p, pc - 1, R(a + 1));
     NEXT();
 }
 

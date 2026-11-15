@@ -337,6 +337,71 @@ static LJ_INLINE void setIndex(Value t, Value k, Value v) {
 
 // Constant-string get/set with the per-pc slot cache; hits are revalidated.
 // The _H forms let an RBO frame use its ownership hint array.
+// One specialized ITERN/ITERI step, shared by the interpreter's handlers and
+// by machine code (vm/rt.c).  Returns 0 when this is not the specialized shape
+// and the caller must run the generic ITERC path - no register is written in
+// that case - 1 when it stepped and found a pair, 2 when the iteration ended.
+// R[a-3..a-1] are f, state and control; the step writes R[a], R[a+1] and the
+// new control in R[a-1] exactly like L_ITERN/L_ITERI.
+static LJ_INLINE int iterN(Value *base, uint32_t a) {
+    Value tv = base[a - 2];
+    if (!isKind(tv, O_TAB)) return 0;
+    Table *t = (Table *)asObj(tv);
+    Value cv = base[a - 1];
+    if (!isNil(cv) && !isNum(cv)) return 0;
+    uint32_t ctrl = isNil(cv) ? 0 : (uint32_t)asNum(cv);
+    uint32_t i = ctrl + 1;
+    if (i < 1) i = 1;
+    uint32_t nextctrl = ctrl;
+    Value key = NIL, val = NIL;
+    int found = 0;
+    for (; i <= t->asize; i++) {
+        Value v = t->arr[i - 1];
+        if (!isNil(v)) { key = num(i); val = v; nextctrl = i; found = 1; break; }
+    }
+    if (!found && t->node) {
+        uint32_t j = i > t->asize ? (i - t->asize - 1) : 0;
+        for (; j <= t->hmask; j++) {
+            Node *n = &t->node[j];
+            if (!isNil(n->key) && !isNil(n->val) && !shadowedHashKey(t, n->key)) {
+                key = n->key;
+                val = n->val;
+                nextctrl = t->asize + 1 + j;
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        base[a] = NIL;
+        base[a + 1] = NIL;
+        return 2;
+    }
+    base[a] = key;
+    base[a + 1] = val;
+    base[a - 1] = num((double)nextctrl);
+    return 1;
+}
+
+// ITERI's step.  getIndex may raise; the caller has already stored Frame.pc.
+static LJ_INLINE int iterI(Value *base, uint32_t a) {
+    Value tv = base[a - 2];
+    Value cv = base[a - 1];
+    if (!isKind(tv, O_TAB)) return 0;
+    if (!isNil(cv) && !isNum(cv)) return 0;
+    double i = (isNil(cv) ? 0 : asNum(cv)) + 1;
+    Value v = getIndex(tv, num(i));
+    if (isNil(v)) {
+        base[a] = NIL;
+        base[a + 1] = NIL;
+        return 2;
+    }
+    base[a] = num(i);
+    base[a + 1] = v;
+    base[a - 1] = num(i);
+    return 1;
+}
+
 static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key) {
     uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
