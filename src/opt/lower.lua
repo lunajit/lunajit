@@ -128,21 +128,8 @@ function M.run(d)
 			list[#list + 1] = o
 		end
 	end
-	-- A GTAB guard directly in front of TGETH/TSETH is redundant: the handler
-	-- re-checks the table and deopts on a miss.  Dropping it removes one
-	-- dispatched guard per inner iteration.
-	local clean = {}
-	for i = 1, #list do
-		local o = list[i]
-		local nx = list[i + 1]
-		if o.role == "hint" and o.name == "GTAB" and nx
-			and (nx.name == "TGETH" or nx.name == "TSETH") and nx.b == o.a then
-			-- drop
-		else
-			clean[#clean + 1] = o
-		end
-	end
-	d.ins = clean
+	-- Keep every GTAB hint guard: TGETH/TSETH assume a proven table and do not
+	-- re-test the value, so the guard is the runtime check for a hinted load.
 end
 
 return M
