@@ -58,7 +58,7 @@ local MULTI_PUNCT = {
 local PUNCT_CHARS = "{}[]();,*=:+-/%&|^~!<>?#."
 local SINGLE_PUNCT = {}
 for i = 1, #PUNCT_CHARS do SINGLE_PUNCT[sub(PUNCT_CHARS, i, i)] = true end
-local function posOf(tok, ctx)
+local function posOf(tok)
 	local where = " at line " .. tok.line .. ", column " .. tok.col
 	if tok.kind == "eof" then return where .. " (at end of input)" end
 	return where .. " (near '" .. tostring(tok.value) .. "')"
@@ -151,7 +151,7 @@ local Registry = {}; Registry.__index = Registry
 local function display(d) return d.display or d.canon end
 function Registry:err(msg, tok)
 	local text = (self.ctx or "ffi.compat") .. ": " .. msg
-	if tok then text = text .. posOf(tok, self.ctx) end
+	if tok then text = text .. posOf(tok) end
 	error(text, 0)
 end
 function Registry:whereOf(tok)

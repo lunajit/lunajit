@@ -184,7 +184,7 @@ local function writesReg(o, r)
 end
 
 --- Loop ranges over the current list (for the hoistability filter below).
-local function loopRanges(d, list, index, n)
+local function loopRanges(d, index, n)
 	local out = {}
 	for _, L in ipairs(d.loops) do
 		local s = index[L.bodyStart] or index[L.header]
@@ -235,7 +235,7 @@ function M.insertSpecGuards(d)
 		if t and t ~= d.END and index[t] then leader[index[t]] = true end
 	end
 
-	local loops = loopRanges(d, list, index, n)
+	local loops = loopRanges(d, index, n)
 	local function inLoop(i)
 		local best
 		for _, L in ipairs(loops) do
