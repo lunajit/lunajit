@@ -504,10 +504,10 @@ end
 
 function M.run(d)
 	M.insertHintGuards(d)
-	M.analyze(d)
 	-- A guard makes its operands numeric, so results of an early arithmetic op
 	-- can enable later ones.  Two rounds are enough (the fact set only grows);
-	-- the loop guard is belt and braces.
+	-- the loop guard is belt and braces.  The pipeline's final analyze (after
+	-- hoist) recomputes the facts for the lowered code, so none is needed here.
 	for _ = 1, 3 do
 		M.analyze(d)
 		if M.insertSpecGuards(d) == 0 then break end
