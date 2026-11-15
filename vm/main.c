@@ -6,6 +6,8 @@
 
 #include "lj.h"
 
+extern const unsigned char LJ_IMG_JIT[];
+extern const uint32_t LJ_IMG_JIT_LEN;
 extern const unsigned char LJ_IMG_STDLIB[];
 extern const uint32_t LJ_IMG_STDLIB_LEN;
 extern const unsigned char LJ_IMG_COMPILER[];
@@ -98,6 +100,11 @@ void loadOptBundle(void) {
     int ok = 0;
     if (!setjmp(jb)) {
         Value ret = NIL;
+        // The machine-code backend's modules live in their own image: tier 1
+        // must not decode them, and tier 2 needs their preloads registered
+        // before the opt bundle requires "lj.jit".
+        if (LJ_JIT && G.tier >= 2)
+            runImage(LJ_IMG_JIT, (size_t)LJ_IMG_JIT_LEN, "<jit>", NULL, 0, &ret, 1);
         runImage(LJ_IMG_OPT, (size_t)LJ_IMG_OPT_LEN, "<opt>", &G.vmTable, 1, &ret, 1);
         ok = 1;
     } else {
@@ -130,6 +137,7 @@ int main(int argc, char **argv) {
     G.tier = envInt("LJ_TIER", 2);
     if (G.tier < 0) G.tier = 0;
     if (G.tier > 2) G.tier = 2;
+    if (!LJ_JIT && G.tier > 1) G.tier = 1;  // no machine-code backend here
     G.hot = envInt("LJ_HOT", LJ_HOT_DEFAULT);
     if (G.hot < 1) G.hot = 1;
     G.hot2 = envInt("LJ_HOT2", LJ_HOT2_DEFAULT);
@@ -146,6 +154,7 @@ int main(int argc, char **argv) {
     G.vmTable = NIL;
     G.optHook = NIL;
     G.optLog = NIL;
+    G.jitHook = NIL;
     G.optState = 0;
     G.feedback = 0;
     for (int i = 0; i < 10; i++) G.intrFns[i] = NIL;
@@ -157,6 +166,7 @@ int main(int argc, char **argv) {
     gcRoot(&G.vmTable);
     gcRoot(&G.optHook);
     gcRoot(&G.optLog);
+    gcRoot(&G.jitHook);
     for (int i = 0; i < 10; i++) gcRoot(&G.intrFns[i]);
 
     Value prims = openLibs();

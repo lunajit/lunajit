@@ -263,15 +263,36 @@ require("lj.opt.init")(vm)
 	return table.concat(parts)
 end
 
---- Compiles the standard library bundle (run before the user's chunk) and the
---- compiler bundle (loaded on demand for load()/loadstring()) into the images
---- the VM embeds.
+--- The machine-code backend, in an image of its own: only tier 2 runs it, so
+--- tier 0 and tier 1 never decode these modules (PLAN.md R1/R2).
+local JIT_MODULES = {
+	{ "lj.jit.x64", "x64" },
+	{ "lj.jit.decode", "decode" },
+	{ "lj.jit", "init" },
+}
+
+---@return string source of the JIT bundle
+local function jitBundle()
+	local parts = { "-- The lj method JIT, bundled into one chunk; generated, do not edit.\n" }
+	parts[#parts + 1] = "package = package or { preload = {} }\n"
+	for _, mod in ipairs(JIT_MODULES) do
+		parts[#parts + 1] = "package.preload['" .. mod[1] .. "'] = function()\n"
+		parts[#parts + 1] = readFile("src/jit/" .. mod[2] .. ".lua")
+		parts[#parts + 1] = "\nend\n"
+	end
+	return table.concat(parts)
+end
+
+--- Compiles the standard library bundle (run before the user's chunk), the
+--- compiler bundle (loaded on demand for load()/loadstring()) and the optimizer
+--- and JIT bundles into the images the VM embeds.
 ---@param out string  generated C file, e.g. "vm/target/images.c"
 local function embed(out)
 	writeImages({
 		{ name = "STDLIB", bytes = compileSource(stdlibBundle(), "<stdlib>"):bytecode({ debug = false }) },
 		{ name = "COMPILER", bytes = compileSource(compilerBundle(), "<compiler>"):bytecode({ debug = false }) },
 		{ name = "OPT", bytes = compileSource(optBundle(), "<opt>"):bytecode({ debug = false }) },
+		{ name = "JIT", bytes = compileSource(jitBundle(), "<jit>"):bytecode({ debug = false }) },
 	}, out)
 end
 

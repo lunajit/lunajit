@@ -11,6 +11,12 @@
 
 #include "platform.h"
 
+// The T2 method JIT exists only on x86-64 SysV (PLAN.md "T2 JIT"); -DLJ_JIT=0
+// forces it out of a build.  The contract lives at the top of vm/jit.c.
+#ifndef LJ_JIT
+#define LJ_JIT (LJ_ARCH_X86_64 && (LJ_OS_LINUX || LJ_OS_MACOS) && LJ_ABI_SYSV64)
+#endif
+
 #define LJ_STACK      (1u << 20)   // total register stack slots
 #define LJ_MAXFRAMES  65536        // interpreted frames
 #define LJ_HOT_DEFAULT  200
@@ -123,6 +129,12 @@ enum {
     MMB_LEN = 16, MMB_ARITH = 32, MMB_CONCAT = 64, MMB_CMP = 128
 };
 
+// Helper-kind arguments shared with the JIT's vm.rt table (vm/jit.c section 4):
+// arithSlow's kind, bitSlow's op and cmpSlow's op are these numbers.
+enum { A_ADD, A_SUB, A_MUL, A_DIV, A_IDIV, A_MOD, A_POW };
+enum { CMP_LT, CMP_GE, CMP_LE, CMP_GT, CMP_EQ, CMP_NE };
+enum { BIT_BAND, BIT_BOR, BIT_BXOR, BIT_SHL, BIT_SHR, BIT_SAR };
+
 typedef struct Rbo Rbo;   // phase 5; declared so Proto can name it
 
 typedef struct Proto {
@@ -140,7 +152,10 @@ typedef struct Proto {
     struct Rbo *rbo, *rboOld;
 } Proto;
 
-enum { PF_NOOPT = 1 };
+// PF_NOOPT: never optimize this proto again.  PF_NOLATCH: a back-edge in this
+// proto has nothing to do (an Rbo is installed but the tier-2 counter is not
+// armed, or the code is compiled / declined), so the LATCH costs one test.
+enum { PF_NOOPT = 1, PF_NOLATCH = 8 };
 
 // An installed RBO program.  Owned by its Proto: retired versions stay on
 // `prev`/Proto.rboOld while frames may still run them, and are freed with the Proto.
@@ -153,6 +168,14 @@ struct Rbo {
     uint32_t nosr;
     uint32_t framesize;
     uint32_t deopts;
+    // Phase 6 (vm/jit.c sections 1 and 6).  mcode is the machine-code body,
+    // allocated in executable memory and never freed; mosr holds one machine
+    // entry per osr pair (NULL: that loop keeps running in the interpreter) and
+    // is freed with the Rbo; nojit is the PF_NOOPT analogue for a declined or
+    // failed compile (never retried for this Rbo).
+    void *mcode;
+    void **mosr;
+    uint8_t nojit;
     struct Rbo *prev;
 };
 
@@ -247,6 +270,7 @@ typedef struct GState {
     Value nextFn, ipairsAux, compilerFn;
 
     Value vmTable, optHook, optLog;  // private optimizer interface
+    Value jitHook;                   // phase 6: vm.onjit handler (a GC root)
     Value intrFns[10];               // native identity per INTR id
     int optState;                    // 0 unloaded, 1 loaded, 2 disabled
 
@@ -407,6 +431,44 @@ void closeUpvals(Value *level);
 int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres);
 int interpLoop(int baseFrames);
 void tierUp(Proto *p, const uint32_t *pc);
+// interp.c: run a tiering hook protected and leave the interrupted frame as it
+// was; returns 1 when the hook returned, 0 when it raised (PLAN.md R3/R4).
+int ljHookCall(Value hook, Value *args, int nargs);
+// jit.c: publishes vm.jit/vm.layout/vm.rt and the JIT natives when the backend
+// is built; a no-op while LJ_JIT is 0 or the runtime tier is below 2.
+void ljJitInit(Value vm);
+// jit.c: enter machine code at addr (an Rbo.mcode or Rbo.mosr entry) through
+// the registered entry stub; returns the body's eax (see vm/jit.c section 5).
+int ljRtEnter(void *addr, Value *base);
+// jit.c: the tier-2 half of tierUp (vm/jit.c section 1).
+void ljJitTierUp(Proto *p, uint32_t at);
+
+// The interpreter's out-of-line slow paths, exported to machine code (the
+// vm.rt table; vm/jit.c section 4).  The bodies live in vm/rt.h and are also
+// compiled into vm/rt.c, which defines these; interp.c keeps its own inlined
+// copies so its codegen is untouched.
+Value ljRtArith(Proto *p, uint32_t i, int kind, Value x, Value y);
+Value ljRtBit(Proto *p, uint32_t i, int op, Value x, Value y);
+int ljRtCmp(int op, Value x, Value y);
+Value ljRtConcat(Proto *p, uint32_t hint, Value *base, uint32_t b, uint32_t c);
+Value ljRtLen(Value x);
+Value ljRtIndex(Value t, Value k);
+void ljRtNewindex(Value t, Value k, Value v);
+Value ljRtGetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key);
+void ljRtSetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v);
+double ljRtMod(double x, double y);
+int ljRtItern(GState *g, Value *base, uint32_t a);
+int ljRtIteri(GState *g, Value *base, uint32_t a);
+// interp.c: the call helpers, FNEW and the two op helpers machine code uses.
+int ljRtCall(GState *g, Value *base, int a, int b, int c);
+void *ljRtCallPrep(GState *g, Value *base, int a, int b, int c);
+int ljRtCallPost(GState *g, Value *base, int a, int c, int status);
+int ljRtResumeTop(GState *g);
+void ljRtFnew(GState *g, Value *base, uint32_t a, Proto *np);
+int ljRtFori(Value *base, uint32_t a);
+Value ljRtUnm(Value x);
+void ljRtSetList(GState *g, Value *base, uint32_t a, uint32_t c, int n);
+void ljRtVarg(GState *g, Value *base, uint32_t a, uint32_t b);
 int verifyRbo(Proto *p, Rbo *r, char *msg, size_t cap);
 Value ljOpenVmTable(void);
 void ljBuildNatives(Value vm);

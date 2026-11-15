@@ -5,443 +5,10 @@
 #include <string.h>
 
 #include "lj.h"
-
-// The dispatch helpers are inline fast paths around out-of-line slow ones.
-#if defined(__GNUC__)
-#define LJ_INLINE __attribute__((always_inline)) inline
-#define LJ_NOINLINE __attribute__((noinline))
-#else
-#define LJ_INLINE inline
-#define LJ_NOINLINE
-#endif
-
-#define T_NIL 0x01u
-#define T_BOOL 0x02u
-#define T_NUM 0x04u
-#define T_STR 0x08u
-#define T_TAB 0x10u
-#define T_FUN 0x20u
-#define T_NAT 0x40u
-#define T_CD 0x80u
-#define HNONNUM 0x80000000u
-
-static inline uint32_t typeBit(Value v) {
-    if (isNum(v)) return T_NUM;
-    if (v == NIL) return T_NIL;
-    if (v == FALSE || v == TRUE) return T_BOOL;
-    if (isObj(v)) {
-        switch (((GCHead *)asObj(v))->kind) {
-        case O_STR: return T_STR;
-        case O_TAB: return T_TAB;
-        case O_CLO: return T_FUN;
-        case O_NAT: return T_NAT;
-        case O_FFN: return T_FUN;
-        case O_CT: case O_CD: case O_CDV: return T_CD;
-        default: return 0;
-        }
-    }
-    return 0;
-}
-
-static inline void recordTypeIndex(Proto *p, uint32_t i, Value v) {
-    if (!G.feedback) return;
-    if (p->pflags & PF_NOOPT) return;
-    if (G.frame && G.frame->inrbo) return;  // feedback belongs to baseline pcs
-    uint32_t bit = typeBit(v) << 24;
-    if (!bit) return;
-    uint32_t *hp = &p->hint[i], h = *hp;
-    if (!(h & bit)) *hp = h | bit;
-}
+#include "rt.h"  // the slow paths machine code also calls (vm.rt)
 
 
-// arithResult/bitResult index: ADD, SUB, MUL, DIV, IDIV, MOD, POW.
-enum { A_ADD, A_SUB, A_MUL, A_DIV, A_IDIV, A_MOD, A_POW };
-
-static const int MM_OF_ARITH[] = {
-    MM_ADD, MM_SUB, MM_MUL, MM_DIV, MM_IDIV, MM_MOD, MM_POW
-};
-
-static inline double modDouble(double x, double y) {
-    if (x >= 0.0 && y > 0.0 && x < 9223372036854775808.0 && y < 9223372036854775808.0) {
-        int64_t ix = (int64_t)x, iy = (int64_t)y;
-        if ((double)ix == x && (double)iy == y) {
-            // A power-of-two divisor is a mask; otherwise prefer 32-bit
-            // division, which is markedly cheaper than the 64-bit form.
-            if ((iy & (iy - 1)) == 0) return (double)(ix & (iy - 1));
-            if (ix <= 0xFFFFFFFFLL && iy <= 0xFFFFFFFFLL)
-                return (double)((uint32_t)ix % (uint32_t)iy);
-            return (double)(ix % iy);
-        }
-    }
-    return x - floor(x / y) * y;
-}
-
-static inline double arith(double x, double y, int kind) {
-    switch (kind) {
-    case A_ADD: return x + y;
-    case A_SUB: return x - y;
-    case A_MUL: return x * y;
-    case A_DIV: return x / y;
-    case A_IDIV: return floor(x / y);
-    case A_MOD: return modDouble(x, y);
-    default: return pow(x, y);
-    }
-}
-
-static inline Value arithSlow(Proto *p, uint32_t i, int kind, Value x, Value y) {
-    if (!G.frame || !G.frame->inrbo) p->hint[i] |= HNONNUM;
-    double a, b;
-    if (coerce(x, &a) && coerce(y, &b))
-        return arithResult(x, y, kind, arith(a, b, kind));
-    return metaBin(MM_OF_ARITH[kind], x, y,
-                   "attempt to perform arithmetic on a non-number");
-}
-
-static inline Value bitSlow(Proto *p, uint32_t i, int op, Value x, Value y) {
-    if (!G.frame || !G.frame->inrbo) p->hint[i] |= HNONNUM;
-    int64_t a = cdataToI64(x, "attempt to perform bitwise op on a non-number");
-    int64_t b = cdataToI64(y, "attempt to perform bitwise op on a non-number");
-    int64_t r;
-    switch (op) {
-    case 0: r = a & b; break;
-    case 1: r = a | b; break;
-    case 2: r = a ^ b; break;
-    case 3: r = (int64_t)((uint64_t)a << (b & 63)); break;
-    case 4: r = (int64_t)((uint64_t)a >> (b & 63)); break;
-    default: r = a >> (b & 63); break;
-    }
-    return bitResult(x, y, r);
-}
-
-// `x == y` with Lua semantics: IEEE numbers, identity, cdata coercion, then
-// __eq.  Cold paths only; the caller keeps pc saved.
-static LJ_NOINLINE bool valueEqSlow(Value x, Value y) {
-    if (isCdata(x) || isCdata(y)) {
-        int r = cdataCompare(x, y, CDATA_CMP_EQ);
-        if (r >= 0) return r != 0;
-        double a, b;
-        if (coerce(x, &a) && coerce(y, &b)) return a == b;
-    }
-    if (isKind(x, O_TAB) && isKind(y, O_TAB)) {
-        Value h = getmeta(x, MM_EQ);
-        if (!isNil(h)) return !isFalsy(call1(h, x, y));
-    }
-    return false;
-}
-
-static LJ_INLINE bool valueEq(Value x, Value y) {
-    if (isNum(x) && isNum(y)) return asNum(x) == asNum(y);
-    if (x == y) return true;
-    return valueEqSlow(x, y);
-}
-
-static inline bool valueLt(Value x, Value y) {
-    if (isNum(x) && isNum(y)) return asNum(x) < asNum(y);
-    if (isKind(x, O_STR) && isKind(y, O_STR)) {
-        Str *a = (Str *)asObj(x), *b = (Str *)asObj(y);
-        int d = memcmp(a->data, b->data, a->len < b->len ? a->len : b->len);
-        return d ? d < 0 : a->len < b->len;
-    }
-    if (isCdata(x) || isCdata(y)) {
-        int r = cdataCompare(x, y, CDATA_CMP_LT);
-        if (r >= 0) return r != 0;
-    }
-    double a, b;
-    if (coerce(x, &a) && coerce(y, &b)) return a < b;
-    return !isFalsy(metaBin(MM_LT, x, y, "attempt to compare incompatible values"));
-}
-
-// A native <=, and __le falls back to not (y < x) only when no __le exists.
-static inline bool valueLe(Value x, Value y) {
-    if (isNum(x) && isNum(y)) return asNum(x) <= asNum(y);
-    if (isKind(x, O_STR) && isKind(y, O_STR)) {
-        Str *a = (Str *)asObj(x), *b = (Str *)asObj(y);
-        int d = memcmp(a->data, b->data, a->len < b->len ? a->len : b->len);
-        return d ? d < 0 : a->len <= b->len;
-    }
-    if (isCdata(x) || isCdata(y)) {
-        int r = cdataCompare(x, y, CDATA_CMP_LE);
-        if (r >= 0) return r != 0;
-    }
-    double a, b;
-    if (coerce(x, &a) && coerce(y, &b)) return a <= b;
-    Value h = getmeta(x, MM_LE);
-    if (isNil(h)) h = getmeta(y, MM_LE);
-    if (isNil(h))
-        return !isFalsy(metaBin(MM_LT, y, x, "attempt to compare incompatible values"));
-    return !isFalsy(call1(h, x, y));
-}
-
-static inline int cmpSlow(int op, Value x, Value y) {
-    switch (op) {
-    case 0: return valueLt(x, y);       // <
-    case 1: return !valueLt(x, y);      // >= is not <
-    case 2: return valueLe(x, y);       // <=
-    case 3: return !valueLe(x, y);      // > is not <=
-    case 4: return valueEq(x, y);       // ==
-    default: return !valueEq(x, y);     // ~=
-    }
-}
-
-static Value concatValues(Value x, Value y) {
-    char xbuf[32], ybuf[32];
-    uint32_t xlen, ylen;
-    if ((!isNum(x) && !isKind(x, O_STR) && !isKind(x, O_CD)) ||
-        (!isNum(y) && !isKind(y, O_STR) && !isKind(y, O_CD)))
-        return metaBin(MM_CONCAT, x, y, "attempt to concatenate a non-string value");
-    const char *xs = toStr(x, xbuf, &xlen), *ys = toStr(y, ybuf, &ylen);
-    char small[64];
-    char *buf = xlen + ylen + 1 <= sizeof small ? small : malloc((size_t)xlen + ylen + 1);
-    if (!buf) fail("out of memory");
-    memcpy(buf, xs, xlen);
-    memcpy(buf + xlen, ys, ylen);
-    Value v = newStr(buf, xlen + ylen);
-    if (buf != small) free(buf);
-    return v;
-}
-
-// R[a] = R[b] .. ... .. R[c]; plain values make one allocation, otherwise the
-// operands fold right-to-left so metamethods see Lua's order.
-static Value concatRange(Proto *p, uint32_t hint, Value *base, uint32_t b, uint32_t c) {
-    int n = (int)c - (int)b + 1;
-    if (n <= 0) return newStr("", 0);
-    if (n == 2 && isKind(base[b], O_STR) && isKind(base[c], O_STR)) {
-        Str *x = (Str *)asObj(base[b]), *y = (Str *)asObj(base[c]);
-        uint32_t lx = x->len, ly = y->len;
-        if ((uint64_t)lx + ly < 128) {
-            char buf[128];
-            for (uint32_t i = 0; i < lx; i++) buf[i] = x->data[i];
-            for (uint32_t i = 0; i < ly; i++) buf[lx + i] = y->data[i];
-            return newStr(buf, lx + ly);
-        }
-    }
-    int plain = 1;
-    size_t total = 0;
-    for (int i = 0; i < n; i++) {
-        Value v = base[b + i];
-        if (isKind(v, O_STR)) total += ((Str *)asObj(v))->len;
-        else if (isNum(v)) total += 24;
-        else { plain = 0; break; }
-        if (total > (1u << 26)) { plain = 0; break; }
-    }
-    if (plain) {
-        char small[128];
-        char *buf = total + 1 <= sizeof small ? small : malloc(total + 1);
-        if (!buf) fail("out of memory");
-        size_t at = 0;
-        for (int i = 0; i < n; i++) {
-            Value v = base[b + i];
-            if (isKind(v, O_STR)) {
-                Str *s = (Str *)asObj(v);
-                memcpy(buf + at, s->data, s->len);
-                at += s->len;
-            } else {
-                char nb[32];
-                uint32_t len;
-                const char *txt = toStr(v, nb, &len);
-                memcpy(buf + at, txt, len);
-                at += len;
-            }
-        }
-        Value out = newStr(buf, (uint32_t)at);
-        if (buf != small) free(buf);
-        return out;
-    }
-    (void)p; (void)hint;
-    Value acc = base[c];
-    for (int i = n - 2; i >= 0; i--) acc = concatValues(base[b + i], acc);
-    return acc;
-}
-
-static Value lenValue(Value x) {
-    if (isKind(x, O_STR)) return num(((Str *)asObj(x))->len);
-    Value h = getmeta(x, MM_LEN);
-    if (!isNil(h)) return call1(h, x, x);
-    if (isKind(x, O_TAB)) return num(tabLen((Table *)asObj(x)));
-    fail("attempt to get length of a non-string/table value");
-    return NIL;
-}
-
-// A `ffi.ptr(ffi.u8)` indexed by an integer reads one byte with no CDataRef allocation.
-static inline bool getByteCdata(Value t, Value k, Value *out) {
-    if (!isKind(t, O_CD) || !isNum(k)) return false;
-    CData *cdata = (CData *)asObj(t);
-    const CType *ct = cdata->ct;
-    if (!ct || ct->ct != CT_PTR || !ct->base || ct->base->ct != CT_U8) return false;
-    double d = asNum(k);
-    if (!(d >= 0 && d < 9007199254740992.0)) return false;
-    int64_t i = (int64_t)d;
-    if ((double)i != d) return false;
-    void *p;
-    memcpy(&p, cdata->data, sizeof p);
-    *out = num((double)((const uint8_t *)p)[i]);
-    return true;
-}
-
-static LJ_INLINE Value getIndex(Value t, Value k) {
-    if (isKind(t, O_TAB)) {
-        Table *tab = (Table *)asObj(t);
-        Value v = tabGetRaw(tab, k);
-        if (!isNil(v) || !tab->meta) return v;
-        // One-level __index chain (old getTabFast's instance -> class shape).
-        Value h = getmeta(t, MM_INDEX);
-        if (isNil(h)) return NIL;
-        if (isKind(h, O_TAB)) {
-            Table *it = (Table *)asObj(h);
-            v = tabGetRaw(it, k);
-            if (!isNil(v) || !it->meta) return v;
-        }
-        if (isKind(h, O_CLO) || isKind(h, O_NAT) || isKind(h, O_FFN))
-            return call1(h, t, k);
-    } else if (isCdata(t)) {
-        Value v;
-        if (getByteCdata(t, k, &v)) return v;
-    }
-    return tableIndex(t, k);
-}
-
-static LJ_INLINE bool setIndexFast(Value t, Value k, Value v) {
-    if (!isKind(t, O_TAB)) return false;
-    Table *tab = (Table *)asObj(t);
-    if (tab->meta || tab->tflags) return false;
-    uint32_t ai;
-    if (!arrayKey(k, &ai)) return false;
-    if (ai <= tab->asize) { tableStore(tab, &tab->arr[ai - 1], v); return true; }
-    // Append inside the current array capacity: no tabSet, no rehash.
-    if (ai == tab->asize + 1 && !isNil(v) && ai <= tab->acap) {
-        tableStore(tab, &tab->arr[ai - 1], v);
-        tab->asize = ai;
-        return true;
-    }
-    return false;
-}
-
-static LJ_INLINE void setIndex(Value t, Value k, Value v) {
-    if (isKind(t, O_TAB)) {
-        Table *tab = (Table *)asObj(t);
-        if (!tab->meta && !tab->tflags) {
-            tabSet(tab, k, v);
-            return;
-        }
-    }
-    newindex(t, k, v);
-}
-
-// Constant-string get/set with the per-pc slot cache; hits are revalidated.
-// The _H forms let an RBO frame use its ownership hint array.
-static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key) {
-    uint32_t h = hint[i];
-    if (isKind(t, O_TAB)) {
-        Table *tab = (Table *)asObj(t);
-        Value v = tabGetRaw(tab, key);
-        if (!isNil(v) || !tab->meta) {
-            if (!isNil(v) && tab->node) {
-                Node *n = findNode(tab->node, tab->hmask, key);
-                if (n->key == key && !isNil(n->val))
-                    hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
-            }
-            recordTypeIndex(p, i, v);
-            return v;
-        }
-        // One-level __index table, the instance -> class shape.
-        Value mm = getmeta(t, MM_INDEX);
-        if (isNil(mm)) { recordTypeIndex(p, i, NIL); return NIL; }
-        if (isKind(mm, O_TAB)) {
-            Table *it = (Table *)asObj(mm);
-            v = tabGetRaw(it, key);
-            if (!isNil(v) || !it->meta) { recordTypeIndex(p, i, v); return v; }
-        }
-        if (isKind(mm, O_CLO) || isKind(mm, O_NAT) || isKind(mm, O_FFN)) {
-            v = call1(mm, t, key);
-            recordTypeIndex(p, i, v);
-            return v;
-        }
-    }
-    Value v = tableIndex(t, key);
-    if (isKind(t, O_TAB)) {
-        Table *tab = (Table *)asObj(t);
-        if (tab->node) {
-            Node *n = findNode(tab->node, tab->hmask, key);
-            if (n->key == key && !isNil(n->val))
-                hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
-        }
-    }
-    recordTypeIndex(p, i, v);
-    return v;
-}
-
-static LJ_INLINE Value getStrHint(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key) {
-    uint32_t h = hint[i];
-    if (isKind(t, O_TAB)) {
-        Table *tab = (Table *)asObj(t);
-        uint32_t slot = h & 0xFFFFFFu;
-        if (slot && tab->node && slot - 1 <= tab->hmask) {
-            Node *n = &tab->node[slot - 1];
-            if (n->key == key && !isNil(n->val)) {
-                recordTypeIndex(p, i, n->val);
-                return n->val;
-            }
-        }
-    }
-    return getStrHintSlow(p, hint, i, t, key);
-}
-
-static LJ_NOINLINE void setStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
-    (void)p;
-    uint32_t h = hint[i];
-    if (isKind(t, O_TAB)) {
-        Table *tab = (Table *)asObj(t);
-        uint32_t slot = h & 0xFFFFFFu;
-        if ((tab->tflags & (TB_SEALED | TB_FROZEN)) == 0) {
-            if (slot && tab->node && slot - 1 <= tab->hmask) {
-                Node *n = &tab->node[slot - 1];
-                if (n->key == key && !isNil(n->val)) {
-                    tableStore(tab, &n->val, v);
-                    if (key == mmName[MM_INDEX]) tab->mmindex = v;
-                    return;
-                }
-            }
-            if (!tab->meta) {
-                tabSet(tab, key, v);
-                if (tab->node) {
-                    Node *n = findNode(tab->node, tab->hmask, key);
-                    if (n->key == key && !isNil(n->val))
-                        hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
-                }
-                return;
-            }
-        }
-    }
-    newindex(t, key, v);
-}
-
-static LJ_INLINE void setStrHint(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
-    uint32_t h = hint[i];
-    if (isKind(t, O_TAB)) {
-        Table *tab = (Table *)asObj(t);
-        if ((tab->tflags & (TB_SEALED | TB_FROZEN)) == 0) {
-            uint32_t slot = h & 0xFFFFFFu;
-            if (slot && tab->node && slot - 1 <= tab->hmask) {
-                Node *n = &tab->node[slot - 1];
-                if (n->key == key && !isNil(n->val)) {
-                    tableStore(tab, &n->val, v);
-                    if (key == mmName[MM_INDEX]) tab->mmindex = v;
-                    return;
-                }
-            }
-            if (!tab->meta) {
-                tabSet(tab, key, v);
-                if (tab->node) {
-                    Node *n = findNode(tab->node, tab->hmask, key);
-                    if (n->key == key && !isNil(n->val))
-                        hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
-                }
-                return;
-            }
-        }
-    }
-    setStrHintSlow(p, hint, i, t, key, v);
-}
+// arithResult/bitResult index: ADD, SUB, MUL, DIV, IDIV, MOD, POW (A_* in lj.h).
 
 static LJ_NOINLINE void recordTypeAt(Proto *p, const uint32_t *at, Value v) {
     if (p->pflags & PF_NOOPT) return;
@@ -496,17 +63,32 @@ void interpMarkRoots(void) {
     gcMarkValue(G.vmTable);
     gcMarkValue(G.optHook);
     gcMarkValue(G.optLog);
+    gcMarkValue(G.jitHook);
     for (int i = 0; i < 10; i++) gcMarkValue(G.intrFns[i]);
     for (Upval *u = G.openupval; u; u = u->next) gcMarkObj(u);
 }
 
-// Returns the RBO entry for a baseline body start, or NULL.
+// The osr pair whose baseline body start is basePc, or -1.  Pairs are strictly
+// ascending in both fields (vm.install), so the scan can stop early.
+static int32_t osrIndex(Rbo *r, uint32_t basePc) {
+    if (!r || !r->osr) return -1;
+    for (uint32_t i = 0; i < r->nosr; i++) {
+        uint32_t b = r->osr[i * 2];
+        if (b == basePc) return (int32_t)i;
+        if (b > basePc) break;
+    }
+    return -1;
+}
+
+// The RBO entry (the preheader) for a baseline body start, or NULL.
 static const uint32_t *osrTarget(Proto *p, uint32_t basePc) {
-    Rbo *r = p->rbo;
-    if (!r || !r->osr) return NULL;
-    for (uint32_t i = 0; i < r->nosr; i += 2)
-        if (r->osr[i] == basePc) return r->code + r->osr[i + 1];
-    return NULL;
+    int32_t i = osrIndex(p->rbo, basePc);
+    return i < 0 ? NULL : p->rbo->code + p->rbo->osr[i * 2 + 1];
+}
+
+// The machine entry for osr pair i, or NULL when that loop stays interpreted.
+static void *osrMc(Rbo *r, int32_t i) {
+    return i < 0 || !r->mosr ? NULL : r->mosr[i];
 }
 
 // Leave RBO at the map-linked baseline pc.  A guard miss keeps the program
@@ -530,6 +112,7 @@ static void rboDeopt(Frame *f, uint32_t rpc) {
         p->rbo = NULL;
         r->prev = p->rboOld;
         p->rboOld = r;
+        p->pflags &= (uint8_t)~PF_NOLATCH;  // a fresh Rbo decides again
         if (p->recompiles < 255) p->recompiles++;
         if (p->recompiles >= 3) p->pflags |= PF_NOOPT;
         else {
@@ -538,6 +121,46 @@ static void rboDeopt(Frame *f, uint32_t rpc) {
             p->hot = h;
         }
     }
+}
+
+// Run a tiering hook under the discipline tierUp describes: the interrupt
+// saved, a protected call, everything a Lua call can move restored.  Returns 1
+// when the hook returned, 0 when it raised.
+int ljHookCall(Value hook, Value *args, int nargs) {
+    jmp_buf jb, *prev = G.errJmp;
+    Value *savedTop = G.top;
+    Frame *savedFrame = G.frame;
+    // A hot back-edge may have G.top below the loop's live registers (the
+    // result convention of an earlier call); the hook's frame must start above
+    // them or it would overwrite loop state.
+    uint32_t fs = savedFrame->inrbo && savedFrame->rbo ? savedFrame->rbo->framesize
+                                                      : savedFrame->cl->p->framesize;
+    if (savedFrame->base + fs > G.top) G.top = savedFrame->base + fs;
+    int savedFrames = G.nframes, savedDepth = G.callDepth;
+    size_t savedScratch = ljScratchDepth();
+    Value savedErr = G.errValue;
+    G.errValue = NIL;
+    G.optLog = NIL;
+    G.errJmp = &jb;
+    G.tierBusy = 1;
+    int ok = 0;
+    if (!setjmp(jb)) {
+        Value res = NIL;
+        callBound(hook, args, nargs, &res, 0, 0);
+        ok = 1;
+    } else {
+        G.errValue = NIL;
+    }
+    G.errJmp = prev;
+    G.tierBusy = 0;
+    G.feedback = 0;  // the hook ran Lua and may have re-armed collection
+    G.top = savedTop;
+    G.frame = savedFrame;
+    G.nframes = savedFrames;
+    G.callDepth = savedDepth;
+    ljScratchRestore(savedScratch);
+    G.errValue = savedErr;
+    return ok;
 }
 
 void tierUp(Proto *p, const uint32_t *pc) {
@@ -550,8 +173,22 @@ void tierUp(Proto *p, const uint32_t *pc) {
     G.feedback = 0;
     if (G.tierPaused) return;
     if (p->pflags & PF_NOOPT) return;
-    if (p->rbo) return;  // phase 5 has no JIT; already optimized
-    uint32_t at = pc >= p->code && pc < p->code + p->ncode ? (uint32_t)(pc - p->code) : 0;
+    // The triggering pc is an RBO word when the Rbo is installed, a baseline
+    // word otherwise; both are logged through the baseline line table.
+    Rbo *r0 = p->rbo;
+    uintptr_t ad = (uintptr_t)pc;
+    uint32_t at = 0;
+    if (r0 && ad - (uintptr_t)r0->code < (uintptr_t)r0->ncode * sizeof(uint32_t))
+        at = r0->map[(uint32_t)(ad - (uintptr_t)r0->code) / sizeof(uint32_t)] & 0x7FFFFFFFu;
+    else if (ad - (uintptr_t)p->code < (uintptr_t)p->ncode * sizeof(uint32_t))
+        at = (uint32_t)(ad - (uintptr_t)p->code) / sizeof(uint32_t);
+    if (r0) {
+        // Tier 2: the second hot counter expired inside RBO code.  A hook
+        // already running higher on this stack (G.tierBusy) is never
+        // re-entered, exactly like the tier-1 path.
+        if (G.tier >= 2 && !G.tierBusy) ljJitTierUp(p, at);
+        return;
+    }
     volatile unsigned line = p->lines && at < p->ncode ? p->lines[at] : 0;
     if (G.tier < 1) { p->pflags |= PF_NOOPT; G.feedback = 0; return; }
     if (G.tierBusy) return;  // hook is already running higher on this stack
@@ -578,41 +215,9 @@ void tierUp(Proto *p, const uint32_t *pc) {
     }
 
     // The hook (and the bundle itself) must not leave the interpreter halfway
-    // through a frame: save everything a Lua call can disturb.
-    jmp_buf jb, *prev = G.errJmp;
-    Value *savedTop = G.top;
-    Frame *savedFrame = G.frame;
-    // A hot back-edge may have G.top below the loop's live registers (the
-    // result convention of an earlier call); the hook's frame must start
-    // above them or it would overwrite loop state.
-    uint32_t sfsz = savedFrame->inrbo && savedFrame->rbo
-                  ? savedFrame->rbo->framesize : savedFrame->cl->p->framesize;
-    if (savedFrame->base + sfsz > G.top) G.top = savedFrame->base + sfsz;
-    int savedFrames = G.nframes, savedDepth = G.callDepth;
-    size_t savedScratch = ljScratchDepth();
-    Value savedErr = G.errValue;
-    G.errValue = NIL;
-    G.optLog = NIL;
-    G.errJmp = &jb;
-    G.tierBusy = 1;
-    int ok = 0;
+    // through a frame, so ljHookCall saves and restores everything.
     Value args[2] = { obj(G.frame->cl), num((double)at) };
-    Value hookRes = NIL;
-    if (!setjmp(jb)) {
-        callBound(G.optHook, args, 2, &hookRes, 1, 1);
-        ok = 1;
-    } else {
-        G.errValue = NIL;
-    }
-    G.errJmp = prev;
-    G.tierBusy = 0;
-    G.feedback = 0;  // the hook ran Lua and may have re-armed collection
-    G.top = savedTop;
-    G.frame = savedFrame;
-    G.nframes = savedFrames;
-    G.callDepth = savedDepth;
-    ljScratchRestore(savedScratch);
-    G.errValue = savedErr;
+    int ok = ljHookCall(G.optHook, args, 2);
     if (!ok) {
         if (G.jitLog) fprintf(stderr, "rbo fail %s:%u error\n", p->name ? p->name->data : "?", line);
         p->pflags |= PF_NOOPT;
@@ -628,26 +233,60 @@ void tierUp(Proto *p, const uint32_t *pc) {
         return;
     }
     if (G.jitLog) fprintf(stderr, "rbo ok %s:%u\n", p->name ? p->name->data : "?", line);
+    // Tier 2 arms the second counter; below it (or once the Rbo is compiled or
+    // declined) a back-edge has nothing to do, so the LATCH is one test.
     p->hot = G.tier >= 2 ? G.hot2 : (1 << 30);
+    if (G.tier >= 2) p->pflags &= (uint8_t)~PF_NOLATCH;
+    else p->pflags |= PF_NOLATCH;
 }
 
-static LJ_NOINLINE void pushFrameTier(Proto *p, Frame *f, Value *base) {
+// Point a fresh frame at an installed Rbo.  With enter and an installed mcode
+// the frame is marked "machine entry pending" (inrbo == 2) and pushFrame runs
+// it; a caller that enters the code itself (ljRtCallPrep) passes enter = 0.
+static LJ_INLINE void frameRbo(Frame *f, Rbo *r, Value *base, int enter) {
+    if (base + r->framesize > G.stack + LJ_STACK) fail("stack overflow");
+    f->inrbo = (enter && r->mcode) ? 2 : 1;
+    f->rbo = r;
+    f->pc = r->code;
+    f->framesize = r->framesize;
+    G.top = base + r->framesize;
+}
+
+static LJ_NOINLINE void pushFrameTier(Proto *p, Frame *f, Value *base, int enter) {
     int32_t h = --p->hot;
     if (G.tier && h <= LJ_FEEDBACK_WINDOW) G.feedback = 1;
     if (h <= 0) tierUp(p, p->code);
-    if (p->rbo) {
-        Rbo *r = p->rbo;
-        if (base + r->framesize > G.stack + LJ_STACK) fail("stack overflow");
-        f->inrbo = 1;
-        f->rbo = r;
-        f->pc = r->code;
-        f->framesize = r->framesize;
-        G.top = base + r->framesize;
+    if (p->rbo) frameRbo(f, p->rbo, base, enter);
+}
+
+// A compiled callee that already returned: pop it, pad to its nres, leave the
+// caller's pc at its resume point and report the result count (vm/jit.c sec 7).
+static LJ_NOINLINE int popJitReturn(Frame *f, int n) {
+    Value *func = f->func;
+    int32_t want = f->nres;
+    G.nframes--;
+    if (!G.nframes) {
+        // The bottom frame returned to its C caller: nothing is live, so leave
+        // the register top and the finalizer queue as finishFrame would.
+        G.frame = NULL;
+        G.top = func + (want >= 0 && n < want ? want : n);
+        gcDrainFinalizers();
+        return n;
     }
+    Frame *caller = &G.frames[G.nframes - 1];
+    G.frame = caller;
+    if (want >= 0) {
+        for (int i = n; i < want; i++) func[i] = NIL;
+        G.top = caller->base + caller->framesize;
+    } else {
+        G.top = func + n;
+    }
+    caller->pc++;  // the call word is done
+    return n;
 }
 
 
-static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
+static LJ_INLINE int pushFrame(Closure *cl, Value *func, int nargs, int32_t nres, int enter) {
     Proto *p = cl->p;
     if (G.nframes >= LJ_MAXFRAMES) fail("stack overflow");
     int need = 1 + nargs + (int)p->framesize;
@@ -682,12 +321,29 @@ static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nre
     G.frame = f;
     G.top = base + p->framesize;
 
-    if (!(p->pflags & PF_NOOPT)) pushFrameTier(p, f, base);
+    if (!(p->pflags & PF_NOOPT)) {
+        // An Rbo that is installed with nothing left to count needs none of
+        // pushFrameTier's work (its noinline call, countdown and tier check),
+        // so the common tier-1 call takes this path instead.
+        Rbo *r = p->rbo;
+        if (__builtin_expect(r != NULL && (p->pflags & PF_NOLATCH), 0))
+            frameRbo(f, r, base, enter);
+        else pushFrameTier(p, f, base, enter);
+        // A compiled callee starts in machine code right here, inside the
+        // branch tier 0 never takes, so an interpreted call pays nothing.
+        if (__builtin_expect(f->inrbo == 2, 0)) {
+            f->inrbo = 1;
+            int st = ljRtEnter(f->rbo->mcode, f->base);
+            if (st >= 0) return popJitReturn(f, st);
+        }
+    }
+    return -1;
 }
 
 int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
     int baseFrames = G.nframes;
-    pushFrame(cl, func, nargs, nres);
+    int st = pushFrame(cl, func, nargs, nres, 1);
+    if (st >= 0) return st;  // a compiled callee already ran to completion
     return interpLoop(baseFrames);
 }
 
@@ -731,6 +387,145 @@ static LJ_INLINE int finishFrame(Value *src, int n, int baseFrames) {
     return 0;
 }
 
+// ---- phase 6: the helpers machine code calls (vm/jit.c section 4) ---------
+
+// VARG without feedback: mirrors L_VARG (no allocation, never raises).
+void ljRtVarg(GState *g, Value *base, uint32_t a, uint32_t b) {
+    Frame *f = g->frame;
+    Proto *p = f->cl->p;
+    int nva = (int)(f->base - f->func) - 1 - (int)p->numparams;
+    if (nva < 0) nva = 0;
+    Value *src = f->func + 1 + p->numparams;
+    uint32_t want = b ? b - 1 : (uint32_t)nva;
+    uint32_t n = want < (uint32_t)nva ? want : (uint32_t)nva;
+    for (uint32_t i = 0; i < n; i++) base[a + i] = src[i];
+    if (!b) g->top = base + a + nva;
+    else for (uint32_t i = n; i < want; i++) base[a + i] = NIL;
+}
+
+// FNEW without SAVEPC (the machine-code caller stored Frame.pc first).
+void ljRtFnew(GState *g, Value *base, uint32_t a, Proto *np) {
+    Closure *cl = g->frame->cl;
+    Closure *n = newClosure(np);
+    base[a] = obj(n);  // rooted before findUpval can allocate
+    for (uint32_t j = 0; j < np->nupvals; j++) {
+        int16_t desc = np->uvdesc[j];
+        n->uv[j] = desc >= 0 ? findUpval(base + (uint32_t)desc)
+                             : cl->uv[(uint32_t)(-desc - 1)];
+    }
+}
+
+// FORI: coerce R[a..a+2] in place, R[a+3] = the visible index, 1 if it runs.
+int ljRtFori(Value *base, uint32_t a) {
+    double init = toNum(base[a], "'for' initial value must be a number");
+    double limit = toNum(base[a + 1], "'for' limit must be a number");
+    double step = toNum(base[a + 2], "'for' step must be a number");
+    base[a] = num(init);
+    base[a + 1] = num(limit);
+    base[a + 2] = num(step);
+    int run = step > 0 ? init <= limit : init >= limit;
+    if (run) base[a + 3] = num(init);
+    return run;
+}
+
+// UNM for a non-number operand (the isNum sign flip is the template's job).
+Value ljRtUnm(Value x) {
+    double v;
+    if (coerce(x, &v)) return arithResult(x, x, -1, -v);
+    return metaBin(MM_UNM, x, x, "attempt to negate a non-number");
+}
+
+// SETLIST with b != 0: checkTab + tabSetList, exactly like L_SETLIST.
+void ljRtSetList(GState *g, Value *base, uint32_t a, uint32_t c, int n) {
+    Proto *p = g->frame->cl->p;
+    uint32_t start = (uint32_t)asNum(p->k[c]);
+    Table *t = checkTab(base[a], "SETLIST expects a table");
+    tabSetList(t, start, base + a + 1, n, 1);
+}
+
+// Resume the top frame in the interpreter and run it to completion.  G.top is
+// left exactly as machine code left it: an exit can come from an op that needs
+// the live-water mark (CALLT with b = 0 reads the multret argument count from
+// it), so resetting it to base + framesize would lose the count.
+int ljRtResumeTop(GState *g) {
+    return interpLoop(g->nframes - 1);
+}
+
+// Push a compiled callee's frame and return its machine entry, or NULL (and
+// no frame) when base[a] is not a closure with mcode.
+void *ljRtCallPrep(GState *g, Value *base, int a, int b, int c) {
+    Value fn = base[a];
+    if (!isKind(fn, O_CLO)) return NULL;
+    Proto *p = ((Closure *)asObj(fn))->p;
+    if (!p->rbo || !p->rbo->mcode) return NULL;
+    int nargs = b ? b - 1 : (int)(g->top - (base + a + 1));
+    pushFrame((Closure *)asObj(fn), base + a, nargs, c ? (int32_t)c - 1 : -1, 0);
+    Frame *f = g->frame;
+    // p->rbo implies !PF_NOOPT, so pushFrameTier armed the frame; mcode is
+    // never cleared, so the entry is there.
+    if (!f->inrbo) fail("jit: prepared a frame without RBO");
+    return f->rbo->mcode;
+}
+
+// Complete a call whose callee returned `status` (its eax): -1 resumes the
+// frame in the interpreter (which pops it), otherwise pop it here; then apply
+// the CALL's c result convention at base[a].
+int ljRtCallPost(GState *g, Value *base, int a, int c, int status) {
+    Value *func = base + a;
+    int n;
+    if (status < 0) {
+        n = ljRtResumeTop(g);
+    } else {
+        n = status;
+        g->nframes--;
+        g->frame = &g->frames[g->nframes - 1];
+    }
+    if (c) {
+        for (int i = n; i < c - 1; i++) func[i] = NIL;
+        g->top = base + g->frame->framesize;
+    } else {
+        g->top = func + n;
+    }
+    return n;
+}
+
+// Full CALL semantics for machine code: everything that is not a compiled
+// closure, plus b = 0 and varargs, exactly like the interpreter's CALL.
+int ljRtCall(GState *g, Value *base, int a, int b, int c) {
+    Value fn = base[a];
+    Value *func = base + a;
+    int nargs = b ? b - 1 : (int)(g->top - (func + 1));
+    int32_t want = c ? (int32_t)c - 1 : -1;
+    int n;
+    if (isKind(fn, O_CLO)) {
+        int base = g->nframes;
+        int st = pushFrame((Closure *)asObj(fn), func, nargs, want, 1);
+        n = st >= 0 ? st : interpLoop(base);  // results at func, padded to want
+    } else {
+        int cap = (int)(g->stack + LJ_STACK - func);
+        if (cap < 0) cap = 0;
+        Value *argEnd = func + 1 + nargs;
+        Value *newTop = base + g->frame->framesize;
+        if (argEnd > newTop) newTop = argEnd;
+        g->top = newTop;
+        int got;
+        if (isKind(fn, O_NAT)) {
+            g->nativeRetCap = cap;
+            got = ((Native *)asObj(fn))->fn(func + 1, nargs, func);
+        } else {
+            got = callBound(fn, func + 1, nargs, func, want, cap);
+        }
+        n = got < 0 ? 0 : got;
+    }
+    if (c) {
+        for (int i = n; i < c - 1; i++) func[i] = NIL;
+        g->top = base + g->frame->framesize;
+    } else {
+        g->top = func + n;
+    }
+    return n;
+}
+
 int interpLoop(int baseFrames) {
     static void *disp[256] = {
         [OP__MAX ... 255] = &&L_BAD,
@@ -744,6 +539,66 @@ int interpLoop(int baseFrames) {
     Proto *p = cl->p;
     Value *base = f->base;
     const uint32_t *pc = f->pc;
+
+// Machine code entry (vm/jit.c sections 5 and 7): run the body at addr and
+// turn its eax into the interpreter's next state.  A return finishes the frame
+// exactly as finishFrame does; an exit resumes at Frame.pc.
+#define JIT_ENTER(addr) do { \
+    int st_ = ljRtEnter((addr), base); \
+    if (st_ >= 0) { \
+        if (finishFrame(f->func, st_, baseFrames)) return st_; \
+        f = G.frame; cl = f->cl; p = cl->p; base = f->base; pc = f->pc + 1; \
+    } else { \
+        pc = f->pc; \
+    } \
+} while (0)
+// The second hot counter expired inside RBO code: compile, then enter the
+// machine entry of the loop this back-edge returns to.  map[target] is the
+// baseline body start that keys the osr pair; mosr holds the preheader's
+// machine address (vm/jit.c section 7).
+#define LATCH_JIT(targetExpr) do { \
+    Rbo *r_ = p->rbo; \
+    tierUp(p, pc - 1); \
+    if (r_->mcode) { \
+        uint32_t bpc_ = r_->map[(uint32_t)((targetExpr) - r_->code)] & 0x7FFFFFFFu; \
+        void *jm_ = osrMc(r_, osrIndex(r_, bpc_)); \
+        if (jm_) { f->inrbo = 1; JIT_ENTER(jm_); NEXT(); } \
+    } \
+} while (0)
+// Baseline back-edge: OSR into the installed Rbo, machine code first; with no
+// Rbo yet, count down and try to install one, then retry the lookup.
+#define LATCH_OSR(targetExpr) do { \
+    Rbo *r_ = p->rbo; \
+    uint32_t bpc_ = (uint32_t)((targetExpr) - p->code); \
+    if (r_) { \
+        const uint32_t *o_ = osrTarget(p, bpc_); \
+        if (o_) { \
+            f->inrbo = 1; f->rbo = r_; f->pc = o_; G.top = base + r_->framesize; \
+            void *jm_ = osrMc(r_, osrIndex(r_, bpc_)); \
+            if (jm_) { JIT_ENTER(jm_); NEXT(); } \
+            pc = o_; NEXT(); \
+        } \
+        int32_t h_ = --p->hot; \
+        if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
+        if (h_ <= 0) tierUp(p, pc - 1); \
+    } else { \
+        int32_t h_ = --p->hot; \
+        if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
+        if (h_ <= 0) { \
+            tierUp(p, pc - 1); \
+            r_ = p->rbo; \
+            if (r_) { \
+                const uint32_t *o_ = osrTarget(p, bpc_); \
+                if (o_) { \
+                    f->inrbo = 1; f->rbo = r_; f->pc = o_; G.top = base + r_->framesize; \
+                    void *jm_ = osrMc(r_, osrIndex(r_, bpc_)); \
+                    if (jm_) { JIT_ENTER(jm_); NEXT(); } \
+                    pc = o_; NEXT(); \
+                } \
+            } \
+        } \
+    } \
+} while (0)
 
     for (;;) {
     uint32_t ins;
@@ -773,30 +628,15 @@ int interpLoop(int baseFrames) {
                if (((j_ >> 8) & 0xFF) == 0) \
                    pc += 1 + (int32_t)(j_ >> 16) - 0x8000; } \
         NEXT(); } while (0)
-// At a back-edge: enter RBO if one is installed for the taken body start;
-// otherwise count down and try to install one, then retry the OSR lookup.
+// At a back-edge.  PF_NOOPT and PF_NOLATCH mean "nothing to do" and are the
+// common case, so this is one test to the join at tiers 0 and 1; only tier 2
+// (counter armed) and the transient baseline-with-Rbo OSR state enter the body.
 #define LATCH(targetExpr) do { \
-    if (!(p->pflags & PF_NOOPT)) { \
-        Rbo *r_ = p->rbo; \
-        if (!r_) { \
-            int32_t h_ = --p->hot; \
-            if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
-            if (h_ <= 0) { \
-                tierUp(p, pc - 1); \
-                r_ = p->rbo; \
-                if (r_ && !f->inrbo) { \
-                    const uint32_t *o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
-                    if (o_) { f->inrbo = 1; f->rbo = r_; f->pc = o_; \
-                              G.top = base + r_->framesize; pc = o_; NEXT(); } \
-                } \
-            } \
-        } else if (!f->inrbo) { \
-            const uint32_t *o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
-            if (o_) { f->inrbo = 1; f->rbo = r_; f->pc = o_; \
-                      G.top = base + r_->framesize; pc = o_; NEXT(); } \
-            int32_t h_ = --p->hot; \
-            if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
-            if (h_ <= 0) tierUp(p, pc - 1); \
+    if (__builtin_expect(!(p->pflags & (PF_NOOPT | PF_NOLATCH)), 0)) { \
+        if (f->inrbo) { \
+            if (__builtin_expect(--p->hot <= 0, 0)) LATCH_JIT(targetExpr); \
+        } else { \
+            LATCH_OSR(targetExpr); \
         } \
     } \
 } while (0)
@@ -1015,8 +855,10 @@ L_ISNEXT: {
         *target = (tin & 0xFFFFFF00u) | OP_ITERI;
         if (isNil(R(a - 1))) R(a - 1) = num(0);
     } else if (can && top_ == OP_ITERN) {
-        // A later loop entry no longer matches: restore the generic iterator.
-        *target = (tin & 0xFFFFFF00u) | OP_ITERC;
+        // A later entry keeps the specialization while the shape still matches
+        // and restores the generic iterator only on a mismatch (src/ops.lua).
+        if (iter != G.nextFn || !isKind(R(a - 2), O_TAB) || !isNil(R(a - 1)))
+            *target = (tin & 0xFFFFFF00u) | OP_ITERC;
     } else if (can && top_ == OP_ITERI && iter != G.ipairsAux) {
         *target = (tin & 0xFFFFFF00u) | OP_ITERC;
     }
@@ -1316,7 +1158,7 @@ doCall: {
     Value fn = R(ca);
     if (isKind(fn, O_CLO)) {
         SAVEPC();
-        pushFrame((Closure *)asObj(fn), base + ca, cnargs, cwant);
+        pushFrame((Closure *)asObj(fn), base + ca, cnargs, cwant, 1);
         f = G.frame;
         cl = f->cl;
         p = cl->p;
@@ -1371,7 +1213,11 @@ L_CALLT: {
         // sit at func+1, so move them down out of the abandoned window.
         if (nargs > 0) memmove(func + 1, oldbase + olda + 1, (size_t)nargs * sizeof(Value));
         *func = fn;
-        pushFrame((Closure *)asObj(fn), func, nargs, want);
+        int st = pushFrame((Closure *)asObj(fn), func, nargs, want, 1);
+        // A compiled tail callee may already have run to completion (and popped
+        // its frame).  When it replaced the resumed boundary frame, the resume
+        // is done; otherwise continue in the frame that called the tail frame.
+        if (st >= 0 && G.nframes == baseFrames) return st;
         f = G.frame;
         cl = f->cl;
         p = cl->p;
@@ -1466,62 +1312,17 @@ L_VARGT: {
 }
 
 L_ITERN: {
-    Value tv = R(a - 2);
-    if (!isKind(tv, O_TAB)) goto L_GENITER;
-    Table *t = (Table *)asObj(tv);
-    Value cv = R(a - 1);
-    if (!isNil(cv) && !isNum(cv)) goto L_GENITER;
-    uint32_t ctrl = isNil(cv) ? 0 : (uint32_t)asNum(cv);
-    uint32_t i = ctrl + 1;
-    uint32_t nextctrl = ctrl;
-    Value key = NIL, val = NIL;
-    int found = 0;
-    if (i < 1) i = 1;
-    for (; i <= t->asize; i++) {
-        Value v = t->arr[i - 1];
-        if (!isNil(v)) { key = num(i); val = v; nextctrl = i; found = 1; break; }
-    }
-    if (!found && t->node) {
-        uint32_t j = i > t->asize ? (i - t->asize - 1) : 0;
-        for (; j <= t->hmask; j++) {
-            Node *n = &t->node[j];
-            if (!isNil(n->key) && !isNil(n->val) && !shadowedHashKey(t, n->key)) {
-                key = n->key;
-                val = n->val;
-                nextctrl = t->asize + 1 + j;
-                found = 1;
-                break;
-            }
-        }
-    }
-    if (found) {
-        R(a) = key;
-        R(a + 1) = val;
-        R(a - 1) = num((double)nextctrl);
-        recordType(p, pc - 1, val);
-    } else {
-        R(a) = NIL;
-        R(a + 1) = NIL;
-    }
+    int st_ = iterN(base, a);
+    if (!st_) goto L_GENITER;
+    if (st_ == 1) recordType(p, pc - 1, R(a + 1));
     NEXT();
 }
 
 L_ITERI: {
-    Value tv = R(a - 2);
-    Value cv = R(a - 1);
-    if (!isKind(tv, O_TAB) || (!isNil(cv) && !isNum(cv))) goto L_GENITER;
-    double i = (isNil(cv) ? 0 : asNum(cv)) + 1;
     SAVEPC();
-    Value v = getIndex(tv, num(i));
-    if (isNil(v)) {
-        R(a) = NIL;
-        R(a + 1) = NIL;
-    } else {
-        R(a) = num(i);
-        R(a + 1) = v;
-        R(a - 1) = num(i);
-        recordType(p, pc - 1, v);
-    }
+    int st_ = iterI(base, a);
+    if (!st_) goto L_GENITER;
+    if (st_ == 1) recordType(p, pc - 1, R(a + 1));
     NEXT();
 }
 

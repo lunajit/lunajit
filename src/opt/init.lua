@@ -42,6 +42,7 @@ end
 local function optimize(vm, fn)
 	local d = decode.decode(vm, fn)
 	if d.ncode == 0 then return false, "empty proto" end
+	d.jit = vm.jit == true
 	types.run(d)
 	hoist.run(d)
 	types.analyze(d)
@@ -67,4 +68,7 @@ return function(vm)
 		end
 		return ok and res
 	end)
+	-- Tier 2: the JIT modules are bundled but only loaded when the VM has a
+	-- machine-code backend.  vm.jit is false on non-x86-64 and at LJ_TIER < 2.
+	if vm.jit then require("lj.jit")(vm) end
 end
