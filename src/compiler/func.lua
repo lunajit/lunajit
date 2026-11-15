@@ -195,14 +195,6 @@ local function isInternal(name)
 	return string.byte(name, 1) == 64 -- '@'
 end
 
---- Records a jump to `name` that has already been emitted at the end of the
---- code; the label definition patches it.
-function Func:patchTo(name)
-	local list = self.patches[name]
-	if not list then list = {}; self.patches[name] = list end
-	list[#list + 1] = self.p.ncode
-end
-
 --- Emits `JMP` to `name`, closing open upvalues at or above R[closeReg] when
 --- `closeReg` is non-zero.
 function Func:jumpTo(name, closeReg)
@@ -218,7 +210,9 @@ function Func:finishJump(name)
 		if target then
 			self.p:patchJump(self.p.ncode, target)
 		else
-			self:patchTo(name)
+			local list = self.patches[name]
+			if not list then list = {}; self.patches[name] = list end
+			list[#list + 1] = self.p.ncode
 		end
 		return
 	end
