@@ -251,6 +251,10 @@ local function optBundle()
 	local parts = { "-- The lj RBO optimizer, bundled into one chunk; generated, do not edit.\n" }
 	parts[#parts + 1] = "package = package or { preload = {} }\n"
 	parts[#parts + 1] = "package.preload['lj.ops'] = function()\n" .. readFile("src/ops.lua") .. "\nend\n"
+	parts[#parts + 1] = "package.preload['lj.jit.x64'] = function()\n"
+		.. readFile("src/jit/x64.lua") .. "\nend\n"
+	parts[#parts + 1] = "package.preload['lj.jit'] = function()\n"
+		.. readFile("src/jit/init.lua") .. "\nend\n"
 	for _, mod in ipairs(OPT_MODULES) do
 		parts[#parts + 1] = "package.preload['lj.opt." .. mod .. "'] = function()\n"
 		parts[#parts + 1] = readFile("src/opt/" .. mod .. ".lua")
