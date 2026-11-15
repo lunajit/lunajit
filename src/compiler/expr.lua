@@ -730,47 +730,43 @@ end
 -- compileInto: destination-directed compiling
 -- ============================================================================
 
+--- The emitters that must own a slot above the live locals: a call, safe
+--- navigation and a table build all write their temporaries at dst + 1.
+local SLOT_CALL, SLOT_SAFE, SLOT_TABLE = 1, 2, 3
+
+local function compileSlot(f, node, at, nres, kind)
+	if kind == SLOT_CALL then compileCallAt(f, node, at, nres)
+	elseif kind == SLOT_SAFE then compileSafeAt(f, node, at, nres)
+	else compileTable(f, node, at) end
+end
+
 --- Compiles `node` into `dst`.  `nres` is 1, 0 (result discarded) or MULTI;
 --- only calls and varargs honour anything but 1.
 compileInto = function(f, node, dst, nres)
 	local nodeType = node.type
 	local save = f.reg
+	local slot, copyResults
 	if nodeType == "call" then
-		if dst >= f.liveTop then
-			compileCallAt(f, node, dst, nres)
-		else
-			local base = f:alloc()
-			compileCallAt(f, node, base, nres)
-			if nres ~= 0 then f.p:emit("MOV", dst, 0, base) end
-		end
+		slot, copyResults = SLOT_CALL, nres ~= 0
 	elseif nodeType == "safecall" then
-		if dst >= f.liveTop then
-			compileSafeAt(f, node, dst, nres)
-		else
-			local base = f:alloc()
-			compileSafeAt(f, node, base, nres)
-			if nres ~= 0 then f.p:emit("MOV", dst, 0, base) end
-		end
+		slot, copyResults = SLOT_SAFE, nres ~= 0
 	elseif nodeType == "safedot" or nodeType == "safeindex" then
-		if dst >= f.liveTop then
-			compileSafeAt(f, node, dst, nres)
-		else
-			local base = f:alloc()
-			compileSafeAt(f, node, base, nres)
-			f.p:emit("MOV", dst, 0, base)
-		end
-	elseif nodeType == "vararg" and not node.paren then
-		f.p:emit("VARG", dst, nres == MULTI and 0 or (nres == 0 and 1 or nres + 1), 0)
+		slot, copyResults = SLOT_SAFE, true
 	elseif nodeType == "table" then
+		slot, copyResults = SLOT_TABLE, true
+	end
+	if slot then
 		-- Only a slot above the live locals can be built in place: the field
 		-- temporaries start at dst + 1.
 		if dst >= f.liveTop then
-			compileTable(f, node, dst)
+			compileSlot(f, node, dst, nres, slot)
 		else
 			local base = f:alloc()
-			compileTable(f, node, base)
-			f.p:emit("MOV", dst, 0, base)
+			compileSlot(f, node, base, nres, slot)
+			if copyResults then f.p:emit("MOV", dst, 0, base) end
 		end
+	elseif nodeType == "vararg" and not node.paren then
+		f.p:emit("VARG", dst, nres == MULTI and 0 or (nres == 0 and 1 or nres + 1), 0)
 	elseif nodeType == "and" then
 		-- The value form: the left side's value is the result when falsy.
 		branchInto(f, { k = E.AND, l = compileExpr(f, node.lhs), node = node.rhs }, dst, false)

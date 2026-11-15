@@ -13,7 +13,7 @@
 -- k any K index (d field) | kn number K | ks string K | kp primitive (0 nil, 1 false, 2 true) |
 -- lit literal (KSHORT's d is int16) | jmp target = pc + 1 + (d - 0x8000) | uv upvalue index |
 -- proto K holding a Proto | cnt biased count n-1 (0 = to top/all only where stated) | xk extra
--- constant index (0..nxk-1, XK[0] is nil).  Registers are < framesize (<= 250).  K indexes are
+-- constant index.  Registers are < framesize (<= 250).  K indexes are
 -- 1..nk, and K[0] is the implicit nil constant, so only `k`-mode operands may name 0; uv indexes
 -- are < nupvals; proto-mode operands name a 1..nk K holding a tag-5 Proto.  Flags: pairjmp (must
 -- be followed by JMP) | rbo (runtime-only; images reject it) | term (never falls through) | call
@@ -30,8 +30,8 @@
 --   BANDVV..SARVK same shapes; operands convert to int64 (numbers truncate, integer cdata
 --              sign/zero-extends, else error), shift counts use & 63, the result is a double
 --   CAT a b c  R[a] = R[b] .. R[b+1] .. ... .. R[c] in one allocation
---   ISxx       always followed by exactly one JMP: if the condition holds, execution enters the
---              JMP; otherwise it is skipped.  ISLT/ISGE/ISLE/ISGT (a d regs) test R[a] < R[d],
+--   ISxx       the JMP it precedes is entered iff the condition holds, else skipped.
+--              ISLT/ISGE/ISLE/ISGT (a d regs) test R[a] < R[d],
 --              not (R[a] < R[d]), R[a] <= R[d], not (R[a] <= R[d]) -- ISGE/ISGT are the exact
 --              NaN-correct negations, and >/>= codegen swaps the positive operands instead;
 --              ISLTK/ISGEK/ISLEK/ISGTK use number K[d] as the RHS with the same negation rule;
@@ -107,9 +107,8 @@
 -- Every count is range-checked, the image must be consumed exactly, nesting is <= 128, and the
 -- last instruction must be a `term` op.  Jump d is 16-bit, so one jump reaches +-32767 words.
 
--- RBO micro-ops (flag rbo; vm.install accepts them, images reject them).  RBO code is a
--- different instruction stream owned by Rbo, never by Proto.code; `map`, `osr` and `xk` below
--- describe how it maps back to baseline code.
+-- RBO micro-ops (flag rbo).  RBO code is a different instruction stream owned by Rbo, never
+-- by Proto.code; `map`, `osr` and `xk` below describe how it maps back to baseline code.
 --
 -- Guards: GNUM a | GNUM2 a b c | GSTR a | GTAB a | GNOMT a | GVAL a d | GFUN a d | GCT a d.
 --   Success is a no-op; failure deopts (frame.pc = map[pc], inrbo = 0) and increments
@@ -144,10 +143,10 @@
 -- map: one u32 per code word (payload words repeat their owner's entry).  A normal entry is the
 --   baseline pc whose pre-state equals this RBO word's pre-state; phase-7 inline entries use
 --   bit 31 | calleePc << 8 | a.  osr: flat { basePc, rboPc, ... } ascending, both loop-body
---   starts.  framesize: RBO register-file size (>= Proto.framesize, <= 250).  A guard's map is
---   the baseline pre-state to resume at; a preheader is ordinary code before the loop; OSR
---   selects an entry from osr.  No deopt/preheader/OSR opcode exists.  Legal inside RBO code:
---   every baseline op (including runtime-only ITERN/ITERI), plus the RBO ops above.
+--   starts.  framesize: RBO register-file size (>= Proto.framesize, <= 250).  A preheader is
+--   ordinary code before the loop, and OSR selects an entry from osr; there is no
+--   deopt/preheader/OSR opcode.  Legal inside RBO code: every baseline op (including
+--   runtime-only ITERN/ITERI), plus the RBO ops above.
 
 -- Flag sets shared by the entries below.
 local P = { pairjmp = true }

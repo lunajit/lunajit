@@ -19,7 +19,7 @@ local D = require("lj.opt.decode")
 local M = {}
 
 local T_NUM, T_STR, T_TAB = D.T_NUM, D.T_STR, D.T_TAB
-local GUARD_MASK = { GNUM = T_NUM, GNUM2 = T_NUM, GSTR = T_STR, GTAB = T_TAB }
+local GUARD_MASK = D.GUARD_MASK
 
 local function newIns(name, bpc)
 	return { name = name, spec = D.BYNAME[name], bpc = bpc, pc = bpc, hint = 0 }
@@ -97,14 +97,8 @@ local function canHoist(d, r, want, startI, endI, bodyStart)
 	return pre ~= nil and pre[r] == want
 end
 
-local GUARD = { [T_NUM] = "GNUM", [T_TAB] = "GTAB" }
-local ARITH, BIT, CMP_NUM = {}, {}, {}
-for _, n in ipairs({ "ADDVV","SUBVV","MULVV","DIVVV","MODVV","POWVV","IDIVVV",
-	"ADDVK","SUBVK","MULVK","DIVVK","MODVK","POWVK","IDIVVK","SUBKV","DIVKV" }) do ARITH[n] = true end
-for _, n in ipairs({ "BANDVV","BORVV","BXORVV","SHLVV","SHRVV","SARVV",
-	"BANDVK","BORVK","BXORVK","SHLVK","SHRVK","SARVK" }) do BIT[n] = true end
-for _, n in ipairs({ "ISLT","ISGE","ISLE","ISGT","ISEQV","ISNEV","ISEQK","ISNEK",
-	"ISLTK","ISGEK","ISLEK","ISGTK" }) do CMP_NUM[n] = true end
+local GUARD = D.GUARD_NAME
+local ARITH, BIT, CMP_NUM = D.ARITH, D.BIT, D.CMP_NUM
 
 local function readsReg(o, r)
 	local m = o.spec

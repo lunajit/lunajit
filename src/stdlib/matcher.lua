@@ -43,6 +43,29 @@ local function byteMatches(current, rangeLo, rangeHi, negated, rangeCount, range
 	return matches
 end
 
+--- The length of the run of bytes matching `item` from `subjectPos`, or nil
+--- when a '+' item matched nothing (the attempt then fails).  The C scanner
+--- answers the common case; the byte-table path is the fractional-init view.
+local function runLengthAt(subject, subjectPointer, subjectLength, item, subjectPos, quantifier)
+	if type(subjectPointer) == "cdata" then
+		local from, to = scanBytes("run", subject, subjectPos, quantifier,
+			item[3], packRanges(item))
+		if not from then return nil end
+		return to - from + 1
+	end
+	local rangeLo, rangeHi, negated, rangeCount, ranges = item[1], item[2], item[3], item[4], item[6]
+	local runLength = 0
+	while true do
+		local position = subjectPos + runLength
+		local current
+		if position >= 1 and position <= subjectLength then current = subjectPointer[position - 1] end
+		if not byteMatches(current, rangeLo, rangeHi, negated, rangeCount, ranges) then break end
+		runLength = runLength + 1
+	end
+	if quantifier == 3 and runLength == 0 then return nil end
+	return runLength
+end
+
 --- The first match at or after `init`, as start, end and the capture list.
 --- A retry state is { subjectPos, itemPos, kind, captureCount, openCaptures }:
 --- kind 0 resumes at the position, kind 1 re-enters a lazy '-' item there, and
@@ -105,26 +128,11 @@ local function findCaptures(subject, subjectPointer, subjectLength, items, ancho
 			else
 				local quantifier = item[5]
 				if quantifier == 2 or quantifier == 3 then
-					-- The run of matching bytes, counted in C; the retries are
-					-- armed lazily, one frame per shorter run.
-					local runLength
-					if type(subjectPointer) == "cdata" then
-						local from, to = scanBytes("run", subject, subjectPos, quantifier,
-							item[3], packRanges(item))
-						if not from then goto fail end
-						runLength = to - from + 1
-					else
-						local rangeLo, rangeHi, negated, rangeCount, ranges = item[1], item[2], item[3], item[4], item[6]
-						runLength = 0
-						while true do
-							local position = subjectPos + runLength
-							local current
-							if position >= 1 and position <= subjectLength then current = subjectPointer[position - 1] end
-							if not byteMatches(current, rangeLo, rangeHi, negated, rangeCount, ranges) then break end
-							runLength = runLength + 1
-						end
-						if quantifier == 3 and runLength == 0 then goto fail end
-					end
+					-- The run of matching bytes; the retries are armed lazily,
+					-- one frame per shorter run.
+					local runLength = runLengthAt(subject, subjectPointer, subjectLength,
+						item, subjectPos, quantifier)
+					if not runLength then goto fail end
 					-- The earliest retry position, exclusive: '+' keeps one byte,
 					-- so its retries stop one position later.
 					local earliestRetry = quantifier == 3 ? subjectPos : subjectPos - 1
@@ -211,24 +219,9 @@ local function findPlain(subject, subjectPointer, subjectLength, items, anchored
 			else
 				local quantifier = item[5]
 				if quantifier == 2 or quantifier == 3 then
-					local runLength
-					if type(subjectPointer) == "cdata" then
-						local from, to = scanBytes("run", subject, subjectPos, quantifier,
-							item[3], packRanges(item))
-						if not from then goto fail end
-						runLength = to - from + 1
-					else
-						local rangeLo, rangeHi, negated, rangeCount, ranges = item[1], item[2], item[3], item[4], item[6]
-						runLength = 0
-						while true do
-							local position = subjectPos + runLength
-							local current
-							if position >= 1 and position <= subjectLength then current = subjectPointer[position - 1] end
-							if not byteMatches(current, rangeLo, rangeHi, negated, rangeCount, ranges) then break end
-							runLength = runLength + 1
-						end
-						if quantifier == 3 and runLength == 0 then goto fail end
-					end
+					local runLength = runLengthAt(subject, subjectPointer, subjectLength,
+						item, subjectPos, quantifier)
+					if not runLength then goto fail end
 					local earliestRetry = quantifier == 3 ? subjectPos : subjectPos - 1
 					if itemPos < itemCount and subjectPos + runLength - 1 > earliestRetry then
 						local retry = { subjectPos + runLength - 1, itemPos + 1, 3, earliestRetry }

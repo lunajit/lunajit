@@ -179,14 +179,12 @@ end
 --- `luajit.cdef`/`luajit.ffi` are the LuaJIT-shaped front-end; it is always
 --- bundled and reachable as require("ffi.luajit"), and the VM's LJ_COMPAT
 --- switch decides whether require("ffi") resolves to it.
-local STDLIB_MODULES = { "ffi", "luajit.cdef", "luajit.ffi" }
-for _, mod in ipairs({
+local STDLIB_MODULES = {
+	"ffi", "luajit.cdef", "luajit.ffi",
 	"base", "buffer", "table", "math", "os",
 	"pattern", "matcher", "string", "match", "format", "bit",
 	"stream", "io", "package",
-}) do
-	STDLIB_MODULES[#STDLIB_MODULES + 1] = mod
-end
+}
 
 --- Bundles the standard library into a single chunk that, when run on the lj
 --- VM, installs every global: each module goes into package.preload, and
@@ -242,22 +240,11 @@ end
 	return table.concat(parts)
 end
 
---- The optimizer bundle: `lj.ops` plus every src/opt module that currently
---- exists, ending in src/opt/init.lua, which receives `vm` as its argument.
---- Missing modules are skipped so phase 5 can land incrementally; without an
---- init.lua the image is a stub that simply leaves tiering disabled.
+--- The optimizer bundle: `lj.ops` plus every src/opt module, ending in
+--- src/opt/init.lua, which receives `vm` as its argument.
 local OPT_MODULES = {
-	"decode", "types", "hoist", "lower", "inline", "fuse", "emit", "init",
+	"decode", "types", "hoist", "lower", "emit", "init",
 }
-
----@param path string
----@return boolean
-local function fileExists(path)
-	local f = io.open(path, "r")
-	if not f then return false end
-	f:close()
-	return true
-end
 
 ---@return string source of the optimizer bundle
 local function optBundle()
@@ -265,24 +252,14 @@ local function optBundle()
 	parts[#parts + 1] = "package = package or { preload = {} }\n"
 	parts[#parts + 1] = "package.preload['lj.ops'] = function()\n" .. readFile("src/ops.lua") .. "\nend\n"
 	for _, mod in ipairs(OPT_MODULES) do
-		local path = "src/opt/" .. mod .. ".lua"
-		if fileExists(path) then
-			parts[#parts + 1] = "package.preload['lj.opt." .. mod .. "'] = function()\n"
-			parts[#parts + 1] = readFile(path)
-			parts[#parts + 1] = "\nend\n"
-		end
+		parts[#parts + 1] = "package.preload['lj.opt." .. mod .. "'] = function()\n"
+		parts[#parts + 1] = readFile("src/opt/" .. mod .. ".lua")
+		parts[#parts + 1] = "\nend\n"
 	end
-	if fileExists("src/opt/init.lua") then
-		parts[#parts + 1] = [=[
+	parts[#parts + 1] = [=[
 local vm = ...
 require("lj.opt.init")(vm)
 ]=]
-	else
-		parts[#parts + 1] = [=[
-local vm = ...
-vm.log("opt unavailable")
-]=]
-	end
 	return table.concat(parts)
 end
 
@@ -300,26 +277,25 @@ end
 
 local args = { ... }
 
-if #args == 0 then
+--- Subcommands that take one file argument.
+local COMMANDS = {
+	run = runFile,
+	compile = compileFile,
+	embed = embed,
+	genops = genops,
+	dis = function(path) print(protoOf(path):disasm(path)) end,
+	["bundle-compiler"] = function(path) writeFile(path, compilerBundle()) end,
+}
+
+local command = args[1]
+if command == nil then
 	usage()
-elseif args[1] == "compile" then
-	if #args < 2 then usage() end
-	compileFile(args[2])
-elseif args[1] == "embed" then
-	if #args < 2 then usage() end
-	embed(args[2])
-elseif args[1] == "genops" then
-	if #args < 2 then usage() end
-	genops(args[2])
-elseif args[1] == "bundle-compiler" then
-	if #args < 2 then usage() end
-	writeFile(args[2], compilerBundle())
-elseif args[1] == "dis" then
-	if #args < 2 then usage() end
-	print(protoOf(args[2]):disasm(args[2]))
-elseif args[1] == "run" then
-	if #args < 2 then usage() end
-	runFile(args[2])
 else
-	runFile(args[1])
+	local handler = COMMANDS[command]
+	if handler then
+		if args[2] == nil then usage() end
+		handler(args[2])
+	else
+		runFile(command)
+	end
 end

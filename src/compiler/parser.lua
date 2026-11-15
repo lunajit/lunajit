@@ -1,293 +1,54 @@
 local validate = require("lj.compiler.validate")
 
----@class Node.Base
----@field span Span
-
----@class Node.Ident: Node.Base
----@field type "ident"
----@field value string
-
----@class Node.Number: Node.Base
----@field type "number"
----@field value number
-
----@class Node.String: Node.Base
----@field type "string"
----@field value string
-
----@class Node.If: Node.Base
----@field type "if"
----@field cond Node
----@field body Node
----@field elseifs { cond: Node?, body: Node }[]
-
----@class Node.While: Node.Base
----@field type "while"
----@field cond Node
----@field body Node
-
----@class Node.ForRange: Node.Base
----@field type "ifor"
----@field idents string[]
----@field start Node
----@field finish Node
----@field step Node?
----@field body Node
-
----@class Node.ForIter: Node.Base
----@field type "tfor"
----@field idents string[]
----@field exprs Node[]
----@field body Node
-
----@class Node.Block: Node.Base
----@field type "block"
----@field body Node[]
-
----@class Node.Local: Node.Base
----@field type "local"
----@field vars Node[]
----@field exprs Node[]
----@field isConst? boolean
-
----@class Node.Bool: Node.Base
----@field type "bool"
----@field value boolean
-
----@class Node.Break: Node.Base
----@field type "break"
-
----@class Node.Continue: Node.Base
----@field type "continue"
-
----@class Node.Goto: Node.Base
----@field type "goto"
----@field label string
-
----@class Node.Label: Node.Base
----@field type "label"
----@field label string
-
----@class Node.Assign: Node.Base
----@field type "assign"
----@field vars Node[]
----@field exprs Node[]
----@field compound? string  -- set for compound assignments like +=, -=
-
----@class Node.Binary: Node.Base
----@field lhs Node
----@field rhs Node
-
----@class Node.Or: Node.Binary
----@field type "or"
-
----@class Node.And: Node.Binary
----@field type "and"
-
----@class Node.Lt: Node.Binary
----@field type "<"
-
----@class Node.Gt: Node.Binary
----@field type ">"
-
----@class Node.Le: Node.Binary
----@field type "<="
-
----@class Node.Ge: Node.Binary
----@field type ">="
-
----@class Node.Ne: Node.Binary
----@field type "~="
-
----@class Node.FloorDiv: Node.Binary
----@field type "//"
-
----@class Node.AShr: Node.Binary
----@field type "~>>"
-
----@class Node.Ternary: Node.Base
----@field type "?:"
----@field cond Node
----@field consequent Node
----@field alternate Node
-
----@class Node.NilCoalesce: Node.Binary
----@field type "??"
-
----@class Node.BNot: Node.Base
----@field type "bnot"
----@field rhs Node
-
----@class Node.SafeDot: Node.Base
----@field type "safedot"
----@field prefix Node
----@field field string
-
----@class Node.SafeIndex: Node.Base
----@field type "safeindex"
----@field prefix Node
----@field key Node
-
----@class Node.SafeCall: Node.Base
----@field type "safecall"
----@field prefix Node
----@field args Node[]
----@field method string?
-
----@class Node.Eq: Node.Binary
----@field type "=="
-
----@class Node.Bor: Node.Binary
----@field type "|"
-
----@class Node.Bxor: Node.Binary
----@field type "~"
-
----@class Node.Band: Node.Binary
----@field type "&"
-
----@class Node.Shl: Node.Binary
----@field type "<<"
-
----@class Node.Shr: Node.Binary
----@field type ">>"
-
----@class Node.Concat: Node.Binary
----@field type ".."
-
----@class Node.Add: Node.Binary
----@field type "+"
-
----@class Node.Sub: Node.Binary
----@field type "-"
-
----@class Node.Mul: Node.Binary
----@field type "*"
-
----@class Node.Div: Node.Binary
----@field type "/"
-
----@class Node.Mod: Node.Binary
----@field type "%"
-
----@class Node.Pow: Node.Binary
----@field type "^"
-
----@class Node.Nil: Node.Base
----@field type "nil"
-
----@class Node.Vararg: Node.Base
----@field type "vararg"
-
----@class Node.Return: Node.Base
----@field type "return"
----@field exprs Node[]
-
----@class Node.Repeat: Node.Base
----@field type "repeat"
----@field cond Node
----@field body Node
-
 ---@class Node.Field
----@field key Node?
+---@field key? Node
 ---@field value Node
----@field name string?
+---@field name? string
 
----@class Node.Table: Node.Base
----@field type "table"
----@field fields Node.Field[]
+---@class Node
+---@field type string          node kind; the fields each kind carries are listed below
+---@field span? Span
+---@field value? string|number|boolean
+---@field cond? Node
+---@field consequent? Node
+---@field alternate? Node
+---@field body? Node
+---@field elseifs? { cond: Node?, body: Node }[]
+---@field idents? string[]
+---@field start? Node
+---@field finish? Node
+---@field step? Node
+---@field exprs? Node[]
+---@field vars? Node[]
+---@field isConst? boolean
+---@field recursive? boolean  a `local function f` whose initializer sees f
+---@field label? string
+---@field compound? string    compound assignment operator (+=, ...)
+---@field lhs? Node
+---@field rhs? Node
+---@field prefix? Node
+---@field field? string
+---@field key? Node
+---@field args? Node[]
+---@field method? string
+---@field paren? boolean      parenthesized expression (one value)
+---@field params? string[]
+---@field vararg? boolean
+---@field varargName? string
+---@field fields? Node.Field[]
 
----@class Node.Func: Node.Base
----@field type "func"
----@field params string[]
----@field vararg boolean
----@field varargName string?
----@field body Node
+-- Node kinds (`type`) and the fields each carries; every kind has `span`.
+--   ident value | number value | string value | bool value | nil | vararg
+--   break | continue | goto label | label label | block body
+--   local vars exprs [isConst] [recursive] | assign vars exprs [compound]
+--   return exprs | if cond body elseifs | while cond body | repeat cond body
+--   ifor idents start finish [step] body | tfor idents exprs body
+--   func params vararg [varargName] body | table fields
+--   dot prefix field | index prefix key | call prefix args [method] [paren]
+--   safedot prefix field | safeindex prefix key | safecall prefix args [method]
+--   not rhs | unm rhs | bnot rhs | len rhs | ?: cond consequent alternate
+--   or and < > <= >= ~= == // ~>> ?? | ~ & << >> .. + - * / % ^   take lhs and rhs
 
----@class Node.Dot: Node.Base
----@field type "dot"
----@field prefix Node
----@field field string
-
----@class Node.Index: Node.Base
----@field type "index"
----@field prefix Node
----@field key Node
-
----@class Node.Call: Node.Base
----@field type "call"
----@field prefix Node
----@field args Node[]
----@field method string?
-
----@class Node.Not: Node.Base
----@field type "not"
----@field rhs Node
-
----@class Node.Unm: Node.Base
----@field type "unm"
----@field rhs Node
-
----@class Node.Len: Node.Base
----@field type "len"
----@field rhs Node
-
----@alias Node
---- | Node.Ident
---- | Node.Number
---- | Node.String
---- | Node.Bool
---- | Node.If
---- | Node.While
---- | Node.Local
---- | Node.Block
---- | Node.Break
---- | Node.Continue
---- | Node.Goto
---- | Node.Label
---- | Node.Assign
---- | Node.Or
---- | Node.And
---- | Node.Lt
---- | Node.Gt
---- | Node.Le
---- | Node.Ge
---- | Node.Ne
---- | Node.Eq
---- | Node.Bor
---- | Node.Bxor
---- | Node.Band
---- | Node.Shl
---- | Node.Shr
---- | Node.Concat
---- | Node.Add
---- | Node.Sub
---- | Node.Mul
---- | Node.Div
---- | Node.Mod
---- | Node.Pow
---- | Node.FloorDiv
---- | Node.AShr
---- | Node.Ternary
---- | Node.NilCoalesce
---- | Node.BNot
---- | Node.SafeDot
---- | Node.SafeIndex
---- | Node.SafeCall
---- | Node.ForRange
---- | Node.ForIter
---- | Node.Nil
---- | Node.Vararg
---- | Node.Return
---- | Node.Repeat
---- | Node.Table
---- | Node.Func
---- | Node.Dot
---- | Node.Index
---- | Node.Call
---- | Node.Not
---- | Node.Unm
---- | Node.Len
 
 local span = require("lj.compiler.span")
 
@@ -574,14 +335,10 @@ function Parser:consumeAtomInner()
 		return self:parseFuncBody()
 	end
 
-	-- Short function: || -> expr  or  |params| -> (expr | do ... end)
+	-- Short function: || -> body  or  |params| -> body
 	if self:consume("||") then
 		self:assert(self:consume("->"), "expected '->'")
-		if self:consume("do") then
-			return { type = "func", params = {}, vararg = false, body = self:assert(self:consumeBlock(nil, "end"), "expected 'end'") }
-		end
-		local expr = self:assert(self:consumeExpr(), "expected expression")
-		return { type = "func", params = {}, vararg = false, body = { type = "block", body = { { type = "return", exprs = { expr } } } } }
+		return { type = "func", params = {}, vararg = false, body = self:parseShortBody() }
 	end
 
 	if self:consume("|") then
@@ -593,11 +350,7 @@ function Parser:consumeAtomInner()
 			self:assert(self:consume("->"), "expected '->'")
 			local names = {}
 			for _, p in ipairs(params) do names[#names + 1] = p.value end
-			if self:consume("do") then
-				return { type = "func", params = names, vararg = false, body = self:assert(self:consumeBlock(nil, "end"), "expected 'end'") }
-			end
-			local expr = self:assert(self:consumeExpr(), "expected expression")
-			return { type = "func", params = names, vararg = false, body = { type = "block", body = { { type = "return", exprs = { expr } } } } }
+			return { type = "func", params = names, vararg = false, body = self:parseShortBody() }
 		end
 	end
 
@@ -704,6 +457,16 @@ end
 
 function Parser:consumeExpr()
 	return self:parseExpr()
+end
+
+--- The body of a short function: `do ... end`, or one expression as its result.
+---@return Node
+function Parser:parseShortBody()
+	if self:consume("do") then
+		return self:assert(self:consumeBlock(nil, "end"), "expected 'end'")
+	end
+	local expr = self:assert(self:consumeExpr(), "expected expression")
+	return { type = "block", body = { { type = "return", exprs = { expr } } } }
 end
 
 function Parser:parseFuncBody()
@@ -861,31 +624,28 @@ function Parser:consumeStmtImpl()
 		return { type = "while", cond = e, body = b }
 	end
 
-	if self:consume("local") then
+	-- `local` and the `const` variant declare the same node, one with isConst.
+	local keyword = self:consume("local")
+	local isConst = false
+	if not keyword then
+		local constTok = self:consume("ident")
+		if constTok and constTok.value == "const" then
+			keyword, isConst = constTok, true
+		elseif constTok then
+			self.i = self.i - 1
+		end
+	end
+	if keyword then
 		if self:consume("function") then
-			return self:parseLocalFunction(false)
+			return self:parseLocalFunction(isConst)
 		end
 		local vars = self:parseAnnotatedNames()
-		if self:consume("=") then
-			local exprs = self:separated(self.exprParser)
-			return { type = "local", vars = vars, exprs = exprs }
-		end
-		return { type = "local", vars = vars, exprs = {} }
+		local exprs = {}
+		if self:consume("=") then exprs = self:separated(self.exprParser) end
+		local node = { type = "local", vars = vars, exprs = exprs }
+		if isConst then node.isConst = true end
+		return node
 	end
-
-	local constTok = self:consume("ident")
-	if constTok and constTok.value == "const" then
-		if self:consume("function") then
-			return self:parseLocalFunction(true)
-		end
-		local vars = self:parseAnnotatedNames()
-		if self:consume("=") then
-			local exprs = self:separated(self.exprParser)
-			return { type = "local", isConst = true, vars = vars, exprs = exprs }
-		end
-		return { type = "local", isConst = true, vars = vars, exprs = {} }
-	end
-	if constTok then self.i = self.i - 1 end
 
 	local contTok = self:consume("ident")
 	if contTok and contTok.value == "continue" then
@@ -920,10 +680,7 @@ function Parser:consumeStmtImpl()
 	end
 
 	if self:consume("function") then
-		local _, vars, selfParam = self:parseFunctionName(false)
-		local funcNode = self:parseFuncBody()
-		if selfParam then table.insert(funcNode.params, 1, "self") end
-		return { type = "assign", vars = vars, exprs = { funcNode } }
+		return self:parseDecoratedFunction({}, false)
 	end
 
 	if self:consume("do") then

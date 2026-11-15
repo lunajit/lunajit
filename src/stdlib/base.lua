@@ -45,6 +45,7 @@ function xpcall(fn, handler, ...)
 	-- Exactly one value from the handler.
 	return false, (handler(results[2]))
 end
--- The version marker's name is deliberately lj's own.
+-- The version marker's name is deliberately lj's own.  `lj` is the marker
+-- table; ffi is set because the FFI library is always bundled.
 _VERSION = "lj"
-lj = { version = "0.1.0" }
+lj = { version = "0.1.0", ffi = true }
