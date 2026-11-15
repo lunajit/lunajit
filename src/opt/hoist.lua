@@ -97,6 +97,152 @@ local function canHoist(d, r, want, startI, endI, bodyStart)
 	return pre ~= nil and pre[r] == want
 end
 
+local GUARD = { [T_NUM] = "GNUM", [T_TAB] = "GTAB" }
+local ARITH, BIT, CMP_NUM = {}, {}, {}
+for _, n in ipairs({ "ADDVV","SUBVV","MULVV","DIVVV","MODVV","POWVV","IDIVVV",
+	"ADDVK","SUBVK","MULVK","DIVVK","MODVK","POWVK","IDIVVK","SUBKV","DIVKV" }) do ARITH[n] = true end
+for _, n in ipairs({ "BANDVV","BORVV","BXORVV","SHLVV","SHRVV","SARVV",
+	"BANDVK","BORVK","BXORVK","SHLVK","SHRVK","SARVK" }) do BIT[n] = true end
+for _, n in ipairs({ "ISLT","ISGE","ISLE","ISGT","ISEQV","ISNEV","ISEQK","ISNEK",
+	"ISLTK","ISGEK","ISLEK","ISGTK" }) do CMP_NUM[n] = true end
+
+local function readsReg(o, r)
+	local m = o.spec
+	if m.a == "reg" and o.a == r then return true end
+	if m.b == "reg" and o.b == r then return true end
+	if m.c == "reg" and o.c == r then return true end
+	if m.d == "reg" and o.d == r then return true end
+	return false
+end
+
+local function licm(d, loop, startI, endI, mapPc)
+	if loop.kind == "iter" then return nil end
+	local list = d.ins
+	local index = {}
+	for i = 1, #list do index[list[i]] = i end
+	local leader = {}
+	for i = startI, endI do
+		local t = list[i].target
+		if t and t.bpc < d.ncode and index[t] then leader[index[t]] = true end
+	end
+	local cand, candType = {}, {}
+	local blockStart = startI
+	for i = startI, endI do
+		local o = list[i]
+		if i > startI then
+			local p = list[i - 1]
+			if leader[i] or p.spec.flags.term or p.spec.flags.pairjmp
+				or (p.spec.c == "jmp" and p.name ~= "LOOP") then blockStart = i end
+		end
+		if blockStart ~= startI then break end
+		local t = D.loadType(o)
+		if (o.name == "UGET" or o.name == "GGET") and t and GUARD[t] and not o.hoistLoad then
+			local r = o.a
+			local ok = not d.captured[r]
+			for j = startI, i - 1 do
+				if readsReg(list[j], r) then ok = false break end
+			end
+			for j = startI, endI do
+				if j ~= i and wroteMask(list[j], r) then ok = false break end
+			end
+			if ok then cand[#cand + 1] = o candType[o] = t end
+		end
+	end
+	if #cand == 0 then return nil end
+	-- LICM is limited to a single-block body: the linear walk below is then
+	-- the only path, so the optimistic trust in arithmetic results is
+	-- inductive from the real first-iteration state.
+	local init = {}
+	local prev = list[startI - 1]
+	if prev and prev.pre then
+		for r = 0, d.proto.framesize - 1 do init[r] = prev.pre[r] end
+	end
+	if loop.kind == "for" and prev and prev.name == "FORI" then
+		for r = prev.a, prev.a + 3 do init[r] = T_NUM end
+	end
+	for _, o in ipairs(cand) do init[o.a] = candType[o] end
+	for i = startI, endI do
+		local o = list[i]
+		if i < endI and (o.spec.flags.term or o.spec.flags.pairjmp or o.spec.c == "jmp") then
+			return nil
+		end
+		if o.target and o.target ~= loop.bodyStart then
+			local ti = index[o.target]
+			if ti and ti > startI and ti <= endI then return nil end
+		end
+	end
+	local function check(o, mask, trust)
+		local n = o.name
+		if ARITH[n] or BIT[n] then
+			local ok = true
+			if o.spec.b == "reg" and mask[o.b] ~= T_NUM then ok = false end
+			if o.spec.c == "reg" and mask[o.c] ~= T_NUM then ok = false end
+			if ok then trust[o.a] = true mask[o.a] = T_NUM end
+			return ok
+		elseif CMP_NUM[n] then
+			if mask[o.a] ~= T_NUM then return false end
+			return not (o.spec.d == "reg" and mask[o.d] ~= T_NUM)
+		elseif n == "UNM" or n == "BNOT" then
+			if mask[o.d] ~= T_NUM then return false end
+			mask[o.a] = T_NUM
+			return true
+		elseif n == "LEN" then
+			if mask[o.d] ~= T_STR then return false end
+			mask[o.a] = T_NUM
+			return true
+		elseif n == "CAT" then
+			for r = o.b, o.c do
+				if mask[r] ~= T_STR and mask[r] ~= T_NUM then return false end
+			end
+			mask[o.a] = T_STR
+			return true
+		elseif n == "MOV" then
+			mask[o.a] = mask[o.d]
+			return true
+		elseif GUARD_MASK[n] then
+			for _, r in ipairs(guardRegs(o)) do mask[r] = GUARD_MASK[n] end
+			return true
+		elseif n == "TGETV" or n == "TGETS" or n == "TGETI" or n == "TSETV"
+			or n == "TSETS" or n == "TSETI" or n == "SELF" or n == "GGET" then
+			return false
+		else
+			if o.writes then
+				for _, w in ipairs(o.writes) do mask[w[1]] = w[2] end
+			end
+			return true
+		end
+	end
+	local trusted = {}
+	local safe
+	for _ = 1, 4 do
+		local mask = {}
+		for r = 0, d.proto.framesize - 1 do mask[r] = init[r] end
+		for r in pairs(trusted) do mask[r] = T_NUM end
+		local newTrust, allSafe = {}, true
+		for i = startI, endI do
+			local o = list[i]
+			if not candType[o] and not check(o, mask, newTrust) then allSafe = false end
+		end
+		safe = allSafe
+		local changed = false
+		for r in pairs(newTrust) do
+			if not trusted[r] then trusted[r] = true changed = true end
+		end
+		if not changed then break end
+	end
+	if not safe then return nil end
+	local extra = {}
+	for _, o in ipairs(cand) do
+		o.bpc, o.pc, o.hoistLoad = mapPc, mapPc, true
+		extra[#extra + 1] = o
+		local g = newIns(GUARD[candType[o]], mapPc)
+		g.a = o.a
+		g.role, g.key = "pre", mapPc
+		extra[#extra + 1] = g
+	end
+	return extra
+end
+
 --- Splices the hoistable guards of one loop and records its OSR entry.
 ---
 --- Besides moving in-loop guards, every loop gets a preheader guard for each
@@ -159,11 +305,14 @@ local function hoistLoop(d, loop)
 		end
 	end
 
+	local extra = licm(d, loop, startI, endI, mapPc) or {}
+
 	-- Drop the in-loop copies of hoisted guards (splitting a GNUM2).
-	if next(hoistReg) then
+	if next(hoistReg) or #extra > 0 then
 		local list = {}
 		for i = 1, #d.ins do
 			local o = d.ins[i]
+			if o.hoistLoad then goto skipIns end
 			local want = GUARD_MASK[o.name]
 			local keep = true
 			if want then
@@ -188,6 +337,7 @@ local function hoistLoop(d, loop)
 				end
 			end
 			if keep then list[#list + 1] = o end
+			::skipIns::
 		end
 		d.ins = list
 	end
@@ -202,17 +352,20 @@ local function hoistLoop(d, loop)
 	local guards = {}
 	for _, g in pairs(pre) do guards[#guards + 1] = g end
 	table.sort(guards, function(x, y) return x.a < y.a end)
-	if loop.kind == "iter" and guards[1] then
+	local items = {}
+	for _, o in ipairs(extra) do items[#items + 1] = o end
+	for _, g in ipairs(guards) do items[#items + 1] = g end
+	if loop.kind == "iter" and items[1] then
 		-- ITERL is the only entry into a generic-for body, so guards placed
 		-- there would run every iteration.  Make them an OSR-only island: the
 		-- guards run, then jump to the real body start; ITERL keeps targeting
 		-- the body and normal iterations never see the island.
 		local jump = newIns("JMP", mapPc)
 		jump.a, jump.target = 0, loop.bodyStart
-		guards[#guards + 1] = jump
+		items[#items + 1] = jump
 	end
-	for j = #guards, 1, -1 do
-		table.insert(d.ins, at, guards[j])
+	for j = #items, 1, -1 do
+		table.insert(d.ins, at, items[j])
 	end
 	d.osr[#d.osr + 1] = { base = loop.bodyStart.pc, key = mapPc }
 end

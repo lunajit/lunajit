@@ -43,6 +43,7 @@ local function optimize(vm, fn)
 	if d.ncode == 0 then return false, "empty proto" end
 	types.run(d)
 	hoist.run(d)
+	types.analyze(d)
 	lower.run(d)
 	fuse.run(d)
 	if not specializes(d) then return false, "no gain" end
