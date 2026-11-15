@@ -3,7 +3,9 @@
 -- The opt image runs with `vm` as its chunk argument and never publishes a
 -- global.  A proto shape this build does not handle is a clean failure: put
 -- the reason through vm.log, return without installing, and the C tier sets
--- PF_NOOPT and logs `rbo fail <chunk>:<line> <reason>`.
+-- PF_NOOPT and logs `rbo fail <chunk>:<line> <reason>`.  vm.log only records
+-- the reason; the single log line is printed by the C tier and only when
+-- LJ_JITLOG is set, so a declined proto is silent by default.
 ---
 ---@module "lj.opt.init"
 
@@ -60,12 +62,9 @@ return function(vm)
 		local ok, res, err = pcall(optimize, vm, fn)
 		if not ok then
 			vm.log(tostring(res))
-			return false
-		end
-		if not res then
+		elseif not res then
 			vm.log(tostring(err or "unsupported proto"))
-			return false
 		end
-		return true
+		return ok and res
 	end)
 end
