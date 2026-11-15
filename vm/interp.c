@@ -732,7 +732,12 @@ int interpLoop(int baseFrames) {
 #define FVV(expr) do { Value x_ = R(BREG), y_ = R(CREG); R(a) = num(expr); NEXT(); } while (0)
 #define FVK(expr) do { Value x_ = R(BREG), y_ = p->k[CREG]; R(a) = num(expr); NEXT(); } while (0)
 #define FKV(expr) do { Value x_ = p->k[BREG], y_ = R(CREG); R(a) = num(expr); NEXT(); } while (0)
-#define FPAIR(cond) do { if (!(cond)) pc++; NEXT(); } while (0)
+#define FPAIR(cond) do { \
+        if (!(cond)) pc++; \
+        else { uint32_t j_ = *pc; \
+               if (((j_ >> 8) & 0xFF) == 0) \
+                   pc += 1 + (int32_t)(j_ >> 16) - 0x8000; } \
+        NEXT(); } while (0)
 // At a back-edge: enter RBO if one is installed for the taken body start;
 // otherwise count down and try to install one, then retry the OSR lookup.
 #define LATCH(targetExpr) do { \
