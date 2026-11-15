@@ -92,7 +92,7 @@
 //   CData.ct CData.fin CData.data CData.size CDataRef.ct CDataRef.ptr
 //   CType.ct CType.size
 //   G.stack G.stackend G.top G.frames G.nframes G.frame G.globals G.nextFn
-//   G.intrFns
+//   G.ipairsAux G.intrFns
 // X.size is sizeof(X); for a flexible-array object it is the header size, the
 // offset of the flexible member.  GCHead.* are the offsets inside every object
 // (OBJ_HEADER sits at offset 0).  G.stack is the byte offset of stack[0] from
@@ -529,7 +529,8 @@ static void jitLayout(Table *t) {
     LON("G.stack", offsetof(GState, stack));
     LON("G.stackend", offsetof(GState, stack) + LJ_STACK * sizeof(Value));
     LOF(GState, top); LOF(GState, frames); LOF(GState, nframes); LOF(GState, frame);
-    LOF(GState, globals); LOF(GState, nextFn); LOF(GState, intrFns);
+    LOF(GState, globals); LOF(GState, nextFn); LOF(GState, ipairsAux);
+    LOF(GState, intrFns);
 }
 
 // ---- vm.rt (section 4) ---------------------------------------------------

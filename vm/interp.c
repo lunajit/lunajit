@@ -847,8 +847,10 @@ L_ISNEXT: {
         *target = (tin & 0xFFFFFF00u) | OP_ITERI;
         if (isNil(R(a - 1))) R(a - 1) = num(0);
     } else if (can && top_ == OP_ITERN) {
-        // A later loop entry no longer matches: restore the generic iterator.
-        *target = (tin & 0xFFFFFF00u) | OP_ITERC;
+        // A later entry keeps the specialization while the shape still matches
+        // and restores the generic iterator only on a mismatch (src/ops.lua).
+        if (iter != G.nextFn || !isKind(R(a - 2), O_TAB) || !isNil(R(a - 1)))
+            *target = (tin & 0xFFFFFF00u) | OP_ITERC;
     } else if (can && top_ == OP_ITERI && iter != G.ipairsAux) {
         *target = (tin & 0xFFFFFF00u) | OP_ITERC;
     }
