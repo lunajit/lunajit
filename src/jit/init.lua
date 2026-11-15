@@ -1,16 +1,7 @@
--- lj — the T2 method JIT: the RBO -> x86-64 SysV code generator.
---
--- vm/jit.c owns the contract (its header is normative).  This module consumes
--- vm.rbo/proto/k, emits one position-independent function per Rbo and hands
--- the bytes to vm.mcode.  No speculation happens here: every RBO guard is an
--- exit at its own pc, so the interpreter re-runs it and rboDeopt stays the
--- only deopt path.  Values live write-through in base[]; the optional
--- xmm6..xmm15 cache mirrors numbers and is reloaded from base after every
--- call (C helpers may clobber every xmm register).  Pinned registers are the
--- contract's: rbx=base r12=&G r13=rbo->xk r14=Frame* r15=Value.objtag.
----
----@module "lj.jit"
-
+-- lj — the T2 method JIT: RBO -> x86-64 SysV.  vm/jit.c owns the contract: one
+-- position-independent body per Rbo, guards exit at their rbo pc (no speculation
+-- here), base[] is write-through and xmm6..15 mirror numbers, reloaded after
+-- calls.  Pinned: rbx=base, r12=&G, r14=Frame*; r13=xk when the body uses it.
 local x64 = require("lj.jit.x64")
 local ops = require("lj.ops")
 local rax, rcx, rdx, rbx, rsp, rsi, rdi =
@@ -19,11 +10,11 @@ local r8, r9, r10, r11, r12, r13, r14, r15 =
 	x64.r8, x64.r9, x64.r10, x64.r11, x64.r12, x64.r13, x64.r14, x64.r15
 local xmm0, xmm1, xmm2, xmm3 = x64.xmm0, x64.xmm1, x64.xmm2, x64.xmm3
 local mem = x64.mem
-local SPEC, BYNAME, OP = {}, {}, {}
+local SPEC, OP = {}, {}
 for i, op in ipairs(ops) do
 	local s = { idx = i - 1, name = op.name, ad = op.d ~= nil, a = op.a or "_",
 		b = op.b or "_", c = op.c or op.d or "_", flags = op.flags or {} }
-	SPEC[i - 1], BYNAME[op.name] = s, s
+	SPEC[i - 1] = s
 	OP[op.name] = i - 1
 end
 local FREAD = {}
@@ -42,7 +33,6 @@ local function lay(key)
 	if v == nil then fail("layout missing " .. key) end
 	return v
 end
---- GState fields are published under "G.*" or "GState.*".
 local function gl(key)
 	local v = J.L["G." .. key]
 	if v == nil then v = J.L["GState." .. key] end
@@ -71,7 +61,7 @@ local function exitAt(o)
 end
 local function reloadCache()
 	local a = J.a
-	for i, reg in ipairs(J.cache) do a:movsd(J.xmm[i], mem(rbx, 8 * reg)) end
+	for i, reg in ipairs(J.cache) do a:movsd(J.cacheOf[reg], mem(rbx, 8 * reg)) end
 end
 local function callRt(name)
 	J.a:callAbs(rt(name))
@@ -138,8 +128,7 @@ local function needKind(reg, kind, target)
 	a:cmp(rdx, kind)
 	a:jne(target)
 end
---- The string-key IC shared by GGET/TGETS/TGETH/SELF/GCALL.  tReg/kReg hold
---- the table and key Values, the result goes to base[dst].
+--- The string-key get IC shared by GGET/TGETS/TGETH/SELF/GCALL.
 local function emitGetStr(dst, tReg, kReg, rpc)
 	local a = J.a
 	local slow, done = newLabel("gs_slow"), newLabel("gs_done")
@@ -187,8 +176,7 @@ local function emitGetStr(dst, tReg, kReg, rpc)
 	storeValue(dst, rax)
 	bind(done)
 end
---- The string-key store IC, barrier included.  __index must update
---- Table.mmindex, so that key always takes the helper.
+--- The string-key store IC, barrier included; __index keys take the helper.
 local function emitSetStr(vReg, tReg, kReg, rpc, forceSlow)
 	local a = J.a
 	local slow, done = newLabel("ss_slow"), newLabel("ss_done")
@@ -241,8 +229,7 @@ local function emitSetStr(vReg, tReg, kReg, rpc, forceSlow)
 	callRt("setStr")
 	bind(done)
 end
---- Fall through when the numeric comparison holds, else jump to `after`.
---- FGE/FGT are the NaN-exact negations.
+--- Enter the JMP when the numeric compare holds (FGE/FGT are NaN-exact).
 local function emitCond(kind, xl, y, after)
 	local a = J.a
 	a:ucomisd(xl, y)
@@ -268,7 +255,7 @@ local function afterJmp(o)
 	return label
 end
 -- Shared template bodies (forward locals).
-local emitArith, emitBit, emitFArith, emitFSpecial, emitFCmp, emitIntr
+local emitArith, emitBit, emitFArith, emitFSpecial, emitFCmp, emitIntr, emitBinSlow, emitCmpSlow
 local emitCall, emitRet, emitVarg, emitTGetA, emitTSetA
 local emitCmpNum, emitCmpEq, emitCmpEqK, emitTruth
 function emitArith(o, kindName, mode, op)
@@ -293,11 +280,7 @@ function emitArith(o, kindName, mode, op)
 	storeF(o.a, xmm0)
 	a:jmp(done)
 	bind(slow)
-	savec(o.rpc)
-	a:mov(rdi, mem(rsp, S_PROTO)); a:mov(rsi, o.rpc); a:mov(rdx, lay(kindName))
-	a:mov(rcx, r8); a:mov(r8, r9)
-	callRt("arith")
-	storeValue(o.a, rax)
+	emitBinSlow(o, "arith", kindName, r8, r9, o.a)
 	bind(done)
 end
 function emitBit(o, opName, mode, insn)
@@ -322,11 +305,7 @@ function emitBit(o, opName, mode, insn)
 	storeF(o.a, xmm0)
 	a:jmp(done)
 	bind(slow)
-	savec(o.rpc)
-	a:mov(rdi, mem(rsp, S_PROTO)); a:mov(rsi, o.rpc); a:mov(rdx, lay(opName))
-	a:mov(rcx, r8); a:mov(r8, r9)
-	callRt("bit")
-	storeValue(o.a, rax)
+	emitBinSlow(o, "bit", opName, r8, r9, o.a)
 	bind(done)
 end
 function emitCall(aReg, bEnc, cEnc, rpc)
@@ -345,15 +324,12 @@ function emitCall(aReg, bEnc, cEnc, rpc)
 	a:jz(slow)
 	a:mov(r11, rax)
 	a:mov(mem(rsp, J.gprRbx), rbx)
-	a:mov(mem(rsp, J.gprXk), r13)
 	a:mov(mem(rsp, J.gprFrame), r14)
 	a:mov(r14, mem(r12, gl("frame")))
 	a:mov(rbx, mem(r14, lay("Frame.base")))
-	a:mov(r13, mem(r14, lay("Frame.rbo")))
-	a:mov(r13, mem(r13, lay("Rbo.xk")))
 	a:call(r11)
 	a:mov(r8, rax)
-	a:mov(rbx, mem(rsp, J.gprRbx)); a:mov(r13, mem(rsp, J.gprXk)); a:mov(r14, mem(rsp, J.gprFrame))
+	a:mov(rbx, mem(rsp, J.gprRbx)); a:mov(r14, mem(rsp, J.gprFrame))
 	a:mov(rdi, r12); a:mov(rsi, rbx); a:mov(rdx, aReg); a:mov(rcx, cEnc)
 	a:callAbs(rt("callPost"))
 	reloadCache()
@@ -446,6 +422,19 @@ function emitTSetA(o)
 	callRt("setIndex")
 	bind(done)
 end
+function emitCmpSlow(o, kind, x, y, after)
+	local a = J.a
+	savec(o.rpc); a:mov(rdi, lay(kind)); a:mov(rsi, x); a:mov(rdx, y)
+	callRt("cmp")
+	a:test(rax, rax); a:jz(after)
+end
+function emitBinSlow(o, helper, kind, x, y, dst)
+	local a = J.a
+	savec(o.rpc); a:mov(rdi, mem(rsp, S_PROTO)); a:mov(rsi, o.rpc); a:mov(rdx, lay(kind))
+	a:mov(rcx, x); a:mov(r8, y)
+	callRt(helper)
+	storeValue(dst, rax)
+end
 function emitCmpNum(o, kind, opName, mode)
 	local a = J.a
 	local after = afterJmp(o)
@@ -457,10 +446,7 @@ function emitCmpNum(o, kind, opName, mode)
 	emitCond(kind, xmm0, xmm1, after)
 	a:jmp(enter)
 	bind(slow)
-	savec(o.rpc); a:mov(rdi, lay(opName)); a:mov(rsi, r8); a:mov(rdx, r9)
-	callRt("cmp")
-	a:test(rax, rax)
-	a:jz(after)
+	emitCmpSlow(o, opName, r8, r9, after)
 	bind(enter)
 end
 function emitCmpEq(o, ne)
@@ -480,10 +466,7 @@ function emitCmpEq(o, ne)
 	bind(ndone)
 	a:jmp(enter)
 	bind(slow)
-	savec(o.rpc); a:mov(rdi, lay(ne and "CMP_NE" or "CMP_EQ")); a:mov(rsi, r8); a:mov(rdx, r9)
-	callRt("cmp")
-	a:test(rax, rax)
-	a:jz(after)
+	emitCmpSlow(o, ne and "CMP_NE" or "CMP_EQ", r8, r9, after)
 	bind(enter)
 end
 function emitCmpEqK(o, ne)
@@ -499,10 +482,7 @@ function emitCmpEqK(o, ne)
 		emitCond(ne and "ne" or "eq", xmm0, xmm1, after)
 		a:jmp(enter)
 		bind(slow)
-		savec(o.rpc); a:mov(rdi, lay(ne and "CMP_NE" or "CMP_EQ")); a:mov(rsi, r8); a:mov(rdx, r9)
-		callRt("cmp")
-		a:test(rax, rax)
-		a:jz(after)
+		emitCmpSlow(o, ne and "CMP_NE" or "CMP_EQ", r8, r9, after)
 	else
 		local slow, chk = newLabel("cks"), newLabel("ckc")
 		a:cmp(r8, r9)
@@ -516,10 +496,7 @@ function emitCmpEqK(o, ne)
 		bind(chk)
 		if ne then a:jmp(enter) else a:jmp(after) end
 		bind(slow)
-		savec(o.rpc); a:mov(rdi, lay(ne and "CMP_NE" or "CMP_EQ")); a:mov(rsi, r8); a:mov(rdx, r9)
-		callRt("cmp")
-		a:test(rax, rax)
-		a:jz(after)
+		emitCmpSlow(o, ne and "CMP_NE" or "CMP_EQ", r8, r9, after)
 	end
 	bind(enter)
 end
@@ -538,21 +515,46 @@ function emitTruth(o, wantTruthy)
 		bind(skip)
 	end
 end
+local COMMUTATIVE = { addsd = true, mulsd = true }
 function emitFArith(o, insn, mode)
 	local a = J.a
-	local x = readF(mode == "kv" and o.b or o.b, xmm0)
+	local xd = J.cacheOf[o.a]
 	if mode == "kv" then
 		a:mov(r10, mem(rsp, S_K)); a:movsd(xmm0, mem(r10, 8 * o.b))
 		a:movsd(xmm1, readF(o.c, xmm1))
-	else
-		if x ~= xmm0 then a:movsd(xmm0, x) end
-		if mode == "vk" then
-			a:mov(r10, mem(rsp, S_K)); a[insn](a, xmm0, mem(r10, 8 * o.c))
-		else
-			a:movsd(xmm1, readF(o.c, xmm1)); a[insn](a, xmm0, xmm1)
-		end
+		a[insn](a, xmm0, xmm1)
+		storeF(o.a, xmm0)
+		return
 	end
-	storeF(o.a, xmm0)
+	if mode == "vk" then
+		a:mov(r10, mem(rsp, S_K))
+		local xb = readF(o.b, xmm0)
+		if xd and o.a == o.b then
+			a[insn](a, xb, mem(r10, 8 * o.c))
+		else
+			if xb ~= xmm0 then a:movsd(xmm0, xb) end
+			a[insn](a, xmm0, mem(r10, 8 * o.c))
+		end
+		storeF(o.a, xd and o.a == o.b and xb or xmm0)
+		return
+	end
+	local xb = readF(o.b, xmm0)
+	local xc = readF(o.c, xmm1)
+	if xd and o.a == o.b then
+		a[insn](a, xb, xc)
+		storeF(o.a, xb)
+	elseif xd and o.a == o.c and COMMUTATIVE[insn] then
+		a[insn](a, xc, xb)
+		storeF(o.a, xc)
+	elseif xd and xc ~= xd then
+		if xb ~= xd then a:movsd(xd, xb) end
+		a[insn](a, xd, xc)
+		storeF(o.a, xd)
+	else
+		if xb ~= xmm0 then a:movsd(xmm0, xb) end
+		a[insn](a, xmm0, xc)
+		storeF(o.a, xmm0)
+	end
 end
 function emitFSpecial(o, name, mode)
 	local a = J.a
@@ -577,8 +579,7 @@ function emitFCmp(o, kind, mode)
 		emitCond(kind, xmm0, J.cacheOf[o.d] or mem(rbx, 8 * o.d), after)
 	end
 end
---- INTR: identity check, inline SSE for floor/ceil/sqrt/abs, rt.intr for the
---- rest (it returns -1 on a precondition failure, which exits the op).
+--- INTR: identity check, inline SSE ids 1-4, rt.intr for the rest.
 function emitIntr(o)
 	local a = J.a
 	local L = J.L
@@ -622,11 +623,6 @@ local T = {}
 T.MOV = function(o)
 	local a = J.a
 	a:mov(rax, mem(rbx, 8 * o.d)); storeValue(o.a, rax)
-end
-T.MOV2 = function(o)
-	local a = J.a
-	a:mov(rax, mem(rbx, 8 * o.d)); storeValue(o.a, rax)
-	a:mov(rax, mem(rbx, 8 * (o.d + 1))); storeValue(o.a + 1, rax)
 end
 T.KGET = function(o) loadK(rax, o.d); storeValue(o.a, rax) end
 T.KSHORT = function(o)
@@ -774,21 +770,40 @@ T.FORI = function(o)
 end
 T.FORL = function(o)
 	local a = J.a
-	a:movsd(xmm0, mem(rbx, 8 * o.a)); a:movsd(xmm1, mem(rbx, 8 * (o.a + 1)))
-	a:movsd(xmm2, mem(rbx, 8 * (o.a + 2)))
-	a:addsd(xmm0, xmm2); storeF(o.a, xmm0)
-	a:xorpd(xmm3, xmm3); a:ucomisd(xmm2, xmm3)
+	local xi = readF(o.a, xmm0)
+	local xl = readF(o.a + 1, xmm1)
+	local xs = readF(o.a + 2, xmm2)
+	a:addsd(xi, xs); storeF(o.a, xi)
+	a:xorpd(xmm3, xmm3); a:ucomisd(xs, xmm3)
 	local body, out, pos = newLabel("flb"), newLabel("flo"), newLabel("flp")
 	a:ja(pos)
-	a:ucomisd(xmm0, xmm1); a:jp(body); a:jb(out); a:jmp(body)
+	a:ucomisd(xi, xl); a:jp(body); a:jb(out); a:jmp(body)
 	bind(pos)
-	a:ucomisd(xmm0, xmm1); a:ja(out)
+	a:ucomisd(xi, xl); a:ja(out)
 	bind(body)
-	storeF(o.a + 3, xmm0)
+	storeF(o.a + 3, xi)
 	a:jmp(o.target)
 	bind(out)
 end
-T.ISNEXT = function(o) J.a:jmp(o.target) end
+local function iterFnCheck(o, field, ok)
+	local a = J.a
+	a:mov(rax, mem(rbx, 8 * (o.a - 3))); a:cmp(rax, mem(r12, gl(field)))
+	a:je(ok)
+	exitAt(o)
+	bind(ok)
+end
+T.ISNEXT = function(o)
+	local target = J.code[o.pos + 1 + (o.d - 0x8000)]
+	local top = target and target & 0xFF
+	local ok = newLabel("iso")
+	if top == OP.ITERN then
+		iterFnCheck(o, "nextFn", ok)
+	elseif top == OP.ITERI then
+		if not J.L["G.ipairsAux"] then return exitAt(o) end
+		iterFnCheck(o, "ipairsAux", ok)
+	end
+	J.a:jmp(o.target)
+end
 T.ITERC = function(o)
 	local a = J.a
 	a:mov(rax, mem(rbx, 8 * (o.a - 3))); storeValue(o.a, rax)
@@ -807,13 +822,58 @@ T.ITERL = function(o)
 	if o.target ~= J.labByPos[o.pos + 1] then a:jmp(o.target) end
 	bind(out)
 end
-T.ITERN = function(o) exitAt(o) end
-T.ITERI = function(o) exitAt(o) end
+--- ITERN/ITERI return 0 for a non-specialized shape: run generic ITERC.
+local function emitIterFallback(o)
+	local a = J.a
+	a:mov(rax, mem(rbx, 8 * (o.a - 3))); storeValue(o.a, rax)
+	a:mov(rax, mem(rbx, 8 * (o.a - 2))); storeValue(o.a + 1, rax)
+	a:mov(rax, mem(rbx, 8 * (o.a - 1))); storeValue(o.a + 2, rax)
+	emitCall(o.a, 3, o.b, o.rpc)
+	a:mov(rax, mem(rbx, 8 * o.a)); storeValue(o.a - 1, rax)
+end
+--- Dense-array ITERN/ITERI step; holes/hash/odd controls go to the C helper.
+local function emitIterArray(o, miss, done)
+	local a = J.a
+	a:mov(r8, mem(rbx, 8 * (o.a - 2)))
+	needKind(r8, lay("O_TAB"), miss)
+	a:mov(r9, mem(rbx, 8 * (o.a - 1)))
+	local zero, have = newLabel("it0"), newLabel("ith")
+	a:cmp(r9, mem(rsp, S_NIL)); a:je(zero)
+	needNum(r9, miss)
+	a:movq(xmm0, r9); a:cvttsd2si(rax, xmm0); a:test(rax, rax); a:js(miss)
+	a:jmp(have)
+	bind(zero); a:mov(rax, 0)
+	bind(have)
+	a:inc(rax)
+	a:test(rax, rax); a:jle(miss)
+	a:mov(r10, r8); a:band(r10, mem(rsp, S_PAYL))
+	load32(rcx, mem(r10, lay("Table.asize"))); a:cmp(rax, rcx); a:ja(miss)
+	a:mov(rdx, mem(r10, lay("Table.arr")))
+	a:mov(rsi, mem(rdx, rax, 8, -8)); a:cmp(rsi, mem(rsp, S_NIL)); a:je(miss)
+	a:cvtsi2sd(xmm1, rax); storeF(o.a, xmm1); storeValue(o.a + 1, rsi); storeF(o.a - 1, xmm1)
+	a:jmp(done)
+end
+local function emitIter(o, name, save)
+	local a = J.a
+	local fallback, done, miss = newLabel("itf"), newLabel("itd"), newLabel("itm")
+	emitIterArray(o, miss, done)
+	bind(miss)
+	if save then savec(o.rpc) end
+	a:mov(rdi, r12); a:mov(rsi, rbx); a:mov(rdx, o.a)
+	if name == "itern" then a:callAbs(rt(name)) else callRt(name) end
+	a:test(rax, rax); a:jz(fallback)
+	a:jmp(done)
+	bind(fallback)
+	emitIterFallback(o)
+	bind(done)
+end
+T.ITERN = function(o) emitIter(o, "itern", false) end
+T.ITERI = function(o) emitIter(o, "iteri", true) end
 T.TNEW = function(o)
 	local a = J.a
 	savec(o.rpc); a:mov(rdi, o.b); a:mov(rsi, o.c ~= 0 and (2 ^ o.c) or 0)
 	callRt("newTab")
-	a:bor(rax, r15); storeValue(o.a, rax)
+	a:bor(rax, mem(rsp, S_OBJTAG)); storeValue(o.a, rax)
 end
 T.GGET = function(o)
 	local a = J.a
@@ -871,8 +931,7 @@ T.SETLIST = function(o)
 	local a = J.a
 	savec(o.rpc)
 	if o.b == 0 then
-		-- b = 0 takes its count from G.top, which may encode the result count of
-		-- a multret CALL just before it; read it here instead of exiting.
+		-- b = 0 counts from G.top (a multret CALL may have just set it).
 		a:mov(rax, mem(r12, gl("top")))
 		a:lea(rcx, mem(rbx, 8 * (o.a + 1)))
 		a:sub(rax, rcx)
@@ -923,22 +982,16 @@ T.RET0 = function(o) emitRet(o) end
 T.RET1 = function(o) emitRet(o) end
 T.VARG = function(o) emitVarg(o) end
 T.VARGT = function(o) exitAt(o) end
-T.GNUM = function(o)
+local function emitGNum(r, o)
 	local a = J.a
-	a:mov(rax, mem(rbx, 8 * o.a)); a:band(rax, mem(rsp, S_QNAN)); a:cmp(rax, mem(rsp, S_QNAN))
+	a:mov(rax, mem(rbx, 8 * r)); a:band(rax, mem(rsp, S_QNAN)); a:cmp(rax, mem(rsp, S_QNAN))
 	local ok = newLabel("gno")
 	a:jne(ok)
 	exitAt(o)
 	bind(ok)
 end
-T.GNUM2 = function(o)
-	local a = J.a
-	for _, r in ipairs({ o.a, o.b, o.c }) do
-		a:mov(rax, mem(rbx, 8 * r)); a:band(rax, mem(rsp, S_QNAN)); a:cmp(rax, mem(rsp, S_QNAN))
-		local ok = newLabel("gn2")
-		a:jne(ok); exitAt(o); bind(ok)
-	end
-end
+T.GNUM = function(o) emitGNum(o.a, o) end
+T.GNUM2 = function(o) for _, r in ipairs({ o.a, o.b, o.c }) do emitGNum(r, o) end end
 T.GSTR = function(o)
 	local a = J.a
 	local bad, ok = newLabel("gsb"), newLabel("gso")
@@ -950,15 +1003,6 @@ T.GTAB = function(o)
 	local a = J.a
 	local bad, ok = newLabel("gtb"), newLabel("gto")
 	a:mov(r8, mem(rbx, 8 * o.a)); needKind(r8, lay("O_TAB"), bad)
-	a:jmp(ok)
-	bind(bad); exitAt(o); bind(ok)
-end
-T.GNOMT = function(o)
-	local a = J.a
-	local bad, ok = newLabel("gmb"), newLabel("gmo")
-	a:mov(r8, mem(rbx, 8 * o.a)); needKind(r8, lay("O_TAB"), bad)
-	a:mov(rax, r8); a:band(rax, mem(rsp, S_PAYL))
-	a:cmp(mem(rax, lay("Table.meta")), 0); a:jne(bad)
 	a:jmp(ok)
 	bind(bad); exitAt(o); bind(ok)
 end
@@ -979,23 +1023,6 @@ T.GFUN = function(o)
 	a:mov(rcx, r9); a:band(rcx, mem(rsp, S_PAYL))
 	a:mov(rax, mem(rax, lay("Closure.p"))); a:mov(rcx, mem(rcx, lay("Closure.p")))
 	a:cmp(rax, rcx); a:je(ok)
-	bind(bad); exitAt(o); bind(ok)
-end
-T.GCT = function(o)
-	local a = J.a
-	local bad, ok = newLabel("gcb"), newLabel("gco")
-	a:mov(r8, mem(rbx, 8 * o.a)); a:mov(rax, r8)
-	a:band(rax, mem(rsp, S_OBJTAG)); a:cmp(rax, mem(rsp, S_OBJTAG)); a:jne(bad)
-	a:mov(rax, r8); a:band(rax, mem(rsp, S_PAYL))
-	a:movzxb(rdx, mem(rax, lay("GCHead.kind"))); a:cmp(rdx, lay("O_CD")); a:je(getct)
-	a:cmp(rdx, lay("O_CDV")); a:jne(bad)
-	a:mov(rax, mem(rax, lay("CDataRef.ct")))
-	local got, getct = newLabel("gcg"), newLabel("gct")
-	a:jmp(got)
-	bind(getct)
-	a:mov(rax, mem(rax, lay("CData.ct")))
-	bind(got)
-	a:mov(rcx, mem(r13, 8 * o.d)); a:band(rcx, mem(rsp, S_PAYL)); a:cmp(rax, rcx); a:je(ok)
 	bind(bad); exitAt(o); bind(ok)
 end
 T.FADD = function(o) emitFArith(o, "addsd", "vv") end
@@ -1040,13 +1067,6 @@ T.TSETH = function(o)
 	a:mov(r8, mem(rbx, 8 * o.b)); loadK(r9, o.c); a:mov(r11, mem(rbx, 8 * o.a))
 	emitSetStr(r11, r8, r9, o.rpc, J.k[o.c] == "__index")
 end
-T.TGETH2 = function(o)
-	local a = J.a
-	a:mov(r8, mem(rbx, 8 * o.b)); loadK(r9, o.c)
-	emitGetStr(o.a, r8, r9, o.rpc)
-	a:mov(r8, mem(rbx, 8 * o.a)); loadK(r9, o.payload)
-	emitGetStr(o.a, r8, r9, o.rpc + 1)
-end
 T.CALLL = function(o)
 	local a = J.a
 	local bad, done = newLabel("clo_b"), newLabel("clo_d")
@@ -1055,15 +1075,7 @@ T.CALLL = function(o)
 	a:jmp(done)
 	bind(bad); exitAt(o); bind(done)
 end
-T.GCALL = function(o)
-	local a = J.a
-	a:mov(r8, mem(r12, gl("globals"))); loadK(r9, o.payload)
-	emitGetStr(o.a, r8, r9, o.rpc)
-	emitCall(o.a, o.b, o.c, o.rpc)
-end
 T.INTR = function(o) emitIntr(o) end
-T.CDGET = function(o) exitAt(o) end
-T.CDSET = function(o) exitAt(o) end
 local function decode()
 	local rbo = J.rbo
 	local code = rbo.code
@@ -1109,9 +1121,7 @@ local function decode()
 		end
 	end
 end
---- Cacheable registers: read by a numeric op and never away from the mirror
---- (CALL results and FORI writes are fine: we reload after calls), and not
---- captured by a nested proto.
+--- Cache numeric registers; reload after calls; skip captured/reshaped ones.
 local function pickCache()
 	local fs = J.rbo.framesize
 	local writeBad, use, captured = {}, {}, {}
@@ -1119,10 +1129,9 @@ local function pickCache()
 	if type(nested) == "table" then
 		for _, np in ipairs(nested) do
 			local ok, pinfo = pcall(J.vm.proto, np)
-			if ok and type(pinfo) == "table" and type(pinfo.uvdesc) == "table" then
-				for _, slot in ipairs(pinfo.uvdesc) do
-					if type(slot) == "number" and slot >= 0 then captured[slot] = true end
-				end
+			local desc = ok and type(pinfo) == "table" and type(pinfo.uvdesc) == "table" and pinfo.uvdesc or {}
+			for _, slot in ipairs(desc) do
+				if type(slot) == "number" and slot >= 0 then captured[slot] = true end
 			end
 		end
 	end
@@ -1145,10 +1154,12 @@ local function pickCache()
 			else for r = o.a, o.a + o.b - 2 do w(r) end end
 		elseif name == "VARGT" then w(o.a)
 		elseif name == "SELF" then w(o.a); w(o.a + 1)
-		elseif name == "MOV2" then w(o.a); w(o.a + 1)
 		elseif name == "ISTC" or name == "ISFC" then w(o.a) end
 		if CACHEBAD[name] then for r in pairs(mark) do writeBad[r] = true end end
-		if FREAD[name] then
+		local wf = name == "FORL" and 2 or (name == "FORI" and 1 or 0)
+		if wf > 0 then
+			for r = o.a, o.a + 2 do use[r] = (use[r] or 0) + wf end
+		elseif FREAD[name] then
 			local s = o.spec
 			if s.a == "reg" then use[o.a] = (use[o.a] or 0) + 1 end
 			if s.ad then
@@ -1167,24 +1178,27 @@ local function pickCache()
 		if x.n ~= y.n then return x.n > y.n end
 		return x.r < y.r
 	end)
-	J.cache, J.cacheOf, J.xmm = {}, {}, {}
+	J.cache, J.cacheOf = {}, {}
 	for i = 1, math.min(#cand, 10) do
 		local r = cand[i].r
 		J.cache[i] = r
 		J.cacheOf[r] = x64["xmm" .. (5 + i)]
-		J.xmm[i] = J.cacheOf[r]
 	end
 end
 local function prologue()
 	local a = J.a
 	local L = J.L
-	a:push(rbx); a:push(r12); a:push(r13); a:push(r14); a:push(r15)
+	a:push(rbx); a:push(r14)
+	if J.usesXk then a:push(r13) end
 	a:sub(rsp, J.frame)
 	a:mov(rax, mem(r14, L["Frame.rbo"])); a:mov(rax, mem(rax, L["Rbo.code"]))
 	a:mov(mem(rsp, S_CODE), rax)
 	a:mov(rax, mem(r14, L["Frame.cl"])); a:mov(rax, mem(rax, L["Closure.p"]))
 	a:mov(mem(rsp, S_PROTO), rax)
 	a:mov(rax, mem(rax, L["Proto.k"])); a:mov(mem(rsp, S_K), rax)
+	if J.usesXk then
+		a:mov(r13, mem(r14, L["Frame.rbo"])); a:mov(r13, mem(r13, L["Rbo.xk"]))
+	end
 	local consts = {
 		{ S_QNAN, "Value.qnan" }, { S_OBJTAG, "Value.objtag" }, { S_PAYL, "Value.payl" },
 		{ S_NIL, "Value.nil" }, { S_FALSE, "Value.false" }, { S_TRUE, "Value.true" },
@@ -1207,7 +1221,8 @@ local function epilogue()
 		a:movsd(x64["xmm" .. (5 + i)], mem(rsp, S_XMM + 8 * (i - 1)))
 	end
 	a:add(rsp, J.frame)
-	a:pop(r15); a:pop(r14); a:pop(r13); a:pop(r12); a:pop(rbx)
+	if J.usesXk then a:pop(r13) end
+	a:pop(r14); a:pop(rbx)
 	a:ret()
 end
 local function compileOne(vm, fn)
@@ -1221,9 +1236,14 @@ local function compileOne(vm, fn)
 		a = x64.new(), cache = {}, cacheOf = {}, xmm = {} }
 	decode()
 	pickCache()
-	J.frame = math.ceil((S_XMM + 8 * #J.cache) / 16) * 16 + 32
+	J.usesXk = false
+	for _, o in ipairs(J.ins) do
+		if o.name == "GVAL" or o.name == "GFUN" or o.name == "GCT" then J.usesXk = true break end
+	end
+	-- Entry rsp is 8 mod 16; leave it 0 mod 16 at calls for the SysV ABI.
+	J.frame = math.ceil((S_XMM + 8 * #J.cache) / 16) * 16 + 16 + (J.usesXk and 0 or 8)
 	J.epi = newLabel("epi")
-	J.gprRbx, J.gprXk, J.gprFrame = J.frame - 24, J.frame - 16, J.frame - 8
+	J.gprRbx, J.gprFrame = J.frame - 16, J.frame - 8
 	prologue()
 	for _, o in ipairs(J.ins) do
 		bind(o.lab)
@@ -1254,13 +1274,11 @@ end
 --- The C-ABI stub vm.enter installs: int enter(G*, Value *base, void *addr).
 local function stubBytes(layout)
 	local a = x64.new()
-	a:push(rbx); a:push(r12); a:push(r13); a:push(r14); a:push(r15)
+	a:push(rbx); a:push(r12); a:push(r14)
 	a:mov(r12, rdi); a:mov(rbx, rsi); a:mov(rax, rdx)
-	a:mov(r15, layout["Value.objtag"])
 	a:mov(r14, mem(r12, layout["G.frame"] or layout["GState.frame"]))
-	a:mov(r13, mem(r14, layout["Frame.rbo"])); a:mov(r13, mem(r13, layout["Rbo.xk"]))
 	a:call(rax)
-	a:pop(r15); a:pop(r14); a:pop(r13); a:pop(r12); a:pop(rbx)
+	a:pop(r14); a:pop(r12); a:pop(rbx)
 	a:ret()
 	return a:bytes()
 end

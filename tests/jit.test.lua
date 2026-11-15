@@ -266,3 +266,28 @@ test.it("multret constructors, zero keys and mixed receivers agree", function()
 	]])
 	test.equal(has(err, "jit ok"), true, err)
 end)
+
+test.it("pairs, ipairs, custom and polymorphic iterators agree", function()
+	local err = parity([[
+		local function custom(_, c)
+			c = (c or 0) + 1
+			if c <= 3 then return c * 100 end
+		end
+		local acc = 0
+		local t = { 1, 2, 3, a = 4 }
+		for k, v in pairs(t) do acc = acc + v end
+		for i, v in ipairs({ 10, 20, nil, 40 }) do acc = acc + i * v end
+		local mt = { __index = function(_, k) if k <= 2 then return k * 7 end end }
+		for i, v in ipairs(setmetatable({}, mt)) do acc = acc + v end
+		for rep = 1, 4000 do
+			local usenext = rep <= 1000
+			local f = usenext and next or custom
+			local st = usenext and { 1, 2 } or { 9, 8 }
+			for k in f, st do acc = acc + (type(k) == "number" and k or 0) end
+		end
+		local m = { x = 1, y = 2 }
+		for k, v in pairs(m) do m[k] = v + 1 end
+		print(acc, m.x, m.y)
+	]])
+	test.equal(has(err, "jit ok"), true, err)
+end)
