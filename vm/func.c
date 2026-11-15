@@ -35,6 +35,12 @@ void callDepthLeave(void) {
     if (G.callDepth > 0) G.callDepth--;
 }
 
+static const uint32_t *framePc(Frame *f) {
+    if (!f->inrbo || !f->rbo) return f->pc;
+    uint32_t rp = f->resume ? (uint32_t)(f->resume - f->rbo->code) : 0;
+    return f->cl->p->code + (f->rbo->map[rp] & 0x7FFFFFFFu);
+}
+
 void throwValue(Value v) {
     if (G.errJmp) {
         G.errValue = v;
@@ -47,7 +53,8 @@ void throwValue(Value v) {
     for (int i = G.nframes - 1; i >= 0; i--) {
         Frame *f = &G.frames[i];
         Proto *p = f->cl->p;
-        int pc = f->pc ? (int)(f->pc - p->code) : -1;
+        const uint32_t *fpc = framePc(f);
+        int pc = fpc ? (int)(fpc - p->code) : -1;
         const char *name = p->name ? p->name->data : "?";
         if (p->lines && pc >= 0 && (uint32_t)pc < p->ncode && p->lines[pc])
             fprintf(stderr, "  at %s:%u:%u\n", name, p->lines[pc],

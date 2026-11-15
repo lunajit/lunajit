@@ -19,6 +19,9 @@
 #define LJ_STACK      (1u << 20)   // total register stack slots
 #define LJ_MAXFRAMES  65536        // interpreted frames
 #define LJ_HOT_DEFAULT  200
+// Collect type/call feedback only in the last stretch before tier-up.  A huge
+// LJ_HOT ("never tier") then costs no feedback work on the interpreter path.
+#define LJ_FEEDBACK_WINDOW 4096
 #define LJ_HOT2_DEFAULT 2000
 
 // The JIT is x86-64 SysV only.  Phase 2 has no machine-code backend; the macro
@@ -292,6 +295,7 @@ typedef struct GState {
     int tierPaused;                  // no tier-up while an image initializes
     int tier, hot, hot2, jitLog;
     int tierBusy;
+    int feedback;                    // collect hints/cfb: only near tier-up
 } GState;
 
 extern GState G;

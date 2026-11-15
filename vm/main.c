@@ -153,6 +153,7 @@ int main(int argc, char **argv) {
     G.optHook = NIL;
     G.optLog = NIL;
     G.optState = 0;
+    G.feedback = 0;
     for (int i = 0; i < 10; i++) G.intrFns[i] = NIL;
     gcRoot(&G.globals);
     gcRoot(&G.nextFn);
