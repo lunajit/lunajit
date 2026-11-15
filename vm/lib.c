@@ -647,6 +647,22 @@ static void concatAppend(char **buf, uint64_t *len, uint64_t *cap, const char *s
     *len += n;
 }
 
+// Append one table.concat element; non-strings format into elemBuf (32 bytes).
+static inline __attribute__((always_inline))
+void concatElement(char **buf, uint64_t *len, uint64_t *cap, Value v, char *elemBuf) {
+    const char *elem;
+    uint32_t elemLength;
+    if (isKind(v, O_STR)) {
+        Str *s = (Str *)asObj(v);
+        elem = s->data;
+        elemLength = s->len;
+    } else {
+        elem = toStr(v, elemBuf, &elemLength);
+        if (elemLength >= 32) elemLength = 31;
+    }
+    concatAppend(buf, len, cap, elem, elemLength);
+}
+
 // Pattern scans for the Lua matcher; class ranges arrive packed as byte pairs.
 static int packedMatch(const uint8_t *r, uint32_t pairs, uint8_t b, int negated) {
     int hit = 0;
@@ -859,25 +875,13 @@ NAT(nativeTableConcat) {
     char *out = malloc((size_t)capacity);
     if (!out) fail("out of memory");
     char elemBuf[32];
-    Value v;
     if (first >= 1 && last >= first && last <= (double)t->asize &&
         first == floor(first) && last == floor(last)) {
         uint32_t i = (uint32_t)first, end = (uint32_t)last;
         for (; i <= end; i++) {
             if (i != (uint32_t)first && separatorLength)
                 concatAppend(&out, &length, &capacity, separator, separatorLength);
-            v = t->arr[i - 1];
-            const char *elem;
-            uint32_t elemLength;
-            if (isKind(v, O_STR)) {
-                Str *s = (Str *)asObj(v);
-                elem = s->data;
-                elemLength = s->len;
-            } else {
-                elem = toStr(v, elemBuf, &elemLength);
-                if (elemLength >= (uint32_t)sizeof elemBuf) elemLength = sizeof elemBuf - 1;
-            }
-            concatAppend(&out, &length, &capacity, elem, elemLength);
+            concatElement(&out, &length, &capacity, t->arr[i - 1], elemBuf);
         }
     } else {
         double index = first;
@@ -885,18 +889,7 @@ NAT(nativeTableConcat) {
             for (;;) {
                 if (index != first && separatorLength)
                     concatAppend(&out, &length, &capacity, separator, separatorLength);
-                v = tabGet(t, num(index));
-                const char *elem;
-                uint32_t elemLength;
-                if (isKind(v, O_STR)) {
-                    Str *s = (Str *)asObj(v);
-                    elem = s->data;
-                    elemLength = s->len;
-                } else {
-                    elem = toStr(v, elemBuf, &elemLength);
-                    if (elemLength >= (uint32_t)sizeof elemBuf) elemLength = sizeof elemBuf - 1;
-                }
-                concatAppend(&out, &length, &capacity, elem, elemLength);
+                concatElement(&out, &length, &capacity, tabGet(t, num(index)), elemBuf);
                 index += 1;
                 if (!(index <= last)) break;
             }
