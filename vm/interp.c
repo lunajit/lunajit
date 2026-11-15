@@ -615,12 +615,50 @@ void tierUp(Proto *p, const uint32_t *pc) {
     p->hot = G.tier >= 2 ? G.hot2 : (1 << 30);
 }
 
+static LJ_NOINLINE void pushFrameTier(Proto *p, Frame *f, Value *base) {
+    int32_t h = --p->hot;
+    if (G.tier && h <= LJ_FEEDBACK_WINDOW) G.feedback = 1;
+    if (h <= 0) tierUp(p, p->code);
+    if (p->rbo) {
+        Rbo *r = p->rbo;
+        if (base + r->framesize > G.stack + LJ_STACK) fail("stack overflow");
+        f->inrbo = 1;
+        f->rbo = r;
+        f->pc = r->code;
+        f->framesize = r->framesize;
+        G.top = base + r->framesize;
+    }
+}
+
+static LJ_NOINLINE const uint32_t *latchAt(Proto *p, Frame *f, Value *base,
+                                           const uint32_t *target) {
+    if (f->inrbo) return NULL;
+    const uint32_t *o = p->rbo ? osrTarget(p, (uint32_t)(target - p->code)) : NULL;
+    if (!o) {
+        int32_t h = --p->hot;
+        if (G.tier && h <= LJ_FEEDBACK_WINDOW) G.feedback = 1;
+        if (h <= 0) {
+            tierUp(p, f->pc);
+            if (p->rbo) o = osrTarget(p, (uint32_t)(target - p->code));
+        }
+    }
+    return o;
+}
+
+static LJ_NOINLINE const uint32_t *loopLatchF(Proto *p, Frame *f, Value *base,
+                                               const uint32_t *pc, uint32_t ins) {
+    return latchAt(p, f, base, pc + ((int32_t)(ins >> 16) - 0x8000));
+}
+
+static LJ_NOINLINE const uint32_t *loopLatchL(Proto *p, Frame *f, Value *base,
+                                               const uint32_t *pc) {
+    return latchAt(p, f, base, pc);
+}
+
 static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
     Proto *p = cl->p;
     if (G.nframes >= LJ_MAXFRAMES) fail("stack overflow");
-    uint32_t fsz = p->framesize;
-    if (p->rbo && p->rbo->framesize > fsz) fsz = p->rbo->framesize;
-    int need = 1 + nargs + (int)fsz;
+    int need = 1 + nargs + (int)p->framesize;
     if (func + need > G.stack + LJ_STACK) fail("stack overflow");
 
     Value *base;
@@ -633,13 +671,13 @@ static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nre
             actual = p->numparams;
         }
         base = func + 1 + actual;
-        if (base + fsz > G.stack + LJ_STACK) fail("stack overflow");
+        if (base + p->framesize > G.stack + LJ_STACK) fail("stack overflow");
         for (int i = 0; i < p->numparams; i++) base[i] = func[1 + i];
     } else {
         base = func + 1;
         for (int i = nargs; i < p->numparams; i++) base[i] = NIL;
     }
-    if (base + fsz > G.stack + LJ_STACK) fail("stack overflow");
+    if (base + p->framesize > G.stack + LJ_STACK) fail("stack overflow");
 
     Frame *f = &G.frames[G.nframes++];
     f->cl = cl;
@@ -648,21 +686,11 @@ static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nre
     f->func = func;
     f->nres = nres;
     f->inrbo = 0;
-    f->framesize = fsz;
+    f->framesize = p->framesize;
     G.frame = f;
-    G.top = base + fsz;
+    G.top = base + p->framesize;
 
-    if (!(p->pflags & PF_NOOPT)) {
-        int32_t h = --p->hot;
-        if (G.tier && h <= LJ_FEEDBACK_WINDOW) G.feedback = 1;
-        if (h <= 0) tierUp(p, p->code);
-    }
-    if (p->rbo) {
-        f->inrbo = 1;
-        f->rbo = p->rbo;
-        f->pc = p->rbo->code;
-        G.top = base + p->rbo->framesize;
-    }
+    if (!(p->pflags & PF_NOOPT)) pushFrameTier(p, f, base);
 }
 
 int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
@@ -755,24 +783,16 @@ int interpLoop(int baseFrames) {
         NEXT(); } while (0)
 // At a back-edge: enter RBO if one is installed for the taken body start;
 // otherwise count down and try to install one, then retry the OSR lookup.
-#define LATCH(targetExpr) do { \
-    if (!(p->pflags & PF_NOOPT)) { \
-        if (G.tier && !f->inrbo) { \
-            const uint32_t *o_ = NULL; \
-            if (p->rbo) \
-                o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
-            if (!o_) { \
-                int32_t h_ = --p->hot; \
-                if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
-                if (h_ <= 0) tierUp(p, pc - 1); \
-                if (p->rbo) \
-                    o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
-            } \
-            if (o_) { f->inrbo = 1; f->rbo = p->rbo; f->pc = o_; \
-                      G.top = base + f->rbo->framesize; pc = o_; NEXT(); } \
-        } \
-    } \
+#define ENTER_OSR(o_) do { \
+    f->inrbo = 1; f->rbo = p->rbo; f->pc = (o_); \
+    G.top = base + f->rbo->framesize; pc = (o_); NEXT(); \
 } while (0)
+#define LATCH_F() do { if (G.tier) { \
+    const uint32_t *o_ = loopLatchF(p, f, base, pc, ins); \
+    if (o_) ENTER_OSR(o_); } } while (0)
+#define LATCH_L() do { if (G.tier) { \
+    const uint32_t *o_ = loopLatchL(p, f, base, pc); \
+    if (o_) ENTER_OSR(o_); } } while (0)
 #define ARITH_VV(mm, kind, expr) do { \
         Value x_ = R(BREG), y_ = R(CREG); \
         if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
@@ -971,7 +991,7 @@ L_JMP: {
 }
 L_LOOP: {
     // Hot count and OSR point only.  d is the loop extent, never taken.
-    LATCH(pc);
+    LATCH_L();
     NEXT();
 }
 L_FORI: {
@@ -995,12 +1015,14 @@ L_FORL: {
     double idx = asNum(R(a)) + step;
     double limit = asNum(R(a + 1));
     R(a) = num(idx);
-    int run = (step > 0) ? (idx <= limit) : (idx >= limit);
-    if (__builtin_expect(run, 1)) {
-        R(a + 3) = num(idx);
-        LATCH(pc + ((int32_t)d_ - 0x8000));
-        pc += (int32_t)d_ - 0x8000;
+    if (step > 0) {
+        if (__builtin_expect(idx > limit, 0)) NEXT();
+    } else {
+        if (__builtin_expect(idx < limit, 0)) NEXT();
     }
+    R(a + 3) = num(idx);
+    LATCH_F();
+    pc += (int32_t)d_ - 0x8000;
     NEXT();
 }
 L_ISNEXT: {
@@ -1042,7 +1064,7 @@ L_ITERL: {
         uint32_t at = f->inrbo ? RBOPC() : (uint32_t)((pc - 1) - p->code);
         uint32_t prevop = at ? (pc[-2] & 0xFF) : 0;
         if (prevop != OP_ITERN && prevop != OP_ITERI) R(a - 1) = R(a);
-        LATCH(pc + ((int32_t)d_ - 0x8000));
+        LATCH_F();
         pc += (int32_t)d_ - 0x8000;
     }
     NEXT();
@@ -1508,7 +1530,9 @@ L_GENITER: {
 #undef FVK
 #undef FKV
 #undef FPAIR
-#undef LATCH
+#undef LATCH_F
+#undef LATCH_L
+#undef ENTER_OSR
 #undef RESUME
 #undef ARITH_VV
 #undef ARITH_VK
