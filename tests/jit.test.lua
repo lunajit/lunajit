@@ -243,3 +243,26 @@ test.it("installing a compiled body is silent without LJ_JITLOG", function()
 	]], { LJ_TIER = "2", LJ_HOT = "1", LJ_HOT2 = "1" }))
 	test.equal(err, "", err)
 end)
+
+test.it("multret constructors, zero keys and mixed receivers agree", function()
+	local err = parity([[
+		local byte = string.byte
+		local function pack(s) return { byte(s, 1, 1) } end
+		local t = { "a", "b", 42 }
+		local s = "abc"
+		local arr = { 10, 20 }
+		local acc = 0
+		for i = 1, 20000 do
+			local c = pack(s)
+			if #c ~= 1 or c[2] ~= nil or c[1] ~= 97 then error("multret table") end
+			acc = acc + c[1]
+			local x = (i % 2 == 0) and t or s
+			acc = acc + (x.foo or 0)
+			local k = (i % 2 == 0) and 0 or -1
+			acc = acc + (arr[k] or 0)
+			arr[k] = i
+		end
+		print(acc, arr[0], arr[-1])
+	]])
+	test.equal(has(err, "jit ok"), true, err)
+end)
