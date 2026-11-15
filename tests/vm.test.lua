@@ -618,6 +618,21 @@ test.it("generic for with four loop variables keeps every result", function()
 	test.equal(eval(src), 60)
 end)
 
+test.it("a generic-iterator fallback advances its control value", function()
+	-- ipairs over a string takes the ITERI fallback because the state is not
+	-- a table.  The fallback must write the returned index back as the
+	-- control, or the iterator sees the same index on every iteration.
+	test.equal(out([[
+		string[1] = "x"
+		local n, last = 0, nil
+		for i, v in ipairs("abc") do
+			n = n + 1
+			last = i
+		end
+		print(n, last)
+	]]), "1	1")
+end)
+
 test.it("a false first result keeps a generic for going", function()
 	-- Only nil ends the loop, so the control value becomes false and the
 	-- iterator sees it on the next call.

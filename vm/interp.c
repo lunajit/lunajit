@@ -1536,6 +1536,10 @@ L_GENITER: {
     G.top = base + FSZ();
     int got = callBound(fn, args, 2, base + a, want, want);
     for (int i = got; i < want; i++) base[a + i] = NIL;
+    // ITERL skips the generic control copy for ITERN/ITERI, so the fallback
+    // has to perform it here or the next iteration would reuse the old control
+    // and call the iterator with the same arguments forever.
+    R(a - 1) = R(a);
     G.top = base + FSZ();
     NEXT();
 }
