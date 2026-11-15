@@ -93,29 +93,106 @@ local function constMask(v)
 	return ANY
 end
 
---- Splices the load-hint guards (after the load): a single-bit hint is a
---- speculation only worth relying on with an explicit check.
+--- Syntactic "does u write R[r]" for the pre-dataflow hint scan.
+local function writesIs(o, r)
+	local spec = o.spec
+	if spec.a == "dst" and o.a == r then return true end
+	if o.name == "KNIL" and r >= o.a and r <= o.d then return true end
+	if spec.a == "base" then
+		if o.name == "CALL" or o.name == "ITERC" or o.name == "ITERN" or o.name == "ITERI" then
+			return r >= o.a and (o.c == 0 or r <= o.a + o.c - 2)
+		elseif o.name == "VARG" then
+			return r >= o.a and (o.b == 0 or r <= o.a + o.b - 2)
+		elseif o.name == "SELF" then
+			return r == o.a + 1
+		end
+	end
+	return false
+end
+
+--- A same-block forward scan: does any instruction before the register is
+--- rewritten use it in a position lower.lua would specialize?  A hint guard
+--- is only worth a dispatched check when it enables such a use; otherwise the
+--- load's mask is marked unsafe and the fact is not trusted at all.
+local function isBlockEnd(o)
+	return o.spec.flags.term or o.spec.flags.pairjmp
+		or (o.spec.c == "jmp" and o.name ~= "LOOP")
+end
+
+local function hintNeeded(list, i, n, leader, r, kind)
+	for j = i + 1, n do
+		if leader[j] then return false end
+		local u = list[j]
+		local spec = u.spec
+		local relevant = false
+		if kind == T_NUM then
+			if spec.b == "reg" and u.b == r and ARITH[u.name] then
+				relevant = u.hint & D.HNONNUM == 0
+			elseif spec.c == "reg" and u.c == r and ARITH[u.name] then
+				relevant = u.hint & D.HNONNUM == 0
+			elseif CMP_VV[u.name] and (u.a == r or u.d == r) then
+				relevant = u.hint & D.HNONNUM == 0
+			elseif (CMP_K[u.name] or u.name == "ISEQK" or u.name == "ISNEK") and u.a == r then
+				relevant = u.hint & D.HNONNUM == 0
+			elseif (u.name == "TGETV" or u.name == "TSETV") and u.c == r then
+				relevant = true
+			end
+		else
+			relevant = spec.b == "reg" and u.b == r and (u.name == "TGETS" or u.name == "TSETS"
+				or u.name == "TGETV" or u.name == "TSETV" or u.name == "SELF")
+		end
+		if relevant then return true end
+		if writesIs(u, r) then return false end
+		if isBlockEnd(u) then return false end
+	end
+	return false
+end
+
+--- Whether the baseline instruction at 1-based index `i` is inside a natural
+--- loop (indices over the pre-guard list).
+local function insideLoop(d, index, i)
+	for _, L in ipairs(d.loops) do
+		local s = index[L.bodyStart] or index[L.header]
+		local e
+		if L.kind == "loop" then e = index[L.endIns] and (index[L.endIns] - 1) or 0
+		else e = index[L.latch] end
+		if s and e and i >= s and i <= e then return true end
+	end
+	return false
+end
+
+--- Splices the load-hint guards (after the load) when the hinted type is
+--- actually consumed by a specializable op in the same basic block.
 function M.insertHintGuards(d)
-	local list = {}
-	for i = 1, d.ncode do
-		local o = d.ins[i]
-		list[#list + 1] = o
+	local list, n = d.ins, d.ncode
+	local index, leader = {}, { [1] = true }
+	for i = 1, n do index[list[i]] = i end
+	for i = 1, n do
+		local t = list[i].target
+		if t and t.bpc < n then leader[index[t]] = true end
+		if i < n and isBlockEnd(list[i]) then leader[i + 1] = true end
+	end
+	local out = {}
+	for i = 1, n do
+		local o = list[i]
+		out[#out + 1] = o
 		local t = D.loadType(o)
 		local guard = t and GUARD[t]
 		if guard then
-			if o.bpc + 1 < d.ncode then
+			if o.bpc + 1 < d.ncode and not insideLoop(d, index, i)
+				and hintNeeded(list, i, n, leader, o.a, t) then
 				local g = newIns(guard, o.bpc + 1)
 				g.a = o.a
 				g.role, g.op = "hint", o
-				list[#list + 1] = g
+				out[#out + 1] = g
 				o.hintGuard = g
 			else
 				o.unsafeHint = true
 			end
 		end
 	end
-	list[#list + 1] = d.END
-	d.ins = list
+	out[#out + 1] = d.END
+	d.ins = out
 end
 
 local function writesReg(o, r)
@@ -126,9 +203,41 @@ local function writesReg(o, r)
 	return false
 end
 
-local function isBlockEnd(o)
-	return o.spec.flags.term or o.spec.flags.pairjmp
-		or (o.spec.c == "jmp" and o.name ~= "LOOP")
+--- Loop ranges over the current list (for the hoistability filter below).
+local function loopRanges(d, list, index, n)
+	local out = {}
+	for _, L in ipairs(d.loops) do
+		local s = index[L.bodyStart] or index[L.header]
+		local e
+		if L.kind == "loop" then e = (index[L.endIns] or (n + 1)) - 1
+		else e = index[L.latch] end
+		if s and e and e >= s then
+			out[#out + 1] = { start = s, endIns = e, bodyStart = L.bodyStart }
+		end
+	end
+	return out
+end
+
+--- Whether a guard on `r` would be hoisted out of `loop` by hoist.lua: the
+--- loop never writes it with another type, and if it does write it, the entry
+--- state already proves the type.  A guard that cannot hoist costs a dispatch
+--- per iteration, which measures worse than the baseline op it would replace.
+local function hoistable(list, r, loop)
+	local wrote = false
+	for i = loop.start, loop.endIns do
+		local o = list[i]
+		if o.writes then
+			for _, w in ipairs(o.writes) do
+				if w[1] == r then
+					if w[2] ~= T_NUM then return false end
+					wrote = true
+				end
+			end
+		end
+	end
+	if not wrote then return true end
+	local pre = loop.bodyStart.pre
+	return pre ~= nil and pre[r] == T_NUM
 end
 
 --- Guards the arithmetic feedback asks for, placed where their check is
@@ -146,7 +255,16 @@ function M.insertSpecGuards(d)
 		if t and t ~= d.END and index[t] then leader[index[t]] = true end
 	end
 
+	local loops = loopRanges(d, list, index, n)
+	local function inLoop(i)
+		local best
+		for _, L in ipairs(loops) do
+			if i >= L.start and i <= L.endIns and (not best or L.start > best.start) then best = L end
+		end
+		return best
+	end
 	local reqs = {} -- insertion position (1-based old index) -> { bpc, regs }
+	local added = 0
 	local blockStart = 1
 	for i = 1, n do
 		local o = list[i]
@@ -168,21 +286,37 @@ function M.insertSpecGuards(d)
 		if regs and o.pre then
 			for _, r in ipairs(regs) do
 				if o.pre[r] ~= T_NUM then
+					local L = inLoop(i)
+					if not L or not hoistable(list, r, L) then goto continue end
 					local pos, def = i, nil
 					for j = i - 1, blockStart, -1 do
 						if writesReg(list[j], r) then def = j break end
 					end
+					local bpc = o.bpc
 					if def then
 						-- Never split a compare from its JMP.
-						if not list[def].spec.flags.pairjmp then pos = def + 1 end
+						if not list[def].spec.flags.pairjmp then
+							pos, bpc = def + 1, list[def].bpc + 1
+						end
+					elseif blockStart > 1 or i > 1 then
+						-- No definition in the block: one guard after the block's
+						-- first instruction dominates every use in it, so uses
+						-- share the check.  Skip blocks that start on a compare
+						-- or terminator (the guard could split a pair or be
+						-- unreachable).
+						local first = list[blockStart]
+						if not (first.spec.flags.pairjmp or first.spec.flags.term) and blockStart < i then
+							pos, bpc = blockStart + 1, first.bpc + 1
+						end
 					end
 					local e = reqs[pos]
 					if not e then
-						e = { bpc = (def and pos == def + 1) and (list[def].bpc + 1) or o.bpc, regs = {} }
+						e = { bpc = bpc, regs = {} }
 						reqs[pos] = e
 					end
-					e.regs[r] = true
+					if not e.regs[r] then e.regs[r] = true; added = added + 1 end
 				end
+				::continue::
 			end
 		end
 	end
@@ -218,6 +352,7 @@ function M.insertSpecGuards(d)
 	end
 	out[#out + 1] = d.END
 	d.ins = out
+	return added
 end
 
 --- Successors and the per-edge out state.  `pre` is the in state; returns a
@@ -388,23 +523,16 @@ function M.analyze(d)
 	end
 end
 
---- Arithmetic ops whose hint never saw a non-number will be guarded (their
---- register operands are checked before the op), so their result is numeric
---- even before the guards are placed.  Marking that up front keeps later
---- analysis from asking for guards on an earlier result of the same chain.
-local function markSpeculate(d)
-	for i = 1, d.ncode do
-		local o = d.ins[i]
-		if M.ARITH_F[o.name] and o.hint & D.HNONNUM == 0 then o.speculate = true end
-	end
-end
-
 function M.run(d)
-	markSpeculate(d)
 	M.insertHintGuards(d)
 	M.analyze(d)
-	M.insertSpecGuards(d)
-	M.analyze(d)
+	-- A guard makes its operands numeric, so results of an early arithmetic op
+	-- can enable later ones.  Two rounds are enough (the fact set only grows);
+	-- the loop guard is belt and braces.
+	for _ = 1, 3 do
+		M.analyze(d)
+		if M.insertSpecGuards(d) == 0 then break end
+	end
 end
 
 return M

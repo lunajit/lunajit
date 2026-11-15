@@ -21,6 +21,10 @@ local M = {}
 local T_NUM, T_STR, T_TAB = D.T_NUM, D.T_STR, D.T_TAB
 local GUARD_MASK = { GNUM = T_NUM, GNUM2 = T_NUM, GSTR = T_STR, GTAB = T_TAB }
 
+local function newIns(name, bpc)
+	return { name = name, spec = D.BYNAME[name], bpc = bpc, pc = bpc, hint = 0 }
+end
+
 local function guardRegs(g)
 	if g.name == "GNUM2" then
 		local regs, seen = {}, {}
@@ -198,10 +202,18 @@ local function hoistLoop(d, loop)
 	local guards = {}
 	for _, g in pairs(pre) do guards[#guards + 1] = g end
 	table.sort(guards, function(x, y) return x.a < y.a end)
+	if loop.kind == "iter" and guards[1] then
+		-- ITERL is the only entry into a generic-for body, so guards placed
+		-- there would run every iteration.  Make them an OSR-only island: the
+		-- guards run, then jump to the real body start; ITERL keeps targeting
+		-- the body and normal iterations never see the island.
+		local jump = newIns("JMP", mapPc)
+		jump.a, jump.target = 0, loop.bodyStart
+		guards[#guards + 1] = jump
+	end
 	for j = #guards, 1, -1 do
 		table.insert(d.ins, at, guards[j])
 	end
-	if loop.kind == "iter" and guards[1] then loop.latch.target = guards[1] end
 	d.osr[#d.osr + 1] = { base = loop.bodyStart.pc, key = mapPc }
 end
 

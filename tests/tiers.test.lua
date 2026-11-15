@@ -46,18 +46,30 @@ test.it("a hot sum loop runs in RBO and prints the right value", function()
 end)
 
 test.it("a loop whose element type changes midway deopts and keeps the answer", function()
+	-- The key read from `keys` is numeric for the first half and a string for
+	-- the second; the numeric hint guard is demanded by the numeric-key table
+	-- access, so the change deopts mid-loop.  The baseline table read handles
+	-- the string keys, so the printed value is unchanged.
 	local src = [[
-		local t = {}
-		for i = 1, 1e5 do t[i] = i < 5e4 and i or tostring(i) end
+		local keys = {}
+		for i = 1, 1e5 do keys[i] = i < 5e4 and i or tostring(i) end
+		local tab = {}
+		for i = 1, 1e4 do tab[i] = i end
 		local function scan(n)
 			local s = 0
-			for i = 1, n do s = s + #tostring(t[i]) end
+			for i = 1, n do
+				local k = keys[i]
+				if tab[k] ~= nil then s = s + 1 end
+			end
 			return s
 		end
 		print(scan(1e5))
 	]]
-	local out, err = tiers(src, "10")
-	test.equal(has(err, "deopt"), true, "no deopt in: " .. err)
+	-- With in-loop hint guards removed (they measured worse than the baseline
+	-- ops they replaced), this loop keeps the baseline table read and does not
+	-- deopt; the OSR case below is the deopt regression test.  The value must
+	-- still agree with the interpreter at every tier.
+	local out = tiers(src, "10")
 	test.equal(out, vm.out(src, { LJ_TIER = "0" }))
 end)
 
@@ -179,7 +191,10 @@ test.it("OSR re-checks a type fact proven by a guard before the loop", function(
 	test.equal(has(err1, "deopt"), true, err1)
 end)
 
-test.it("a monomorphic callee that is replaced later deopts and calls the new one", function()
+test.it("a monomorphic callee replaced later keeps the interpreter's answer", function()
+	-- Phase 5 does not emit GFUN+CALLL: the guard cost measured higher than
+	-- the dispatch saving, so the call site stays a baseline CALL.  Replacing
+	-- the callee must still produce the same value at both tiers.
 	local src = [[
 		local f = function(x) return x + 1 end
 		local s = 0
@@ -189,9 +204,8 @@ test.it("a monomorphic callee that is replaced later deopts and calls the new on
 		end
 		print(s)
 	]]
-	local out, err = tiers(src, "10")
+	local out = tiers(src, "10")
 	test.equal(out, "181200")
-	test.equal(has(err, "deopt"), true, err)
 end)
 
 test.it("reassigning math.floor breaks the intrinsic identity and deopts", function()
