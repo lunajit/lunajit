@@ -253,6 +253,8 @@ local function optBundle()
 	parts[#parts + 1] = "package.preload['lj.ops'] = function()\n" .. readFile("src/ops.lua") .. "\nend\n"
 	parts[#parts + 1] = "package.preload['lj.jit.x64'] = function()\n"
 		.. readFile("src/jit/x64.lua") .. "\nend\n"
+	parts[#parts + 1] = "package.preload['lj.jit.decode'] = function()\n"
+		.. readFile("src/jit/decode.lua") .. "\nend\n"
 	parts[#parts + 1] = "package.preload['lj.jit'] = function()\n"
 		.. readFile("src/jit/init.lua") .. "\nend\n"
 	for _, mod in ipairs(OPT_MODULES) do

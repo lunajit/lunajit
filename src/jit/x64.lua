@@ -181,9 +181,6 @@ local function resolve(a)
 		local pos = fixup.label.pos
 		if pos == nil then fail("undefined label '" .. fixup.label.name .. "'") end
 		local delta = pos - (fixup.at + fixup.size)
-		if fixup.size == 1 and (delta < -128 or delta > 127) then
-			fail("short jump to '" .. fixup.label.name .. "' is out of range")
-		end
 		for k = 0, fixup.size - 1 do
 			local lo = delta % 256
 			a.data[fixup.at + 1 + k] = lo
@@ -277,14 +274,6 @@ function M.mov(a, dst, src)
 end
 --- movzx r64, r/m8 (no REX.W: a 32-bit destination already zero-extends).
 function M.movzxb(a, dst, src) rmOp(a, false, gprNum(dst), src, 0x0F, 0xB6, nil, true) end
---- movzx r64, r/m16.
-function M.movzxw(a, dst, src) rmOp(a, false, gprNum(dst), src, 0x0F, 0xB7) end
---- movsx r64, r/m8.
-function M.movsxb(a, dst, src) rmOp(a, true, gprNum(dst), src, 0x0F, 0xBE, nil, true) end
---- movsx r64, r/m16.
-function M.movsxw(a, dst, src) rmOp(a, true, gprNum(dst), src, 0x0F, 0xBF) end
---- movsxd r64, r/m32.
-function M.movsxd(a, dst, src) rmOp(a, true, gprNum(dst), src, 0x63) end
 --- lea r64, [m].
 function M.lea(a, dst, m)
 	if not isMem(m) then fail("lea needs a memory operand, got " .. describe(m)) end
@@ -303,15 +292,11 @@ for name, spec in pairs(BIN) do
 	spec.w = true
 	M[name] = function(a, dst, src) gprOp(a, spec, dst, src) end
 end
---- imul r64, r/m64 [, imm32]: two- or three-operand form.
+--- imul r64, r/m64 [, imm32].
 function M.imul(a, dst, src, imm)
 	local d = gprNum(dst)
-	if imm == nil then
-		rmOp(a, true, d, src, 0x0F, 0xAF)
-		return
-	end
-	rmOp(a, true, d, src, 0x69)
-	un(a, imm32(imm), 4)
+	if imm == nil then rmOp(a, true, d, src, 0x0F, 0xAF) return end
+	rmOp(a, true, d, src, 0x69); un(a, imm32(imm), 4)
 end
 for name, ext in pairs({ inc = 0, dec = 1 }) do
 	M[name] = function(a, dst) extOp(a, true, ext, dst, 0xFF) end
@@ -338,12 +323,9 @@ for name, opcode in pairs({ push = 0x50, pop = 0x58 }) do
 end
 function M.ret(a) u8(a, 0xC3) end
 function M.nop(a) u8(a, 0x90) end
--- Condition codes, with the usual aliases.
+-- Condition codes used by the templates (raw codes are accepted too).
 local CC = {
-	o = 0, no = 1, b = 2, c = 2, nae = 2, ae = 3, nb = 3, nc = 3,
-	e = 4, z = 4, ne = 5, nz = 5, be = 6, na = 6, a = 7, nbe = 7,
-	s = 8, ns = 9, p = 10, pe = 10, np = 11, po = 11,
-	l = 12, nge = 12, ge = 13, nl = 13, le = 14, ng = 14, g = 15, nle = 15,
+	b = 2, ae = 3, e = 4, z = 4, ne = 5, nz = 5, a = 7, s = 8, p = 10, le = 14,
 }
 local function ccCode(cond)
 	local code = CC[cond]
@@ -353,32 +335,17 @@ local function ccCode(cond)
 	end
 	return code
 end
-local function setcc(a, cond, dst)
-	local code = ccCode(cond)
-	extOp(a, false, 0, dst, 0x0F, 0x90 + code, true)
-end
-local function cmovcc(a, cond, dst, src)
-	local code = ccCode(cond)
-	rmOp(a, true, gprNum(dst), src, 0x0F, 0x40 + code)
-end
 local function indirect(a, ext, target) extOp(a, false, ext, target, 0xFF) end
-local function jcc(a, cond, label, short)
+local function jcc(a, cond, label)
 	local code = ccCode(cond)
-	if short then
-		u8(a, 0x70 + code)
-		rel(a, label, 1)
-	else
-		u8(a, 0x0F)
-		u8(a, 0x80 + code)
-		rel(a, label, 4)
-	end
+	u8(a, 0x0F)
+	u8(a, 0x80 + code)
+	rel(a, label, 4)
 end
 for name, code in pairs(CC) do
-	M["j" .. name] = function(a, label, short) jcc(a, code, label, short) end
-	M["set" .. name] = function(a, dst) setcc(a, code, dst) end
-	M["cmov" .. name] = function(a, dst, src) cmovcc(a, code, dst, src) end
+	M["j" .. name] = function(a, label) jcc(a, code, label) end
 end
-M.jcc, M.setcc, M.cmovcc = jcc, setcc, cmovcc
+M.jcc = jcc
 --- call label (rel32), call r64/[m], or an absolute address through rax.
 function M.call(a, target)
 	if isLabel(target) then
@@ -395,40 +362,13 @@ function M.callAbs(a, target)
 	M.movabs(a, M.rax, target)
 	M.call(a, M.rax)
 end
---- jmp label (rel32, or rel8 when `short`), jmp r64/[m].
-function M.jmp(a, target, short)
-	if isGpr(target) or isMem(target) then
-		indirect(a, 4, target)
-	elseif isLabel(target) then
-		u8(a, short and 0xEB or 0xE9)
-		rel(a, target, short and 1 or 4)
-	else
-		fail("jmp target must be a label, GPR or memory, got " .. describe(target))
+--- jmp label (rel32).
+function M.jmp(a, target)
+	if not isLabel(target) then
+		fail("jmp target must be a label, got " .. describe(target))
 	end
-end
--- Intel's recommended multi-byte NOPs.
-local NOPS = {
-	[1] = { 0x90 },
-	[2] = { 0x66, 0x90 },
-	[3] = { 0x0F, 0x1F, 0x00 },
-	[4] = { 0x0F, 0x1F, 0x40, 0x00 },
-	[5] = { 0x0F, 0x1F, 0x44, 0x00, 0x00 },
-	[6] = { 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00 },
-	[7] = { 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00 },
-	[8] = { 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 },
-	[9] = { 0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 },
-}
---- Pads with multi-byte NOPs up to the next multiple of `n`.
-function M.align(a, n)
-	if not isInteger(n) or n < 2 or n % 2 ~= 0 then
-		fail("alignment must be a power of two, got " .. describe(n))
-	end
-	local pad = (n - a.len % n) % n
-	while pad > 0 do
-		local size = pad > 9 and 9 or pad
-		for _, byte in ipairs(NOPS[size]) do u8(a, byte) end
-		pad = pad - size
-	end
+	u8(a, 0xE9)
+	rel(a, target, 4)
 end
 local function sseOp(a, prefix, opcode, dst, src)
 	u8(a, prefix)
@@ -460,9 +400,8 @@ function M.movq(a, dst, src)
 end
 local SSE = {
 	addsd = { 0xF2, 0x58 }, subsd = { 0xF2, 0x5C }, mulsd = { 0xF2, 0x59 },
-	divsd = { 0xF2, 0x5E }, minsd = { 0xF2, 0x5D }, maxsd = { 0xF2, 0x5F },
-	sqrtsd = { 0xF2, 0x51 }, ucomisd = { 0x66, 0x2E }, xorpd = { 0x66, 0x57 },
-	andpd = { 0x66, 0x54 },
+	divsd = { 0xF2, 0x5E }, sqrtsd = { 0xF2, 0x51 }, ucomisd = { 0x66, 0x2E },
+	xorpd = { 0x66, 0x57 },
 }
 for name, spec in pairs(SSE) do
 	M[name] = function(a, dst, src) sseOp(a, spec[1], spec[2], dst, src) end

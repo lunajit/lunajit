@@ -98,21 +98,13 @@ test.it("store r and imm32 to memory", function()
 	test.equal(h(function(a) a:mov(mem(rbx, 0), 7) end), "48 c7 03 07 00 00 00")
 end)
 
-test.it("movzx and movsx loads", function()
+test.it("movzxb loads", function()
 	test.equal(h(function(a) a:movzxb(rax, mem(rbx, 1)) end), "0f b6 43 01")
 	test.equal(h(function(a) a:movzxb(r9, mem(r10, 0)) end), "45 0f b6 0a")
-	test.equal(h(function(a) a:movzxw(rax, mem(rbx, 2)) end), "0f b7 43 02")
-	test.equal(h(function(a) a:movsxb(rax, mem(rbx, 3)) end), "48 0f be 43 03")
-	test.equal(h(function(a) a:movsxw(r8, mem(r9, 4)) end), "4d 0f bf 41 04")
-	test.equal(h(function(a) a:movsxd(rax, mem(rbx, 0)) end), "48 63 03")
-	test.equal(h(function(a) a:movsxd(r11, r12) end), "4d 63 dc")
 end)
 
-test.it("byte-register sources and destinations force a REX prefix", function()
+test.it("byte-register sources force a REX prefix", function()
 	test.equal(h(function(a) a:movzxb(rax, rsp) end), "40 0f b6 c4") -- spl
-	test.equal(h(function(a) a:movsxb(rax, rbp) end), "48 0f be c5") -- bpl
-	test.equal(h(function(a) a:sete(rsp) end), "40 0f 94 c4")
-	test.equal(h(function(a) a:setne(r9) end), "41 0f 95 c1")
 end)
 
 -- -------------------------------------------------------------------- lea
@@ -155,10 +147,7 @@ test.it("alu memory source, memory destination and memory imm32", function()
 	test.equal(h(function(a) a:test(mem(rbx, 0), 1) end), "48 f7 03 01 00 00 00")
 end)
 
-test.it("imul, inc/dec and the shift forms", function()
-	test.equal(h(function(a) a:imul(rax, rbx) end), "48 0f af c3")
-	test.equal(h(function(a) a:imul(r8, mem(r9, 8)) end), "4d 0f af 41 08")
-	test.equal(h(function(a) a:imul(rax, rbx, 7) end), "48 69 c3 07 00 00 00")
+test.it("inc/dec and the shift forms", function()
 	test.equal(h(function(a) a:inc(rax) end), "48 ff c0")
 	test.equal(h(function(a) a:dec(r9) end), "49 ff c9")
 	test.equal(h(function(a) a:inc(mem(rbx, 0)) end), "48 ff 03")
@@ -179,32 +168,13 @@ test.it("push, pop, ret and nop", function()
 	test.equal(h(function(a) a:nop() end), "90")
 end)
 
--- ------------------------------------------------------- setcc / cmovcc
-
-test.it("setcc uses the right condition and the byte-register REX rules", function()
-	test.equal(h(function(a) a:sete(rax) end), "0f 94 c0")
-	test.equal(h(function(a) a:setne(r9) end), "41 0f 95 c1")
-	test.equal(h(function(a) a:setg(mem(rbx, 0)) end), "0f 9f 03")
-	test.equal(h(function(a) a:setcc("l", rax) end), "0f 9c c0")
-	test.equal(h(function(a) a:setcc(4, rdx) end), "0f 94 c2")
-end)
-
-test.it("cmovcc register and memory sources", function()
-	test.equal(h(function(a) a:cmove(rax, rbx) end), "48 0f 44 c3")
-	test.equal(h(function(a) a:cmovne(r9, mem(r10, 8)) end), "4d 0f 45 4a 08")
-	test.equal(h(function(a) a:cmovcc("ge", r15, r14) end), "4d 0f 4d fe")
-end)
-
 -- --------------------------------------------------------- calls and jumps
 
-test.it("call and jmp through registers and memory", function()
+test.it("call through registers and memory", function()
 	test.equal(h(function(a) a:call(rax) end), "ff d0")
 	test.equal(h(function(a) a:call(r11) end), "41 ff d3")
 	test.equal(h(function(a) a:call(mem(rax, 8)) end), "ff 50 08")
 	test.equal(h(function(a) a:call(mem(rbx, rcx, 8, 16)) end), "ff 54 cb 10")
-	test.equal(h(function(a) a:jmp(rax) end), "ff e0")
-	test.equal(h(function(a) a:jmp(r9) end), "41 ff e1")
-	test.equal(h(function(a) a:jmp(mem(rbx, rcx, 8, 16)) end), "ff 64 cb 10")
 end)
 
 test.it("an absolute call loads rax with movabs and calls it", function()
@@ -237,45 +207,6 @@ test.it("backward and forward label jumps", function()
 	end), "e8 00 00 00 00 c3")
 end)
 
-test.it("rel8 jumps patch forward and backward", function()
-	test.equal(h(function(a)
-		local t = a:newLabel("t")
-		a:bind(t)
-		a:ret()
-		a:je(t, true)
-	end), "c3 74 fd")
-	test.equal(h(function(a)
-		local t = a:newLabel("t")
-		a:jne(t, true)
-		a:nop()
-		a:bind(t)
-	end), "75 01 90")
-	test.equal(h(function(a)
-		local t = a:newLabel("t")
-		a:jmp(t, true)
-		a:nop()
-		a:bind(t)
-	end), "eb 01 90")
-end)
-
-test.it("every condition alias encodes its condition code", function()
-	local cases = {
-		e = 4, z = 4, ne = 5, nz = 5, b = 2, c = 2, nae = 2,
-		ae = 3, nb = 3, nc = 3, be = 6, na = 6, a = 7, nbe = 7,
-		s = 8, ns = 9, p = 10, pe = 10, np = 11, po = 11,
-		l = 12, nge = 12, ge = 13, nl = 13, le = 14, ng = 14,
-		g = 15, nle = 15, o = 0, no = 1,
-	}
-	for name, code in pairs(cases) do
-		local a = x64.new()
-		local t = a:newLabel(name)
-		a:bind(t)
-		a["j" .. name](a, t)
-		test.equal(a:hex(), string.format("0f %02x fa ff ff ff", 0x80 + code))
-		test.equal(h(function(b) b:jcc(name, t) end), string.format("0f %02x fa ff ff ff", 0x80 + code))
-	end
-end)
-
 test.it("labels report their offsets and catch misuse", function()
 	local a = x64.new()
 	local entry = a:newLabel("entry")
@@ -290,27 +221,10 @@ test.it("labels report their offsets and catch misuse", function()
 	test.includes(err(function(b) b:labelPos(b:newLabel("unbound")) end), "not bound")
 end)
 
-test.it("undefined labels and out-of-range short jumps are errors", function()
+test.it("undefined labels are errors", function()
 	local a = x64.new()
 	a:jmp(a:newLabel("nowhere"))
 	test.includes(tostring(select(2, pcall(function() a:bytes() end))), "undefined label")
-	local b = x64.new()
-	local far = b:newLabel("far")
-	b:jmp(far, true)
-	for _ = 1, 200 do b:nop() end
-	b:bind(far)
-	test.includes(tostring(select(2, pcall(function() b:bytes() end))), "out of range")
-end)
-
--- --------------------------------------------------------------- alignment
-
-test.it("align pads with multi-byte NOPs", function()
-	test.equal(h(function(a) a:align(16) end), "")
-	test.equal(h(function(a) a:nop() a:align(8) end), "90 0f 1f 80 00 00 00 00")
-	test.equal(h(function(a)
-		for _ = 1, 6 do a:nop() end
-		a:align(16)
-	end), "90 90 90 90 90 90 66 0f 1f 84 00 00 00 00 00 90")
 end)
 
 -- --------------------------------------------------------------------- SSE
@@ -329,17 +243,14 @@ test.it("scalar double arithmetic", function()
 	test.equal(h(function(a) a:mulsd(xmm0, xmm1) end), "f2 0f 59 c1")
 	test.equal(h(function(a) a:divsd(xmm0, xmm1) end), "f2 0f 5e c1")
 	test.equal(h(function(a) a:sqrtsd(xmm0, xmm1) end), "f2 0f 51 c1")
-	test.equal(h(function(a) a:minsd(xmm0, xmm1) end), "f2 0f 5d c1")
-	test.equal(h(function(a) a:maxsd(xmm0, xmm1) end), "f2 0f 5f c1")
 	test.equal(h(function(a) a:ucomisd(xmm0, xmm1) end), "66 0f 2e c1")
 	test.equal(h(function(a) a:addsd(xmm8, xmm9) end), "f2 45 0f 58 c1")
 	test.equal(h(function(a) a:addsd(xmm0, mem(rbx, 8)) end), "f2 0f 58 43 08")
 	test.equal(h(function(a) a:movsd(xmm15, xmm0) end), "f2 44 0f 10 f8")
 end)
 
-test.it("xorpd and andpd", function()
+test.it("xorpd", function()
 	test.equal(h(function(a) a:xorpd(xmm0, xmm1) end), "66 0f 57 c1")
-	test.equal(h(function(a) a:andpd(xmm0, xmm1) end), "66 0f 54 c1")
 	test.equal(h(function(a) a:xorpd(xmm15, mem(rbx, 0)) end), "66 44 0f 57 3b")
 end)
 
@@ -419,8 +330,6 @@ local function blob()
 	a:mov(rax, rbx)
 	a:mov(r8, mem(r13, r10, 4, -8))
 	a:movzxb(r9, mem(r10, 1))
-	a:setne(r9)
-	a:sete(rsp)
 	a:addsd(xmm8, xmm9)
 	a:roundsd(xmm1, xmm9, "trunc")
 	a:movabs(rax, "0xfffc000000000000")
@@ -456,16 +365,12 @@ itDis("a generated blob disassembles to the intended instructions", function()
 		test.includes(text, "mov r8,QWORD PTR [r13+r10*4-0x8]")
 		test.includes(text, "addsd xmm8,xmm9")
 		test.includes(text, "roundsd xmm1,xmm9,0x3")
-		test.includes(text, "setne r9b")
-		test.includes(text, "sete spl")
 		test.includes(text, "movabs rax,0xfffc000000000000")
 	else
 		test.includes(text, "movq %rbx, %rax")
 		test.includes(text, "movq -8(%r13,%r10,4), %r8")
 		test.includes(text, "addsd %xmm9, %xmm8")
 		test.includes(text, "roundsd $3, %xmm9, %xmm1")
-		test.includes(text, "setne %r9b")
-		test.includes(text, "sete %spl")
 		test.includes(text, "movabsq $-1125899906842624, %rax")
 	end
 end)

@@ -3,6 +3,7 @@
 -- here), base[] is write-through and xmm6..15 mirror numbers, reloaded after
 -- calls.  Pinned: rbx=base, r12=&G, r14=Frame*; r13=xk when the body uses it.
 local x64 = require("lj.jit.x64")
+local jitdecode = require("lj.jit.decode")
 local ops = require("lj.ops")
 local rax, rcx, rdx, rbx, rsp, rsi, rdi =
 	x64.rax, x64.rcx, x64.rdx, x64.rbx, x64.rsp, x64.rsi, x64.rdi
@@ -310,30 +311,73 @@ function emitBit(o, opName, mode, insn)
 end
 function emitCall(aReg, bEnc, cEnc, rpc)
 	local a = J.a
-	if bEnc == 0 or cEnc == 0 then
-		savec(rpc)
+	local nres, inrbo = lay("Frame.nres"), lay("Frame.inrbo")
+	local fs, fro = lay("Frame.framesize"), lay("Frame.rbo")
+	local slow, slowpost, done = newLabel("cl_slow"), newLabel("cl_post"), newLabel("cl_done")
+	savec(rpc)
+	if bEnc == 0 or cEnc == 0 or inrbo - nres ~= 4 or fs - nres ~= 8 or fro - fs ~= 8 then
 		a:mov(rdi, r12); a:mov(rsi, rbx); a:mov(rdx, aReg); a:mov(rcx, bEnc); a:mov(r8, cEnc)
 		callRt("call")
 		return
 	end
-	local slow, done = newLabel("cl_slow"), newLabel("cl_done")
-	savec(rpc)
-	a:mov(rdi, r12); a:mov(rsi, rbx); a:mov(rdx, aReg); a:mov(rcx, bEnc); a:mov(r8, cEnc)
-	a:callAbs(rt("callPrep"))
-	a:test(rax, rax)
-	a:jz(slow)
-	a:mov(r11, rax)
-	a:mov(mem(rsp, J.gprRbx), rbx)
-	a:mov(mem(rsp, J.gprFrame), r14)
-	a:mov(r14, mem(r12, gl("frame")))
-	a:mov(rbx, mem(r14, lay("Frame.base")))
-	a:call(r11)
+	local nargs, want = bEnc - 1, cEnc - 1
+	-- The PLAN's compiled call: prove closure -> rbo -> mcode, then push the
+	-- frame inline and call it; anything else falls back to ljRtCall.
+	a:mov(r10, mem(rbx, 8 * aReg))
+	a:mov(rcx, r10); a:band(rcx, mem(rsp, S_OBJTAG)); a:cmp(rcx, mem(rsp, S_OBJTAG)); a:jne(slow)
+	a:band(r10, mem(rsp, S_PAYL))
+	a:movzxb(rdx, mem(r10, lay("GCHead.kind"))); a:cmp(rdx, lay("O_CLO")); a:jne(slow)
+	a:mov(rcx, mem(r10, lay("Closure.p")))
+	a:mov(r8, mem(rcx, lay("Proto.rbo"))); a:test(r8, r8); a:jz(slow)
+	a:mov(r9, mem(r8, lay("Rbo.mcode"))); a:test(r9, r9); a:jz(slow)
+	a:movzxb(rdx, mem(rcx, lay("Proto.isvararg"))); a:test(rdx, rdx); a:jnz(slow)
+	load32(rdx, mem(r12, gl("nframes"))); a:cmp(rdx, lay("LJ_MAXFRAMES")); a:jae(slow)
+	load32(rdx, mem(r8, lay("Rbo.framesize")))
+	a:lea(rax, mem(rbx, 8 * (aReg + 1 + nargs)))
+	a:lea(r11, mem(rax, rdx, 8, 0))
+	a:lea(rax, mem(r12, gl("stackend"))); a:cmp(r11, rax); a:ja(slow)
+	a:mov(mem(rsp, J.gprRbx), rbx); a:mov(mem(rsp, J.gprFrame), r14)
+	-- Fill params the caller omitted, then build the Frame in G.frames.
+	a:movzxb(rcx, mem(rcx, lay("Proto.numparams"))); a:mov(rsi, nargs)
+	a:lea(rdi, mem(rbx, 8 * (aReg + 1))); a:mov(rax, mem(rsp, S_NIL))
+	local fill, filled = newLabel("cl_fill"), newLabel("cl_filled")
+	a:cmp(rsi, rcx); a:jae(filled)
+	bind(fill)
+	a:mov(mem(rdi, rsi, 8, 0), rax); a:inc(rsi); a:cmp(rsi, rcx); a:jb(fill)
+	bind(filled)
+	a:lea(r11, mem(rbx, 8 * aReg)); a:mov(rbx, rdi)
+	load32(rax, mem(r12, gl("nframes"))); a:imul(rax, rax, lay("Frame.size"))
+	a:lea(rcx, mem(r12, gl("frames"))); a:add(rax, rcx); a:mov(r14, rax)
+	a:mov(mem(r14, lay("Frame.cl")), r10)
+	a:mov(rax, mem(r8, lay("Rbo.code"))); a:mov(mem(r14, lay("Frame.pc")), rax)
+	a:mov(mem(r14, lay("Frame.base")), rbx); a:mov(mem(r14, lay("Frame.func")), r11)
+	a:mov(rax, string.format("0x%x", want + 4294967296)); a:mov(mem(r14, nres), rax)
+	a:mov(mem(r14, fs), rdx); a:mov(mem(r14, fro), r8)
+	load32(rax, mem(r12, gl("nframes"))); a:inc(rax); a:mov(mem(r12, gl("nframes")), rax)
+	a:mov(mem(r12, gl("frame")), r14)
+	a:lea(rax, mem(rbx, rdx, 8, 0)); a:mov(mem(r12, gl("top")), rax)
+	a:call(r9)
+	a:test(rax, rax); a:js(slowpost)
+	a:mov(r8, rax)
+	a:mov(rbx, mem(rsp, J.gprRbx)); a:mov(r14, mem(rsp, J.gprFrame))
+	load32(rcx, mem(r12, gl("nframes"))); a:dec(rcx); a:mov(mem(r12, gl("nframes")), rcx)
+	a:mov(mem(r12, gl("frame")), r14)
+	load32(rdx, mem(r14, lay("Frame.framesize")))
+	a:lea(rax, mem(rbx, rdx, 8, 0)); a:mov(mem(r12, gl("top")), rax)
+	if want > 0 then
+		local pad, loop = newLabel("cl_pad"), newLabel("cl_padloop")
+		a:lea(rdi, mem(rbx, 8 * aReg)); a:mov(rcx, r8); a:cmp(rcx, want); a:jae(pad)
+		a:mov(rax, mem(rsp, S_NIL))
+		bind(loop)
+		a:mov(mem(rdi, rcx, 8, 0), rax); a:inc(rcx); a:cmp(rcx, want); a:jb(loop)
+		bind(pad)
+	end
+	reloadCache(); a:jmp(done)
+	bind(slowpost)
 	a:mov(r8, rax)
 	a:mov(rbx, mem(rsp, J.gprRbx)); a:mov(r14, mem(rsp, J.gprFrame))
 	a:mov(rdi, r12); a:mov(rsi, rbx); a:mov(rdx, aReg); a:mov(rcx, cEnc)
-	a:callAbs(rt("callPost"))
-	reloadCache()
-	a:jmp(done)
+	a:callAbs(rt("callPost")); reloadCache(); a:jmp(done)
 	bind(slow)
 	a:mov(rdi, r12); a:mov(rsi, rbx); a:mov(rdx, aReg); a:mov(rcx, bEnc); a:mov(r8, cEnc)
 	callRt("call")
@@ -341,9 +385,7 @@ function emitCall(aReg, bEnc, cEnc, rpc)
 end
 function emitRet(o)
 	local a = J.a
-	savec(o.rpc)
-	a:mov(rdi, rbx)
-	a:callAbs(rt("closeUp"))
+	if not J.noOpen then savec(o.rpc); a:mov(rdi, rbx); callRt("closeUp") end
 	local n = -1
 	if o.name == "RET0" then n = 0
 	elseif o.name == "RET1" then n = 1
@@ -755,7 +797,7 @@ T.ISFC = function(o)
 end
 T.JMP = function(o)
 	local a = J.a
-	if o.a ~= 0 then
+	if o.a ~= 0 and not J.noOpen then
 		a:mov(rdi, rbx); a:add(rdi, 8 * o.a)
 		callRt("closeUp")
 	end
@@ -964,6 +1006,7 @@ T.USET = function(o)
 	a:mov(rax, mem(r8, lay("Upval.v"))); a:mov(mem(rax, 0), r9)
 end
 T.UCLO = function(o)
+	if J.noOpen then return end
 	local a = J.a
 	a:mov(rdi, rbx); a:add(rdi, 8 * o.a)
 	callRt("closeUp")
@@ -1076,51 +1119,6 @@ T.CALLL = function(o)
 	bind(bad); exitAt(o); bind(done)
 end
 T.INTR = function(o) emitIntr(o) end
-local function decode()
-	local rbo = J.rbo
-	local code = rbo.code
-	local nwords = #code
-	if type(code) ~= "table" or nwords == 0 then fail("bad rbo code") end
-	local ins, labByPos, labByRpc = {}, {}, {}
-	local i = 1
-	while i <= nwords do
-		local w = code[i]
-		if type(w) ~= "number" then fail("bad rbo word") end
-		local spec = SPEC[w & 0xFF]
-		if not spec then fail("bad rbo opcode at " .. (i - 1)) end
-		local o = { w = w, spec = spec, name = spec.name, pos = i, rpc = i - 1,
-			a = (w >> 8) & 0xFF, hint = rbo.hint[i] or 0 }
-		if spec.ad then o.d = (w >> 16) & 0xFFFF
-		else o.b = (w >> 16) & 0xFF; o.c = (w >> 24) & 0xFF end
-		if spec.flags.wide then
-			o.payload = code[i + 1]
-			if type(o.payload) ~= "number" then fail("truncated wide op") end
-		end
-		local lab = newLabel("p" .. (i - 1))
-		o.lab = lab
-		labByPos[i] = lab
-		labByRpc[i - 1] = lab
-		ins[#ins + 1] = o
-		i = i + (spec.flags.wide and 2 or 1)
-	end
-	J.ins, J.labByPos, J.labByRpc, J.code, J.nwords = ins, labByPos, labByRpc, code, nwords
-	local byPos = {}
-	for _, o in ipairs(ins) do byPos[o.pos] = o end
-	for _, o in ipairs(ins) do
-		if o.spec.c == "jmp" and o.name ~= "LOOP" then
-			local lab = labByPos[o.pos + 1 + (o.d - 0x8000)]
-			if not lab then fail("jump target out of range at rbo pc " .. o.rpc) end
-			o.target = lab
-		end
-		if o.spec.flags.pairjmp then
-			local j = byPos[o.pos + 1]
-			if not j or j.name ~= "JMP" or not labByPos[o.pos + 2] then
-				fail("compare without JMP at rbo pc " .. o.rpc)
-			end
-			o.jmp = j
-		end
-	end
-end
 --- Cache numeric registers; reload after calls; skip captured/reshaped ones.
 local function pickCache()
 	local fs = J.rbo.framesize
@@ -1234,8 +1232,9 @@ local function compileOne(vm, fn)
 	if type(k) ~= "table" then fail("no constants") end
 	J = { vm = vm, L = vm.layout, rt = vm.rt, rbo = rbo, proto = pinfo, k = k,
 		a = x64.new(), cache = {}, cacheOf = {}, xmm = {} }
-	decode()
+	jitdecode.run(J, SPEC, newLabel, fail)
 	pickCache()
+	J.noOpen = type(J.proto.nested) ~= "table" or #J.proto.nested == 0
 	J.usesXk = false
 	for _, o in ipairs(J.ins) do
 		if o.name == "GVAL" or o.name == "GFUN" or o.name == "GCT" then J.usesXk = true break end
