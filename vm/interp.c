@@ -630,30 +630,6 @@ static LJ_NOINLINE void pushFrameTier(Proto *p, Frame *f, Value *base) {
     }
 }
 
-static LJ_NOINLINE const uint32_t *latchAt(Proto *p, Frame *f, Value *base,
-                                           const uint32_t *target) {
-    if (f->inrbo) return NULL;
-    const uint32_t *o = p->rbo ? osrTarget(p, (uint32_t)(target - p->code)) : NULL;
-    if (!o) {
-        int32_t h = --p->hot;
-        if (G.tier && h <= LJ_FEEDBACK_WINDOW) G.feedback = 1;
-        if (h <= 0) {
-            tierUp(p, f->pc);
-            if (p->rbo) o = osrTarget(p, (uint32_t)(target - p->code));
-        }
-    }
-    return o;
-}
-
-static LJ_NOINLINE const uint32_t *loopLatchF(Proto *p, Frame *f, Value *base,
-                                               const uint32_t *pc, uint32_t ins) {
-    return latchAt(p, f, base, pc + ((int32_t)(ins >> 16) - 0x8000));
-}
-
-static LJ_NOINLINE const uint32_t *loopLatchL(Proto *p, Frame *f, Value *base,
-                                               const uint32_t *pc) {
-    return latchAt(p, f, base, pc);
-}
 
 static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
     Proto *p = cl->p;
@@ -783,16 +759,31 @@ int interpLoop(int baseFrames) {
         NEXT(); } while (0)
 // At a back-edge: enter RBO if one is installed for the taken body start;
 // otherwise count down and try to install one, then retry the OSR lookup.
-#define ENTER_OSR(o_) do { \
-    f->inrbo = 1; f->rbo = p->rbo; f->pc = (o_); \
-    G.top = base + f->rbo->framesize; pc = (o_); NEXT(); \
+#define LATCH(targetExpr) do { \
+    if (!(p->pflags & PF_NOOPT)) { \
+        Rbo *r_ = p->rbo; \
+        if (!r_) { \
+            int32_t h_ = --p->hot; \
+            if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
+            if (h_ <= 0) { \
+                tierUp(p, pc - 1); \
+                r_ = p->rbo; \
+                if (r_ && !f->inrbo) { \
+                    const uint32_t *o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
+                    if (o_) { f->inrbo = 1; f->rbo = r_; f->pc = o_; \
+                              G.top = base + r_->framesize; pc = o_; NEXT(); } \
+                } \
+            } \
+        } else if (!f->inrbo) { \
+            const uint32_t *o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
+            if (o_) { f->inrbo = 1; f->rbo = r_; f->pc = o_; \
+                      G.top = base + r_->framesize; pc = o_; NEXT(); } \
+            int32_t h_ = --p->hot; \
+            if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
+            if (h_ <= 0) tierUp(p, pc - 1); \
+        } \
+    } \
 } while (0)
-#define LATCH_F() do { if (G.tier) { \
-    const uint32_t *o_ = loopLatchF(p, f, base, pc, ins); \
-    if (o_) ENTER_OSR(o_); } } while (0)
-#define LATCH_L() do { if (G.tier) { \
-    const uint32_t *o_ = loopLatchL(p, f, base, pc); \
-    if (o_) ENTER_OSR(o_); } } while (0)
 #define ARITH_VV(mm, kind, expr) do { \
         Value x_ = R(BREG), y_ = R(CREG); \
         if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
@@ -991,7 +982,7 @@ L_JMP: {
 }
 L_LOOP: {
     // Hot count and OSR point only.  d is the loop extent, never taken.
-    LATCH_L();
+    LATCH(pc);
     NEXT();
 }
 L_FORI: {
@@ -1021,7 +1012,7 @@ L_FORL: {
         if (__builtin_expect(idx < limit, 0)) NEXT();
     }
     R(a + 3) = num(idx);
-    LATCH_F();
+    LATCH(pc + ((int32_t)d_ - 0x8000));
     pc += (int32_t)d_ - 0x8000;
     NEXT();
 }
@@ -1064,7 +1055,7 @@ L_ITERL: {
         uint32_t at = f->inrbo ? RBOPC() : (uint32_t)((pc - 1) - p->code);
         uint32_t prevop = at ? (pc[-2] & 0xFF) : 0;
         if (prevop != OP_ITERN && prevop != OP_ITERI) R(a - 1) = R(a);
-        LATCH_F();
+        LATCH(pc + ((int32_t)d_ - 0x8000));
         pc += (int32_t)d_ - 0x8000;
     }
     NEXT();
@@ -1530,9 +1521,7 @@ L_GENITER: {
 #undef FVK
 #undef FKV
 #undef FPAIR
-#undef LATCH_F
-#undef LATCH_L
-#undef ENTER_OSR
+#undef LATCH
 #undef RESUME
 #undef ARITH_VV
 #undef ARITH_VK
