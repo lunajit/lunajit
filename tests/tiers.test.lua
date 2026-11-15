@@ -25,18 +25,73 @@ local function has(s, needle)
 	return s:find(needle, 1, true) ~= nil
 end
 
---- Whether the child VM has a machine-code backend (phase 6+).
+--- Whether the child VM has a working machine-code backend (phase 6+).
 local function hasJit()
 	-- The vm table is private to the opt image (PLAN), so probe the tier log
-	-- instead: a hot loop with the JIT tier enabled prints a `jit ok`/`jit
-	-- fail` line only when a machine-code backend exists.  Phase 5 has none.
+	-- instead: only a successful compile prints `jit ok`.  A `jit fail` line
+	-- alone means the tier exists but no templates do (or the function was
+	-- declined), so it must not count as a backend.
 	local ok, _, _, err = pcall(vm.run, [[
 		local s = 0
 		for i = 1, 1000 do s = s + i end
 		print(s)
 	]], { LJ_TIER = "2", LJ_HOT = "1", LJ_HOT2 = "1", LJ_JITLOG = "1" })
-	return ok and err ~= nil and err:find("jit ", 1, true) ~= nil
+	return ok and err ~= nil and err:find("jit ok", 1, true) ~= nil
 end
+
+--- Every `jit ok`/`jit fail` line in a log, as a list of strings.
+---@param err string
+---@return string[]
+local function jitLines(err)
+	local out = {}
+	for line in err:gmatch("[^\n]+") do
+		if line:sub(1, 4) == "jit " then out[#out + 1] = line end
+	end
+	return out
+end
+
+test.it("tier 2 attempts the machine-code hook once per RBO and keeps the answer", function()
+	-- The attempt is reported as `jit ok` (a backend compiled it) or `jit
+	-- fail <chunk>:<line> <reason>` (declined, or no hook installed yet).
+	-- Either way the program's output is unchanged and the attempt happens
+	-- once per Rbo: a failed compile sets its no-retry flag, so 500 calls of
+	-- the same hot function cannot produce 500 events.
+	local src = [[
+		local function work(n)
+			local s = 0
+			for i = 1, n do s = s + i end
+			return s
+		end
+		local t = 0
+		for k = 1, 500 do t = t + work(20) end
+		print(t)
+	]]
+	local code, out, err = vm.run(src,
+		{ LJ_TIER = "2", LJ_HOT = "1", LJ_HOT2 = "1", LJ_JITLOG = "1" })
+	test.equal(code, 0, err)
+	test.equal((out:gsub("\n$", "")), "105000")
+	local lines = jitLines(err)
+	test.equal(#lines > 0, true, "no jit event in: " .. err)
+	for _, line in ipairs(lines) do
+		local wellformed = line:match("^jit ok [^:]+:%d+") ~= nil
+			or line:match("^jit fail [^:]+:%d+") ~= nil
+		test.equal(wellformed, true, "malformed: " .. line)
+	end
+	test.equal(#lines <= 8, true, "jit retried: " .. #lines .. " lines")
+end)
+
+test.it("tier 1 never attempts a machine-code compile", function()
+	local src = [[
+		local s = 0
+		for i = 1, 2000 do s = s + i end
+		print(s)
+	]]
+	local code, out, err = vm.run(src,
+		{ LJ_TIER = "1", LJ_HOT = "1", LJ_HOT2 = "1", LJ_JITLOG = "1" })
+	test.equal(code, 0, err)
+	test.equal((out:gsub("\n$", "")), "2001000")
+	test.equal(#jitLines(err), 0, "unexpected jit lines: " .. tostring(err))
+end)
 
 test.it("a hot sum loop runs in RBO and prints the right value", function()
 	local src = [[

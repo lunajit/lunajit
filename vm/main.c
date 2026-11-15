@@ -147,6 +147,7 @@ int main(int argc, char **argv) {
     G.vmTable = NIL;
     G.optHook = NIL;
     G.optLog = NIL;
+    G.jitHook = NIL;
     G.optState = 0;
     G.feedback = 0;
     for (int i = 0; i < 10; i++) G.intrFns[i] = NIL;
@@ -158,6 +159,7 @@ int main(int argc, char **argv) {
     gcRoot(&G.vmTable);
     gcRoot(&G.optHook);
     gcRoot(&G.optLog);
+    gcRoot(&G.jitHook);
     for (int i = 0; i < 10; i++) gcRoot(&G.intrFns[i]);
 
     Value prims = openLibs();

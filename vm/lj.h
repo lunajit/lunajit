@@ -152,7 +152,10 @@ typedef struct Proto {
     struct Rbo *rbo, *rboOld;
 } Proto;
 
-enum { PF_NOOPT = 1 };
+// PF_NOOPT: never optimize this proto again.  PF_NOLATCH: a back-edge in this
+// proto has nothing to do (an Rbo is installed but the tier-2 counter is not
+// armed, or the code is compiled / declined), so the LATCH costs one test.
+enum { PF_NOOPT = 1, PF_NOLATCH = 8 };
 
 // An installed RBO program.  Owned by its Proto: retired versions stay on
 // `prev`/Proto.rboOld while frames may still run them, and are freed with the Proto.
@@ -267,6 +270,7 @@ typedef struct GState {
     Value nextFn, ipairsAux, compilerFn;
 
     Value vmTable, optHook, optLog;  // private optimizer interface
+    Value jitHook;                   // phase 6: vm.onjit handler (a GC root)
     Value intrFns[10];               // native identity per INTR id
     int optState;                    // 0 unloaded, 1 loaded, 2 disabled
 
@@ -428,11 +432,37 @@ int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres);
 int interpLoop(int baseFrames);
 void tierUp(Proto *p, const uint32_t *pc);
 // jit.c: publishes vm.jit/vm.layout/vm.rt and the JIT natives when the backend
-// is built; a no-op while LJ_JIT is 0 or the backend is not yet implemented.
+// is built; a no-op while LJ_JIT is 0 or the runtime tier is below 2.
 void ljJitInit(Value vm);
 // jit.c: enter machine code at addr (an Rbo.mcode or Rbo.mosr entry) through
 // the registered entry stub; returns the body's eax (see vm/jit.c section 5).
 int ljRtEnter(void *addr, Value *base);
+// jit.c: the tier-2 half of tierUp (vm/jit.c section 1).
+void ljJitTierUp(Proto *p, uint32_t at);
+
+// The interpreter's out-of-line slow paths, exported to machine code (the
+// vm.rt table; vm/jit.c section 4).  Signatures are part of that contract.
+// concatRange and bitSlow stay file-local: exposing them makes the interpreter
+// slower (vm/jit.c section 4 explains), so machine code exits at CAT and calls
+// bitResult for the int64 result of a BIT op.
+Value ljRtArith(Proto *p, uint32_t i, int kind, Value x, Value y);
+int ljRtCmp(int op, Value x, Value y);
+Value ljRtIndex(Value t, Value k);
+void ljRtNewindex(Value t, Value k, Value v);
+double ljRtMod(double x, double y);
+Value ljRtLen(Value x);
+Value ljRtGetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key);
+void ljRtSetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v);
+// interp.c: the call helpers, FNEW and the two op helpers machine code uses.
+int ljRtCall(GState *g, Value *base, int a, int b, int c);
+void *ljRtCallPrep(GState *g, Value *base, int a, int b, int c);
+int ljRtCallPost(GState *g, Value *base, int a, int c, int status);
+int ljRtResumeTop(GState *g);
+void ljRtFnew(GState *g, Value *base, uint32_t a, Proto *np);
+int ljRtFori(Value *base, uint32_t a);
+Value ljRtUnm(Value x);
+void ljRtSetList(GState *g, Value *base, uint32_t a, uint32_t c, int n);
+void ljRtVarg(GState *g, Value *base, uint32_t a, uint32_t b);
 int verifyRbo(Proto *p, Rbo *r, char *msg, size_t cap);
 Value ljOpenVmTable(void);
 void ljBuildNatives(Value vm);

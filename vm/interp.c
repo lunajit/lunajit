@@ -495,17 +495,32 @@ void interpMarkRoots(void) {
     gcMarkValue(G.vmTable);
     gcMarkValue(G.optHook);
     gcMarkValue(G.optLog);
+    gcMarkValue(G.jitHook);
     for (int i = 0; i < 10; i++) gcMarkValue(G.intrFns[i]);
     for (Upval *u = G.openupval; u; u = u->next) gcMarkObj(u);
 }
 
-// Returns the RBO entry for a baseline body start, or NULL.
+// The osr pair whose baseline body start is basePc, or -1.  Pairs are strictly
+// ascending in both fields (vm.install), so the scan can stop early.
+static int32_t osrIndex(Rbo *r, uint32_t basePc) {
+    if (!r || !r->osr) return -1;
+    for (uint32_t i = 0; i < r->nosr; i++) {
+        uint32_t b = r->osr[i * 2];
+        if (b == basePc) return (int32_t)i;
+        if (b > basePc) break;
+    }
+    return -1;
+}
+
+// The RBO entry (the preheader) for a baseline body start, or NULL.
 static const uint32_t *osrTarget(Proto *p, uint32_t basePc) {
-    Rbo *r = p->rbo;
-    if (!r || !r->osr) return NULL;
-    for (uint32_t i = 0; i < r->nosr; i += 2)
-        if (r->osr[i] == basePc) return r->code + r->osr[i + 1];
-    return NULL;
+    int32_t i = osrIndex(p->rbo, basePc);
+    return i < 0 ? NULL : p->rbo->code + p->rbo->osr[i * 2 + 1];
+}
+
+// The machine entry for osr pair i, or NULL when that loop stays interpreted.
+static void *osrMc(Rbo *r, int32_t i) {
+    return i < 0 || !r->mosr ? NULL : r->mosr[i];
 }
 
 // Leave RBO at the map-linked baseline pc.  A guard miss keeps the program
@@ -529,6 +544,7 @@ static void rboDeopt(Frame *f, uint32_t rpc) {
         p->rbo = NULL;
         r->prev = p->rboOld;
         p->rboOld = r;
+        p->pflags &= (uint8_t)~PF_NOLATCH;  // a fresh Rbo decides again
         if (p->recompiles < 255) p->recompiles++;
         if (p->recompiles >= 3) p->pflags |= PF_NOOPT;
         else {
@@ -549,8 +565,22 @@ void tierUp(Proto *p, const uint32_t *pc) {
     G.feedback = 0;
     if (G.tierPaused) return;
     if (p->pflags & PF_NOOPT) return;
-    if (p->rbo) return;  // phase 5 has no JIT; already optimized
-    uint32_t at = pc >= p->code && pc < p->code + p->ncode ? (uint32_t)(pc - p->code) : 0;
+    // The triggering pc is an RBO word when the Rbo is installed, a baseline
+    // word otherwise; both are logged through the baseline line table.
+    Rbo *r0 = p->rbo;
+    uintptr_t ad = (uintptr_t)pc;
+    uint32_t at = 0;
+    if (r0 && ad - (uintptr_t)r0->code < (uintptr_t)r0->ncode * sizeof(uint32_t))
+        at = r0->map[(uint32_t)(ad - (uintptr_t)r0->code) / sizeof(uint32_t)] & 0x7FFFFFFFu;
+    else if (ad - (uintptr_t)p->code < (uintptr_t)p->ncode * sizeof(uint32_t))
+        at = (uint32_t)(ad - (uintptr_t)p->code) / sizeof(uint32_t);
+    if (r0) {
+        // Tier 2: the second hot counter expired inside RBO code.  A hook
+        // already running higher on this stack (G.tierBusy) is never
+        // re-entered, exactly like the tier-1 path.
+        if (G.tier >= 2 && !G.tierBusy) ljJitTierUp(p, at);
+        return;
+    }
     volatile unsigned line = p->lines && at < p->ncode ? p->lines[at] : 0;
     if (G.tier < 1) { p->pflags |= PF_NOOPT; G.feedback = 0; return; }
     if (G.tierBusy) return;  // hook is already running higher on this stack
@@ -627,7 +657,11 @@ void tierUp(Proto *p, const uint32_t *pc) {
         return;
     }
     if (G.jitLog) fprintf(stderr, "rbo ok %s:%u\n", p->name ? p->name->data : "?", line);
+    // Tier 2 arms the second counter; below it (or once the Rbo is compiled or
+    // declined) a back-edge has nothing to do, so the LATCH is one test.
     p->hot = G.tier >= 2 ? G.hot2 : (1 << 30);
+    if (G.tier >= 2) p->pflags &= (uint8_t)~PF_NOLATCH;
+    else p->pflags |= PF_NOLATCH;
 }
 
 static LJ_NOINLINE void pushFrameTier(Proto *p, Frame *f, Value *base) {
@@ -637,7 +671,9 @@ static LJ_NOINLINE void pushFrameTier(Proto *p, Frame *f, Value *base) {
     if (p->rbo) {
         Rbo *r = p->rbo;
         if (base + r->framesize > G.stack + LJ_STACK) fail("stack overflow");
-        f->inrbo = 1;
+        // 2 = "in RBO code with a machine entry pending": the dispatcher turns
+        // it into 1 and enters r->mcode (vm/jit.c section 7).
+        f->inrbo = r->mcode ? 2 : 1;
         f->rbo = r;
         f->pc = r->code;
         f->framesize = r->framesize;
@@ -730,6 +766,164 @@ static LJ_INLINE int finishFrame(Value *src, int n, int baseFrames) {
     return 0;
 }
 
+// ---- phase 6: the helpers machine code calls (vm/jit.c section 4) ---------
+
+// The hot helpers above stay file-local (GCC inlines and specializes them for
+// the interpreter, which the tier-0/1 instruction counts depend on) and are
+// reached through these one-line wrappers, which are what vm.rt publishes.
+// concatRange and bitSlow are deliberately absent: exposing them costs the
+// interpreter ten instructions per CAT and one per BIT (GCC drops its .isra
+// clone / reallocates the handler), so machine code calls bitResult (already
+// external) for the int64 result and exits at CAT instead.
+Value ljRtArith(Proto *p, uint32_t i, int kind, Value x, Value y) {
+    return arithSlow(p, i, kind, x, y);
+}
+int ljRtCmp(int op, Value x, Value y) { return cmpSlow(op, x, y); }
+Value ljRtIndex(Value t, Value k) { return getIndex(t, k); }
+void ljRtNewindex(Value t, Value k, Value v) { setIndex(t, k, v); }
+double ljRtMod(double x, double y) { return modDouble(x, y); }
+Value ljRtLen(Value x) { return lenValue(x); }
+Value ljRtGetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key) {
+    return getStrHintSlow(p, hint, i, t, key);
+}
+void ljRtSetStr(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
+    setStrHintSlow(p, hint, i, t, key, v);
+}
+// VARG without feedback: mirrors L_VARG (no allocation, never raises).
+void ljRtVarg(GState *g, Value *base, uint32_t a, uint32_t b) {
+    Frame *f = g->frame;
+    Proto *p = f->cl->p;
+    int nva = (int)(f->base - f->func) - 1 - (int)p->numparams;
+    if (nva < 0) nva = 0;
+    Value *src = f->func + 1 + p->numparams;
+    uint32_t want = b ? b - 1 : (uint32_t)nva;
+    uint32_t n = want < (uint32_t)nva ? want : (uint32_t)nva;
+    for (uint32_t i = 0; i < n; i++) base[a + i] = src[i];
+    if (!b) g->top = base + a + nva;
+    else for (uint32_t i = n; i < want; i++) base[a + i] = NIL;
+}
+
+// FNEW without SAVEPC (the machine-code caller stored Frame.pc first).
+void ljRtFnew(GState *g, Value *base, uint32_t a, Proto *np) {
+    Closure *cl = g->frame->cl;
+    Closure *n = newClosure(np);
+    base[a] = obj(n);  // rooted before findUpval can allocate
+    for (uint32_t j = 0; j < np->nupvals; j++) {
+        int16_t desc = np->uvdesc[j];
+        n->uv[j] = desc >= 0 ? findUpval(base + (uint32_t)desc)
+                             : cl->uv[(uint32_t)(-desc - 1)];
+    }
+}
+
+// FORI: coerce R[a..a+2] in place, R[a+3] = the visible index, 1 if it runs.
+int ljRtFori(Value *base, uint32_t a) {
+    double init = toNum(base[a], "'for' initial value must be a number");
+    double limit = toNum(base[a + 1], "'for' limit must be a number");
+    double step = toNum(base[a + 2], "'for' step must be a number");
+    base[a] = num(init);
+    base[a + 1] = num(limit);
+    base[a + 2] = num(step);
+    int run = step > 0 ? init <= limit : init >= limit;
+    if (run) base[a + 3] = num(init);
+    return run;
+}
+
+// UNM for a non-number operand (the isNum sign flip is the template's job).
+Value ljRtUnm(Value x) {
+    double v;
+    if (coerce(x, &v)) return arithResult(x, x, -1, -v);
+    return metaBin(MM_UNM, x, x, "attempt to negate a non-number");
+}
+
+// SETLIST with b != 0: checkTab + tabSetList, exactly like L_SETLIST.
+void ljRtSetList(GState *g, Value *base, uint32_t a, uint32_t c, int n) {
+    Proto *p = g->frame->cl->p;
+    uint32_t start = (uint32_t)asNum(p->k[c]);
+    Table *t = checkTab(base[a], "SETLIST expects a table");
+    tabSetList(t, start, base + a + 1, n, 1);
+}
+
+// Resume the top frame in the interpreter and run it to completion.
+int ljRtResumeTop(GState *g) {
+    Frame *f = g->frame;
+    if (f->inrbo && f->rbo) g->top = f->base + f->rbo->framesize;
+    return interpLoop(g->nframes - 1);
+}
+
+// Push a compiled callee's frame and return its machine entry, or NULL (and
+// no frame) when base[a] is not a closure with mcode.
+void *ljRtCallPrep(GState *g, Value *base, int a, int b, int c) {
+    Value fn = base[a];
+    if (!isKind(fn, O_CLO)) return NULL;
+    Proto *p = ((Closure *)asObj(fn))->p;
+    if (!p->rbo || !p->rbo->mcode) return NULL;
+    int nargs = b ? b - 1 : (int)(g->top - (base + a + 1));
+    pushFrame((Closure *)asObj(fn), base + a, nargs, c ? (int32_t)c - 1 : -1);
+    Frame *f = g->frame;
+    // p->rbo implies !PF_NOOPT, so pushFrameTier armed the frame; mcode is
+    // never cleared, so the entry is there.
+    if (!f->inrbo) fail("jit: prepared a frame without RBO");
+    return f->rbo->mcode;
+}
+
+// Complete a call whose callee returned `status` (its eax): -1 resumes the
+// frame in the interpreter (which pops it), otherwise pop it here; then apply
+// the CALL's c result convention at base[a].
+int ljRtCallPost(GState *g, Value *base, int a, int c, int status) {
+    Value *func = base + a;
+    int n;
+    if (status < 0) {
+        n = ljRtResumeTop(g);
+    } else {
+        n = status;
+        g->nframes--;
+        g->frame = &g->frames[g->nframes - 1];
+    }
+    if (c) {
+        for (int i = n; i < c - 1; i++) func[i] = NIL;
+        g->top = base + g->frame->framesize;
+    } else {
+        g->top = func + n;
+    }
+    return n;
+}
+
+// Full CALL semantics for machine code: everything that is not a compiled
+// closure, plus b = 0 and varargs, exactly like the interpreter's CALL.
+int ljRtCall(GState *g, Value *base, int a, int b, int c) {
+    Value fn = base[a];
+    Value *func = base + a;
+    int nargs = b ? b - 1 : (int)(g->top - (func + 1));
+    int32_t want = c ? (int32_t)c - 1 : -1;
+    int n;
+    if (isKind(fn, O_CLO)) {
+        pushFrame((Closure *)asObj(fn), func, nargs, want);
+        n = interpLoop(g->nframes - 1);  // results at func, padded to want
+    } else {
+        int cap = (int)(g->stack + LJ_STACK - func);
+        if (cap < 0) cap = 0;
+        Value *argEnd = func + 1 + nargs;
+        Value *newTop = base + g->frame->framesize;
+        if (argEnd > newTop) newTop = argEnd;
+        g->top = newTop;
+        int got;
+        if (isKind(fn, O_NAT)) {
+            g->nativeRetCap = cap;
+            got = ((Native *)asObj(fn))->fn(func + 1, nargs, func);
+        } else {
+            got = callBound(fn, func + 1, nargs, func, want, cap);
+        }
+        n = got < 0 ? 0 : got;
+    }
+    if (c) {
+        for (int i = n; i < c - 1; i++) func[i] = NIL;
+        g->top = base + g->frame->framesize;
+    } else {
+        g->top = func + n;
+    }
+    return n;
+}
+
 int interpLoop(int baseFrames) {
     static void *disp[256] = {
         [OP__MAX ... 255] = &&L_BAD,
@@ -743,6 +937,72 @@ int interpLoop(int baseFrames) {
     Proto *p = cl->p;
     Value *base = f->base;
     const uint32_t *pc = f->pc;
+
+// Machine code entry (vm/jit.c sections 5 and 7): run the body at addr and
+// turn its eax into the interpreter's next state.  A return finishes the frame
+// exactly as finishFrame does; an exit resumes at Frame.pc.
+#define JIT_ENTER(addr) do { \
+    int st_ = ljRtEnter((addr), base); \
+    if (st_ >= 0) { \
+        if (finishFrame(f->func, st_, baseFrames)) return st_; \
+        f = G.frame; cl = f->cl; p = cl->p; base = f->base; pc = f->pc + 1; \
+    } else { \
+        pc = f->pc; \
+    } \
+} while (0)
+// A frame pushed with a machine entry pending (inrbo == 2) starts compiled.
+#define JIT_FRAME_ENTER() do { \
+    if (__builtin_expect(f->inrbo == 2, 0)) { f->inrbo = 1; JIT_ENTER(f->rbo->mcode); } \
+} while (0)
+// The second hot counter expired inside RBO code: compile, then enter the
+// machine entry of the loop this back-edge returns to.  map[target] is the
+// baseline body start that keys the osr pair; mosr holds the preheader's
+// machine address (vm/jit.c section 7).
+#define LATCH_JIT(targetExpr) do { \
+    Rbo *r_ = p->rbo; \
+    tierUp(p, pc - 1); \
+    if (r_->mcode) { \
+        uint32_t bpc_ = r_->map[(uint32_t)((targetExpr) - r_->code)] & 0x7FFFFFFFu; \
+        void *jm_ = osrMc(r_, osrIndex(r_, bpc_)); \
+        if (jm_) { f->inrbo = 1; JIT_ENTER(jm_); NEXT(); } \
+    } \
+} while (0)
+// Baseline back-edge: OSR into the installed Rbo, machine code first; with no
+// Rbo yet, count down and try to install one, then retry the lookup.
+#define LATCH_OSR(targetExpr) do { \
+    Rbo *r_ = p->rbo; \
+    uint32_t bpc_ = (uint32_t)((targetExpr) - p->code); \
+    if (r_) { \
+        const uint32_t *o_ = osrTarget(p, bpc_); \
+        if (o_) { \
+            f->inrbo = 1; f->rbo = r_; f->pc = o_; G.top = base + r_->framesize; \
+            void *jm_ = osrMc(r_, osrIndex(r_, bpc_)); \
+            if (jm_) { JIT_ENTER(jm_); NEXT(); } \
+            pc = o_; NEXT(); \
+        } \
+        int32_t h_ = --p->hot; \
+        if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
+        if (h_ <= 0) tierUp(p, pc - 1); \
+    } else { \
+        int32_t h_ = --p->hot; \
+        if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
+        if (h_ <= 0) { \
+            tierUp(p, pc - 1); \
+            r_ = p->rbo; \
+            if (r_) { \
+                const uint32_t *o_ = osrTarget(p, bpc_); \
+                if (o_) { \
+                    f->inrbo = 1; f->rbo = r_; f->pc = o_; G.top = base + r_->framesize; \
+                    void *jm_ = osrMc(r_, osrIndex(r_, bpc_)); \
+                    if (jm_) { JIT_ENTER(jm_); NEXT(); } \
+                    pc = o_; NEXT(); \
+                } \
+            } \
+        } \
+    } \
+} while (0)
+
+    JIT_FRAME_ENTER();
 
     for (;;) {
     uint32_t ins;
@@ -772,30 +1032,15 @@ int interpLoop(int baseFrames) {
                if (((j_ >> 8) & 0xFF) == 0) \
                    pc += 1 + (int32_t)(j_ >> 16) - 0x8000; } \
         NEXT(); } while (0)
-// At a back-edge: enter RBO if one is installed for the taken body start;
-// otherwise count down and try to install one, then retry the OSR lookup.
+// At a back-edge.  PF_NOOPT and PF_NOLATCH mean "nothing to do" and are the
+// common case, so this is one test to the join at tiers 0 and 1; only tier 2
+// (counter armed) and the transient baseline-with-Rbo OSR state enter the body.
 #define LATCH(targetExpr) do { \
-    if (!(p->pflags & PF_NOOPT)) { \
-        Rbo *r_ = p->rbo; \
-        if (!r_) { \
-            int32_t h_ = --p->hot; \
-            if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
-            if (h_ <= 0) { \
-                tierUp(p, pc - 1); \
-                r_ = p->rbo; \
-                if (r_ && !f->inrbo) { \
-                    const uint32_t *o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
-                    if (o_) { f->inrbo = 1; f->rbo = r_; f->pc = o_; \
-                              G.top = base + r_->framesize; pc = o_; NEXT(); } \
-                } \
-            } \
-        } else if (!f->inrbo) { \
-            const uint32_t *o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
-            if (o_) { f->inrbo = 1; f->rbo = r_; f->pc = o_; \
-                      G.top = base + r_->framesize; pc = o_; NEXT(); } \
-            int32_t h_ = --p->hot; \
-            if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
-            if (h_ <= 0) tierUp(p, pc - 1); \
+    if (__builtin_expect(!(p->pflags & (PF_NOOPT | PF_NOLATCH)), 0)) { \
+        if (f->inrbo) { \
+            if (__builtin_expect(--p->hot <= 0, 0)) LATCH_JIT(targetExpr); \
+        } else { \
+            LATCH_OSR(targetExpr); \
         } \
     } \
 } while (0)
@@ -1321,6 +1566,7 @@ doCall: {
         p = cl->p;
         base = f->base;
         pc = f->pc;
+        JIT_FRAME_ENTER();
         continue;
     }
     // A native writes at R[ca..]; its argument list (b=0 may pass framesize)
@@ -1376,6 +1622,7 @@ L_CALLT: {
         p = cl->p;
         base = f->base;
         pc = f->pc;
+        JIT_FRAME_ENTER();
         continue;
     }
     int cap = (int)(G.stack + LJ_STACK - func);
