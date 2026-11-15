@@ -298,6 +298,21 @@ test.it("a body with only guards is not installed at all", function()
 	test.equal(out:gsub("\n$", ""), "5000050000")
 	test.equal(has(err, "no gain"), true, err)
 	test.equal(has(err, "rbo ok"), false, err)
+	-- The same body must be silent when tier logging is off: the decline
+	-- reason travels to the C `rbo fail` line, which is LJ_JITLOG-gated.
+	local code2, out2, err2 = vm.run(src, { LJ_TIER = "1", LJ_HOT = "10" })
+	test.equal(code2, 0, err2)
+	test.equal(out2:gsub("\n$", ""), "5000050000")
+	test.equal(err2, "", "declining a proto must not write stderr: " .. err2)
+end)
+
+test.it("a successful install is silent without LJ_JITLOG", function()
+	local err = select(3, vm.run([[
+		local s = 0
+		for i = 1, 1e5 do s = s + i end
+		print(s)
+	]], { LJ_TIER = "1", LJ_HOT = "10" }))
+	test.equal(err, "", "installing RBO must not write stderr: " .. err)
 end)
 
 test.it("a closure writing a captured register through a call is not miscompiled", function()
