@@ -267,7 +267,11 @@ function M.insertSpecGuards(d)
 			for _, r in ipairs(regs) do
 				if o.pre[r] ~= T_NUM then
 					local L = inLoop(i)
-					if not L or not hoistable(list, r, L) then goto continue end
+					if L then
+						if not hoistable(list, r, L) and not d.jit then goto continue end
+					elseif not d.jit then
+						goto continue
+					end
 					local pos, def = i, nil
 					for j = i - 1, blockStart, -1 do
 						if writesReg(list[j], r) then def = j break end
@@ -288,6 +292,13 @@ function M.insertSpecGuards(d)
 						if not (first.spec.flags.pairjmp or first.spec.flags.term) and blockStart < i then
 							pos, bpc = blockStart + 1, first.bpc + 1
 						end
+					end
+					-- A hint guard must stay adjacent to its load (emit
+					-- selfcheck); step over it and keep the map on the same
+					-- baseline instruction.
+					while list[pos] and list[pos].role == "hint" do
+						pos = pos + 1
+						bpc = list[pos - 1].bpc
 					end
 					local e = reqs[pos]
 					if not e then
@@ -441,9 +452,14 @@ local function transfer(d, o, pre, nxt, idx)
 		edge(o.target, out)
 		edge(nxt, copy(pre, fs))
 	elseif o.spec.flags.pairjmp then
-		-- The compare enters its JMP or skips it; the JMP word itself never
-		-- runs after a compare, so both edges leave the compare directly.
-		edge(o.target, out)
+		-- The compare enters its following JMP or skips both words; the JMP
+		-- itself never runs, so both edges leave the compare directly.
+		if d.jit then
+			local j = d.byIndex[idx[o] + 1]
+			edge(j and j.target, out)
+		else
+			edge(o.target, out)
+		end
 		edge(d.byIndex[idx[o] + 2], out)
 	else
 		edge(nxt, out)

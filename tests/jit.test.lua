@@ -291,3 +291,27 @@ test.it("pairs, ipairs, custom and polymorphic iterators agree", function()
 	]])
 	test.equal(has(err, "jit ok"), true, err)
 end)
+
+test.it("numeric and receiver guards deopt with the interpreter's errors", function()
+	local src = [[
+		local function fib(n)
+			if n < 2 then return n end
+			return fib(n - 1) + fib(n - 2)
+		end
+		local warm = fib(18)
+		local ok, msg = pcall(fib, "x")
+		local after = fib(12)
+		local t = { v = 7 }
+		local function getv() return t.v end
+		local s = 0
+		for i = 1, 4000 do s = s + getv() end
+		local old = t
+		t = 5
+		local ok2, msg2 = pcall(getv)
+		t = old
+		print(warm, ok, tostring(msg), after, s, ok2, tostring(msg2), getv())
+	]]
+	local out, err = jit(src)
+	test.equal(out, base(src))
+	test.equal(has(err, "jit ok"), true, err)
+end)

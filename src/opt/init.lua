@@ -42,6 +42,7 @@ end
 local function optimize(vm, fn)
 	local d = decode.decode(vm, fn)
 	if d.ncode == 0 then return false, "empty proto" end
+	d.jit = vm.jit == true
 	types.run(d)
 	hoist.run(d)
 	types.analyze(d)

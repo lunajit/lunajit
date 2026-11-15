@@ -1185,7 +1185,7 @@ local function pickCache()
 		J.cacheOf[r] = x64["xmm" .. (5 + i)]
 	end
 end
-local function prologue()
+local function prologue(check)
 	local a = J.a
 	local L = J.L
 	a:push(rbx); a:push(r14)
@@ -1193,6 +1193,12 @@ local function prologue()
 	a:sub(rsp, J.frame)
 	a:mov(rax, mem(r14, L["Frame.rbo"])); a:mov(rax, mem(rax, L["Rbo.code"]))
 	a:mov(mem(rsp, S_CODE), rax)
+	if check ~= false then
+		local ok = newLabel("dep")
+		a:mov(rax, mem(r12, gl("nframes"))); a:cmp(rax, 4096); a:jb(ok)
+		savec(0); a:mov(rax, -1); a:jmp(J.epi)
+		bind(ok)
+	end
 	a:mov(rax, mem(r14, L["Frame.cl"])); a:mov(rax, mem(rax, L["Closure.p"]))
 	a:mov(mem(rsp, S_PROTO), rax)
 	a:mov(rax, mem(rax, L["Proto.k"])); a:mov(mem(rsp, S_K), rax)
@@ -1207,9 +1213,6 @@ local function prologue()
 	for _, c in ipairs(consts) do
 		a:mov(rax, lay(c[2])); a:mov(mem(rsp, c[1]), rax)
 	end
-	for i = 1, #J.cache do
-		a:movsd(x64["xmm" .. (5 + i)], mem(rsp, S_XMM + 8 * (i - 1)))
-	end
 	for i, reg in ipairs(J.cache) do
 		a:movsd(x64["xmm" .. (5 + i)], mem(rbx, 8 * reg))
 	end
@@ -1217,9 +1220,6 @@ end
 local function epilogue()
 	local a = J.a
 	bind(J.epi)
-	for i = 1, #J.cache do
-		a:movsd(x64["xmm" .. (5 + i)], mem(rsp, S_XMM + 8 * (i - 1)))
-	end
 	a:add(rsp, J.frame)
 	if J.usesXk then a:pop(r13) end
 	a:pop(r14); a:pop(rbx)
@@ -1241,7 +1241,7 @@ local function compileOne(vm, fn)
 		if o.name == "GVAL" or o.name == "GFUN" or o.name == "GCT" then J.usesXk = true break end
 	end
 	-- Entry rsp is 8 mod 16; leave it 0 mod 16 at calls for the SysV ABI.
-	J.frame = math.ceil((S_XMM + 8 * #J.cache) / 16) * 16 + 16 + (J.usesXk and 0 or 8)
+	J.frame = math.ceil(S_XMM / 16) * 16 + 16 + (J.usesXk and 0 or 8)
 	J.epi = newLabel("epi")
 	J.gprRbx, J.gprFrame = J.frame - 16, J.frame - 8
 	prologue()
@@ -1258,7 +1258,7 @@ local function compileOne(vm, fn)
 		if target then
 			local stub = newLabel("osr" .. i)
 			bind(stub)
-			prologue()
+			prologue(false)
 			J.a:jmp(target)
 			offsets[#offsets + 1] = J.a:labelPos(stub)
 		else
