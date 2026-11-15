@@ -43,7 +43,7 @@ static inline uint32_t typeBit(Value v) {
     return 0;
 }
 
-static inline void recordType(Proto *p, uint32_t i, Value v) {
+static inline void recordTypeIndex(Proto *p, uint32_t i, Value v) {
     if (!G.feedback) return;
     if (p->pflags & PF_NOOPT) return;
     if (G.frame && G.frame->inrbo) return;  // feedback belongs to baseline pcs
@@ -53,16 +53,6 @@ static inline void recordType(Proto *p, uint32_t i, Value v) {
     if (!(h & bit)) *hp = h | bit;
 }
 
-static inline void callSite(Proto *p, uint32_t i, Value fn) {
-    if (!G.feedback) return;
-    if (p->pflags & PF_NOOPT || !p->cfb) return;
-    if (G.frame && G.frame->inrbo) return;
-    uint32_t ci = p->hint[i] & 0xFFFFFFu;
-    if (ci < p->ncallsites) {
-        Value prev = p->cfb[ci];
-        if (prev != fn) p->cfb[ci] = isNil(prev) ? fn : FALSE;
-    }
-}
 
 // arithResult/bitResult index: ADD, SUB, MUL, DIV, IDIV, MOD, POW.
 enum { A_ADD, A_SUB, A_MUL, A_DIV, A_IDIV, A_MOD, A_POW };
@@ -350,20 +340,20 @@ static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Va
                 if (n->key == key && !isNil(n->val))
                     hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
             }
-            recordType(p, i, v);
+            recordTypeIndex(p, i, v);
             return v;
         }
         // One-level __index table, the instance -> class shape.
         Value mm = getmeta(t, MM_INDEX);
-        if (isNil(mm)) { recordType(p, i, NIL); return NIL; }
+        if (isNil(mm)) { recordTypeIndex(p, i, NIL); return NIL; }
         if (isKind(mm, O_TAB)) {
             Table *it = (Table *)asObj(mm);
             v = tabGetRaw(it, key);
-            if (!isNil(v) || !it->meta) { recordType(p, i, v); return v; }
+            if (!isNil(v) || !it->meta) { recordTypeIndex(p, i, v); return v; }
         }
         if (isKind(mm, O_CLO) || isKind(mm, O_NAT) || isKind(mm, O_FFN)) {
             v = call1(mm, t, key);
-            recordType(p, i, v);
+            recordTypeIndex(p, i, v);
             return v;
         }
     }
@@ -376,7 +366,7 @@ static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Va
                 hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
         }
     }
-    recordType(p, i, v);
+    recordTypeIndex(p, i, v);
     return v;
 }
 
@@ -388,7 +378,7 @@ static LJ_INLINE Value getStrHint(Proto *p, uint32_t *hint, uint32_t i, Value t,
         if (slot && tab->node && slot - 1 <= tab->hmask) {
             Node *n = &tab->node[slot - 1];
             if (n->key == key && !isNil(n->val)) {
-                recordType(p, i, n->val);
+                recordTypeIndex(p, i, n->val);
                 return n->val;
             }
         }
@@ -453,6 +443,34 @@ static LJ_INLINE void setStrHint(Proto *p, uint32_t *hint, uint32_t i, Value t, 
     setStrHintSlow(p, hint, i, t, key, v);
 }
 
+static LJ_NOINLINE void recordTypeAt(Proto *p, const uint32_t *at, Value v) {
+    if (p->pflags & PF_NOOPT) return;
+    Frame *fr = G.frame;
+    if (fr && fr->inrbo) return;
+    uint32_t i = (uint32_t)(at - p->code);
+    uint32_t bit = typeBit(v) << 24;
+    if (!bit) return;
+    uint32_t *hp = &p->hint[i], h = *hp;
+    if (!(h & bit)) *hp = h | bit;
+}
+#define recordType(p, at, v) do { \
+    if (__builtin_expect(G.feedback, 0)) recordTypeAt((p), (at), (v)); \
+} while (0)
+
+static LJ_NOINLINE void callSiteAt(Proto *p, const uint32_t *at, Value fn) {
+    if (p->pflags & PF_NOOPT || !p->cfb) return;
+    Frame *fr = G.frame;
+    if (fr && fr->inrbo) return;
+    uint32_t ci = p->hint[(uint32_t)(at - p->code)] & 0xFFFFFFu;
+    if (ci < p->ncallsites) {
+        Value prev = p->cfb[ci];
+        if (prev != fn) p->cfb[ci] = isNil(prev) ? fn : FALSE;
+    }
+}
+#define callSite(p, at, fn) do { \
+    if (__builtin_expect(G.feedback, 0)) callSiteAt((p), (at), (fn)); \
+} while (0)
+
 void interpMarkRoots(void) {
     // Scan every live frame's window: G.top can sit below a caller's end.
     Value *end = G.top;
@@ -496,7 +514,6 @@ static void rboDeopt(Frame *f, uint32_t rpc) {
     f->pc = p->code + bpc;
     f->inrbo = 0;
     f->rbo = NULL;
-    f->resume = NULL;
     G.top = f->base + p->framesize;
     r->deopts++;
     if (G.jitLog) {
@@ -631,8 +648,7 @@ static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nre
     f->func = func;
     f->nres = nres;
     f->inrbo = 0;
-    f->rbo = NULL;
-    f->resume = NULL;
+    f->framesize = fsz;
     G.frame = f;
     G.top = base + fsz;
 
@@ -677,7 +693,7 @@ static LJ_INLINE int finishFrame(Value *src, int n, int baseFrames) {
     }
     Frame *caller = &G.frames[G.nframes - 1];
     G.frame = caller;
-    uint32_t cfsz = caller->inrbo && caller->rbo ? caller->rbo->framesize : caller->cl->p->framesize;
+    uint32_t cfsz = caller->framesize;
     if (want >= 0) {
         for (int i = n; i < want; i++) func[i] = NIL;
         G.top = caller->base + cfsz;
@@ -690,8 +706,7 @@ static LJ_INLINE int finishFrame(Value *src, int n, int baseFrames) {
         (int)(caller->pc - caller->cl->p->code) >= 0) {
         uint32_t ins = *caller->pc;
         if ((ins & 0xFF) == OP_CALL && ((ins >> 24) & 0xFF) == 2)
-            recordType(caller->cl->p, (uint32_t)(caller->pc - caller->cl->p->code),
-                       func[0]);
+            recordType(caller->cl->p, caller->pc, func[0]);
     }
     return 0;
 }
@@ -712,17 +727,17 @@ int interpLoop(int baseFrames) {
 
     for (;;) {
     uint32_t ins;
-    uint32_t a, d_;
+    uint32_t a;
     int ca, cnargs;
     int32_t cwant;
 
 #define R(n) (base[(n)])
-#define FSZ() (f->inrbo && f->rbo ? f->rbo->framesize : p->framesize)
-#define SAVEPC() do { if (f->inrbo) f->resume = pc - 1; \
-                       else f->pc = pc - 1; } while (0)
-#define RESUME() (f->inrbo ? (f->resume ? f->resume + 1 : f->rbo->code) : f->pc + 1)
-#define NEXT() do { ins = *pc++; a = (ins >> 8) & 0xFF; d_ = ins >> 16; \
+#define FSZ() (f->framesize)
+#define SAVEPC() (f->pc = pc - 1)
+#define RESUME() (f->pc + 1)
+#define NEXT() do { ins = *pc++; a = (ins >> 8) & 0xFF; \
                     goto *disp[ins & 0xFF]; } while (0)
+#define d_ (ins >> 16)
 #define BREG ((ins >> 16) & 0xFF)
 #define CREG ((ins >> 24) & 0xFF)
 #define HINT() (f->inrbo ? RBOPC() : (uint32_t)((pc - 1) - p->code))
@@ -741,19 +756,21 @@ int interpLoop(int baseFrames) {
 // At a back-edge: enter RBO if one is installed for the taken body start;
 // otherwise count down and try to install one, then retry the OSR lookup.
 #define LATCH(targetExpr) do { \
-    if (!f->inrbo && G.tier && !(p->pflags & PF_NOOPT)) { \
-        const uint32_t *o_ = NULL; \
-        if (p->rbo) o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
-        if (!o_) { \
-            int32_t h_ = --p->hot; \
-            if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
-            if (h_ <= 0) { \
-                tierUp(p, pc - 1); \
-                if (p->rbo) o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
+    if (!(p->pflags & PF_NOOPT)) { \
+        if (G.tier && !f->inrbo) { \
+            const uint32_t *o_ = NULL; \
+            if (p->rbo) \
+                o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
+            if (!o_) { \
+                int32_t h_ = --p->hot; \
+                if (h_ <= LJ_FEEDBACK_WINDOW) G.feedback = 1; \
+                if (h_ <= 0) tierUp(p, pc - 1); \
+                if (p->rbo) \
+                    o_ = osrTarget(p, (uint32_t)((targetExpr) - p->code)); \
             } \
+            if (o_) { f->inrbo = 1; f->rbo = p->rbo; f->pc = o_; \
+                      G.top = base + f->rbo->framesize; pc = o_; NEXT(); } \
         } \
-        if (o_) { f->inrbo = 1; f->rbo = p->rbo; f->pc = o_; f->resume = NULL; \
-                  G.top = base + f->rbo->framesize; pc = o_; NEXT(); } \
     } \
 } while (0)
 #define ARITH_VV(mm, kind, expr) do { \
@@ -820,7 +837,6 @@ int interpLoop(int baseFrames) {
 
     ins = *pc++;
     a = (ins >> 8) & 0xFF;
-    d_ = ins >> 16;
     goto *disp[ins & 0xFF];
 
 L_BAD:
@@ -980,7 +996,7 @@ L_FORL: {
     double limit = asNum(R(a + 1));
     R(a) = num(idx);
     int run = (step > 0) ? (idx <= limit) : (idx >= limit);
-    if (run) {
+    if (__builtin_expect(run, 1)) {
         R(a + 3) = num(idx);
         LATCH(pc + ((int32_t)d_ - 0x8000));
         pc += (int32_t)d_ - 0x8000;
@@ -1016,7 +1032,7 @@ L_ITERC: {
     ca = (int)a;
     cnargs = 2;
     cwant = (int32_t)((ins >> 16) & 0xFF) - 1;
-    callSite(p, HINT(), R(ca));
+    callSite(p, pc - 1, R(ca));
     goto doCall;
 }
 L_ITERL: {
@@ -1051,7 +1067,7 @@ L_TGETV: {
     Value t = R(BREG), k = R(CREG);
     SAVEPC();
     R(a) = getIndex(t, k);
-    recordType(p, HINT(), R(a));
+    recordType(p, pc - 1, R(a));
     NEXT();
 }
 L_TGETS: {
@@ -1062,7 +1078,7 @@ L_TGETS: {
 L_TGETI: {
     SAVEPC();
     R(a) = getIndex(R(BREG), num((double)CREG));
-    recordType(p, HINT(), R(a));
+    recordType(p, pc - 1, R(a));
     NEXT();
 }
 L_TSETV: {
@@ -1219,7 +1235,7 @@ L_UGET: {
     Upval *u = cl->uv[d_];
     Value v = *u->v;
     R(a) = v;
-    recordType(p, HINT(), v);
+    recordType(p, pc - 1, v);
     NEXT();
 }
 L_USET: {
@@ -1248,7 +1264,7 @@ L_CALL: {
     cnargs = ((ins >> 16) & 0xFF) ? (int)((ins >> 16) & 0xFF) - 1
                                   : (int)(G.top - (base + a + 1));
     cwant = ((ins >> 24) & 0xFF) ? (int32_t)((ins >> 24) & 0xFF) - 1 : -1;
-    callSite(p, HINT(), R(ca));
+    callSite(p, pc - 1, R(ca));
     goto doCall;
 }
 
@@ -1284,12 +1300,12 @@ doCall: {
         G.top = base + ca + got;
         if ((ins & 0xFF) == OP_ITERL) { /* unreachable */ }
         if ((ins & 0xFF) == OP_CALL && got > 0)
-            recordType(p, HINT(), base[ca]);
+            recordType(p, pc - 1, base[ca]);
     } else {
         for (int i = got; i < cwant; i++) base[ca + i] = NIL;
         G.top = base + FSZ();
         if ((ins & 0xFF) == OP_CALL && cwant == 1)
-            recordType(p, HINT(), base[ca]);
+            recordType(p, pc - 1, base[ca]);
     }
     NEXT();
 }
@@ -1302,7 +1318,7 @@ L_CALLT: {
     Value *func = f->func;
     Value *oldbase = base;
     int olda = (int)a;
-    callSite(p, HINT(), fn);
+    callSite(p, pc - 1, fn);
     closeAt(base);
     G.nframes--;
     G.frame = G.nframes ? &G.frames[G.nframes - 1] : NULL;
@@ -1384,7 +1400,7 @@ L_VARG: {
     uint32_t n = want < (uint32_t)nva ? want : (uint32_t)nva;
     for (uint32_t i = 0; i < n; i++) {
         R(a + i) = src[i];
-        recordType(p, HINT(), src[i]);
+        recordType(p, pc - 1, src[i]);
     }
     if (!((ins >> 16) & 0xFF)) {
         G.top = base + a + nva;
@@ -1438,7 +1454,7 @@ L_ITERN: {
         R(a) = key;
         R(a + 1) = val;
         R(a - 1) = num((double)nextctrl);
-        recordType(p, HINT(), val);
+        recordType(p, pc - 1, val);
     } else {
         R(a) = NIL;
         R(a + 1) = NIL;
@@ -1460,7 +1476,7 @@ L_ITERI: {
         R(a) = num(i);
         R(a + 1) = v;
         R(a - 1) = num(i);
-        recordType(p, HINT(), v);
+        recordType(p, pc - 1, v);
     }
     NEXT();
 }

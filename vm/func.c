@@ -36,8 +36,8 @@ void callDepthLeave(void) {
 }
 
 static const uint32_t *framePc(Frame *f) {
-    if (!f->inrbo || !f->rbo) return f->pc;
-    uint32_t rp = f->resume ? (uint32_t)(f->resume - f->rbo->code) : 0;
+    if (!f->inrbo || !f->rbo || !f->pc) return f->pc;
+    uint32_t rp = (uint32_t)(f->pc - f->rbo->code);
     return f->cl->p->code + (f->rbo->map[rp] & 0x7FFFFFFFu);
 }
 

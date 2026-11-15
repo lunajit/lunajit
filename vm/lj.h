@@ -268,8 +268,8 @@ typedef struct Frame {
     Value *func;
     int32_t nres;      // requested results; -1 = all
     uint8_t inrbo;
+    uint32_t framesize; // effective register file for this frame
     struct Rbo *rbo;   // the RBO this frame executes while inrbo; may be retired
-    const uint32_t *resume;  // RBO pc just past the pending call
 } Frame;
 
 typedef struct GState {
