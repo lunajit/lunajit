@@ -183,10 +183,6 @@ static int callRec(Value fn, Value *args, int nargs, Value *ret, int nres, int c
         int r = ffiCall((FFun *)asObj(fn), args, nargs, nres == 0 ? NULL : ret);
         return nres == 0 ? 0 : r;
     }
-    if (isKind(fn, O_CT)) {
-        // A ctype is callable through its shared metatable's __call.
-        return callMeta(fn, args, nargs, ret, nres, cap, hops);
-    }
     return callMeta(fn, args, nargs, ret, nres, cap, hops);
 }
 

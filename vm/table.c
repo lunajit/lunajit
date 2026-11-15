@@ -29,6 +29,22 @@ static Value *allocArray(uint32_t cap) {
     return arr;
 }
 
+// Grow the array part to hold `need` (the callers check need > t->acap),
+// doubling from the current capacity.
+static inline __attribute__((always_inline)) void arrayReserve(Table *t, uint32_t need) {
+    uint32_t cap = t->acap ? t->acap : 1;
+    while (cap < need) {
+        if (cap > UINT32_MAX / 2) fail("table too large");
+        cap *= 2;
+    }
+    Value *arr = realloc(t->arr, (size_t)cap * sizeof(Value));
+    if (!arr) fail("out of memory");
+    gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
+    if (!t->acap) gcSideOwnerAdd(t);
+    t->arr = arr;
+    t->acap = cap;
+}
+
 Table *newTable(void) {
     Table *t = gcAlloc(sizeof(Table), O_TAB);
     t->tflags = t->mmabsent = 0;
@@ -69,11 +85,10 @@ Value tabGet(Table *t, Value k) {
 
 static bool tabHas(Table *t, Value k) {
     uint32_t ai;
-    if (arrayKey(k, &ai)) {
-        if (ai <= t->asize) return true;
-        if (!t->node || isNil(k)) return false;
-        return !isNil(findNode(t->node, t->hmask, normKey(k))->key);
-    }
+    // An in-range integer key counts as present even over a hole: sealed
+    // tables reject only *new* fields, and the hole is still part of the key
+    // space the array border reserves.
+    if (arrayKey(k, &ai) && ai <= t->asize) return true;
     if (!t->node || isNil(k)) return false;
     return !isNil(findNode(t->node, t->hmask, normKey(k))->key);
 }
@@ -108,19 +123,7 @@ void tabSet(Table *t, Value key, Value v) {
             }
         }
         if (ai == t->asize + 1 && !isNil(v)) {
-            if (ai > t->acap) {
-                uint32_t cap = t->acap ? t->acap : 1;
-                while (cap < ai) {
-                    if (cap > UINT32_MAX / 2) fail("table too large");
-                    cap *= 2;
-                }
-                Value *arr = realloc(t->arr, (size_t)cap * sizeof(Value));
-                if (!arr) fail("out of memory");
-                gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
-                if (!t->acap) gcSideOwnerAdd(t);
-                t->arr = arr;
-                t->acap = cap;
-            }
+            if (ai > t->acap) arrayReserve(t, ai);
             tableStore(t, &t->arr[ai - 1], v);
             t->asize = ai;
             return;
@@ -174,19 +177,7 @@ void tabSetList(Table *t, uint32_t start, const Value *src, int n, int stride) {
     if (start < 1) fail("bad SETLIST start index");
     uint64_t lastIdx = (uint64_t)start + count - 1;
     if (lastIdx > UINT32_MAX) fail("table too large");
-    if (lastIdx > t->acap) {
-        uint32_t cap = t->acap ? t->acap : 1;
-        while (cap < lastIdx) {
-            if (cap > UINT32_MAX / 2) fail("table too large");
-            cap *= 2;
-        }
-        Value *arr = realloc(t->arr, (size_t)cap * sizeof(Value));
-        if (!arr) fail("out of memory");
-        gcSideRealloc((size_t)t->acap * sizeof(Value), (size_t)cap * sizeof(Value));
-        if (!t->acap) gcSideOwnerAdd(t);
-        t->arr = arr;
-        t->acap = cap;
-    }
+    if (lastIdx > t->acap) arrayReserve(t, (uint32_t)lastIdx);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t idx = start + i;   // 1-based index
         tableStore(t, &t->arr[idx - 1], src[i * stride]);

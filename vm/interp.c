@@ -800,30 +800,13 @@ int interpLoop(int baseFrames) {
         } \
     } \
 } while (0)
-#define ARITH_VV(mm, kind, expr) do { \
-        Value x_ = R(BREG), y_ = R(CREG); \
+#define ARITH(kind, expr, X, Y) do { \
+        Value x_ = (X), y_ = (Y); \
         if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
         else { SAVEPC(); R(a) = arithSlow(p, HINT(), kind, x_, y_); } \
         NEXT(); } while (0)
-#define ARITH_VK(mm, kind, expr) do { \
-        Value x_ = R(BREG), y_ = p->k[CREG]; \
-        if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
-        else { SAVEPC(); R(a) = arithSlow(p, HINT(), kind, x_, y_); } \
-        NEXT(); } while (0)
-#define ARITH_KV(mm, kind, expr) do { \
-        Value x_ = p->k[BREG], y_ = R(CREG); \
-        if (isNum(x_) && isNum(y_)) R(a) = num(expr); \
-        else { SAVEPC(); R(a) = arithSlow(p, HINT(), kind, x_, y_); } \
-        NEXT(); } while (0)
-#define BIT_VV(op, expr) do { \
-        Value x_ = R(BREG), y_ = R(CREG); \
-        if (isNum(x_) && isNum(y_)) { \
-            int64_t ix_ = (int64_t)asNum(x_), iy_ = (int64_t)asNum(y_); \
-            R(a) = bitResult(x_, y_, (expr)); \
-        } else { SAVEPC(); R(a) = bitSlow(p, HINT(), op, x_, y_); } \
-        NEXT(); } while (0)
-#define BIT_VK(op, expr) do { \
-        Value x_ = R(BREG), y_ = p->k[CREG]; \
+#define BIT(op, expr, X, Y) do { \
+        Value x_ = (X), y_ = (Y); \
         if (isNum(x_) && isNum(y_)) { \
             int64_t ix_ = (int64_t)asNum(x_), iy_ = (int64_t)asNum(y_); \
             R(a) = bitResult(x_, y_, (expr)); \
@@ -833,29 +816,15 @@ int interpLoop(int baseFrames) {
         uint32_t j_ = *pc; \
         if (((j_ >> 8) & 0xFF) == 0) { pc += 1 + (int32_t)(j_ >> 16) - 0x8000; NEXT(); } \
     } while (0)
-#define CMP_REG(op, expr) do { \
-        Value x_ = R(a), y_ = R(d_); \
+#define CMP(op, expr, Y) do { \
+        Value x_ = R(a), y_ = (Y); \
         int cond_; \
         if (isNum(x_) && isNum(y_)) cond_ = (expr); \
         else { SAVEPC(); if (!f->inrbo) p->hint[HINT()] |= HNONNUM; cond_ = cmpSlow(op, x_, y_); } \
         if (cond_) ENTER_PAIR(); else pc++; \
         NEXT(); } while (0)
-#define CMP_K(op, expr) do { \
-        Value x_ = R(a), y_ = p->k[d_]; \
-        int cond_; \
-        if (isNum(x_) && isNum(y_)) cond_ = (expr); \
-        else { SAVEPC(); if (!f->inrbo) p->hint[HINT()] |= HNONNUM; cond_ = cmpSlow(op, x_, y_); } \
-        if (cond_) ENTER_PAIR(); else pc++; \
-        NEXT(); } while (0)
-#define CMP_NOT_REG(op, expr) do { \
-        Value x_ = R(a), y_ = R(d_); \
-        int skip_; \
-        if (isNum(x_) && isNum(y_)) skip_ = (expr); \
-        else { SAVEPC(); if (!f->inrbo) p->hint[HINT()] |= HNONNUM; skip_ = cmpSlow(op, x_, y_); } \
-        if (!skip_) ENTER_PAIR(); else pc++; \
-        NEXT(); } while (0)
-#define CMP_NOT_K(op, expr) do { \
-        Value x_ = R(a), y_ = p->k[d_]; \
+#define CMP_NOT(op, expr, Y) do { \
+        Value x_ = R(a), y_ = (Y); \
         int skip_; \
         if (isNum(x_) && isNum(y_)) skip_ = (expr); \
         else { SAVEPC(); if (!f->inrbo) p->hint[HINT()] |= HNONNUM; skip_ = cmpSlow(op, x_, y_); } \
@@ -904,35 +873,35 @@ L_BNOT: {
     NEXT();
 }
 
-L_ADDVV: ARITH_VV(MM_ADD, A_ADD, asNum(x_) + asNum(y_));
-L_SUBVV: ARITH_VV(MM_SUB, A_SUB, asNum(x_) - asNum(y_));
-L_MULVV: ARITH_VV(MM_MUL, A_MUL, asNum(x_) * asNum(y_));
-L_DIVVV: ARITH_VV(MM_DIV, A_DIV, asNum(x_) / asNum(y_));
-L_MODVV: ARITH_VV(MM_MOD, A_MOD, modDouble(asNum(x_), asNum(y_)));
-L_POWVV: ARITH_VV(MM_POW, A_POW, pow(asNum(x_), asNum(y_)));
-L_IDIVVV: ARITH_VV(MM_IDIV, A_IDIV, floor(asNum(x_) / asNum(y_)));
-L_ADDVK: ARITH_VK(MM_ADD, A_ADD, asNum(x_) + asNum(y_));
-L_SUBVK: ARITH_VK(MM_SUB, A_SUB, asNum(x_) - asNum(y_));
-L_MULVK: ARITH_VK(MM_MUL, A_MUL, asNum(x_) * asNum(y_));
-L_DIVVK: ARITH_VK(MM_DIV, A_DIV, asNum(x_) / asNum(y_));
-L_MODVK: ARITH_VK(MM_MOD, A_MOD, modDouble(asNum(x_), asNum(y_)));
-L_POWVK: ARITH_VK(MM_POW, A_POW, pow(asNum(x_), asNum(y_)));
-L_IDIVVK: ARITH_VK(MM_IDIV, A_IDIV, floor(asNum(x_) / asNum(y_)));
-L_SUBKV: ARITH_KV(MM_SUB, A_SUB, asNum(x_) - asNum(y_));
-L_DIVKV: ARITH_KV(MM_DIV, A_DIV, asNum(x_) / asNum(y_));
+L_ADDVV: ARITH(A_ADD, asNum(x_) + asNum(y_), R(BREG), R(CREG));
+L_SUBVV: ARITH(A_SUB, asNum(x_) - asNum(y_), R(BREG), R(CREG));
+L_MULVV: ARITH(A_MUL, asNum(x_) * asNum(y_), R(BREG), R(CREG));
+L_DIVVV: ARITH(A_DIV, asNum(x_) / asNum(y_), R(BREG), R(CREG));
+L_MODVV: ARITH(A_MOD, modDouble(asNum(x_), asNum(y_)), R(BREG), R(CREG));
+L_POWVV: ARITH(A_POW, pow(asNum(x_), asNum(y_)), R(BREG), R(CREG));
+L_IDIVVV: ARITH(A_IDIV, floor(asNum(x_) / asNum(y_)), R(BREG), R(CREG));
+L_ADDVK: ARITH(A_ADD, asNum(x_) + asNum(y_), R(BREG), p->k[CREG]);
+L_SUBVK: ARITH(A_SUB, asNum(x_) - asNum(y_), R(BREG), p->k[CREG]);
+L_MULVK: ARITH(A_MUL, asNum(x_) * asNum(y_), R(BREG), p->k[CREG]);
+L_DIVVK: ARITH(A_DIV, asNum(x_) / asNum(y_), R(BREG), p->k[CREG]);
+L_MODVK: ARITH(A_MOD, modDouble(asNum(x_), asNum(y_)), R(BREG), p->k[CREG]);
+L_POWVK: ARITH(A_POW, pow(asNum(x_), asNum(y_)), R(BREG), p->k[CREG]);
+L_IDIVVK: ARITH(A_IDIV, floor(asNum(x_) / asNum(y_)), R(BREG), p->k[CREG]);
+L_SUBKV: ARITH(A_SUB, asNum(x_) - asNum(y_), p->k[BREG], R(CREG));
+L_DIVKV: ARITH(A_DIV, asNum(x_) / asNum(y_), p->k[BREG], R(CREG));
 
-L_BANDVV: BIT_VV(0, ix_ & iy_);
-L_BORVV: BIT_VV(1, ix_ | iy_);
-L_BXORVV: BIT_VV(2, ix_ ^ iy_);
-L_SHLVV: BIT_VV(3, (int64_t)((uint64_t)ix_ << (iy_ & 63)));
-L_SHRVV: BIT_VV(4, (int64_t)((uint64_t)ix_ >> (iy_ & 63)));
-L_SARVV: BIT_VV(5, ix_ >> (iy_ & 63));
-L_BANDVK: BIT_VK(0, ix_ & iy_);
-L_BORVK: BIT_VK(1, ix_ | iy_);
-L_BXORVK: BIT_VK(2, ix_ ^ iy_);
-L_SHLVK: BIT_VK(3, (int64_t)((uint64_t)ix_ << (iy_ & 63)));
-L_SHRVK: BIT_VK(4, (int64_t)((uint64_t)ix_ >> (iy_ & 63)));
-L_SARVK: BIT_VK(5, ix_ >> (iy_ & 63));
+L_BANDVV: BIT(0, ix_ & iy_, R(BREG), R(CREG));
+L_BORVV: BIT(1, ix_ | iy_, R(BREG), R(CREG));
+L_BXORVV: BIT(2, ix_ ^ iy_, R(BREG), R(CREG));
+L_SHLVV: BIT(3, (int64_t)((uint64_t)ix_ << (iy_ & 63)), R(BREG), R(CREG));
+L_SHRVV: BIT(4, (int64_t)((uint64_t)ix_ >> (iy_ & 63)), R(BREG), R(CREG));
+L_SARVV: BIT(5, ix_ >> (iy_ & 63), R(BREG), R(CREG));
+L_BANDVK: BIT(0, ix_ & iy_, R(BREG), p->k[CREG]);
+L_BORVK: BIT(1, ix_ | iy_, R(BREG), p->k[CREG]);
+L_BXORVK: BIT(2, ix_ ^ iy_, R(BREG), p->k[CREG]);
+L_SHLVK: BIT(3, (int64_t)((uint64_t)ix_ << (iy_ & 63)), R(BREG), p->k[CREG]);
+L_SHRVK: BIT(4, (int64_t)((uint64_t)ix_ >> (iy_ & 63)), R(BREG), p->k[CREG]);
+L_SARVK: BIT(5, ix_ >> (iy_ & 63), R(BREG), p->k[CREG]);
 
 L_CAT: {
     SAVEPC();
@@ -940,12 +909,12 @@ L_CAT: {
     NEXT();
 }
 
-L_ISLT: CMP_REG(0, asNum(x_) < asNum(y_));
-L_ISGE: CMP_NOT_REG(0, asNum(x_) < asNum(y_));
-L_ISLE: CMP_REG(2, asNum(x_) <= asNum(y_));
-L_ISGT: CMP_NOT_REG(2, asNum(x_) <= asNum(y_));
-L_ISEQV: CMP_REG(4, asNum(x_) == asNum(y_));
-L_ISNEV: CMP_REG(5, asNum(x_) != asNum(y_));
+L_ISLT: CMP(0, asNum(x_) < asNum(y_), R(d_));
+L_ISGE: CMP_NOT(0, asNum(x_) < asNum(y_), R(d_));
+L_ISLE: CMP(2, asNum(x_) <= asNum(y_), R(d_));
+L_ISGT: CMP_NOT(2, asNum(x_) <= asNum(y_), R(d_));
+L_ISEQV: CMP(4, asNum(x_) == asNum(y_), R(d_));
+L_ISNEV: CMP(5, asNum(x_) != asNum(y_), R(d_));
 L_ISEQK: {
     Value x = R(a), y = p->k[d_];
     int cond;
@@ -982,10 +951,10 @@ L_ISNEP: {
     if (!cond) pc++;
     NEXT();
 }
-L_ISLTK: CMP_K(0, asNum(x_) < asNum(y_));
-L_ISGEK: CMP_NOT_K(0, asNum(x_) < asNum(y_));
-L_ISLEK: CMP_K(2, asNum(x_) <= asNum(y_));
-L_ISGTK: CMP_NOT_K(2, asNum(x_) <= asNum(y_));
+L_ISLTK: CMP(0, asNum(x_) < asNum(y_), p->k[d_]);
+L_ISGEK: CMP_NOT(0, asNum(x_) < asNum(y_), p->k[d_]);
+L_ISLEK: CMP(2, asNum(x_) <= asNum(y_), p->k[d_]);
+L_ISGTK: CMP_NOT(2, asNum(x_) <= asNum(y_), p->k[d_]);
 L_IST: if (isFalsy(R(d_))) pc++; NEXT();
 L_ISF: if (!isFalsy(R(d_))) pc++; NEXT();
 L_ISTC: R(a) = R(d_); if (isFalsy(R(d_))) pc++; NEXT();
@@ -1571,24 +1540,4 @@ L_GENITER: {
     NEXT();
 }
 }   // for (;;)
-
-#undef R
-#undef SAVEPC
-#undef NEXT
-#undef HINT
-#undef FSZ
-#undef RBOPC
-#undef RBOFAIL
-#undef FVV
-#undef FVK
-#undef FKV
-#undef FPAIR
-#undef LATCH
-#undef RESUME
-#undef ARITH_VV
-#undef ARITH_VK
-#undef ARITH_KV
-#undef BIT_VV
-#undef BIT_VK
-#undef CMP_REG
 }

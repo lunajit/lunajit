@@ -166,8 +166,6 @@ static int readU32s(Table *t, uint32_t *out, uint32_t n, const char *what,
 }
 
 NAT(nativeVmInstall) {
-    Closure *cl = NULL;
-    Proto *p = NULL;
     uint32_t ncode = 0, framesize = 0, nosr = 0;
     uint32_t *code = NULL, *map = NULL, *hint = NULL, *osr = NULL;
     Value *xk = NULL;
@@ -175,8 +173,7 @@ NAT(nativeVmInstall) {
     char msg[160];
     msg[0] = 0;
     if (!isKind(ARG(0), O_CLO)) return installBad(ret, "vm.install expects a function");
-    cl = (Closure *)asObj(ARG(0));
-    p = cl->p;
+    Proto *p = ((Closure *)asObj(ARG(0)))->p;
     // PLAN's signature: fn, code, map, xk, osr, framesize.
     Value xkA = ARG(3), osrA = ARG(4), fsA = ARG(5);
     if (!isNum(fsA)) return installBad(ret, "vm.install framesize must be a number");
@@ -448,6 +445,19 @@ NAT(nativeTonumber) {
     return 1;
 }
 
+// The next live hash node at or after `slot`; writes key/value to ret.
+static int nextHashNode(Table *t, uint32_t slot, Value *ret) {
+    for (; slot <= t->hmask; slot++) {
+        Node *n = &t->node[slot];
+        if (isNil(n->key) || isNil(n->val)) continue;
+        ret[0] = n->key;
+        ret[1] = n->val;
+        return 2;
+    }
+    ret[0] = NIL;
+    return 1;
+}
+
 // next(t, k): array part, then hash slots, skipping nil-valued entries.
 NAT(nativeNext) {
     Table *t = checkTab(ARG(0), "next expects a table");
@@ -460,16 +470,8 @@ NAT(nativeNext) {
             at = ai;
         } else {
             if (!t->node) { RET(0, NIL); return 1; }
-            uint32_t slot = (uint32_t)(findNode(t->node, t->hmask, normKey(k)) - t->node) + 1;
-            for (; slot <= t->hmask; slot++) {
-                Node *n = &t->node[slot];
-                if (isNil(n->key) || isNil(n->val)) continue;
-                RET(0, n->key);
-                RET(1, n->val);
-                return 2;
-            }
-            RET(0, NIL);
-            return 1;
+            uint32_t slot = (uint32_t)(findNode(t->node, t->hmask, normKey(k)) - t->node);
+            return nextHashNode(t, slot + 1, ret);
         }
     }
     for (; at < t->asize; at++) {
@@ -478,15 +480,7 @@ NAT(nativeNext) {
         RET(1, t->arr[at]);
         return 2;
     }
-    if (t->node) {
-        for (uint32_t slot = 0; slot <= t->hmask; slot++) {
-            Node *n = &t->node[slot];
-            if (isNil(n->key) || isNil(n->val)) continue;
-            RET(0, n->key);
-            RET(1, n->val);
-            return 2;
-        }
-    }
+    if (t->node) return nextHashNode(t, 0, ret);
     RET(0, NIL);
     return 1;
 }
