@@ -529,7 +529,7 @@ void *gcAlloc(size_t size, uint8_t kind) {
         o = malloc(size);
         if (!o) fail("out of memory");
         largeInsert(o, size); liveBytes += size; gcDebt += size;
-        o->kind = kind; o->mark = 0; o->flags = GCF_LARGE; o->extra = 0;
+        o->kind = kind; o->mark = 0; o->flags = GCF_LARGE;
         o->aux = size > UINT32_MAX ? UINT32_MAX : (uint32_t)size;
     } else {
         o = slotAlloc(cls); liveBytes += classSize[cls]; gcDebt += classSize[cls];

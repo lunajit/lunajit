@@ -95,7 +95,7 @@ test-gcstress: build-gcstress
 # Compile with sanitizers, for debugging the interpreter.
 debug: ops stdlib
     mkdir -p vm/target
-    clang -Wall -Wextra -std=c11 -g -O1 -fno-crossjumping -fsanitize=address,undefined -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
+    clang -Wall -Wextra -std=c11 -g -O1 -fsanitize=address,undefined -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
 
 # Run the whole test suite (compiler tests + the C VM through lde-test).
 test: build

@@ -8,7 +8,8 @@
 //   rbo(fn)->nil|{code,map,hint,xk,osr,framesize,deopts,prev}
 //   install(fn,code,map,xk,osr,framesize)->true|false,err; the ownership hint
 //   array is allocated zeroed and filled by TGETH/TSETH
-//   natives=[native Value -> id 0..9]; jit=false; onhot(fn); log(s) writes s+"\n" to stderr;
+//   natives=[native Value -> id 0..9]; jit=false; onhot(fn); log(s) records the
+//   decline reason for the LJ_JITLOG "rbo fail" line;
 //   layout and rt are empty until phase 6; mcode is absent until phase 6.
 // XK is 0-based (XK[0]=nil; the Lua xk array supplies XK[1..]); map/osr/xk/framesize encoding is
 // in src/ops.lua.  install validates modes/ranges (RBO ops allowed), map length==code length,
@@ -166,8 +167,6 @@ static int readU32s(Table *t, uint32_t *out, uint32_t n, const char *what,
 }
 
 NAT(nativeVmInstall) {
-    Closure *cl = NULL;
-    Proto *p = NULL;
     uint32_t ncode = 0, framesize = 0, nosr = 0;
     uint32_t *code = NULL, *map = NULL, *hint = NULL, *osr = NULL;
     Value *xk = NULL;
@@ -175,8 +174,7 @@ NAT(nativeVmInstall) {
     char msg[160];
     msg[0] = 0;
     if (!isKind(ARG(0), O_CLO)) return installBad(ret, "vm.install expects a function");
-    cl = (Closure *)asObj(ARG(0));
-    p = cl->p;
+    Proto *p = ((Closure *)asObj(ARG(0)))->p;
     // PLAN's signature: fn, code, map, xk, osr, framesize.
     Value xkA = ARG(3), osrA = ARG(4), fsA = ARG(5);
     if (!isNum(fsA)) return installBad(ret, "vm.install framesize must be a number");
@@ -277,8 +275,6 @@ NAT(nativeVmLog) {
     (void)ret;
     Str *s = checkStr(ARG(0), "vm.log expects a string");
     G.optLog = obj(s);
-    fwrite(s->data, 1, s->len, stderr);
-    fputc('\n', stderr);
     return 0;
 }
 
@@ -448,6 +444,19 @@ NAT(nativeTonumber) {
     return 1;
 }
 
+// The next live hash node at or after `slot`; writes key/value to ret.
+static int nextHashNode(Table *t, uint32_t slot, Value *ret) {
+    for (; slot <= t->hmask; slot++) {
+        Node *n = &t->node[slot];
+        if (isNil(n->key) || isNil(n->val)) continue;
+        ret[0] = n->key;
+        ret[1] = n->val;
+        return 2;
+    }
+    ret[0] = NIL;
+    return 1;
+}
+
 // next(t, k): array part, then hash slots, skipping nil-valued entries.
 NAT(nativeNext) {
     Table *t = checkTab(ARG(0), "next expects a table");
@@ -460,16 +469,8 @@ NAT(nativeNext) {
             at = ai;
         } else {
             if (!t->node) { RET(0, NIL); return 1; }
-            uint32_t slot = (uint32_t)(findNode(t->node, t->hmask, normKey(k)) - t->node) + 1;
-            for (; slot <= t->hmask; slot++) {
-                Node *n = &t->node[slot];
-                if (isNil(n->key) || isNil(n->val)) continue;
-                RET(0, n->key);
-                RET(1, n->val);
-                return 2;
-            }
-            RET(0, NIL);
-            return 1;
+            uint32_t slot = (uint32_t)(findNode(t->node, t->hmask, normKey(k)) - t->node);
+            return nextHashNode(t, slot + 1, ret);
         }
     }
     for (; at < t->asize; at++) {
@@ -478,15 +479,7 @@ NAT(nativeNext) {
         RET(1, t->arr[at]);
         return 2;
     }
-    if (t->node) {
-        for (uint32_t slot = 0; slot <= t->hmask; slot++) {
-            Node *n = &t->node[slot];
-            if (isNil(n->key) || isNil(n->val)) continue;
-            RET(0, n->key);
-            RET(1, n->val);
-            return 2;
-        }
-    }
+    if (t->node) return nextHashNode(t, 0, ret);
     RET(0, NIL);
     return 1;
 }
@@ -651,6 +644,22 @@ static void concatAppend(char **buf, uint64_t *len, uint64_t *cap, const char *s
     }
     memcpy(*buf + *len, src, n);
     *len += n;
+}
+
+// Append one table.concat element; non-strings format into elemBuf (32 bytes).
+static inline __attribute__((always_inline))
+void concatElement(char **buf, uint64_t *len, uint64_t *cap, Value v, char *elemBuf) {
+    const char *elem;
+    uint32_t elemLength;
+    if (isKind(v, O_STR)) {
+        Str *s = (Str *)asObj(v);
+        elem = s->data;
+        elemLength = s->len;
+    } else {
+        elem = toStr(v, elemBuf, &elemLength);
+        if (elemLength >= 32) elemLength = 31;
+    }
+    concatAppend(buf, len, cap, elem, elemLength);
 }
 
 // Pattern scans for the Lua matcher; class ranges arrive packed as byte pairs.
@@ -865,25 +874,13 @@ NAT(nativeTableConcat) {
     char *out = malloc((size_t)capacity);
     if (!out) fail("out of memory");
     char elemBuf[32];
-    Value v;
     if (first >= 1 && last >= first && last <= (double)t->asize &&
         first == floor(first) && last == floor(last)) {
         uint32_t i = (uint32_t)first, end = (uint32_t)last;
         for (; i <= end; i++) {
             if (i != (uint32_t)first && separatorLength)
                 concatAppend(&out, &length, &capacity, separator, separatorLength);
-            v = t->arr[i - 1];
-            const char *elem;
-            uint32_t elemLength;
-            if (isKind(v, O_STR)) {
-                Str *s = (Str *)asObj(v);
-                elem = s->data;
-                elemLength = s->len;
-            } else {
-                elem = toStr(v, elemBuf, &elemLength);
-                if (elemLength >= (uint32_t)sizeof elemBuf) elemLength = sizeof elemBuf - 1;
-            }
-            concatAppend(&out, &length, &capacity, elem, elemLength);
+            concatElement(&out, &length, &capacity, t->arr[i - 1], elemBuf);
         }
     } else {
         double index = first;
@@ -891,18 +888,7 @@ NAT(nativeTableConcat) {
             for (;;) {
                 if (index != first && separatorLength)
                     concatAppend(&out, &length, &capacity, separator, separatorLength);
-                v = tabGet(t, num(index));
-                const char *elem;
-                uint32_t elemLength;
-                if (isKind(v, O_STR)) {
-                    Str *s = (Str *)asObj(v);
-                    elem = s->data;
-                    elemLength = s->len;
-                } else {
-                    elem = toStr(v, elemBuf, &elemLength);
-                    if (elemLength >= (uint32_t)sizeof elemBuf) elemLength = sizeof elemBuf - 1;
-                }
-                concatAppend(&out, &length, &capacity, elem, elemLength);
+                concatElement(&out, &length, &capacity, tabGet(t, num(index)), elemBuf);
                 index += 1;
                 if (!(index <= last)) break;
             }

@@ -30,7 +30,7 @@ Value newCdata(const CType *ct);             // zero-initialized payload
 Value newPtrCdata(void *p);
 Value newPtrCdataOf(const CType *ct, void *p);
 Value newScalarCdata(int ct, uint64_t bits); // exact bits of a builtin scalar
-Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr, uint8_t flags);
+Value newCdataRef(const CType *ct, Value owner, uint8_t *ptr);
 
 const CType *cdataType(Value v);             // cdata/cdata-ref type, or NULL
 uint8_t *cdataPtr(Value v);                  // storage start, or NULL
@@ -64,7 +64,6 @@ double scalarLoad(const uint8_t *p, int ct);
 int64_t scalarLoadI64(const uint8_t *p, int ct);
 uint64_t scalarLoadU64(const uint8_t *p, int ct);
 void scalarStore(uint8_t *p, int ct, double d);
-void scalarStoreI64(uint8_t *p, int ct, int64_t x);
 void scalarStoreU64(uint8_t *p, int ct, uint64_t x);
 
 static inline bool ctIsInt(int ct) { return ct >= CT_I8 && ct <= CT_U64; }

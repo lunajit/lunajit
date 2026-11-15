@@ -24,14 +24,8 @@ static const OpInfo opInfo[] = {
 #undef OP
 };
 
-static void readFail(Reader *r, const char *msg) __attribute__((noreturn));
-static void readFail(Reader *r, const char *msg) {
-    (void)r;
-    fail(msg);
-}
-
 static uint8_t r8(Reader *r) {
-    if (r->p >= r->end) readFail(r, "truncated bytecode");
+    if (r->p >= r->end) fail("truncated bytecode");
     return *r->p++;
 }
 static uint16_t r16(Reader *r) {
@@ -49,22 +43,22 @@ static uint32_t rvar(Reader *r) {
         v |= (uint32_t)(b & 0x7F) << shift;
         if (!(b & 0x80)) return v;
     }
-    readFail(r, "bad debug info");
+    fail("bad debug info");
 }
 static int32_t unzig(uint32_t v) { return (int32_t)(v >> 1) ^ -(int32_t)(v & 1); }
 
 static void poolStr(Reader *r, uint16_t index, const uint8_t **out, uint32_t *len) {
-    if (!r->pool || index == 0 || index > r->poolCount) readFail(r, "bad string index");
+    if (!r->pool || index == 0 || index > r->poolCount) fail("bad string index");
     const uint8_t *p = r->pool;
     for (uint16_t i = 1; i <= r->poolCount; i++) {
-        if (p + 2 > r->poolEnd) readFail(r, "truncated string table");
+        if (p + 2 > r->poolEnd) fail("truncated string table");
         uint16_t n = (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
         p += 2;
-        if (p + n > r->poolEnd) readFail(r, "truncated string table");
+        if (p + n > r->poolEnd) fail("truncated string table");
         if (i == index) { *out = p; *len = n; return; }
         p += n;
     }
-    readFail(r, "bad string index");
+    fail("bad string index");
 }
 
 // Operand-mode validation shared by the image verifier and vm.install.  A
@@ -186,18 +180,13 @@ static int checkSpecial(Proto *p, uint32_t i, uint32_t op,
 #undef BAD
     return 1;
 }
-static void verifyProto(Reader *r, Proto *p) {
-    if (p->framesize > 250) readFail(r, "frame too large");
-    if (p->numparams > p->framesize) readFail(r, "parameters exceed frame");
-    if (p->isvararg > 1) readFail(r, "bad vararg flag");
-    if (p->ncode == 0) readFail(r, "empty code");
-
+static void verifyProto(Proto *p) {
     for (uint32_t i = 0; i < p->ncode; i++) {
         uint32_t ins = p->code[i];
         uint32_t op = ins & 0xFF;
-        if (op >= OP_COUNT) readFail(r, "bad opcode");
+        if (op >= OP_COUNT) fail("bad opcode");
         const OpInfo *oi = &opInfo[op];
-        if (oi->flags & LJ_OPF_RBO) readFail(r, "runtime-only opcode in image");
+        if (oi->flags & LJ_OPF_RBO) fail("runtime-only opcode in image");
         uint32_t a = (ins >> 8) & 0xFF;
         uint32_t b = (ins >> 16) & 0xFF;
         uint32_t c = (ins >> 24) & 0xFF;
@@ -205,52 +194,52 @@ static void verifyProto(Reader *r, Proto *p) {
 
         OpCtx oc = { p, p->ncode, p->framesize, 0, NULL, NULL };
         char vmsg[96];
-        if (!checkOperands(&oc, i, ins, vmsg, sizeof vmsg)) readFail(r, vmsg);
+        if (!checkOperands(&oc, i, ins, vmsg, sizeof vmsg)) fail(vmsg);
         if (oi->flags & LJ_OPF_PAIRJMP) {
             if (i + 2 >= p->ncode || (p->code[i + 1] & 0xFF) != OP_JMP)
-                readFail(r, "comparison not followed by JMP");
+                fail("comparison not followed by JMP");
         }
 
         char smsg[96];
         if (!checkSpecial(p, i, op, a, b, c, d, p->framesize, smsg, sizeof smsg))
-            readFail(r, smsg);
+            fail(smsg);
         switch (op) {
         case OP_ISNEXT: {
-            if (a < 3 || a >= p->framesize) readFail(r, "ISNEXT base");
+            if (a < 3 || a >= p->framesize) fail("ISNEXT base");
             int64_t target = (int64_t)i + 1 + ((int32_t)d - 0x8000);
-            if (target <= (int64_t)i || target >= (int64_t)p->ncode) readFail(r, "ISNEXT target");
+            if (target <= (int64_t)i || target >= (int64_t)p->ncode) fail("ISNEXT target");
             uint32_t t = p->code[target];
             if ((t & 0xFF) != OP_ITERC || ((t >> 8) & 0xFF) != a || ((t >> 16) & 0xFF) > 3)
-                readFail(r, "ISNEXT target is not ITERC");
+                fail("ISNEXT target is not ITERC");
             break;
         }
         case OP_FORI: {
-            if (a + 3 >= p->framesize) readFail(r, "for base");
+            if (a + 3 >= p->framesize) fail("for base");
             int64_t target = (int64_t)i + 1 + ((int32_t)d - 0x8000);
-            if (target < 1 || target > (int64_t)p->ncode) readFail(r, "FORI target");
+            if (target < 1 || target > (int64_t)p->ncode) fail("FORI target");
             uint32_t t = p->code[target - 1];
-            if ((t & 0xFF) != OP_FORL || ((t >> 8) & 0xFF) != a) readFail(r, "FORI/FORL pairing");
+            if ((t & 0xFF) != OP_FORL || ((t >> 8) & 0xFF) != a) fail("FORI/FORL pairing");
             break;
         }
         case OP_FORL: {
-            if (a + 3 >= p->framesize) readFail(r, "for base");
+            if (a + 3 >= p->framesize) fail("for base");
             int64_t target = (int64_t)i + 1 + ((int32_t)d - 0x8000);
-            if (target < 1 || target > (int64_t)p->ncode) readFail(r, "FORL target");
+            if (target < 1 || target > (int64_t)p->ncode) fail("FORL target");
             uint32_t t = p->code[target - 1];
-            if ((t & 0xFF) != OP_FORI || ((t >> 8) & 0xFF) != a) readFail(r, "FORL/FORI pairing");
+            if ((t & 0xFF) != OP_FORI || ((t >> 8) & 0xFF) != a) fail("FORL/FORI pairing");
             break;
         }
         case OP_ITERL: {
-            if (a < 3 || a >= p->framesize) readFail(r, "ITERL base");
+            if (a < 3 || a >= p->framesize) fail("ITERL base");
             int64_t target = (int64_t)i + 1 + ((int32_t)d - 0x8000);
-            if (target < 0 || target >= (int64_t)p->ncode) readFail(r, "ITERL target");
+            if (target < 0 || target >= (int64_t)p->ncode) fail("ITERL target");
             break;
         }
         default: break;
         }
     }
     if (!(opInfo[p->code[p->ncode - 1] & 0xFF].flags & LJ_OPF_TERM))
-        readFail(r, "code does not end in a terminator");
+        fail("code does not end in a terminator");
 }
 
 
@@ -351,7 +340,7 @@ bad:
 }
 
 static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, int isRoot) {
-    if (++r->depth > MAX_PROTO_DEPTH) readFail(r, "proto nesting too deep");
+    if (++r->depth > MAX_PROTO_DEPTH) fail("proto nesting too deep");
 
     uint8_t numparams = r8(r);
     uint8_t isvararg = r8(r);
@@ -360,10 +349,10 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
     uint16_t nk = r16(r);
     uint32_t ncode = r32(r);
 
-    if (framesize > 250 || numparams > framesize) readFail(r, "bad frame size");
-    if (isvararg > 1) readFail(r, "bad vararg flag");
-    if (isRoot && nupvals != 0) readFail(r, "root proto has upvalues");
-    if (ncode == 0 || ncode > MAX_IMAGE_CODE) readFail(r, "bad code length");
+    if (framesize > 250 || numparams > framesize) fail("bad frame size");
+    if (isvararg > 1) fail("bad vararg flag");
+    if (isRoot && nupvals != 0) fail("root proto has upvalues");
+    if (ncode == 0 || ncode > MAX_IMAGE_CODE) fail("bad code length");
 
     Proto *p = gcAllocZeroed(sizeof(Proto), O_PRO);
     p->numparams = numparams;
@@ -377,20 +366,20 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
 
     if (nupvals) {
         p->uvdesc = malloc((size_t)nupvals * sizeof(int16_t));
-        if (!p->uvdesc) readFail(r, "out of memory");
+        if (!p->uvdesc) fail("out of memory");
         for (uint32_t j = 0; j < nupvals; j++) {
             int16_t v = (int16_t)r16(r);
             p->uvdesc[j] = v;
             if (v >= 0) {
-                if ((uint32_t)v >= parentFrames) readFail(r, "upvalue captures a bad slot");
+                if ((uint32_t)v >= parentFrames) fail("upvalue captures a bad slot");
             } else if ((uint32_t)(-v - 1) >= parentUps) {
-                readFail(r, "upvalue references a bad parent upvalue");
+                fail("upvalue references a bad parent upvalue");
             }
         }
     }
 
     p->k = calloc((size_t)nk + 1, sizeof(Value));
-    if (!p->k) readFail(r, "out of memory");
+    if (!p->k) fail("out of memory");
     p->k[0] = NIL;   // K[0] is the implicit nil constant
     for (uint32_t i = 1; i <= nk; i++) {
         uint8_t tag = r8(r);
@@ -419,24 +408,24 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
             p->k[i] = obj(child);
             break;
         }
-        default: readFail(r, "bad constant tag");
+        default: fail("bad constant tag");
         }
     }
 
     p->code = malloc((size_t)ncode * sizeof(uint32_t));
     p->hint = calloc(ncode, sizeof(uint32_t));
-    if (!p->code || !p->hint) readFail(r, "out of memory");
+    if (!p->code || !p->hint) fail("out of memory");
     for (uint32_t i = 0; i < ncode; i++) p->code[i] = r32(r);
 
     if (r->debug) {
         p->lines = calloc(ncode, sizeof(uint32_t));
         p->cols = calloc(ncode, sizeof(uint32_t));
-        if (!p->lines || !p->cols) readFail(r, "out of memory");
+        if (!p->lines || !p->cols) fail("out of memory");
         uint32_t at = 0;
         int32_t line = 0, col = 0;
         while (at < ncode) {
             uint32_t count = rvar(r);
-            if (count == 0 || at + count > ncode) readFail(r, "bad debug run");
+            if (count == 0 || at + count > ncode) fail("bad debug run");
             line += unzig(rvar(r));
             col += unzig(rvar(r));
             for (uint32_t j = 0; j < count; j++) {
@@ -458,14 +447,11 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
     p->ncallsites = calls;
     if (calls) {
         p->cfb = malloc((size_t)calls * sizeof(Value));
-        if (!p->cfb) readFail(r, "out of memory");
+        if (!p->cfb) fail("out of memory");
         for (uint32_t i = 0; i < calls; i++) p->cfb[i] = NIL;
     }
 
-    verifyProto(r, p);
-
-    for (uint32_t i = 0; i < ncode; i++)
-        if ((p->code[i] & 0xFF) == OP_FNEW) p->pflags |= PF_HASFNEW;
+    verifyProto(p);
 
     r->depth--;
     return p;
@@ -476,21 +462,21 @@ Proto *readImage(const uint8_t *data, size_t size) {
     memset(&r, 0, sizeof r);
     r.p = data;
     r.end = data + size;
-    if (size < 6 || memcmp(data, "ljb4", 4) != 0) readFail(&r, "not an ljb4 image");
+    if (size < 6 || memcmp(data, "ljb4", 4) != 0) fail("not an ljb4 image");
     r.p += 4;
     uint8_t flags = r8(&r);
-    if (flags & ~1u) readFail(&r, "bad image flags");
+    if (flags & ~1u) fail("bad image flags");
     r.debug = flags & 1;
     r.poolCount = r16(&r);
     r.pool = r.p;
     for (uint32_t i = 0; i < r.poolCount; i++) {
         uint16_t len = r16(&r);
-        if (r.p + len > r.end) readFail(&r, "truncated string table");
+        if (r.p + len > r.end) fail("truncated string table");
         r.p += len;
     }
     r.poolEnd = r.p;
     Proto *root = readProto(&r, 0, 0, 1);
-    if (r.p != r.end) readFail(&r, "trailing image bytes");
+    if (r.p != r.end) fail("trailing image bytes");
     return root;
 }
 
@@ -536,7 +522,9 @@ Value toBytecode(Value src, Value name, Value *err) {
     return compileSource(src, name, err);
 }
 
-static Proto *readImageSafe(Str *bytes, Value *err) {
+// readImage, newClosure and tagProto under one protected region: the image's
+// constants point into `bytes`, and a malformed image or OOM is a Lua error.
+static Closure *loadImage(Str *bytes, Value *err) {
     jmp_buf jb, *prev = G.errJmp;
     G.errJmp = &jb;
     if (setjmp(jb)) {
@@ -544,24 +532,8 @@ static Proto *readImageSafe(Str *bytes, Value *err) {
         *err = G.errValue;
         return NULL;
     }
-    // The result's constants point into this string; the tagged Value keeps
-    // the image alive if the compiler does not keep the argument live.
     volatile Value keep = obj(bytes);
     Proto *proto = readImage((const uint8_t *)bytes->data, bytes->len);
-    (void)keep;
-    G.errJmp = prev;
-    return proto;
-}
-
-static Closure *closureFromProto(Proto *proto, Value *err) {
-    jmp_buf jb, *prev = G.errJmp;
-    G.errJmp = &jb;
-    if (setjmp(jb)) {
-        G.errJmp = prev;
-        *err = G.errValue;
-        return NULL;
-    }
-    volatile Proto *keep = proto;
     Closure *cl = newClosure(proto);
     tagProto(proto, "=(load)");
     (void)keep;
@@ -578,25 +550,19 @@ int nativeLoad(Value *args, int nargs, Value *ret) {
 
     volatile Value keepBc = bc;
     Value imageErr = NIL;
-    Proto *proto = readImageSafe((Str *)asObj(bc), &imageErr);
-    if (!proto && hasImageMagic(input) && looksLikeSource(input)) {
+    Closure *cl = loadImage((Str *)asObj(bc), &imageErr);
+    if (!cl && hasImageMagic(input) && looksLikeSource(input)) {
         Value sourceErr = NIL;
         Value recompiled = compileSource(ARG(0), ARG(1), &sourceErr);
         if (!isNil(recompiled)) {
             bc = recompiled;
             keepBc = bc;
-            proto = readImageSafe((Str *)asObj(bc), &imageErr);
+            cl = loadImage((Str *)asObj(bc), &imageErr);
         }
     }
-    if (!proto) {
-        RET(0, NIL);
-        RET(1, imageErr);
-        return 2;
-    }
-    Closure *cl = closureFromProto(proto, &err);
     if (!cl) {
         RET(0, NIL);
-        RET(1, err);
+        RET(1, imageErr);
         return 2;
     }
     (void)keepBc;
