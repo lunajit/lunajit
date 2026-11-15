@@ -30,7 +30,7 @@ local function hasJit()
 	-- The vm table is private to the opt image (PLAN), so probe the tier log
 	-- instead: a hot loop with the JIT tier enabled prints a `jit ok`/`jit
 	-- fail` line only when a machine-code backend exists.  Phase 5 has none.
-	local ok, _, err = pcall(vm.run, [[
+	local ok, _, _, err = pcall(vm.run, [[
 		local s = 0
 		for i = 1, 1000 do s = s + i end
 		print(s)
@@ -47,7 +47,16 @@ test.it("a hot sum loop runs in RBO and prints the right value", function()
 	local out, err = tiers(src, "10")
 	test.equal(out, "5000050000")
 	test.equal(has(err, "rbo ok"), true, "no rbo ok in: " .. err)
-	if hasJit() then test.equal(has(err, "jit ok"), true, "no jit ok: " .. err) end
+	if hasJit() then
+		-- tiers() runs at tier 1, where the JIT never runs.  When a backend
+		-- exists, re-run the same loop at tier 2 and assert the jit event and
+		-- value there.
+		local code2, out2, err2 = vm.run(src,
+			{ LJ_TIER = "2", LJ_HOT = "10", LJ_HOT2 = "10", LJ_JITLOG = "1" })
+		test.equal(code2, 0, err2)
+		test.equal((out2:gsub("\n$", "")), "5000050000")
+		test.equal(has(err2, "jit ok"), true, "no jit ok: " .. err2)
+	end
 end)
 
 test.it("a loop whose element type changes midway deopts and keeps the answer", function()
