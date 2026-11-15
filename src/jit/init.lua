@@ -45,10 +45,8 @@ local function rt(name)
 	if type(addr) ~= "number" then fail("missing rt." .. name) end
 	return addr
 end
--- Frame slots: locals, constants, then the saved XMM cache.
 local S_CODE, S_PROTO, S_K, S_TMP = 0, 8, 16, 24
 local S_QNAN, S_OBJTAG, S_PAYL, S_NIL, S_FALSE, S_TRUE, S_SIGN = 32, 40, 48, 56, 64, 72, 80
-local S_XMM = 96
 local function savec(rpc)
 	local a = J.a
 	a:mov(rax, mem(rsp, S_CODE))
@@ -255,7 +253,6 @@ local function afterJmp(o)
 	if not label then fail("compare falls off the end at rbo pc " .. o.rpc) end
 	return label
 end
--- Shared template bodies (forward locals).
 local emitArith, emitBit, emitFArith, emitFSpecial, emitFCmp, emitIntr, emitBinSlow, emitCmpSlow
 local emitCall, emitRet, emitVarg, emitTGetA, emitTSetA
 local emitCmpNum, emitCmpEq, emitCmpEqK, emitTruth
@@ -321,8 +318,7 @@ function emitCall(aReg, bEnc, cEnc, rpc)
 		return
 	end
 	local nargs, want = bEnc - 1, cEnc - 1
-	-- The PLAN's compiled call: prove closure -> rbo -> mcode, then push the
-	-- frame inline and call it; anything else falls back to ljRtCall.
+	-- The compiled call: prove closure -> rbo -> mcode, push the frame inline.
 	a:mov(r10, mem(rbx, 8 * aReg))
 	a:mov(rcx, r10); a:band(rcx, mem(rsp, S_OBJTAG)); a:cmp(rcx, mem(rsp, S_OBJTAG)); a:jne(slow)
 	a:band(r10, mem(rsp, S_PAYL))
@@ -337,7 +333,6 @@ function emitCall(aReg, bEnc, cEnc, rpc)
 	a:lea(r11, mem(rax, rdx, 8, 0))
 	a:lea(rax, mem(r12, gl("stackend"))); a:cmp(r11, rax); a:ja(slow)
 	a:mov(mem(rsp, J.gprRbx), rbx); a:mov(mem(rsp, J.gprFrame), r14)
-	-- Fill params the caller omitted, then build the Frame in G.frames.
 	a:movzxb(rcx, mem(rcx, lay("Proto.numparams"))); a:mov(rsi, nargs)
 	a:lea(rdi, mem(rbx, 8 * (aReg + 1))); a:mov(rax, mem(rsp, S_NIL))
 	local fill, filled = newLabel("cl_fill"), newLabel("cl_filled")
@@ -760,7 +755,13 @@ T.BXORVK = function(o) emitBit(o, "BIT_BXOR", "vk", "bxor") end
 T.SHLVK = function(o) emitBit(o, "BIT_SHL", "vk", "shl") end
 T.SHRVK = function(o) emitBit(o, "BIT_SHR", "vk", "shr") end
 T.SARVK = function(o) emitBit(o, "BIT_SAR", "vk", "sar") end
-T.CAT = function(o) exitAt(o) end
+T.CAT = function(o)
+	local a = J.a
+	savec(o.rpc)
+	a:mov(rdi, mem(rsp, S_PROTO)); a:mov(rsi, o.rpc); a:mov(rdx, rbx); a:mov(rcx, o.b); a:mov(r8, o.c)
+	callRt("concat")
+	storeValue(o.a, rax)
+end
 T.ISLT = function(o) emitCmpNum(o, "lt", "CMP_LT", "vv") end
 T.ISGE = function(o) emitCmpNum(o, "ge", "CMP_GE", "vv") end
 T.ISLE = function(o) emitCmpNum(o, "le", "CMP_LE", "vv") end
@@ -973,7 +974,6 @@ T.SETLIST = function(o)
 	local a = J.a
 	savec(o.rpc)
 	if o.b == 0 then
-		-- b = 0 counts from G.top (a multret CALL may have just set it).
 		a:mov(rax, mem(r12, gl("top")))
 		a:lea(rcx, mem(rbx, 8 * (o.a + 1)))
 		a:sub(rax, rcx)
@@ -1240,7 +1240,7 @@ local function compileOne(vm, fn)
 		if o.name == "GVAL" or o.name == "GFUN" or o.name == "GCT" then J.usesXk = true break end
 	end
 	-- Entry rsp is 8 mod 16; leave it 0 mod 16 at calls for the SysV ABI.
-	J.frame = math.ceil(S_XMM / 16) * 16 + 16 + (J.usesXk and 0 or 8)
+	J.frame = 96 + 16 + (J.usesXk and 0 or 8)
 	J.epi = newLabel("epi")
 	J.gprRbx, J.gprFrame = J.frame - 16, J.frame - 8
 	prologue()
@@ -1293,6 +1293,7 @@ return function(vm)
 	end
 	vm.onjit(function(fn)
 		local okc, cerr = pcall(compileOne, vm, fn)
+		J = nil
 		if not okc then vm.log("jit: " .. tostring(cerr)) end
 	end)
 end

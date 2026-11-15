@@ -315,3 +315,48 @@ test.it("numeric and receiver guards deopt with the interpreter's errors", funct
 	test.equal(out, base(src))
 	test.equal(has(err, "jit ok"), true, err)
 end)
+
+test.it("compiling many hot chunks does not retain compiler state", function()
+	local out, err = jit([[
+		local function gc() collectgarbage(); collectgarbage() end
+		local function hot() local s = 0 for i = 1, 20000 do s = s + i end return s end
+		hot()
+		for w = 1, 2 do
+			local f = assert(load("local s = 0; for i = 1, 20000 do s = s + i + " .. w .. " end; return s", "=warm" .. w))
+			f()
+		end
+		gc()
+		local base = collectgarbage("count")
+		for n = 1, 8 do
+			local g = assert(load("local s = 0; for i = 1, 20000 do s = s + i + " .. n .. " end; return s", "=mem" .. n))
+			g()
+			gc()
+		end
+		print(string.format("%.1f", collectgarbage("count") - base))
+	]])
+	local grown = tonumber((out:gsub("%s", "")))
+	test.equal(has(err, "jit ok"), true, err)
+	test.equal(grown ~= nil and grown < 4, true, out)
+end)
+
+test.it("CAT and non-number BIT operands use the helpers", function()
+	local err = parity([[
+		local cat = setmetatable({ n = 7 }, { __concat = function(a, b)
+			local x = type(a) == "table" and a.n or a
+			return "[" .. tostring(x) .. "+" .. tostring(b) .. "]"
+		end })
+		local total, len = 0, 0
+		for i = 1, 5000 do
+			local text = "k" .. i .. "=" .. (i % 10)
+			local joined = cat .. i
+			local s = tostring(9 + i % 2)
+			local t = tostring(4)
+			local a = s & (i % 7)
+			local b = (s | 2) ~ (t & 3)
+			len = len + #text + #joined
+			total = total + a + b + i
+		end
+		print(len, total)
+	]])
+	test.equal(has(err, "jit ok"), true, err)
+end)
