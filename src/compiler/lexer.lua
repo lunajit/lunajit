@@ -49,10 +49,10 @@ local simpleEscapes = {
 	['a'] = '\a', ['b'] = '\b', ['f'] = '\f', ['v'] = '\v',
 }
 
----@param b integer
+---@param b integer?
 ---@return boolean
 local function isHexDigit(b)
-	return (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+	return b ~= nil and ((b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102))
 end
 
 ---@param b integer|nil
@@ -139,12 +139,6 @@ local function isBinaryDigit(b)
 	return b == 48 or b == 49
 end
 
----@param b integer|nil
----@return boolean
-local function isHexDigitByte(b)
-	return b ~= nil and isHexDigit(b)
-end
-
 ---@param kind string
 ---@param offset integer
 function Lexer:errorAt(kind, offset)
@@ -189,10 +183,10 @@ end
 ---@return boolean
 function Lexer:scanHexNumber(start)
 	self.ptr = self.ptr + 2
-	local hasDigits = self:consumeWhile(function(b) return isHexDigitByte(b) or b == 95 end)
+	local hasDigits = self:consumeWhile(function(b) return isHexDigit(b) or b == 95 end)
 	if self:byteAt(self.ptr) == 46 then
 		self.ptr = self.ptr + 1
-		if self:consumeWhile(function(b) return isHexDigitByte(b) or b == 95 end) then hasDigits = true end
+		if self:consumeWhile(function(b) return isHexDigit(b) or b == 95 end) then hasDigits = true end
 	end
 	if hasDigits then self:consumeExponent("pP") end
 	if not hasDigits then
