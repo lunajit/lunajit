@@ -1079,6 +1079,32 @@ test.it("using nil as a table key is a runtime error", function()
 	test.includes(runtimeError("local t = {} t[nil] = 1"), "nil")
 end)
 
+test.it("a covered hash shadow is released on rehash", function()
+	-- t[4] first stores a large value in the hash part; the appends grow the
+	-- array border over that key, and t[4] = 4 overwrites it.  The stale hash
+	-- node must not keep the old value alive: a rehash drops nodes the array
+	-- part owns, and the collector then frees the value.
+	test.equal(out([[
+		local t = {}
+		local big = {}
+		for i = 1, 20000 do big[i] = i end
+		t[4] = big
+		big = nil
+		t[1] = 1
+		t[2] = 2
+		t[3] = 3
+		t[4] = 4
+		collectgarbage("collect")
+		collectgarbage("collect")
+		local before = collectgarbage("count")
+		for i = 1, 40 do t["k" .. i] = i end
+		collectgarbage("collect")
+		collectgarbage("collect")
+		local after = collectgarbage("count")
+		print(after < before - 64 and "released" or "held")
+	]]), "released")
+end)
+
 -- ============================================================================
 -- Methods
 -- ============================================================================

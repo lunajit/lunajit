@@ -29,6 +29,8 @@ static Value *allocArray(uint32_t cap) {
     return arr;
 }
 
+static void dropCoveredHashValues(Table *t, uint32_t upTo);
+
 // Grow the array part to hold `need` (the callers check need > t->acap),
 // doubling from the current capacity.
 static inline __attribute__((always_inline)) void arrayReserve(Table *t, uint32_t need) {
@@ -43,6 +45,7 @@ static inline __attribute__((always_inline)) void arrayReserve(Table *t, uint32_
     if (!t->acap) gcSideOwnerAdd(t);
     t->arr = arr;
     t->acap = cap;
+    if (t->node) dropCoveredHashValues(t, t->asize);
 }
 
 Table *newTable(void) {
@@ -101,6 +104,19 @@ static void clearNodeValue(Table *t, Node *n) {
     if (!isNil(n->val)) tableStore(t, &n->val, NIL);
 }
 
+// Drop live values for numeric hash keys now inside the array border.  Only
+// slow paths that extend the border or rebuild the hash call this; the node
+// keys stay as tombstones so linear probing remains valid.
+static void dropCoveredHashValues(Table *t, uint32_t upTo) {
+    if (!t->node) return;
+    for (uint32_t i = 0; i <= t->hmask; i++) {
+        Value k = t->node[i].key;
+        if (isNil(k) || isNil(t->node[i].val)) continue;
+        uint32_t ai;
+        if (arrayKey(k, &ai) && ai <= upTo) clearNodeValue(t, &t->node[i]);
+    }
+}
+
 void tabSet(Table *t, Value key, Value v) {
     if (isNil(key)) fail("table index is nil");
     if (isNum(key) && asNum(key) != asNum(key)) fail("table index is NaN");
@@ -132,6 +148,7 @@ void tabSet(Table *t, Value key, Value v) {
             if (ai > t->acap) arrayReserve(t, ai);
             tableStore(t, &t->arr[ai - 1], v);
             t->asize = ai;
+            if (t->node) dropCoveredHashValues(t, ai);
             return;
         }
     }
@@ -142,10 +159,24 @@ void tabSet(Table *t, Value key, Value v) {
         uint32_t ncap = cap ? cap * 2 : 8;
         if (ncap > UINT32_MAX / 2) fail("table too large");
         Node *nodes = allocNodes(ncap);
+        uint32_t live = 0;
         if (t->node) {
-            for (uint32_t i = 0; i <= t->hmask; i++) {
-                if (isNil(t->node[i].key) || isNil(t->node[i].val)) continue;
-                *findNode(nodes, ncap - 1, t->node[i].key) = t->node[i];
+            // Copy live nodes.  With an array border, numeric keys inside it
+            // are dead: the array slot is authoritative, so drop them here
+            // instead of carrying the value forward.
+            if (t->asize == 0) {
+                for (uint32_t i = 0; i <= t->hmask; i++) {
+                    if (isNil(t->node[i].key) || isNil(t->node[i].val)) continue;
+                    *findNode(nodes, ncap - 1, t->node[i].key) = t->node[i];
+                    live++;
+                }
+            } else {
+                for (uint32_t i = 0; i <= t->hmask; i++) {
+                    if (isNil(t->node[i].key) || isNil(t->node[i].val)) continue;
+                    if (shadowedHashKey(t, t->node[i].key)) continue;
+                    *findNode(nodes, ncap - 1, t->node[i].key) = t->node[i];
+                    live++;
+                }
             }
             gcSideFree((size_t)cap * sizeof(Node));
             free(t->node);
@@ -154,9 +185,7 @@ void tabSet(Table *t, Value key, Value v) {
         }
         t->node = nodes;
         t->hmask = ncap - 1;
-        t->hcount = 0;
-        for (uint32_t i = 0; i <= t->hmask; i++)
-            if (!isNil(t->node[i].key)) t->hcount++;
+        t->hcount = live;
     }
     Node *s = findNode(t->node, t->hmask, k);
     if (isNil(s->key)) { tableStore(t, &s->key, k); t->hcount++; }
@@ -172,6 +201,7 @@ void tabSetListPrefix(Table *t, const Value *src, int n, int stride) {
     }
     for (int j = 0; j < n; j++) tableStore(t, &t->arr[j], src[j * stride]);
     if ((uint32_t)n > t->asize) t->asize = (uint32_t)n;
+    if (t->node) dropCoveredHashValues(t, t->asize);
 }
 
 // SETLIST writes a constructor batch; unlike tabSet, a nil in the middle
@@ -189,6 +219,7 @@ void tabSetList(Table *t, uint32_t start, const Value *src, int n, int stride) {
         tableStore(t, &t->arr[idx - 1], src[i * stride]);
     }
     if ((uint32_t)lastIdx > t->asize) t->asize = (uint32_t)lastIdx;
+    if (t->node) dropCoveredHashValues(t, t->asize);
 }
 
 double tabLen(Table *t) {
