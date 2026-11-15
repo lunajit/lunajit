@@ -27,10 +27,15 @@ end
 
 --- Whether the child VM has a machine-code backend (phase 6+).
 local function hasJit()
-	local ok, out = pcall(vm.out, [[
-		print(type(__vm) == "table" and __vm.jit == true)
-	]])
-	return ok and out == "true"
+	-- The vm table is private to the opt image (PLAN), so probe the tier log
+	-- instead: a hot loop with the JIT tier enabled prints a `jit ok`/`jit
+	-- fail` line only when a machine-code backend exists.  Phase 5 has none.
+	local ok, _, err = pcall(vm.run, [[
+		local s = 0
+		for i = 1, 1000 do s = s + i end
+		print(s)
+	]], { LJ_TIER = "2", LJ_HOT = "1", LJ_HOT2 = "1", LJ_JITLOG = "1" })
+	return ok and err ~= nil and err:find("jit ", 1, true) ~= nil
 end
 
 test.it("a hot sum loop runs in RBO and prints the right value", function()
