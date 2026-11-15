@@ -35,8 +35,12 @@
 //   the hook returned, no mcode  -> "jit fail <chunk>:<line> <vm.log reason>",
 //                                   defaulting to "no mcode"
 // and in every case Proto.hot = 1<<30 so the counter never fires again for
-// this Rbo; a failure also sets rbo->nojit = 1 (the PF_NOOPT analogue: this Rbo
-// is never retried and its frames keep running RBO code in the interpreter).
+// this Rbo and PF_NOLATCH is set, which is what makes "Rbo.mcode != 0" mean
+// "the tier-2 attempt is over, counter and flag work included": a template may
+// rely on that implication, or test PF_NOLATCH (published in vm.layout) when
+// it wants the bit itself.  A failure also sets rbo->nojit = 1 (the PF_NOOPT
+// analogue: this Rbo is never retried and its frames keep running RBO code in
+// the interpreter).
 // vm.onjit stores the handler as a GC root, and a nested tierUp (G.tierBusy)
 // never re-enters it.  <chunk>:<line> are Proto.name and Proto.lines[at] of
 // the triggering pc, the fields "rbo ok" uses, and lines are printed only under
@@ -69,7 +73,7 @@
 //   Value.size Value.shift Value.qnan Value.sign Value.objtag Value.payl
 //   Value.nil Value.false Value.true
 //   O_FREE O_STR O_TAB O_CLO O_NAT O_PRO O_UPV O_FFN O_CT O_CD O_CDV
-//   TB_SEALED TB_FROZEN PF_NOOPT LJ_STACK LJ_MAXFRAMES
+//   TB_SEALED TB_FROZEN PF_NOOPT PF_NOLATCH LJ_STACK LJ_MAXFRAMES
 //   A_ADD A_SUB A_MUL A_DIV A_IDIV A_MOD A_POW
 //   CMP_LT CMP_GE CMP_LE CMP_GT CMP_EQ CMP_NE
 //   BIT_BAND BIT_BOR BIT_BXOR BIT_SHL BIT_SHR BIT_SAR
@@ -260,10 +264,18 @@
 //     eax = -1  exit: Frame.pc names the RBO word to resume at; the frame is
 //               still live and is the top frame.  Any other negative value is
 //               a bug.
-//   A body never changes G.nframes, G.frame or G.top except through
-//   ljRtCall/callPrep/callPost.  It never returns while a callee frame is
-//   live: a CALL template that sees eax = -1 hands it to callPost, never
-//   propagates it.
+//   Frames: a CALL template may push and pop the callee Frame itself, as
+//   PLAN's compiled call does (prove closure -> Proto.rbo -> Rbo.mcode, check
+//   the stack and frame limits, fill missing parameters, write Frame, call
+//   mcode), or it may let ljRtCallCallPrep push it; either way G.nframes,
+//   G.frame and G.top must end in the interpreter's convention, and anything
+//   that is not a non-vararg closure with mcode goes to ljRtCall.  A callee
+//   that exits (eax = -1) is handed to callPost, never propagated, so a body
+//   never returns while a callee frame is live.  Because every nested
+//   compiled call costs C stack, entering machine code must bound the nesting:
+//   the per-function prologue exits to the interpreter once G.nframes reaches
+//   4096, and the interpreter's own LJ_MAXFRAMES check then raises "stack
+//   overflow" instead of the process overflowing its C stack.
 //   Calls between compiled functions: callPrep returns the callee's mcode,
 //   the template sets rbx = the new Frame's base, r13 = its Rbo.xk, r14 = the
 //   new Frame and executes `call mcode`; eax < 0 is then completed by
@@ -529,6 +541,7 @@ static void jitLayout(Table *t) {
     LON("G.stack", offsetof(GState, stack));
     LON("G.stackend", offsetof(GState, stack) + LJ_STACK * sizeof(Value));
     LOF(GState, top); LOF(GState, frames); LOF(GState, nframes); LOF(GState, frame);
+    LON("PF_NOLATCH", PF_NOLATCH);
     LOF(GState, globals); LOF(GState, nextFn); LOF(GState, ipairsAux);
     LOF(GState, intrFns);
 }
