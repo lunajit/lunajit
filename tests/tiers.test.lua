@@ -270,7 +270,8 @@ test.it("a body with only guards is not installed at all", function()
 	-- ops would be preheader guards.  That body is strictly more work than the
 	-- interpreter, so it must be declined with "no gain" and stay baseline.
 	local src = [[
-		local t = { 10, 20, 30, 40 }
+		local t = {}
+		for i = 1, 100000 do t[i] = i end
 		local function f(n)
 			local s = 0
 			for i = 1, n do s = s + t[i] end
@@ -280,7 +281,7 @@ test.it("a body with only guards is not installed at all", function()
 	]]
 	local code, out, err = vm.run(src, { LJ_TIER = "1", LJ_HOT = "10", LJ_JITLOG = "1" })
 	test.equal(code, 0, err)
-	test.equal(out:gsub("\n$", ""), "1000000")
+	test.equal(out:gsub("\n$", ""), "5000050000")
 	test.equal(has(err, "no gain"), true, err)
 	test.equal(has(err, "rbo ok"), false, err)
 end)
