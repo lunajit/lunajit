@@ -360,3 +360,67 @@ test.it("CAT and non-number BIT operands use the helpers", function()
 	]])
 	test.equal(has(err, "jit ok"), true, err)
 end)
+
+test.it("array append and fill grow tables in compiled code", function()
+	local err = parity([[
+		local t = {}
+		for i = 1, 20000 do t[i] = i end
+		local u = {}
+		for i = 1, 20000 do u[i] = 1 end
+		local sum = 0
+		for i = 1, 20000 do sum = sum + t[i] + u[i] end
+		local h = {}
+		for i = 1, 100 do h[i] = i end
+		h[50] = nil
+		h[101] = 101
+		local parent = {}
+		for i = 1, 5000 do parent[i] = i end
+		collectgarbage(); collectgarbage()
+		local child = { x = 1 }
+		parent[5001] = child
+		collectgarbage(); collectgarbage()
+		print(sum, #t, #u, h[50], h[101], parent[5001].x)
+	]])
+	test.equal(has(err, "jit ok"), true, err)
+end)
+
+test.it("constant equality stays exact in compiled code", function()
+	local err = parity([[
+		local t, s = { 1 }, "x"
+		local n = 0
+		for i = 1, 20000 do
+			if i == 10000 then n = n + 1 end
+			if s == "x" then n = n + 1 end
+			if t == t then n = n + 1 end
+			if t ~= nil then n = n + 1 end
+			if "a" == "a" then n = n + 1 end
+		end
+		print(n, s == "x", t == t, t ~= nil, "a" == "b")
+	]])
+	test.equal(has(err, "jit ok"), true, err)
+end)
+
+test.it("modulo fast path and slow fallbacks agree", function()
+	local err = parity([[
+		local vals = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 1000, 1000000,
+			2147483647, 2147483648, 4294967295, 4294967296, 9007199254740992,
+			-1, -2, -3, -4, -7, -8, -9, -1000, 2.5, -2.5, 1.25, 1e100, -1e100,
+			math.huge, -math.huge, 0 / 0 }
+		local divs = { 1, 2, 3, 4, 5, 7, 8, 9, 10, 16, 31, 32, 1000, -1, -2, -3,
+			-7, 2.5, -2.5, 0.5, 1e100, math.huge, -math.huge, 0 / 0, 0 }
+		local function fmt(v)
+			if v ~= v then return "nan" end
+			if v == math.huge then return "inf" end
+			if v == -math.huge then return "-inf" end
+			return string.format("%.17g", v)
+		end
+		local out = {}
+		for i = 1, #vals do
+			local x = vals[i]
+			for j = 1, #divs do out[#out + 1] = fmt(x % divs[j]) end
+			out[#out + 1] = fmt(x % 7)
+		end
+		print(#out, table.concat(out, ";"))
+	]])
+	test.equal(has(err, "jit ok"), true, err)
+end)

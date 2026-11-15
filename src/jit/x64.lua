@@ -292,6 +292,10 @@ for name, spec in pairs(BIN) do
 	spec.w = true
 	M[name] = function(a, dst, src) gprOp(a, spec, dst, src) end
 end
+--- div r/m64: unsigned rdx:rax / src, quotient rax, remainder rdx.
+function M.div(a, src) extOp(a, true, 6, src, 0xF7) end
+--- div r/m32: unsigned edx:eax / src, quotient eax, remainder edx.
+function M.div32(a, src) extOp(a, false, 6, src, 0xF7) end
 --- imul r64, r/m64 [, imm32].
 function M.imul(a, dst, src, imm)
 	local d = gprNum(dst)

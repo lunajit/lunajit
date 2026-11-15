@@ -254,17 +254,32 @@ local function afterJmp(o)
 	return label
 end
 local emitArith, emitBit, emitFArith, emitFSpecial, emitFCmp, emitIntr, emitBinSlow, emitCmpSlow
-local emitCall, emitRet, emitVarg, emitTGetA, emitTSetA
-local emitCmpNum, emitCmpEq, emitCmpEqK, emitTruth
-function emitArith(o, kindName, mode, op)
+
+--- Lua modulo: exact 32-bit integer fast path, otherwise the C modDouble.
+local function emitMod(a)
+	local slow, done = newLabel("md_s"), newLabel("md_d")
+	a:cvttsd2si(rax, xmm0); a:cvtsi2sd(xmm2, rax)
+	a:ucomisd(xmm2, xmm0); a:jp(slow); a:jne(slow)
+	a:cvttsd2si(rcx, xmm1); a:cvtsi2sd(xmm2, rcx)
+	a:ucomisd(xmm2, xmm1); a:jp(slow); a:jne(slow)
+	a:mov(rdx, rax); a:bor(rdx, rcx); a:shr(rdx, 32); a:jnz(slow)
+	a:test(rcx, rcx); a:jz(slow)
+	a:bxor(rdx, rdx); a:div32(rcx); a:cvtsi2sd(xmm0, rdx); a:jmp(done)
+	bind(slow); callRt("mod")
+	bind(done)
+end
+local function loadOps(o, mode)
 	local a = J.a
-	local slow, done = newLabel("as"), newLabel("ad")
-	if mode == "kv" then
-		loadK(r8, o.b); a:mov(r9, mem(rbx, 8 * o.c))
+	if mode == "kv" then loadK(r8, o.b); a:mov(r9, mem(rbx, 8 * o.c))
 	else
 		a:mov(r8, mem(rbx, 8 * o.b))
 		if mode == "vk" then loadK(r9, o.c) else a:mov(r9, mem(rbx, 8 * o.c)) end
 	end
+end
+function emitArith(o, kindName, mode, op)
+	local a = J.a
+	local slow, done = newLabel("as"), newLabel("ad")
+	loadOps(o, mode)
 	needNum(r8, slow); needNum(r9, slow)
 	a:movq(xmm0, r8); a:movq(xmm1, r9)
 	if op == "add" then a:addsd(xmm0, xmm1)
@@ -272,6 +287,7 @@ function emitArith(o, kindName, mode, op)
 	elseif op == "mul" then a:mulsd(xmm0, xmm1)
 	elseif op == "div" then a:divsd(xmm0, xmm1)
 	elseif op == "idiv" then a:divsd(xmm0, xmm1); a:roundsd(xmm0, xmm0, "floor")
+	elseif op == "mod" then emitMod(a)
 	else
 		callRt(op); storeF(o.a, xmm0); a:jmp(done)
 	end
@@ -284,12 +300,7 @@ end
 function emitBit(o, opName, mode, insn)
 	local a = J.a
 	local slow, done = newLabel("bs"), newLabel("bd")
-	if mode == "kv" then
-		loadK(r8, o.b); a:mov(r9, mem(rbx, 8 * o.c))
-	else
-		a:mov(r8, mem(rbx, 8 * o.b))
-		if mode == "vk" then loadK(r9, o.c) else a:mov(r9, mem(rbx, 8 * o.c)) end
-	end
+	loadOps(o, mode)
 	needNum(r8, slow); needNum(r9, slow)
 	a:movq(xmm0, r8); a:movq(xmm1, r9)
 	a:cvttsd2si(rax, xmm0); a:cvttsd2si(rcx, xmm1)
@@ -449,7 +460,13 @@ function emitTSetA(o)
 	a:movq(xmm0, r9); a:cvttsd2si(rax, xmm0); a:cvtsi2sd(xmm1, rax)
 	a:ucomisd(xmm1, xmm0); a:jp(slow); a:jne(slow)
 	a:test(rax, rax); a:jle(slow)
-	load32(rcx, mem(r10, lay("Table.asize"))); a:cmp(rax, rcx); a:ja(slow)
+	local hit = newLabel("tsa_a")
+	load32(rcx, mem(r10, lay("Table.asize"))); a:cmp(rax, rcx); a:jbe(hit)
+	a:lea(rdx, mem(rcx, 1)); a:cmp(rax, rdx); a:jne(slow)
+	a:cmp(r11, mem(rsp, S_NIL)); a:je(slow)
+	load32(rcx, mem(r10, lay("Table.acap"))); a:cmp(rax, rcx); a:ja(slow)
+	a:shl(rcx, 32); a:bor(rcx, rax); a:mov(mem(r10, lay("Table.asize")), rcx)
+	bind(hit)
 	a:mov(rdx, mem(r10, lay("Table.arr")))
 	a:mov(mem(rdx, rax, 8, -8), r11)
 	emitBarrier(r10, r11)
@@ -507,34 +524,25 @@ function emitCmpEq(o, ne)
 	bind(enter)
 end
 function emitCmpEqK(o, ne)
+	if type(J.k[o.d]) == "number" then
+		return emitCmpNum(o, ne and "ne" or "eq", ne and "CMP_NE" or "CMP_EQ", "vk")
+	end
 	local a = J.a
 	local after = afterJmp(o)
 	local enter = newLabel("cke")
-	local kval = J.k[o.d]
 	a:mov(r8, mem(rbx, 8 * o.a)); loadK(r9, o.d)
-	if type(kval) == "number" then
-		local slow = newLabel("cks")
-		needNum(r8, slow); needNum(r9, slow)
-		a:movq(xmm0, r8); a:movq(xmm1, r9)
-		emitCond(ne and "ne" or "eq", xmm0, xmm1, after)
-		a:jmp(enter)
-		bind(slow)
-		emitCmpSlow(o, ne and "CMP_NE" or "CMP_EQ", r8, r9, after)
-	else
-		local slow, chk = newLabel("cks"), newLabel("ckc")
-		a:cmp(r8, r9)
-		if ne then a:je(after) else a:je(enter) end
-		a:mov(rax, r8); a:band(rax, mem(rsp, S_OBJTAG)); a:cmp(rax, mem(rsp, S_OBJTAG))
-		a:jne(chk)
-		a:mov(rax, r8); a:band(rax, mem(rsp, S_PAYL))
-		a:movzxb(rdx, mem(rax, lay("GCHead.kind")))
-		a:cmp(rdx, lay("O_CD")); a:je(slow)
-		a:cmp(rdx, lay("O_CDV")); a:je(slow)
-		bind(chk)
-		if ne then a:jmp(enter) else a:jmp(after) end
-		bind(slow)
-		emitCmpSlow(o, ne and "CMP_NE" or "CMP_EQ", r8, r9, after)
-	end
+	local slow = newLabel("cks")
+	a:cmp(r8, r9)
+	if ne then a:je(after) else a:je(enter) end
+	a:mov(rax, r8); a:band(rax, mem(rsp, S_OBJTAG)); a:cmp(rax, mem(rsp, S_OBJTAG))
+	a:jne(ne and enter or after)
+	a:mov(rax, r8); a:band(rax, mem(rsp, S_PAYL))
+	a:movzxb(rdx, mem(rax, lay("GCHead.kind")))
+	a:cmp(rdx, lay("O_CD")); a:je(slow)
+	a:cmp(rdx, lay("O_CDV")); a:je(slow)
+	if ne then a:jmp(enter) else a:jmp(after) end
+	bind(slow)
+	emitCmpSlow(o, ne and "CMP_NE" or "CMP_EQ", r8, r9, after)
 	bind(enter)
 end
 function emitTruth(o, wantTruthy)
@@ -601,7 +609,7 @@ function emitFSpecial(o, name, mode)
 	else
 		a:movsd(xmm1, readF(o.c, xmm1))
 	end
-	callRt(name)
+	if name == "mod" then emitMod(a) else callRt(name) end
 	storeF(o.a, xmm0)
 end
 function emitFCmp(o, kind, mode)
@@ -928,41 +936,34 @@ T.GSET = function(o)
 	a:mov(r8, mem(r12, gl("globals"))); loadK(r9, o.d); a:mov(r11, mem(rbx, 8 * o.a))
 	emitSetStr(r11, r8, r9, o.rpc, J.k[o.d] == "__index")
 end
-T.TGETV = function(o)
+local function emitIndexGet(o, key)
 	local a = J.a
-	savec(o.rpc); a:mov(rdi, mem(rbx, 8 * o.b)); a:mov(rsi, mem(rbx, 8 * o.c))
-	callRt("getIndex")
-	storeValue(o.a, rax)
+	savec(o.rpc); a:mov(rdi, mem(rbx, 8 * o.b)); a:mov(rsi, key)
+	callRt("getIndex"); storeValue(o.a, rax)
 end
+local function emitIndexSet(o, key)
+	local a = J.a
+	savec(o.rpc); a:mov(rdi, mem(rbx, 8 * o.b)); a:mov(rsi, key)
+	a:mov(rdx, mem(rbx, 8 * o.a)); callRt("setIndex")
+end
+local function numKey(c)
+	local a = J.a
+	a:mov(rax, c); a:cvtsi2sd(xmm0, rax); a:movsd(mem(rsp, S_TMP), xmm0)
+end
+T.TGETV = function(o) emitIndexGet(o, mem(rbx, 8 * o.c)) end
 T.TGETS = function(o)
 	local a = J.a
 	a:mov(r8, mem(rbx, 8 * o.b)); loadK(r9, o.c)
 	emitGetStr(o.a, r8, r9, o.rpc)
 end
-T.TGETI = function(o)
-	local a = J.a
-	a:mov(rax, o.c); a:cvtsi2sd(xmm0, rax); a:movsd(mem(rsp, S_TMP), xmm0)
-	savec(o.rpc); a:mov(rdi, mem(rbx, 8 * o.b)); a:mov(rsi, mem(rsp, S_TMP))
-	callRt("getIndex")
-	storeValue(o.a, rax)
-end
-T.TSETV = function(o)
-	local a = J.a
-	savec(o.rpc)
-	a:mov(rdi, mem(rbx, 8 * o.b)); a:mov(rsi, mem(rbx, 8 * o.c)); a:mov(rdx, mem(rbx, 8 * o.a))
-	callRt("setIndex")
-end
+T.TGETI = function(o) numKey(o.c); emitIndexGet(o, mem(rsp, S_TMP)) end
+T.TSETV = function(o) emitIndexSet(o, mem(rbx, 8 * o.c)) end
 T.TSETS = function(o)
 	local a = J.a
 	a:mov(r8, mem(rbx, 8 * o.b)); loadK(r9, o.c); a:mov(r11, mem(rbx, 8 * o.a))
 	emitSetStr(r11, r8, r9, o.rpc, J.k[o.c] == "__index")
 end
-T.TSETI = function(o)
-	local a = J.a
-	a:mov(rax, o.c); a:cvtsi2sd(xmm0, rax); a:movsd(mem(rsp, S_TMP), xmm0)
-	savec(o.rpc); a:mov(rdi, mem(rbx, 8 * o.b)); a:mov(rsi, mem(rsp, S_TMP)); a:mov(rdx, mem(rbx, 8 * o.a))
-	callRt("setIndex")
-end
+T.TSETI = function(o) numKey(o.c); emitIndexSet(o, mem(rsp, S_TMP)) end
 T.SELF = function(o)
 	local a = J.a
 	a:mov(r8, mem(rbx, 8 * o.b)); a:mov(mem(rsp, S_TMP), r8)
@@ -1020,9 +1021,7 @@ T.FNEW = function(o)
 end
 T.CALL = function(o) emitCall(o.a, o.b, o.c, o.rpc) end
 T.CALLT = function(o) exitAt(o) end
-T.RET = function(o) emitRet(o) end
-T.RET0 = function(o) emitRet(o) end
-T.RET1 = function(o) emitRet(o) end
+for _, name in ipairs({ "RET", "RET0", "RET1" }) do T[name] = emitRet end
 T.VARG = function(o) emitVarg(o) end
 T.VARGT = function(o) exitAt(o) end
 local function emitGNum(r, o)
