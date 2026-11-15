@@ -522,7 +522,9 @@ Value toBytecode(Value src, Value name, Value *err) {
     return compileSource(src, name, err);
 }
 
-static Proto *readImageSafe(Str *bytes, Value *err) {
+// readImage, newClosure and tagProto under one protected region: the image's
+// constants point into `bytes`, and a malformed image or OOM is a Lua error.
+static Closure *loadImage(Str *bytes, Value *err) {
     jmp_buf jb, *prev = G.errJmp;
     G.errJmp = &jb;
     if (setjmp(jb)) {
@@ -530,24 +532,8 @@ static Proto *readImageSafe(Str *bytes, Value *err) {
         *err = G.errValue;
         return NULL;
     }
-    // The result's constants point into this string; the tagged Value keeps
-    // the image alive if the compiler does not keep the argument live.
     volatile Value keep = obj(bytes);
     Proto *proto = readImage((const uint8_t *)bytes->data, bytes->len);
-    (void)keep;
-    G.errJmp = prev;
-    return proto;
-}
-
-static Closure *closureFromProto(Proto *proto, Value *err) {
-    jmp_buf jb, *prev = G.errJmp;
-    G.errJmp = &jb;
-    if (setjmp(jb)) {
-        G.errJmp = prev;
-        *err = G.errValue;
-        return NULL;
-    }
-    volatile Proto *keep = proto;
     Closure *cl = newClosure(proto);
     tagProto(proto, "=(load)");
     (void)keep;
@@ -564,25 +550,19 @@ int nativeLoad(Value *args, int nargs, Value *ret) {
 
     volatile Value keepBc = bc;
     Value imageErr = NIL;
-    Proto *proto = readImageSafe((Str *)asObj(bc), &imageErr);
-    if (!proto && hasImageMagic(input) && looksLikeSource(input)) {
+    Closure *cl = loadImage((Str *)asObj(bc), &imageErr);
+    if (!cl && hasImageMagic(input) && looksLikeSource(input)) {
         Value sourceErr = NIL;
         Value recompiled = compileSource(ARG(0), ARG(1), &sourceErr);
         if (!isNil(recompiled)) {
             bc = recompiled;
             keepBc = bc;
-            proto = readImageSafe((Str *)asObj(bc), &imageErr);
+            cl = loadImage((Str *)asObj(bc), &imageErr);
         }
     }
-    if (!proto) {
-        RET(0, NIL);
-        RET(1, imageErr);
-        return 2;
-    }
-    Closure *cl = closureFromProto(proto, &err);
     if (!cl) {
         RET(0, NIL);
-        RET(1, err);
+        RET(1, imageErr);
         return 2;
     }
     (void)keepBc;
