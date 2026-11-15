@@ -591,6 +591,33 @@ test.it("nested generic for loops", function()
 	test.equal(eval(ITER .. "local n = 0 for _, a in iter, {1, 2}, 0 do for _, b in iter, {1, 2, 3}, 0 do n = n + 1 end end return n"), 6)
 end)
 
+test.it("generic for with three loop variables", function()
+	-- ISNEXT may only rewrite its ITERC target when there are at most two
+	-- visible variables, but a wider target is still a valid generic loop.
+	test.equal(out([[
+		local t = { a = 1, b = 2, c = 3 }
+		local n = 0
+		for k, v, extra in pairs(t) do
+			n = n + 1
+			if extra ~= nil then n = n + 100 end
+		end
+		print(n)
+	]]), "3")
+end)
+
+test.it("generic for with four loop variables keeps every result", function()
+	local src = [[
+		local function iter(_, i)
+			i = i + 1
+			if i <= 3 then return i, i * 2, i * 3, i * 4 end
+		end
+		local s = 0
+		for a, b, c, d in iter, nil, 0 do s = s + a + b + c + d end
+		return s
+	]]
+	test.equal(eval(src), 60)
+end)
+
 test.it("a false first result keeps a generic for going", function()
 	-- Only nil ends the loop, so the control value becomes false and the
 	-- iterator sees it on the next call.

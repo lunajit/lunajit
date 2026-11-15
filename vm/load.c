@@ -209,7 +209,10 @@ static void verifyProto(Proto *p) {
             int64_t target = (int64_t)i + 1 + ((int32_t)d - 0x8000);
             if (target <= (int64_t)i || target >= (int64_t)p->ncode) fail("ISNEXT target");
             uint32_t t = p->code[target];
-            if ((t & 0xFF) != OP_ITERC || ((t >> 8) & 0xFF) != a || ((t >> 16) & 0xFF) > 3)
+            // b is the ITERC's result count.  More than two visible variables
+            // only rule out the ITERN/ITERI rewrite; the generic path handles
+            // any count, so the target itself is valid.
+            if ((t & 0xFF) != OP_ITERC || ((t >> 8) & 0xFF) != a)
                 fail("ISNEXT target is not ITERC");
             break;
         }
