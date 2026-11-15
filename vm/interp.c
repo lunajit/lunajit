@@ -453,8 +453,12 @@ static LJ_NOINLINE void recordTypeAt(Proto *p, const uint32_t *at, Value v) {
     uint32_t *hp = &p->hint[i], h = *hp;
     if (!(h & bit)) *hp = h | bit;
 }
+// The flag is global, so a declined proto must also be filtered here: it keeps
+// executing at tier 1 and would otherwise enter the outlined collector on every
+// table get / upvalue read.  recordTypeAt re-checks; this only saves the call.
 #define recordType(p, at, v) do { \
-    if (__builtin_expect(G.feedback, 0)) recordTypeAt((p), (at), (v)); \
+    if (__builtin_expect(G.feedback, 0) && !((p)->pflags & PF_NOOPT)) \
+        recordTypeAt((p), (at), (v)); \
 } while (0)
 
 static LJ_NOINLINE void callSiteAt(Proto *p, const uint32_t *at, Value fn) {
@@ -468,7 +472,8 @@ static LJ_NOINLINE void callSiteAt(Proto *p, const uint32_t *at, Value fn) {
     }
 }
 #define callSite(p, at, fn) do { \
-    if (__builtin_expect(G.feedback, 0)) callSiteAt((p), (at), (fn)); \
+    if (__builtin_expect(G.feedback, 0) && !((p)->pflags & PF_NOOPT)) \
+        callSiteAt((p), (at), (fn)); \
 } while (0)
 
 void interpMarkRoots(void) {
@@ -536,13 +541,19 @@ static void rboDeopt(Frame *f, uint32_t rpc) {
 }
 
 void tierUp(Proto *p, const uint32_t *pc) {
-    if (G.tierPaused) return;
+    // Feedback is armed by the hot countdown of the proto about to tier up.
+    // The optimizer bundle and its hook are Lua and push frames of their own,
+    // so they can re-arm it; a declined proto that left the flag set would pay
+    // an outlined collector on every table get / upvalue read for the rest of
+    // the process.  Every exit below either leaves this clear or follows a run
+    // of Lua code with a fresh clear of its own.
     G.feedback = 0;
+    if (G.tierPaused) return;
     if (p->pflags & PF_NOOPT) return;
     if (p->rbo) return;  // phase 5 has no JIT; already optimized
     uint32_t at = pc >= p->code && pc < p->code + p->ncode ? (uint32_t)(pc - p->code) : 0;
     volatile unsigned line = p->lines && at < p->ncode ? p->lines[at] : 0;
-    if (G.tier < 1) { p->pflags |= PF_NOOPT; return; }
+    if (G.tier < 1) { p->pflags |= PF_NOOPT; G.feedback = 0; return; }
     if (G.tierBusy) return;  // hook is already running higher on this stack
     int ready = 1;
     const char *why = NULL;
@@ -554,6 +565,7 @@ void tierUp(Proto *p, const uint32_t *pc) {
                     ? G.frame->rbo->framesize : G.frame->cl->p->framesize;
         if (G.frame->base + fs > G.top) G.top = G.frame->base + fs;
         loadOptBundle();
+        G.feedback = 0;  // the bundle's own frames ran Lua and may have set it
         G.top = ot;
     }
     if (G.optState != 1) { ready = 0; why = "opt bundle missing"; }
@@ -561,6 +573,7 @@ void tierUp(Proto *p, const uint32_t *pc) {
     if (!ready) {
         if (G.jitLog) fprintf(stderr, "rbo fail %s:%u %s\n", p->name ? p->name->data : "?", line, why);
         p->pflags |= PF_NOOPT;
+        G.feedback = 0;
         return;
     }
 
@@ -593,6 +606,7 @@ void tierUp(Proto *p, const uint32_t *pc) {
     }
     G.errJmp = prev;
     G.tierBusy = 0;
+    G.feedback = 0;  // the hook ran Lua and may have re-armed collection
     G.top = savedTop;
     G.frame = savedFrame;
     G.nframes = savedFrames;
@@ -602,6 +616,7 @@ void tierUp(Proto *p, const uint32_t *pc) {
     if (!ok) {
         if (G.jitLog) fprintf(stderr, "rbo fail %s:%u error\n", p->name ? p->name->data : "?", line);
         p->pflags |= PF_NOOPT;
+        G.feedback = 0;
         return;
     }
     if (!p->rbo) {
@@ -609,6 +624,7 @@ void tierUp(Proto *p, const uint32_t *pc) {
                            ? ((Str *)asObj(G.optLog))->data : "no install";
         if (G.jitLog) fprintf(stderr, "rbo fail %s:%u %s\n", p->name ? p->name->data : "?", line, reason);
         p->pflags |= PF_NOOPT;
+        G.feedback = 0;
         return;
     }
     if (G.jitLog) fprintf(stderr, "rbo ok %s:%u\n", p->name ? p->name->data : "?", line);
