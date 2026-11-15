@@ -27,17 +27,12 @@ ffi = raw.ffi
 -- The native API is the default.  The LuaJIT front-end is always loadable as
 -- require("ffi.luajit"); LJ_COMPAT=luajit (read once in vm/vm.c) additionally
 -- makes require("ffi") and the global resolve to it.
-lj = { version = "0.1.0", ffi = true }
-
 local libc = loadModule("ffi")
 local luajitFfi = loadModule("luajit.ffi").new(raw.ffi, loadModule("luajit.cdef").new(raw.ffi))
 if compatSwitch then ffi = luajitFfi end
 loadModule("base", raw.rawtostring, raw)
--- src/stdlib/base.lua also publishes the `lj` marker table; keep the FFI
--- capability flag on the same table after that assignment.
-lj.ffi = true
-local bufferNew, bufferReserve = loadModule("buffer", libc)
-loadModule("table", raw, libc, bufferNew, bufferReserve)
+local bufferNew = loadModule("buffer", libc)
+loadModule("table", raw)
 loadModule("math", libc)
 loadModule("os", libc)
 local pattern = loadModule("pattern")
