@@ -243,7 +243,7 @@ end
 --- The optimizer bundle: `lj.ops` plus every src/opt module, ending in
 --- src/opt/init.lua, which receives `vm` as its argument.
 local OPT_MODULES = {
-	"decode", "types", "hoist", "lower", "fuse", "emit", "init",
+	"decode", "types", "hoist", "lower", "emit", "init",
 }
 
 ---@return string source of the optimizer bundle

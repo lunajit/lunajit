@@ -19,17 +19,7 @@ local T_NIL, T_BOOL, T_NUM = D.T_NIL, D.T_BOOL, D.T_NUM
 local T_STR, T_TAB, T_FUN, T_CD = D.T_STR, D.T_TAB, D.T_FUN, D.T_CD
 local ANY = 0xFF
 
-local GUARD = { [T_NUM] = "GNUM", [T_TAB] = "GTAB" }
-
---- Compare ops lower.lua can turn into F-compares once both operands are
---- numbers.  VV forms guard `a` and `d`; K forms only `a` (the K side is a
---- number by construction), and ISEQK/ISNEK only when their K is a number.
-local CMP_VV = { ISLT = true, ISGE = true, ISLE = true, ISGT = true, ISEQV = true, ISNEV = true }
-local CMP_K = { ISLTK = true, ISGEK = true, ISLEK = true, ISGTK = true }
-local CMP_SPEC = {}
-for name in pairs(CMP_VV) do CMP_SPEC[name] = true end
-for name in pairs(CMP_K) do CMP_SPEC[name] = true end
-CMP_SPEC.ISEQK, CMP_SPEC.ISNEK = true, true
+local GUARD = D.GUARD_NAME
 
 --- Baseline ops that lower.lua can turn into unchecked F-ops.
 M.ARITH_F = {
@@ -39,24 +29,14 @@ M.ARITH_F = {
 	MODVK = "FMODK", SUBKV = "FSUBKV", DIVKV = "FDIVKV",
 }
 
-local ARITH = {
-	ADDVV = true, SUBVV = true, MULVV = true, DIVVV = true, MODVV = true,
-	POWVV = true, IDIVVV = true,
-	ADDVK = true, SUBVK = true, MULVK = true, DIVVK = true, MODVK = true,
-	POWVK = true, IDIVVK = true, SUBKV = true, DIVKV = true,
-}
+local ARITH, BIT, CMP = D.ARITH, D.BIT, D.CMP
 
-local BIT = {
-	BANDVV = true, BORVV = true, BXORVV = true, SHLVV = true, SHRVV = true, SARVV = true,
-	BANDVK = true, BORVK = true, BXORVK = true, SHLVK = true, SHRVK = true, SARVK = true,
-}
-
-local CMP = {
-	ISLT = true, ISGE = true, ISLE = true, ISGT = true, ISEQV = true, ISNEV = true,
-	ISEQK = true, ISNEK = true, ISEQP = true, ISNEP = true,
-	ISLTK = true, ISGEK = true, ISLEK = true, ISGTK = true,
-	IST = true, ISF = true, ISTC = true, ISFC = true,
-}
+--- Compare ops lower.lua can turn into F-compares once both operands are
+--- numbers.  VV forms guard `a` and `d`; K forms only `a` (the K side is a
+--- number by construction), and ISEQK/ISNEK only when their K is a number.
+local CMP_VV = { ISLT = true, ISGE = true, ISLE = true, ISGT = true, ISEQV = true, ISNEV = true }
+local CMP_K = { ISLTK = true, ISGEK = true, ISLEK = true, ISGTK = true }
+local CMP_SPEC = D.CMP_NUM
 
 --- Ops that may invoke a metatable or a Lua closure (and so may write any
 --- captured register of this frame through an upvalue).
@@ -464,7 +444,7 @@ local function transfer(d, o, pre, nxt, idx)
 		-- The compare enters its JMP or skips it; the JMP word itself never
 		-- runs after a compare, so both edges leave the compare directly.
 		edge(o.target, out)
-		edge(idx[o] and idx[o] + 2 and d.byIndex[idx[o] + 2], out)
+		edge(d.byIndex[idx[o] + 2], out)
 	else
 		edge(nxt, out)
 	end
@@ -472,8 +452,7 @@ local function transfer(d, o, pre, nxt, idx)
 end
 
 --- Runs the dataflow to a fixed point and attaches each instruction's in
---- state and writes.  Returns false (plus a reason) if no instruction is
---- reachable at all.
+--- state and writes.
 function M.analyze(d)
 	local list = d.ins
 	local count = #list - 1 -- exclude END

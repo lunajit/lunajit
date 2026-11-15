@@ -38,6 +38,37 @@ M.T_NIL, M.T_BOOL, M.T_NUM = 1, 2, 4
 M.T_STR, M.T_TAB, M.T_FUN = 8, 16, 32
 M.T_NAT, M.T_CD = 64, 128
 
+--- The guard that checks a register for each type the optimizer speculates.
+M.GUARD_NAME = { [M.T_NUM] = "GNUM", [M.T_TAB] = "GTAB" }
+M.GUARD_MASK = { GNUM = M.T_NUM, GNUM2 = M.T_NUM, GSTR = M.T_STR, GTAB = M.T_TAB }
+
+--- Op classes shared by types.lua, hoist.lua and lower.lua.
+M.ARITH = {
+	ADDVV = true, SUBVV = true, MULVV = true, DIVVV = true, MODVV = true,
+	POWVV = true, IDIVVV = true,
+	ADDVK = true, SUBVK = true, MULVK = true, DIVVK = true, MODVK = true,
+	POWVK = true, IDIVVK = true, SUBKV = true, DIVKV = true,
+}
+M.BIT = {
+	BANDVV = true, BORVV = true, BXORVV = true, SHLVV = true, SHRVV = true, SARVV = true,
+	BANDVK = true, BORVK = true, BXORVK = true, SHLVK = true, SHRVK = true, SARVK = true,
+}
+M.CMP = {
+	ISLT = true, ISGE = true, ISLE = true, ISGT = true, ISEQV = true, ISNEV = true,
+	ISEQK = true, ISNEK = true, ISEQP = true, ISNEP = true,
+	ISLTK = true, ISGEK = true, ISLEK = true, ISGTK = true,
+	IST = true, ISF = true, ISTC = true, ISFC = true,
+}
+
+--- The comparisons between two numbers: the ones lower.lua can turn into
+--- F-compares.  Their hint never took the non-number path, so both sides
+--- (the K side excepted) can be speculated NUM.
+M.CMP_NUM = {
+	ISLT = true, ISGE = true, ISLE = true, ISGT = true, ISEQV = true, ISNEV = true,
+	ISEQK = true, ISNEK = true,
+	ISLTK = true, ISGEK = true, ISLEK = true, ISGTK = true,
+}
+
 --- The single type bit in a hint's high byte, or nil when it is ambiguous.
 ---@param hint integer
 function M.hintType(hint)

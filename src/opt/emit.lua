@@ -82,8 +82,6 @@ function M.run(d)
 			map[p + 1] = o.bpc
 		end
 	end
-	code[nwords + 1] = nil
-
 	-- Self-check: map monotonicity and range, jump targets, pairjmp pairing.
 	for i = 2, nwords do
 		if map[i] < map[i - 1] then
@@ -93,7 +91,6 @@ function M.run(d)
 	for i = 1, nwords do
 		if map[i] < 0 or map[i] >= d.ncode then error("selfcheck: map out of range") end
 	end
-	local lastMapSeen
 	for i = 1, n do
 		local o = list[i]
 		local p = pos[o]
@@ -121,7 +118,7 @@ function M.run(d)
 			if not nxt or nxt.name ~= "JMP" then error("selfcheck: pairjmp successor") end
 		end
 	end
-	if xk[1] ~= nil and d.proto.nk >= 0 then
+	if xk[1] ~= nil then
 		for i = 1, n do
 			local o = list[i]
 			if o.name == "GFUN" and (o.d == nil or o.d < 1 or o.d > #xk) then

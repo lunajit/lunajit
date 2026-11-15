@@ -11,7 +11,6 @@ local decode = require("lj.opt.decode")
 local types = require("lj.opt.types")
 local hoist = require("lj.opt.hoist")
 local lower = require("lj.opt.lower")
-local fuse = require("lj.opt.fuse")
 local emit = require("lj.opt.emit")
 
 --- Ops that replace a baseline op with a cheaper RBO form.  Guards alone only
@@ -45,7 +44,9 @@ local function optimize(vm, fn)
 	hoist.run(d)
 	types.analyze(d)
 	lower.run(d)
-	fuse.run(d)
+	-- Instruction fusion (GCALL, TGETH2, MOV2) is not emitted: none of the
+	-- three patterns cleared the contract's 5% gain / 2% regression bar in the
+	-- phase-5 measurements.
 	if not specializes(d) then return false, "no gain" end
 	return emit.run(d)
 end

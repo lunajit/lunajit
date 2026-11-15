@@ -18,10 +18,6 @@ local CMP_K = { ISLTK = "FLTK", ISGEK = "FGEK", ISLEK = "FLEK", ISGTK = "FGTK" }
 --- Intrinsic argument counts (b - 1); id 9 (select('#',…)) is handled apart.
 local INTR_NARGS = { [0] = 2, [1] = 1, [2] = 1, [3] = 1, [4] = 1, [5] = 2, [6] = 2, [7] = 1, [8] = 3 }
 
-local function newIns(name, bpc)
-	return { name = name, spec = D.BYNAME[name], bpc = bpc, pc = bpc, hint = 0 }
-end
-
 local function rename(o, name)
 	o.name, o.spec = name, D.BYNAME[name]
 end
@@ -60,9 +56,9 @@ local function isSelectHash(d, i, reg)
 	return false
 end
 
---- Returns the guard to insert before `o` (or nil) and mutates `o`.
+--- Rewrites `o` in place when the entry state proves its operands.
 local function rewrite(d, o, pre)
-	if not pre then return nil end
+	if not pre then return end
 	local name = o.name
 
 	local f = T.ARITH_F[name]
@@ -98,14 +94,13 @@ local function rewrite(d, o, pre)
 				if INTR_NARGS[id] and o.b == INTR_NARGS[id] + 1 then
 					rename(o, "INTR")
 					o.c = id
-				elseif id == 9 and o.b == 3 and isSelectHash(d, d.index[o] or 0, o.a + 1) then
+				elseif id == 9 and o.b == 3 and isSelectHash(d, d.index[o], o.a + 1) then
 					rename(o, "INTR")
 					o.c = id
 				end
 			end
 		end
 	end
-	return nil
 end
 
 function M.run(d)
@@ -117,19 +112,12 @@ function M.run(d)
 	end
 	d.incoming, d.index = incoming, index
 
-	local list = {}
+	-- Every GTAB hint guard stays: TGETH/TSETH assume a proven table and do not
+	-- re-test the value, so the guard is the runtime check for a hinted load.
 	for i = 1, #d.ins do
 		local o = d.ins[i]
-		if o == d.END then
-			list[#list + 1] = o
-		else
-			local g = rewrite(d, o, o.pre)
-			if g then list[#list + 1] = g end
-			list[#list + 1] = o
-		end
+		if o ~= d.END then rewrite(d, o, o.pre) end
 	end
-	-- Keep every GTAB hint guard: TGETH/TSETH assume a proven table and do not
-	-- re-test the value, so the guard is the runtime check for a hinted load.
 end
 
 return M
