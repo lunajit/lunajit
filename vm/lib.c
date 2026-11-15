@@ -8,7 +8,8 @@
 //   rbo(fn)->nil|{code,map,hint,xk,osr,framesize,deopts,prev}
 //   install(fn,code,map,xk,osr,framesize)->true|false,err; the ownership hint
 //   array is allocated zeroed and filled by TGETH/TSETH
-//   natives=[native Value -> id 0..9]; jit=false; onhot(fn); log(s) writes s+"\n" to stderr;
+//   natives=[native Value -> id 0..9]; jit=false; onhot(fn); log(s) records the
+//   decline reason for the LJ_JITLOG "rbo fail" line;
 //   layout and rt are empty until phase 6; mcode is absent until phase 6.
 // XK is 0-based (XK[0]=nil; the Lua xk array supplies XK[1..]); map/osr/xk/framesize encoding is
 // in src/ops.lua.  install validates modes/ranges (RBO ops allowed), map length==code length,
@@ -277,8 +278,6 @@ NAT(nativeVmLog) {
     (void)ret;
     Str *s = checkStr(ARG(0), "vm.log expects a string");
     G.optLog = obj(s);
-    fwrite(s->data, 1, s->len, stderr);
-    fputc('\n', stderr);
     return 0;
 }
 
