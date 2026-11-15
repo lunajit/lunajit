@@ -1485,7 +1485,7 @@ L_ITERN: {
         uint32_t j = i > t->asize ? (i - t->asize - 1) : 0;
         for (; j <= t->hmask; j++) {
             Node *n = &t->node[j];
-            if (!isNil(n->key) && !isNil(n->val)) {
+            if (!isNil(n->key) && !isNil(n->val) && !shadowedHashKey(t, n->key)) {
                 key = n->key;
                 val = n->val;
                 nextctrl = t->asize + 1 + j;

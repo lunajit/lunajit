@@ -348,6 +348,12 @@ static inline bool arrayKey(Value k, uint32_t *out) {
     return true;
 }
 
+// True when the array part owns `k`; a hash node with that key is stale.
+static inline bool shadowedHashKey(Table *t, Value k) {
+    uint32_t ai;
+    return arrayKey(k, &ai) && ai <= t->asize;
+}
+
 static inline uint32_t hashValue(Value k) {
     if (isKind(k, O_STR)) return ((Str *)asObj(k))->hash;
     uint64_t x = k;
@@ -364,10 +370,7 @@ static inline Node *findNode(Node *node, uint32_t hmask, Value k) {
 
 static inline Value tabGetRaw(Table *t, Value k) {
     uint32_t i;
-    if (arrayKey(k, &i) && i <= t->asize) {
-        Value v = t->arr[i - 1];
-        if (!isNil(v)) return v;
-    }
+    if (arrayKey(k, &i) && i <= t->asize) return t->arr[i - 1];
     if (!t->node || isNil(k)) return NIL;
     return findNode(t->node, t->hmask, normKey(k))->val;
 }

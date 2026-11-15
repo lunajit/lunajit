@@ -886,7 +886,7 @@ static void initArrayFromTable(CData *c, Table *t) {
         if (!isNil(t->arr[i])) initArrayEntry(c, num((double)i + 1), t->arr[i]);
     for (uint32_t i = 0; t->node && i <= t->hmask; i++) {
         Value k = t->node[i].key, v = t->node[i].val;
-        if (!isNil(k) && !isNil(v)) initArrayEntry(c, k, v);
+        if (!isNil(k) && !isNil(v) && !shadowedHashKey(t, k)) initArrayEntry(c, k, v);
     }
 }
 static Value constructCdata(const CType *ctype, Value init, int hasInit) {
@@ -926,7 +926,7 @@ static Value constructCdata(const CType *ctype, Value init, int hasInit) {
                 }
                 for (uint32_t i = 0; t->node && i <= t->hmask; i++) {
                     Value k = t->node[i].key, v = t->node[i].val;
-                    if (isNil(k) || isNil(v)) continue;
+                    if (isNil(k) || isNil(v) || shadowedHashKey(t, k)) continue;
                     if (!cdataSet(cdata, k, v)) fail(unknown);
                 }
             }

@@ -75,10 +75,7 @@ Table *newTablePrealloc(uint32_t arrayHint, uint32_t hashHint) {
 
 Value tabGet(Table *t, Value k) {
     uint32_t i;
-    if (arrayKey(k, &i) && i <= t->asize) {
-        Value v = t->arr[i - 1];
-        if (!isNil(v)) return v;
-    }
+    if (arrayKey(k, &i) && i <= t->asize) return t->arr[i - 1];
     if (!t->node || isNil(k)) return NIL;
     return findNode(t->node, t->hmask, normKey(k))->val;
 }
@@ -100,6 +97,10 @@ static void dropAbsentCache(Table *t, Value key) {
     }
 }
 
+static void clearNodeValue(Table *t, Node *n) {
+    if (!isNil(n->val)) tableStore(t, &n->val, NIL);
+}
+
 void tabSet(Table *t, Value key, Value v) {
     if (isNil(key)) fail("table index is nil");
     if (isNum(key) && asNum(key) != asNum(key)) fail("table index is NaN");
@@ -117,9 +118,14 @@ void tabSet(Table *t, Value key, Value v) {
         if (t->node) {
             Node *s = findNode(t->node, t->hmask, key);
             if (!isNil(s->key)) {
-                tableStore(t, &s->val, v);
-                if (key == mmName[MM_INDEX]) t->mmindex = v;
-                return;
+                // A non-nil append moves the key into the array part, which
+                // then owns it; the hash node stays as an inert tombstone.
+                if (ai == t->asize + 1 && !isNil(v)) clearNodeValue(t, s);
+                else {
+                    tableStore(t, &s->val, v);
+                    if (key == mmName[MM_INDEX]) t->mmindex = v;
+                    return;
+                }
             }
         }
         if (ai == t->asize + 1 && !isNil(v)) {

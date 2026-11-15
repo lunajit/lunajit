@@ -448,7 +448,7 @@ NAT(nativeTonumber) {
 static int nextHashNode(Table *t, uint32_t slot, Value *ret) {
     for (; slot <= t->hmask; slot++) {
         Node *n = &t->node[slot];
-        if (isNil(n->key) || isNil(n->val)) continue;
+        if (isNil(n->key) || isNil(n->val) || shadowedHashKey(t, n->key)) continue;
         ret[0] = n->key;
         ret[1] = n->val;
         return 2;
@@ -919,6 +919,7 @@ NAT(nativeTableClone) {
     if (t->node) {
         for (uint32_t i = 0; i <= t->hmask; i++) {
             if (isNil(t->node[i].key) || isNil(t->node[i].val)) continue;
+            if (shadowedHashKey(t, t->node[i].key)) continue;
             tabSet(copy, t->node[i].key, t->node[i].val);
         }
     }
