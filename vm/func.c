@@ -177,6 +177,19 @@ static int callRec(Value fn, Value *args, int nargs, Value *ret, int nres, int c
         int r = ffiCall((FFun *)asObj(fn), args, nargs, nres == 0 ? NULL : ret);
         return nres == 0 ? 0 : r;
     }
+    // A callback is a function-pointer cdata; calling it is an FFI call.
+    if (isKind(fn, O_CD)) {
+        CData *cd = (CData *)asObj(fn);
+        const CType *t = cd->ct;
+        if (t->ct == CT_PTR && t->base && t->base->ct == CT_FN) t = t->base;
+        if (t->ct == CT_FN) {
+            void *code;
+            memcpy(&code, cd->data, sizeof code);
+            if (!code) fail("attempt to call a null function pointer");
+            int r = ffiCallCode(t, code, args, nargs, nres == 0 ? NULL : ret);
+            return nres == 0 ? 0 : r;
+        }
+    }
     return callMeta(fn, args, nargs, ret, nres, cap, hops);
 }
 

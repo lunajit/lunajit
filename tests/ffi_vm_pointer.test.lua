@@ -25,9 +25,9 @@ local nativeIt = test.skipIf(vmArch == "wasm32")
 -- P: 16 bytes, S: 24 bytes (P at 0, u8 tag at 16).
 local TYPES = [[
 	local ffi = require('ffi')
-	local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
-	local S = ffi.struct({ { 'p', P }, { 'tag', ffi.u8 } })
-	local Arr = ffi.struct({ { 'e0', P }, { 'e1', P } })
+	local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
+	local S = ffi.cstruct({ { 'p', P }, { 'tag', ffi.u8 } })
+	local Arr = ffi.cstruct({ { 'e0', P }, { 'e1', P } })
 ]]
 
 -- ============================================================================
@@ -123,8 +123,8 @@ end)
 test.it("a pointer field keeps its base type", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local Cell = ffi.struct({ { 'v', ffi.i32 } })
-		local Q = ffi.struct({ { 'q', ffi.ptr(ffi.i32) } })
+		local Cell = ffi.cstruct({ { 'v', ffi.i32 } })
+		local Q = ffi.cstruct({ { 'q', ffi.ptr(ffi.i32) } })
 		local c = Cell({ v = 7 })
 		local q = Q()
 		q.q = ffi.cast(ffi.ptr(ffi.i32), c)
@@ -146,8 +146,8 @@ end)
 test.it("indexing a pointer field returns a pointer cdata, not a scalar copy", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local Cell = ffi.struct({ { 'v', ffi.i32 } })
-		local Holder = ffi.struct({ { 'p', ffi.ptr(ffi.i32) } })
+		local Cell = ffi.cstruct({ { 'v', ffi.i32 } })
+		local Holder = ffi.cstruct({ { 'p', ffi.ptr(ffi.i32) } })
 		local c = Cell({ v = 7 })
 		local h = Holder({ p = ffi.cast(ffi.ptr(ffi.i32), c) })
 		local pp = ffi.cast(ffi.ptr(ffi.ptr(ffi.i32)), h)
@@ -173,7 +173,7 @@ end)
 test.it("nil stores as NULL and reads back as a null pointer", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local R = ffi.struct({ { 'pos', ffi.ptr }, { 'len', ffi.u64 } })
+		local R = ffi.cstruct({ { 'pos', ffi.ptr }, { 'len', ffi.u64 } })
 		local r = R()
 		r.pos = 'hello'
 		print(type(r.pos), ffi.string(r.pos, 2))
@@ -233,7 +233,7 @@ test.it("a function-pointer field reads back callable and writes through", funct
 	test.equal(out([[
 		local ffi = require('ffi')
 		local F = ffi.fn({ ffi.i32 }, ffi.i32)
-		local T = ffi.struct({ { 'op', F }, { 'tag', ffi.i32 } })
+		local T = ffi.cstruct({ { 'op', F }, { 'tag', ffi.i32 } })
 		local absfn = ffi.lib('c', { abs = ffi.fn({ ffi.i32 }, ffi.i32) }).abs
 		local t = T()
 		t.op = absfn
@@ -248,7 +248,7 @@ nativeIt("storing a Lua function in a function-pointer field is rejected", funct
 	test.equal(out([[
 		local ffi = require('ffi')
 		local F = ffi.fn({ ffi.i32 }, ffi.i32)
-		local T = ffi.struct({ { 'op', F } })
+		local T = ffi.cstruct({ { 'op', F } })
 		local t = T()
 		print(pcall(function() t.op = function() return 1 end end))
 	]]), "false\tffi: callbacks are not implemented (cannot store a Lua function in a function-pointer field)")

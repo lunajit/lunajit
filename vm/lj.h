@@ -58,9 +58,10 @@ static inline Value numCanonical(double d) {
 
 enum {
     // Interned string, table, closure, native, prototype, upvalue, bound
-    // foreign function, ctype, owned cdata, cdata reference; 0 is a free slot.
+    // foreign function, ctype, owned cdata, cdata reference, value struct;
+    // 0 is a free slot.
     O_FREE = 0, O_STR, O_TAB, O_CLO, O_NAT, O_PRO, O_UPV, O_FFN,
-    O_CT, O_CD, O_CDV
+    O_CT, O_CD, O_CDV, O_VSTRUCT
 };
 
 typedef struct GCHead {
@@ -152,22 +153,27 @@ typedef int (*NativeFn)(Value *args, int nargs, Value *ret);
 
 typedef struct { OBJ_HEADER; NativeFn fn; } Native;
 
-// A bound foreign function: resolved at bind time.
+typedef struct CType CType;
+
+// A bound foreign function: resolved at bind time.  fnct is the CT_FN ctype it
+// was bound from: it keeps the per-argument ctypes a signature byte cannot
+// express (a ffi.ptr(value struct) parameter marshals, a plain F_PTR does not).
 typedef struct {
     OBJ_HEADER;
     uint8_t ret;
     uint16_t nargs;
     void *fn;
+    const CType *fnct;
     uint8_t args[];
 } FFun;
 
-// Ctypes describe C layouts; cdata is a value of one.  Phase 4 canonicalizes
-// aggregate ctypes; phase 2 keeps the current allocation scheme.
+// Ctypes describe C layouts; cdata is a value of one.  CT_VSTRUCT is the value
+// struct's private packed layout: sizeof/alignof/offsetof and any address are
+// errors (PLAN.md §FFI).
 enum { CT_F32, CT_F64, CT_I8, CT_U8, CT_I16, CT_U16, CT_I32, CT_U32,
        CT_I64, CT_U64, CT_PTR, CT_STRUCT, CT_VOID, CT_FN, CT_STR, CT_BOOL,
-       CT_ARRAY, CT_UNION };
+       CT_ARRAY, CT_UNION, CT_VSTRUCT };
 
-typedef struct CType CType;
 typedef struct { Str *name; uint32_t offset; const CType *type; } CField;
 struct CType {
     OBJ_HEADER;
@@ -193,6 +199,17 @@ typedef struct {
     Value owner;
     uint8_t *ptr;
 } CDataRef;
+
+// A value struct (PLAN.md §FFI): identity, mutable, fields packed in
+// declaration order with no padding.  An owning object stores its bytes inline
+// after the header; a view (a nested field read) points into its owner's
+// storage and keeps owner alive.
+typedef struct {
+    OBJ_HEADER;
+    const CType *ct;   // CT_VSTRUCT
+    Value owner;       // NIL for an owner, the root object for a view
+    uint8_t *data;     // packed field bytes
+} VStruct;
 
 static inline bool isCdata(Value v) {
     return isObj(v) && (((GCHead *)asObj(v))->kind == O_CD ||
@@ -405,7 +422,7 @@ Value openLibs(void);
 // The seven interned type() names and the per-kind table; only openLibs writes
 // them, and it roots every name.
 extern Value ljTypeStrs[7];
-extern Value ljObjTypeName[O_CDV + 1];
+extern Value ljObjTypeName[O_VSTRUCT + 1];
 extern NativeFn ljTypeNativeFn;
 static inline Value ljTypeName(Value v) {
     if (isObj(v)) return ljObjTypeName[((GCHead *)asObj(v))->kind];

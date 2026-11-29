@@ -32,6 +32,11 @@ static CType ctBuiltins[NCT];
 static bool ctInit;
 Value ctypeMetaTab = NIL;
 static Value ctRegistry = NIL;
+// A Lua error raised inside a callback: caught before any foreign frame unwinds
+// and rethrown by the enclosing ffiCall (both are rooted at init).
+static Value cbError = NIL;
+static Value cbToString = NIL;
+static Value newCallback(const CType *fnct, Value luaFn);
 void ctInitBuiltins(void) {
     if (ctInit) return;
     ctInit = true;
@@ -52,6 +57,7 @@ const char *ctKindName(int ct) {
     if (ct == CT_UNION) return "union";
     if (ct == CT_ARRAY) return "array";
     if (ct == CT_FN) return "function";
+    if (ct == CT_VSTRUCT) return "vstruct";
     return "?";
 }
 const CType *ctypeOf(Value v) {
@@ -93,9 +99,16 @@ static bool sameType(const CType *a, const CType *b) {
     case CT_PTR: case CT_ARRAY: return a->base == b->base && a->n == b->n;
     case CT_STRUCT:
     case CT_UNION: return a->size == b->size && a->align == b->align && sameFields(a, b);
+    case CT_VSTRUCT: return a->size == b->size && sameFields(a, b);
     case CT_FN:
-        return a->nfields == b->nfields && a->sig && b->sig &&
-               memcmp(a->sig, b->sig, (size_t)a->nfields + 1) == 0;
+        if (a->nfields != b->nfields || !a->sig || !b->sig) return false;
+        if (memcmp(a->sig, b->sig, (size_t)a->nfields + 1) != 0) return false;
+        for (int i = 0; i < a->nfields; i++) {
+            const CType *ta = a->fields ? a->fields[i].type : NULL;
+            const CType *tb = b->fields ? b->fields[i].type : NULL;
+            if (ta != tb) return false;
+        }
+        return true;
     default: return false;
     }
 }
@@ -129,6 +142,7 @@ static const CType *ctPtrTo(const CType *base) {
 static const CType *ctArrayOf(const CType *base, uint32_t n) {
     if (base->ct == CT_VOID || base->ct == CT_FN || base->ct == CT_STR)
         fail("ffi.array: an array element type must be a C object type");
+    if (base->ct == CT_VSTRUCT) fail("ffi.array: a value struct has no C layout");
     if (base->size == 0) fail("ffi.array: an array element type must have a size");
     if (n > UINT32_MAX / base->size) fail("ffi.array: array is too large");
     CType *t = newCType(CT_ARRAY);
@@ -144,6 +158,9 @@ static const CType *ctAggregate(int kind, const CField *fields, int nfields) {
     CField *copy = malloc((size_t)(nfields ? nfields : 1) * sizeof(CField));
     if (!copy) fail("out of memory");
     memcpy(copy, fields, (size_t)nfields * sizeof(CField));
+    for (int i = 0; i < nfields; i++)
+        if (copy[i].type->ct == CT_VSTRUCT)
+            fail("ffi: a value struct has no C layout");
     for (int i = 0; i < nfields; i++) {
         uint32_t fieldAlign = copy[i].type->align;
         if (kind == CT_UNION) {
@@ -164,24 +181,63 @@ static const CType *ctAggregate(int kind, const CField *fields, int nfields) {
     t->fields = copy;
     return intern(t);
 }
-static const CType *ctFn(const uint8_t *sig, int nargs) {
+static const CType *ctFn(const uint8_t *sig, int nargs, const CType *const *argct) {
     CType *t = newCType(CT_FN);
     t->nfields = (uint16_t)nargs;
     t->size = t->align = (uint32_t)sizeof(void *);
     t->sig = malloc((size_t)nargs + 1);
-    if (!t->sig) fail("out of memory");
+    t->fields = malloc((size_t)(nargs ? nargs : 1) * sizeof(CField));
+    if (!t->sig || !t->fields) fail("out of memory");
     memcpy(t->sig, sig, (size_t)nargs + 1);
+    for (int i = 0; i < nargs; i++) {
+        t->fields[i].name = NULL;
+        t->fields[i].offset = 0;
+        t->fields[i].type = argct ? argct[i] : NULL;
+    }
     return intern(t);
 }
-static const uint8_t CT_SIZE[CT_UNION + 1] = {
+static const uint8_t CT_SIZE[CT_VSTRUCT + 1] = {
     [CT_F32] = 4, [CT_F64] = 8, [CT_I8] = 1, [CT_U8] = 1,
     [CT_I16] = 2, [CT_U16] = 2, [CT_I32] = 4, [CT_U32] = 4,
     [CT_I64] = 8, [CT_U64] = 8, [CT_PTR] = sizeof(void *),
     [CT_FN] = sizeof(void *), [CT_BOOL] = 1,
 };
-static const bool CT_SIGNED[CT_UNION + 1] = {
+static const bool CT_SIGNED[CT_VSTRUCT + 1] = {
     [CT_I8] = true, [CT_I16] = true, [CT_I32] = true, [CT_I64] = true,
 };
+// The value struct's private layout: declaration order, packed raw scalars, no
+// padding, alignment 1.  It is deliberately not ctAggregate's C layout.
+static const CType *ctValueStruct(const CField *fields, int nfields) {
+    if (nfields < 0 || nfields > FFI_MAX_FIELDS) fail("ffi: too many fields");
+    CField *copy = malloc((size_t)(nfields ? nfields : 1) * sizeof(CField));
+    if (!copy) fail("out of memory");
+    memcpy(copy, fields, (size_t)nfields * sizeof(CField));
+    uint32_t size = 0;
+    for (int i = 0; i < nfields; i++) {
+        const CType *ft = copy[i].type;
+        uint32_t fsz;
+        switch (ft->ct) {
+        case CT_VSTRUCT: fsz = ft->size; break;
+        case CT_F32: case CT_F64: case CT_I8: case CT_U8:
+        case CT_I16: case CT_U16: case CT_I32: case CT_U32:
+        case CT_I64: case CT_U64: case CT_PTR: case CT_BOOL:
+            fsz = CT_SIZE[ft->ct];
+            break;
+        default:
+            fail("ffi.struct: a value struct field must be a numeric scalar, bool, a pointer or a value struct");
+            return NULL;
+        }
+        if (size > UINT32_MAX - fsz) fail("ffi: value struct is too large");
+        copy[i].offset = size;
+        size += fsz;
+    }
+    CType *t = newCType(CT_VSTRUCT);
+    t->nfields = (uint16_t)nfields;
+    t->size = size;
+    t->align = 1;
+    t->fields = copy;
+    return intern(t);
+}
 static uint64_t payloadBits(const uint8_t *p, int ct) {
     uint64_t u = 0;
     switch (CT_SIZE[ct]) {
@@ -258,15 +314,23 @@ int ffiTypeSpec(Value v) {
     case CT_BOOL: return F_BOOL;
     case CT_PTR: case CT_FN: return F_PTR;
     case CT_STRUCT: case CT_UNION: case CT_ARRAY: fail(FFI_UNSUPPORTED); return 0;
+    case CT_VSTRUCT:
+        fail("ffi: a value struct is passed through ffi.ptr(VS), not by value");
+        return 0;
     default: return F_INT;
     }
 }
-static int sigFromTable(Value retSpec, Table *argsT, uint8_t *sig) {
+// sig[i] is the F_* kind and argct[i] the exact ctype of argument i (NULL when
+// the caller had none): a ffi.ptr(value struct) parameter needs the pointee.
+static int sigFromTable(Value retSpec, Table *argsT, uint8_t *sig, const CType *argct[256]) {
     int nargs = argsT ? (int)tabLen(argsT) : 0;
     if (nargs > 255) fail("ffi: too many arguments");
     sig[0] = (uint8_t)ffiTypeSpec(retSpec);
-    for (int i = 0; i < nargs; i++)
-        sig[i + 1] = (uint8_t)ffiTypeSpec(tabGet(argsT, num(i + 1)));
+    for (int i = 0; i < nargs; i++) {
+        Value av = tabGet(argsT, num(i + 1));
+        sig[i + 1] = (uint8_t)ffiTypeSpec(av);
+        argct[i] = isKind(av, O_CT) ? asObj(av) : NULL;
+    }
     return nargs;
 }
 static void checkSig(const uint8_t *sig, int nargs) {
@@ -277,13 +341,14 @@ static void checkSig(const uint8_t *sig, int nargs) {
     }
     if (ni > 6 || nf > 8) fail(FFI_UNSUPPORTED);
 }
-static FFun *newFFun(void *fn, const uint8_t *sig, int nargs) {
-    checkSig(sig, nargs);
-    FFun *f = gcAllocZeroed(sizeof(FFun) + (size_t)nargs, O_FFN);
+static FFun *newFFun(void *fn, const CType *fnct) {
+    checkSig(fnct->sig, fnct->nfields);
+    FFun *f = gcAllocZeroed(sizeof(FFun) + (size_t)fnct->nfields, O_FFN);
     f->fn = fn;
-    f->ret = sig[0];
-    f->nargs = (uint16_t)nargs;
-    memcpy(f->args, sig + 1, (size_t)nargs);
+    f->ret = fnct->sig[0];
+    f->nargs = fnct->nfields;
+    f->fnct = fnct;
+    memcpy(f->args, fnct->sig + 1, (size_t)fnct->nfields);
     return f;
 }
 static Value boxPtr(void *p) { return p ? newPtrCdata(p) : NIL; }
@@ -311,7 +376,7 @@ static void *openLib(const char *name) {
     return NULL;
 #endif
 }
-static Value ffiBindSig(void *h, const char *name, const uint8_t *sig, int nargs) {
+static Value ffiBindSym(void *h, const char *name, const CType *fnct) {
 #if LJ_FFI_PORTABLE
     void *sym = dlsym(h, name);
 #else
@@ -322,12 +387,13 @@ static Value ffiBindSig(void *h, const char *name, const uint8_t *sig, int nargs
         snprintf(msg, sizeof msg, "ffi: symbol '%s' not found", name);
         fail(msg);
     }
-    return obj(newFFun(sym, sig, nargs));
+    return obj(newFFun(sym, fnct));
 }
 static Value ffiBind(void *h, const char *name, Table *argsT, Value retSpec) {
     uint8_t sig[256];
-    int nargs = sigFromTable(retSpec, argsT, sig);
-    return ffiBindSig(h, name, sig, nargs);
+    const CType *argct[256];
+    int nargs = sigFromTable(retSpec, argsT, sig, argct);
+    return ffiBindSym(h, name, ctFn(sig, nargs, argct));
 }
 const CType *cdataType(Value v) {
     if (isKind(v, O_CD)) return ((CData *)asObj(v))->ct;
@@ -391,6 +457,7 @@ void *valueToPtr(Value v) {
     if (isNil(v)) return NULL;
     if (isKind(v, O_STR)) return ((Str *)asObj(v))->data;
     if (isKind(v, O_FFN)) return ((FFun *)asObj(v))->fn;
+    if (isKind(v, O_VSTRUCT)) fail("ffi: a value struct has no C layout");
     if (isCdata(v)) return cdataToAddress(v);
     return (void *)(uintptr_t)ffiNumToU64(toNum(
         v, "ffi: a pointer must be a string, cdata, number or nil"));
@@ -410,7 +477,7 @@ static inline Value elemLoad(Value owner, const CType *t, const uint8_t *p) {
         memcpy(&code, p, PTR_BYTES);
         if (!code) return NIL;
         if (!t->sig) fail("ffi: a function type has no signature");
-        return obj(newFFun(code, t->sig, t->nfields));
+        return obj(newFFun(code, t));
     }
     case CT_I64: case CT_U64: return newScalarCdata(t->ct, scalarLoadU64(p, t->ct));
     case CT_VOID: fail("ffi: cannot read a void field"); return NIL;
@@ -593,6 +660,127 @@ void cdataInit(CData *c, Value v) {
         return;
     }
     elemStore(t, c->data, v);
+}
+
+// --- value structs ---------------------------------------------------------
+// Fields live in packed declaration order with no padding; a nested value
+// struct is stored inline.  Reading one returns a view into the root owner, so
+// p.inner.x = 3 writes the parent in place; assigning one copies its contents.
+
+static Value newVStructOwned(const CType *ct) {
+    VStruct *v = gcAllocZeroed(sizeof(VStruct) + ct->size, O_VSTRUCT);
+    v->ct = ct;
+    v->owner = NIL;
+    v->data = (uint8_t *)(v + 1);
+    return obj(v);
+}
+static Value newVStructView(Value owner, const CType *ct, uint8_t *data) {
+    VStruct *v = gcAllocZeroed(sizeof(VStruct), O_VSTRUCT);
+    v->ct = ct;
+    v->owner = owner;
+    v->data = data;
+    return obj(v);
+}
+static CField *vstructField(const CType *ct, Value k) {
+    if (!isKind(k, O_STR)) return NULL;
+    Str *name = asObj(k);
+    for (int i = 0; i < ct->nfields; i++)
+        if (ct->fields[i].name == name) return &ct->fields[i];
+    return NULL;
+}
+static Value vstructConstruct(const CType *ct, Value *args, int n);
+static Value vstructLoad(Value self, const CType *t, uint8_t *p) {
+    switch (t->ct) {
+    case CT_VSTRUCT: return newVStructView(self, t, p);
+    case CT_PTR: {
+        void *ptr;
+        memcpy(&ptr, p, PTR_BYTES);
+        return newPtrCdataOf(t, ptr);
+    }
+    case CT_BOOL: return boo(*p != 0);
+    case CT_I64: case CT_U64: return newScalarCdata(t->ct, scalarLoadU64(p, t->ct));
+    default: return numCanonical(scalarLoad(p, t->ct));
+    }
+}
+static void vstructStore(const CType *t, uint8_t *p, Value v) {
+    switch (t->ct) {
+    case CT_VSTRUCT: {
+        if (isKind(v, O_TAB)) {
+            Value one = v;
+            Value tmp = vstructConstruct(t, &one, 1);
+            memcpy(p, ((VStruct *)asObj(tmp))->data, t->size);
+            return;
+        }
+        if (!isKind(v, O_VSTRUCT) || !sameType(t, ((VStruct *)asObj(v))->ct))
+            fail("ffi: incompatible value struct field assignment");
+        VStruct *src = asObj(v);
+        memcpy(p, src->data, t->size);
+        return;
+    }
+    case CT_PTR: {
+        void *ptr = valueToPtr(v);
+        memcpy(p, &ptr, PTR_BYTES);
+        return;
+    }
+    case CT_BOOL: {
+        uint8_t b;
+        if (isKind(v, O_CD) && ctIsInt(((CData *)asObj(v))->ct->ct))
+            b = scalarLoadU64(cdataPtr(v), cdataType(v)->ct) != 0;
+        else if (isNum(v)) b = asNum(v) != 0;
+        else b = !isFalsy(v);
+        p[0] = b;
+        return;
+    }
+    default:
+        if (isKind(v, O_VSTRUCT)) fail("ffi: a number expected for this field");
+        if (isKind(v, O_CD) && ctIsInt(cdataType(v)->ct))
+            scalarStoreU64(p, t->ct, (uint64_t)scalarLoadI64(cdataPtr(v), cdataType(v)->ct));
+        else
+            scalarStore(p, t->ct, valueAsDouble(v));
+        return;
+    }
+}
+bool vstructGet(VStruct *v, Value k, Value *out) {
+    CField *f = vstructField(v->ct, k);
+    if (!f) return false;
+    Value self = isNil(v->owner) ? obj(v) : v->owner;
+    *out = vstructLoad(self, f->type, v->data + f->offset);
+    return true;
+}
+bool vstructSet(VStruct *v, Value k, Value v2) {
+    CField *f = vstructField(v->ct, k);
+    if (!f) return false;
+    vstructStore(f->type, v->data + f->offset, v2);
+    return true;
+}
+static void vstructInitNamed(VStruct *v, Table *t) {
+    for (uint32_t i = 0; i < t->asize; i++)
+        if (!isNil(t->arr[i])) fail("ffi: a value struct initializer must name its fields");
+    for (uint32_t i = 0; t->node && i <= t->hmask; i++) {
+        Value k = t->node[i].key, val = t->node[i].val;
+        if (isNil(k) || isNil(val) || shadowedHashKey(t, k)) continue;
+        if (!vstructSet(v, k, val)) fail("ffi: unknown value struct field in constructor");
+    }
+}
+static Value vstructConstruct(const CType *ct, Value *args, int n) {
+    if (n == 1 && isKind(args[0], O_VSTRUCT)) {
+        VStruct *src = asObj(args[0]);
+        if (!sameType(ct, src->ct)) fail("ffi: incompatible value struct initializer");
+        Value dst = newVStructOwned(ct);
+        memcpy(((VStruct *)asObj(dst))->data, src->data, ct->size);
+        return dst;
+    }
+    if (n == 1 && isKind(args[0], O_TAB)) {
+        Value dst = newVStructOwned(ct);
+        vstructInitNamed(asObj(dst), asObj(args[0]));
+        return dst;
+    }
+    if (n > ct->nfields) fail("ffi: too many value struct initializers");
+    Value dst = newVStructOwned(ct);
+    VStruct *v = asObj(dst);
+    for (int i = 0; i < n; i++)
+        vstructStore(ct->fields[i].type, v->data + ct->fields[i].offset, args[i]);
+    return dst;
 }
 static const uint8_t *scalarPayload(Value v, const CType **tp, const char *what) {
     const CType *t = cdataType(v);
@@ -812,7 +1000,8 @@ static const CType *cdataResultType(Value x, Value y) {
 static Value constructCdata(const CType *ctype, Value init, int nargs);
 static int nativeFfiBind(Value *args, int nargs, Value *ret);
 static Value aggregateFromSpec(Value specValue, int kind) {
-    const char *fn = kind == CT_UNION ? "ffi.union" : "ffi.struct";
+    const char *fn = kind == CT_UNION ? "ffi.union"
+                   : kind == CT_VSTRUCT ? "ffi.struct" : "ffi.cstruct";
     char msg[128];
     snprintf(msg, sizeof msg, "%s expects a list of {name, type} tables", fn);
     Table *spec = checkTab(specValue, msg);
@@ -827,10 +1016,15 @@ static Value aggregateFromSpec(Value specValue, int kind) {
         fields[i - 1].name = name;
         fields[i - 1].type = ctypeOf(tabGet(entry, num(2)));
     }
+    if (kind == CT_VSTRUCT) return obj((void *)ctValueStruct(fields, len));
     return obj((void *)ctAggregate(kind, fields, len));
 }
-NAT_PUB(nativeFfiStruct) {
+NAT_PUB(nativeFfiCStruct) {
     RET(0, aggregateFromSpec(ARG(0), CT_STRUCT));
+    return 1;
+}
+NAT_PUB(nativeFfiVStruct) {
+    RET(0, aggregateFromSpec(ARG(0), CT_VSTRUCT));
     return 1;
 }
 NAT_PUB(nativeFfiUnion) {
@@ -842,8 +1036,9 @@ NAT_PUB(nativeFfiFn) {
     int nparams = argTypes ? (int)tabLen(argTypes) : 0;
     if (nparams > 255) fail("ffi.fn: too many arguments");
     uint8_t sig[256];
-    sigFromTable(ARG(1), argTypes, sig);
-    RET(0, obj((void *)ctFn(sig, nparams)));
+    const CType *argct[256];
+    sigFromTable(ARG(1), argTypes, sig, argct);
+    RET(0, obj((void *)ctFn(sig, nparams, argct)));
     return 1;
 }
 static uint32_t arrayCount(Value count) {
@@ -890,10 +1085,13 @@ static void initArrayFromTable(CData *c, Table *t) {
     }
 }
 static Value constructCdata(const CType *ctype, Value init, int hasInit) {
+    if (ctype->ct == CT_VSTRUCT) fail("value struct has no C layout");
     if (ctype->ct == CT_FN) {
+        if (hasInit && (isKind(init, O_CLO) || isKind(init, O_NAT)))
+            return newCallback(ctype, init);
         void *code = valueToPtr(init);
         if (!code) fail("ffi: a function type expects a code pointer");
-        return obj(newFFun(code, ctype->sig, ctype->nfields));
+        return obj(newFFun(code, ctype));
     }
     Value cdataValue = newCdata(ctype);
     CData *cdata = asObj(cdataValue);
@@ -939,53 +1137,80 @@ static Value constructCdata(const CType *ctype, Value init, int hasInit) {
     if (hasInit) cdataInit(cdata, init);
     return cdataValue;
 }
-NAT_PUB(nativeNewCdata) {
-    if (!isKind(ARG(0), O_CT)) fail("attempt to call a non-ctype value");
-    const CType *ctype = asObj(ARG(0));
-    Value init = ARG(1);
+// Construction and ffi.cast share one entry; only a cast refuses a value
+// struct (T(...) builds one, ffi.cast(VS, ...) has no C layout to produce).
+static Value ctypeConstruct(const CType *ctype, Value *init, int n, bool isCast) {
+    Value first = n > 0 ? init[0] : NIL;
+    if (ctype->ct == CT_VSTRUCT) {
+        if (isCast) fail("value struct has no C layout");
+        return vstructConstruct(ctype, init, n);
+    }
+    // A Lua function cast to a function or function-pointer type is a callback
+    // (LuaJIT's implicit callback from ffi.cast/fi.new).
+    if (n == 1 && (isKind(first, O_CLO) || isKind(first, O_NAT))) {
+        const CType *fnct = ctype->ct == CT_FN ? ctype
+            : (ctype->ct == CT_PTR && ctype->base && ctype->base->ct == CT_FN)
+              ? ctype->base : NULL;
+        if (fnct) return newCallback(fnct, first);
+    }
     if (ctype->ct == CT_VOID || ctype->ct == CT_STR || ctype->ct == CT_BOOL)
         fail("ffi: this type is only valid in function signatures");
     if (ctype->ct == CT_PTR && !ctype->base) {
-        if (nargs == 1) { RET(0, ARG(0)); return 1; }
-        if (isKind(init, O_CT)) {
-            RET(0, obj((void *)ctPtrTo(ctypeOf(init))));
-            return 1;
-        }
+        if (n == 0) return obj((void *)ctype);
+        if (isKind(first, O_CT)) return obj((void *)ctPtrTo(ctypeOf(first)));
     }
-    RET(0, constructCdata(ctype, init, nargs > 1));
+    return constructCdata(ctype, first, n > 0);
+}
+NAT_PUB(nativeNewCdata) {
+    if (!isKind(ARG(0), O_CT)) fail("attempt to call a non-ctype value");
+    const CType *ctype = asObj(ARG(0));
+    int n = nargs > 0 ? nargs - 1 : 0;
+    RET(0, ctypeConstruct(ctype, n ? args + 1 : NULL, n, false));
+    return 1;
+}
+NAT_PUB(nativeFfiCast) {
+    const CType *ctype = ctypeOf(ARG(0));
+    if (isKind(ARG(1), O_VSTRUCT)) fail("value struct has no C layout");
+    int n = nargs > 0 ? nargs - 1 : 0;
+    RET(0, ctypeConstruct(ctype, n ? args + 1 : NULL, n, true));
     return 1;
 }
 NAT_PUB(nativeFfiTypeof) {
     Value v = ARG(0);
     if (isKind(v, O_CT)) { RET(0, v); return 1; }
+    if (isKind(v, O_VSTRUCT)) { RET(0, obj((void *)((VStruct *)asObj(v))->ct)); return 1; }
     if (cdataType(v)) { RET(0, obj((void *)cdataType(v))); return 1; }
     if (isKind(v, O_FFN)) {
         FFun *f = asObj(v);
-        uint8_t sig[256];
-        memcpy(sig, &f->ret, 1);
-        memcpy(sig + 1, f->args, f->nargs);
-        RET(0, obj((void *)ctFn(sig, f->nargs)));
-        return 1;
+        if (f->fnct) { RET(0, obj((void *)f->fnct)); return 1; }
     }
     fail("ffi.typeof expects a ctype, cdata or bound function");
     return 0;
 }
+// The size/align/offset arguments: a ctype or a cdata-like value, with a value
+// struct rejected before its private packed layout leaks out as a C layout.
+static const CType *layoutArg(Value v, const char *what) {
+    const CType *t = isKind(v, O_CT) ? asObj(v)
+                   : isKind(v, O_VSTRUCT) ? ((VStruct *)asObj(v))->ct
+                   : cdataType(v);
+    if (!t) fail(what);
+    if (t->ct == CT_VSTRUCT) fail("value struct has no C layout");
+    return t;
+}
 NAT_PUB(nativeFfiSizeof) {
     (void)nargs;
-    const CType *t = isKind(ARG(0), O_CT) ? asObj(ARG(0)) : cdataType(ARG(0));
-    if (!t) fail("ffi.sizeof expects a ctype or cdata");
-    RET(0, num(t->size));
+    RET(0, num(layoutArg(ARG(0), "ffi.sizeof expects a ctype or cdata")->size));
     return 1;
 }
 NAT_PUB(nativeFfiAlignof) {
     (void)nargs;
-    const CType *t = isKind(ARG(0), O_CT) ? asObj(ARG(0)) : cdataType(ARG(0));
-    if (!t) fail("ffi.alignof expects a ctype or cdata");
-    RET(0, num(t->align));
+    RET(0, num(layoutArg(ARG(0), "ffi.alignof expects a ctype or cdata")->align));
     return 1;
 }
 NAT_PUB(nativeFfiOffsetof) {
-    const CType *t = ctypeOf(ARG(0));
+    const CType *t = isKind(ARG(0), O_VSTRUCT) ? ((VStruct *)asObj(ARG(0)))->ct
+                                               : ctypeOf(ARG(0));
+    if (t->ct == CT_VSTRUCT) fail("value struct has no C layout");
     if (t->ct != CT_STRUCT && t->ct != CT_UNION)
         fail("ffi.offsetof expects a struct or union ctype");
     Str *name = checkStr(ARG(1), "ffi.offsetof expects a field name");
@@ -1042,6 +1267,9 @@ NAT_PUB(nativeFfiFill) {
     return 1;
 }
 NAT_PUB(nativeFfiAddr) {
+    if (isKind(ARG(0), O_VSTRUCT)) fail("value struct has no C layout");
+    if (isKind(ARG(0), O_CT) && ((CType *)asObj(ARG(0)))->ct == CT_VSTRUCT)
+        fail("value struct has no C layout");
     if (!isObj(ARG(0))) fail("ffi.addr expects an object");
     RET(0, newPtrCdata(asObj(ARG(0))));
     return 1;
@@ -1073,7 +1301,7 @@ NAT_PUB(nativeFfiLib) {
                 fail("ffi: a def must be a function type (ffi.fn)");
             CType *ct = asObj(slot.val);
             tabSet(lib, slot.key,
-                   ffiBindSig(h, ((Str *)asObj(slot.key))->data, ct->sig, ct->nfields));
+                   ffiBindSym(h, ((Str *)asObj(slot.key))->data, ct));
         }
     }
     RET(0, obj(lib));
@@ -1124,29 +1352,140 @@ static double fpArg(Value v, int type) {
     memcpy(&d, &bits, 8);
     return d;
 }
-int ffiCall(FFun *f, Value *args, int n, Value *ret) {
-    if (n != (int)f->nargs) fail("ffi: wrong number of arguments");
+// A C-layout temp for a ffi.ptr(value struct) parameter: natural C alignment
+// rules, computed on demand from the private packed type.  C must not retain
+// the pointer.
+static uint32_t vsCAlign(const CType *t) {
+    if (t->ct != CT_VSTRUCT) return CT_SIZE[t->ct];
+    uint32_t a = 1;
+    for (int i = 0; i < t->nfields; i++) {
+        uint32_t fa = vsCAlign(t->fields[i].type);
+        if (fa > a) a = fa;
+    }
+    return a;
+}
+static uint32_t vsCSize(const CType *t) {
+    if (t->ct != CT_VSTRUCT) return CT_SIZE[t->ct];
+    uint32_t off = 0, a = 1;
+    for (int i = 0; i < t->nfields; i++) {
+        uint32_t fa = vsCAlign(t->fields[i].type), sz = vsCSize(t->fields[i].type);
+        off = (off + fa - 1) & ~(fa - 1);
+        off += sz;
+        if (fa > a) a = fa;
+    }
+    return (off + a - 1) & ~(a - 1);
+}
+static void vsToC(const CType *vs, const uint8_t *packed, uint8_t *c) {
+    uint32_t off = 0;
+    for (int i = 0; i < vs->nfields; i++) {
+        const CType *ft = vs->fields[i].type;
+        uint32_t fa = vsCAlign(ft);
+        off = (off + fa - 1) & ~(fa - 1);
+        if (ft->ct == CT_VSTRUCT) vsToC(ft, packed + vs->fields[i].offset, c + off);
+        else memcpy(c + off, packed + vs->fields[i].offset, CT_SIZE[ft->ct]);
+        off += vsCSize(ft);
+    }
+}
+static void vsFromC(const CType *vs, const uint8_t *c, uint8_t *packed) {
+    uint32_t off = 0;
+    for (int i = 0; i < vs->nfields; i++) {
+        const CType *ft = vs->fields[i].type;
+        uint32_t fa = vsCAlign(ft);
+        off = (off + fa - 1) & ~(fa - 1);
+        if (ft->ct == CT_VSTRUCT) vsFromC(ft, c + off, packed + vs->fields[i].offset);
+        else memcpy(packed + vs->fields[i].offset, c + off, CT_SIZE[ft->ct]);
+        off += vsCSize(ft);
+    }
+}
+static bool vsPtrParam(const CType *fnct, int i, const CType **vs) {
+    if (!fnct->fields) return false;
+    const CType *at = fnct->fields[i].type;
+    if (!at || at->ct != CT_PTR || !at->base || at->base->ct != CT_VSTRUCT) return false;
+    *vs = at->base;
+    return true;
+}
+typedef struct { uint8_t *data; const CType *vs; } VsTemp;
+
+int ffiCallCode(const CType *fnct, void *code, Value *args, int n, Value *ret) {
+    if (!fnct || fnct->ct != CT_FN) fail("ffi: a function type expected");
+    if (n != (int)fnct->nfields) fail("ffi: wrong number of arguments");
+    // A callback may run while this call is on the C stack and push Lua frames
+    // from G.top: it must sit above every live register of the calling frame
+    // (the caller saved G.frame->pc before entering callSlow).
+    Value *savedTop = G.top;
+    if (G.frame) {
+        Value *end = G.frame->base + G.frame->cl->p->framesize;
+        if (end > G.top) G.top = end;
+    }
     uint64_t ia[6] = { 0 };
     double da[8] = { 0 };
+    int slotI[16] = { 0 }, slotD[16] = { 0 };
     int ni = 0, nd = 0;
     // newFFun rejected signatures that do not fit, so neither counter overflows.
     for (int i = 0; i < n; i++) {
-        int type = f->args[i];
-        if (type == F_F32 || type == F_DOUBLE) da[nd++] = fpArg(args[i], type);
-        else ia[ni++] = intArg(args[i], type);
+        int type = fnct->sig[i + 1];
+        if (type == F_F32 || type == F_DOUBLE) slotD[i] = nd++;
+        else slotI[i] = ni++;
+    }
+    const CType *vsArg[16] = { 0 };
+    for (int i = 0; i < n; i++) {
+        if (!vsPtrParam(fnct, i, &vsArg[i])) continue;
+        Value v = args[i];
+        if (isNil(v)) continue;
+        if (!isKind(v, O_VSTRUCT) || !sameType(vsArg[i], ((VStruct *)asObj(v))->ct))
+            fail("ffi: a value struct argument expected for this pointer parameter");
+    }
+    // Plain arguments first: their conversions can raise, and no temp exists yet.
+    for (int i = 0; i < n; i++) {
+        if (vsArg[i]) continue;
+        int type = fnct->sig[i + 1];
+        if (type == F_F32 || type == F_DOUBLE) da[slotD[i]] = fpArg(args[i], type);
+        else ia[slotI[i]] = intArg(args[i], type);
+    }
+    VsTemp temps[16];
+    int ntemp = 0;
+    for (int i = 0; i < n; i++) {
+        if (!vsArg[i]) continue;
+        Value v = args[i];
+        if (isNil(v)) { ia[slotI[i]] = 0; continue; }
+        uint32_t size = vsCSize(vsArg[i]);
+        uint8_t *tmp = calloc(size ? size : 1, 1);
+        if (!tmp) fail("out of memory");
+        vsToC(vsArg[i], ((VStruct *)asObj(v))->data, tmp);
+        temps[ntemp].data = tmp, temps[ntemp].vs = vsArg[i];
+        ntemp++;
+        ia[slotI[i]] = (uint64_t)(uintptr_t)tmp;
     }
 #if !LJ_FFI_PORTABLE
+    for (int i = 0; i < ntemp; i++) free(temps[i].data);
+    G.top = savedTop;
     fail("ffi: foreign calls unsupported on this ABI");
     return 0;
 #else
     union { uint64_t i; double d; float f; } r;
-    switch (f->ret) {
-    case F_DOUBLE: r.d = ((double (*)(FFI_PARAMS))f->fn)(FFI_ARGS); break;
-    case F_F32: r.f = ((float (*)(FFI_PARAMS))f->fn)(FFI_ARGS); break;
-    default: r.i = ((uint64_t (*)(FFI_PARAMS))f->fn)(FFI_ARGS); break;
+    switch (fnct->sig[0]) {
+    case F_DOUBLE: r.d = ((double (*)(FFI_PARAMS))code)(FFI_ARGS); break;
+    case F_F32: r.f = ((float (*)(FFI_PARAMS))code)(FFI_ARGS); break;
+    default: r.i = ((uint64_t (*)(FFI_PARAMS))code)(FFI_ARGS); break;
     }
-    if (f->ret == F_VOID || !ret) return 0;
-    switch (f->ret) {
+    // Copy modified fields back out, in order.
+    int t = 0;
+    for (int i = 0; i < n; i++) {
+        if (!vsArg[i] || isNil(args[i])) continue;
+        vsFromC(vsArg[i], temps[t].data, ((VStruct *)asObj(args[i]))->data);
+        free(temps[t++].data);
+    }
+    G.top = savedTop;
+    // A Lua error raised in a callback never longjmps across foreign frames:
+    // it was caught by cbDispatch and is rethrown here, once the C call has
+    // returned and its stack is gone.
+    if (!isNil(cbError)) {
+        Value e = cbError;
+        cbError = NIL;
+        throwValue(e);
+    }
+    if (fnct->sig[0] == F_VOID || !ret) return 0;
+    switch (fnct->sig[0]) {
     case F_BOOL: ret[0] = boo(r.i != 0); break;
     case F_INT: ret[0] = num((double)(int32_t)(uint32_t)r.i); break;
     case F_I64: ret[0] = newScalarCdata(CT_I64, r.i); break;
@@ -1158,4 +1497,245 @@ int ffiCall(FFun *f, Value *args, int n, Value *ret) {
     }
     return 1;
 #endif
+}
+int ffiCall(FFun *f, Value *args, int n, Value *ret) {
+    return ffiCallCode(f->fnct, f->fn, args, n, ret);
+}
+
+// --- callbacks -------------------------------------------------------------
+// 128 trampolines per return class (integer/pointer/void and double), each with
+// the same register shape as ffiCall's indirect call: six integer and eight
+// float registers, so the slot is a compile-time constant and the dispatch
+// code is shared.  A Lua error is caught in cbRun; ffiCall rethrows it.
+
+typedef struct {
+    uint8_t used, cls;
+    const CType *fnct;
+    Value fn;
+} CbSlot;
+static CbSlot cbSlots[2][128];
+static bool cbInited;
+
+static uint64_t cbDispatchI(int slot, const uint64_t *ia, const double *da);
+static double cbDispatchD(int slot, const uint64_t *ia, const double *da);
+
+#define CB_ARGS uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, \
+                uint64_t a4, uint64_t a5, \
+                double f0, double f1, double f2, double f3, \
+                double f4, double f5, double f6, double f7
+#define CB_LOCALS \
+    uint64_t ia[6] = { a0, a1, a2, a3, a4, a5 }; \
+    double da[8] = { f0, f1, f2, f3, f4, f5, f6, f7 }
+#define CB_ONE(n) \
+    static uint64_t cbI##n(CB_ARGS) { CB_LOCALS; return cbDispatchI(n, ia, da); } \
+    static double cbD##n(CB_ARGS) { CB_LOCALS; return cbDispatchD(n, ia, da); }
+    CB_ONE(0) CB_ONE(1) CB_ONE(2) CB_ONE(3) CB_ONE(4) CB_ONE(5) CB_ONE(6) CB_ONE(7) CB_ONE(8) CB_ONE(9) CB_ONE(10) CB_ONE(11) CB_ONE(12) CB_ONE(13) CB_ONE(14) CB_ONE(15)
+    CB_ONE(16) CB_ONE(17) CB_ONE(18) CB_ONE(19) CB_ONE(20) CB_ONE(21) CB_ONE(22) CB_ONE(23) CB_ONE(24) CB_ONE(25) CB_ONE(26) CB_ONE(27) CB_ONE(28) CB_ONE(29) CB_ONE(30) CB_ONE(31)
+    CB_ONE(32) CB_ONE(33) CB_ONE(34) CB_ONE(35) CB_ONE(36) CB_ONE(37) CB_ONE(38) CB_ONE(39) CB_ONE(40) CB_ONE(41) CB_ONE(42) CB_ONE(43) CB_ONE(44) CB_ONE(45) CB_ONE(46) CB_ONE(47)
+    CB_ONE(48) CB_ONE(49) CB_ONE(50) CB_ONE(51) CB_ONE(52) CB_ONE(53) CB_ONE(54) CB_ONE(55) CB_ONE(56) CB_ONE(57) CB_ONE(58) CB_ONE(59) CB_ONE(60) CB_ONE(61) CB_ONE(62) CB_ONE(63)
+    CB_ONE(64) CB_ONE(65) CB_ONE(66) CB_ONE(67) CB_ONE(68) CB_ONE(69) CB_ONE(70) CB_ONE(71) CB_ONE(72) CB_ONE(73) CB_ONE(74) CB_ONE(75) CB_ONE(76) CB_ONE(77) CB_ONE(78) CB_ONE(79)
+    CB_ONE(80) CB_ONE(81) CB_ONE(82) CB_ONE(83) CB_ONE(84) CB_ONE(85) CB_ONE(86) CB_ONE(87) CB_ONE(88) CB_ONE(89) CB_ONE(90) CB_ONE(91) CB_ONE(92) CB_ONE(93) CB_ONE(94) CB_ONE(95)
+    CB_ONE(96) CB_ONE(97) CB_ONE(98) CB_ONE(99) CB_ONE(100) CB_ONE(101) CB_ONE(102) CB_ONE(103) CB_ONE(104) CB_ONE(105) CB_ONE(106) CB_ONE(107) CB_ONE(108) CB_ONE(109) CB_ONE(110) CB_ONE(111)
+    CB_ONE(112) CB_ONE(113) CB_ONE(114) CB_ONE(115) CB_ONE(116) CB_ONE(117) CB_ONE(118) CB_ONE(119) CB_ONE(120) CB_ONE(121) CB_ONE(122) CB_ONE(123) CB_ONE(124) CB_ONE(125) CB_ONE(126) CB_ONE(127)
+#undef CB_ONE
+#undef CB_LOCALS
+#undef CB_ARGS
+
+typedef uint64_t (*CbFnI)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                          double, double, double, double, double, double, double, double);
+typedef double (*CbFnD)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                        double, double, double, double, double, double, double, double);
+#define CB_IENTRY(n) cbI##n,
+#define CB_DENTRY(n) cbD##n,
+static const CbFnI cbIntEntry[128] = {
+    CB_IENTRY(0) CB_IENTRY(1) CB_IENTRY(2) CB_IENTRY(3) CB_IENTRY(4) CB_IENTRY(5) CB_IENTRY(6) CB_IENTRY(7) CB_IENTRY(8) CB_IENTRY(9) CB_IENTRY(10) CB_IENTRY(11) CB_IENTRY(12) CB_IENTRY(13) CB_IENTRY(14) CB_IENTRY(15)
+    CB_IENTRY(16) CB_IENTRY(17) CB_IENTRY(18) CB_IENTRY(19) CB_IENTRY(20) CB_IENTRY(21) CB_IENTRY(22) CB_IENTRY(23) CB_IENTRY(24) CB_IENTRY(25) CB_IENTRY(26) CB_IENTRY(27) CB_IENTRY(28) CB_IENTRY(29) CB_IENTRY(30) CB_IENTRY(31)
+    CB_IENTRY(32) CB_IENTRY(33) CB_IENTRY(34) CB_IENTRY(35) CB_IENTRY(36) CB_IENTRY(37) CB_IENTRY(38) CB_IENTRY(39) CB_IENTRY(40) CB_IENTRY(41) CB_IENTRY(42) CB_IENTRY(43) CB_IENTRY(44) CB_IENTRY(45) CB_IENTRY(46) CB_IENTRY(47)
+    CB_IENTRY(48) CB_IENTRY(49) CB_IENTRY(50) CB_IENTRY(51) CB_IENTRY(52) CB_IENTRY(53) CB_IENTRY(54) CB_IENTRY(55) CB_IENTRY(56) CB_IENTRY(57) CB_IENTRY(58) CB_IENTRY(59) CB_IENTRY(60) CB_IENTRY(61) CB_IENTRY(62) CB_IENTRY(63)
+    CB_IENTRY(64) CB_IENTRY(65) CB_IENTRY(66) CB_IENTRY(67) CB_IENTRY(68) CB_IENTRY(69) CB_IENTRY(70) CB_IENTRY(71) CB_IENTRY(72) CB_IENTRY(73) CB_IENTRY(74) CB_IENTRY(75) CB_IENTRY(76) CB_IENTRY(77) CB_IENTRY(78) CB_IENTRY(79)
+    CB_IENTRY(80) CB_IENTRY(81) CB_IENTRY(82) CB_IENTRY(83) CB_IENTRY(84) CB_IENTRY(85) CB_IENTRY(86) CB_IENTRY(87) CB_IENTRY(88) CB_IENTRY(89) CB_IENTRY(90) CB_IENTRY(91) CB_IENTRY(92) CB_IENTRY(93) CB_IENTRY(94) CB_IENTRY(95)
+    CB_IENTRY(96) CB_IENTRY(97) CB_IENTRY(98) CB_IENTRY(99) CB_IENTRY(100) CB_IENTRY(101) CB_IENTRY(102) CB_IENTRY(103) CB_IENTRY(104) CB_IENTRY(105) CB_IENTRY(106) CB_IENTRY(107) CB_IENTRY(108) CB_IENTRY(109) CB_IENTRY(110) CB_IENTRY(111)
+    CB_IENTRY(112) CB_IENTRY(113) CB_IENTRY(114) CB_IENTRY(115) CB_IENTRY(116) CB_IENTRY(117) CB_IENTRY(118) CB_IENTRY(119) CB_IENTRY(120) CB_IENTRY(121) CB_IENTRY(122) CB_IENTRY(123) CB_IENTRY(124) CB_IENTRY(125) CB_IENTRY(126) CB_IENTRY(127)
+};
+static const CbFnD cbDoubleEntry[128] = {
+    CB_DENTRY(0) CB_DENTRY(1) CB_DENTRY(2) CB_DENTRY(3) CB_DENTRY(4) CB_DENTRY(5) CB_DENTRY(6) CB_DENTRY(7) CB_DENTRY(8) CB_DENTRY(9) CB_DENTRY(10) CB_DENTRY(11) CB_DENTRY(12) CB_DENTRY(13) CB_DENTRY(14) CB_DENTRY(15)
+    CB_DENTRY(16) CB_DENTRY(17) CB_DENTRY(18) CB_DENTRY(19) CB_DENTRY(20) CB_DENTRY(21) CB_DENTRY(22) CB_DENTRY(23) CB_DENTRY(24) CB_DENTRY(25) CB_DENTRY(26) CB_DENTRY(27) CB_DENTRY(28) CB_DENTRY(29) CB_DENTRY(30) CB_DENTRY(31)
+    CB_DENTRY(32) CB_DENTRY(33) CB_DENTRY(34) CB_DENTRY(35) CB_DENTRY(36) CB_DENTRY(37) CB_DENTRY(38) CB_DENTRY(39) CB_DENTRY(40) CB_DENTRY(41) CB_DENTRY(42) CB_DENTRY(43) CB_DENTRY(44) CB_DENTRY(45) CB_DENTRY(46) CB_DENTRY(47)
+    CB_DENTRY(48) CB_DENTRY(49) CB_DENTRY(50) CB_DENTRY(51) CB_DENTRY(52) CB_DENTRY(53) CB_DENTRY(54) CB_DENTRY(55) CB_DENTRY(56) CB_DENTRY(57) CB_DENTRY(58) CB_DENTRY(59) CB_DENTRY(60) CB_DENTRY(61) CB_DENTRY(62) CB_DENTRY(63)
+    CB_DENTRY(64) CB_DENTRY(65) CB_DENTRY(66) CB_DENTRY(67) CB_DENTRY(68) CB_DENTRY(69) CB_DENTRY(70) CB_DENTRY(71) CB_DENTRY(72) CB_DENTRY(73) CB_DENTRY(74) CB_DENTRY(75) CB_DENTRY(76) CB_DENTRY(77) CB_DENTRY(78) CB_DENTRY(79)
+    CB_DENTRY(80) CB_DENTRY(81) CB_DENTRY(82) CB_DENTRY(83) CB_DENTRY(84) CB_DENTRY(85) CB_DENTRY(86) CB_DENTRY(87) CB_DENTRY(88) CB_DENTRY(89) CB_DENTRY(90) CB_DENTRY(91) CB_DENTRY(92) CB_DENTRY(93) CB_DENTRY(94) CB_DENTRY(95)
+    CB_DENTRY(96) CB_DENTRY(97) CB_DENTRY(98) CB_DENTRY(99) CB_DENTRY(100) CB_DENTRY(101) CB_DENTRY(102) CB_DENTRY(103) CB_DENTRY(104) CB_DENTRY(105) CB_DENTRY(106) CB_DENTRY(107) CB_DENTRY(108) CB_DENTRY(109) CB_DENTRY(110) CB_DENTRY(111)
+    CB_DENTRY(112) CB_DENTRY(113) CB_DENTRY(114) CB_DENTRY(115) CB_DENTRY(116) CB_DENTRY(117) CB_DENTRY(118) CB_DENTRY(119) CB_DENTRY(120) CB_DENTRY(121) CB_DENTRY(122) CB_DENTRY(123) CB_DENTRY(124) CB_DENTRY(125) CB_DENTRY(126) CB_DENTRY(127)
+};
+#undef CB_DENTRY
+#undef CB_IENTRY
+
+static void cbMark(void) {
+    gcMarkValue(cbError);
+    gcMarkValue(cbToString);
+    for (int c = 0; c < 2; c++)
+        for (int i = 0; i < 128; i++)
+            if (cbSlots[c][i].used) {
+                gcMarkValue(cbSlots[c][i].fn);
+                if (cbSlots[c][i].fnct) gcMarkObj((void *)cbSlots[c][i].fnct);
+            }
+}
+static void ffiExtInit(void) {
+    if (cbInited) return;
+    cbInited = true;
+    gcAtMark(cbMark);
+    gcRoot(&cbError);
+    gcRoot(&cbToString);
+}
+static void cbBuildArgs(const CType *fnct, const uint64_t *ia, const double *da, Value *argv) {
+    int ni = 0, nd = 0;
+    for (int i = 0; i < fnct->nfields; i++) {
+        switch (fnct->sig[i + 1]) {
+        case F_F32: {
+            double d = da[nd++];
+            uint32_t lo;
+            float f;
+            memcpy(&lo, &d, 4);
+            memcpy(&f, &lo, 4);
+            argv[i] = numCanonical((double)f);
+            break;
+        }
+        case F_DOUBLE: argv[i] = numCanonical(da[nd++]); break;
+        case F_INT: argv[i] = num((double)(int32_t)(uint32_t)ia[ni++]); break;
+        case F_BOOL: argv[i] = boo(ia[ni++] != 0); break;
+        case F_I64: argv[i] = newScalarCdata(CT_I64, ia[ni++]); break;
+        case F_U64: argv[i] = newScalarCdata(CT_U64, ia[ni++]); break;
+        case F_STR: {
+            const char *p = (const char *)(uintptr_t)ia[ni++];
+            argv[i] = p ? newStr(p, (uint32_t)strlen(p)) : NIL;
+            break;
+        }
+        default: argv[i] = boxPtr((void *)(uintptr_t)ia[ni++]); break;
+        }
+    }
+}
+// Runs one callback.  Returns 0 when the call could not complete; the Lua
+// error is then in cbError.  The setjmp mirrors nativePcall, including the
+// ljSetRunBase restore a longjmp skips.
+static int cbRun(int cls, int slot, const uint64_t *ia, const double *da,
+                 uint64_t *ri, double *rd) {
+    CbSlot *s = &cbSlots[cls][slot];
+    if (!s->used) return 0;
+    if (!isNil(cbError)) return 0;   // C may keep calling after an error: do not re-enter Lua
+    const CType *fnct = s->fnct;
+    Value argv[14];
+    Value r = NIL;
+    jmp_buf jb, *prev = G.errJmp;
+    Value *savedTop = G.top;
+    int savedFrames = G.nframes;
+    int savedDepth = G.callDepth;
+    int savedRunBase = ljRunBase();
+    size_t savedScratch = ljScratchDepth();
+    G.errJmp = &jb;
+    if (setjmp(jb)) {
+        G.errJmp = prev;
+        closeUpvals(savedTop);
+        G.top = savedTop;
+        G.nframes = savedFrames;
+        G.frame = savedFrames ? &G.frames[savedFrames - 1] : NULL;
+        G.callDepth = savedDepth;
+        ljSetRunBase(savedRunBase);
+        ljScratchRestore(savedScratch);
+        cbError = G.errValue;
+        G.errValue = NIL;
+        return 0;
+    }
+    // Argument conversion allocates (cdata/strings) and can raise: keep it
+    // under this setjmp too.
+    cbBuildArgs(fnct, ia, da, argv);
+    callBound(s->fn, argv, fnct->nfields, &r, 1, 1);
+    if (cls == 1) *rd = valueAsDouble(r);
+    else if (fnct->sig[0] == F_VOID) *ri = 0;
+    else *ri = intArg(r, fnct->sig[0]);
+    G.errJmp = prev;
+    G.top = savedTop;
+    return 1;
+}
+static uint64_t cbDispatchI(int slot, const uint64_t *ia, const double *da) {
+    uint64_t r = 0;
+    cbRun(0, slot, ia, da, &r, NULL);
+    return r;
+}
+static double cbDispatchD(int slot, const uint64_t *ia, const double *da) {
+    double r = 0.0;
+    cbRun(1, slot, ia, da, NULL, &r);
+    return r;
+}
+// The ctype a callback value uses: the CT_FN signature is the dispatch shape,
+// while a function-pointer ctype (compat's int(*)(int)) is what the value
+// reports through ffi.typeof.
+static const CType *cbSigType(const CType *ct) {
+    if (ct->ct == CT_FN) return ct;
+    if (ct->ct == CT_PTR && ct->base && ct->base->ct == CT_FN) return ct->base;
+    return NULL;
+}
+static Value newCallback(const CType *outct, Value luaFn) {
+    const CType *fnct = cbSigType(outct);
+    if (!fnct) fail("ffi.callback expects a function type");
+    if (fnct->sig[0] == F_F32) fail("ffi: a callback cannot return float");
+    checkSig(fnct->sig, fnct->nfields);
+    int cls = fnct->sig[0] == F_DOUBLE;
+    ffiExtInit();
+    int slot = -1;
+    for (int i = 0; i < 128; i++)
+        if (!cbSlots[cls][i].used) { slot = i; break; }
+    if (slot < 0) fail("ffi: callback pool exhausted (128 trampolines per return class)");
+    CbSlot *s = &cbSlots[cls][slot];
+    s->used = 1;
+    s->cls = (uint8_t)cls;
+    s->fnct = fnct;
+    s->fn = luaFn;
+    void *code = (void *)(uintptr_t)(cls ? (void *)cbDoubleEntry[slot] : (void *)cbIntEntry[slot]);
+    Value v = newCdata(outct);
+    memcpy(((CData *)asObj(v))->data, &code, PTR_BYTES);
+    return v;
+}
+static CbSlot *cbFind(void *p) {
+    for (int c = 0; c < 2; c++)
+        for (int i = 0; i < 128; i++) {
+            void *e = (void *)(uintptr_t)(c ? (void *)cbDoubleEntry[i] : (void *)cbIntEntry[i]);
+            if (e == p) return cbSlots[c][i].used ? &cbSlots[c][i] : NULL;
+        }
+    return NULL;
+}
+NAT_PUB(nativeFfiCallback) {
+    const CType *ct = ctypeOf(ARG(0));
+    if (!cbSigType(ct)) fail("ffi.callback expects a function type (ffi.fn(ret, {args}))");
+    Value fn = ARG(1);
+    if (!isKind(fn, O_CLO) && !isKind(fn, O_NAT))
+        fail("ffi.callback expects a Lua function");
+    RET(0, newCallback(ct, fn));
+    return 1;
+}
+NAT_PUB(nativeFfiFreeCallback) {
+    (void)ret;
+    void *p = valueToPtr(ARG(0));
+    CbSlot *s = p ? cbFind(p) : NULL;
+    if (!s) fail("ffi: not a callback function pointer");
+    s->used = 0;
+    s->fnct = NULL;
+    s->fn = NIL;
+    return 0;
+}
+
+// ffi.struct values print like cdata; table.c routes MM_TOSTRING here.
+NAT(nativeVStructToString) {
+    (void)nargs;
+    char buf[48];
+    int n = snprintf(buf, sizeof buf, "cdata<vstruct>: %p", asObj(ARG(0)));
+    RET(0, newStr(buf, (uint32_t)(n > 0 ? n : 0)));
+    return 1;
+}
+Value vstructMeta(int mm) {
+    if (mm != MM_TOSTRING) return NIL;
+    if (isNil(cbToString)) {
+        ffiExtInit();
+        cbToString = obj(newNative(nativeVStructToString));
+    }
+    return cbToString;
 }

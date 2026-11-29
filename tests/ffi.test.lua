@@ -235,7 +235,7 @@ end)
 
 test.it("refined pointer writes store through the pointer", function()
 	test.equal(p("s.x, s.y", table.concat({
-		"local S = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })",
+		"local S = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })",
 		"local s = S()",
 		"local p = ffi.cast(ffi.ptr(ffi.i32), s)",
 		"p[0] = 11",
@@ -335,7 +335,7 @@ end)
 test.it("struct from {name, type} pairs", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
 		local p = P({ x = 1, y = 2.5 })
 		print(ffi.sizeof(P), p.x, p.y)
 	]]), "16\t1\t2.5")
@@ -344,7 +344,7 @@ end)
 test.it("struct field layout follows C rules", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local Q = ffi.struct({ { 'a', ffi.i8 }, { 'b', ffi.i64 } })
+		local Q = ffi.cstruct({ { 'a', ffi.i8 }, { 'b', ffi.i64 } })
 		local q = Q()
 		q.a = -5 q.b = 99
 		print(ffi.sizeof(Q), q.a, q.b)
@@ -352,14 +352,14 @@ test.it("struct field layout follows C rules", function()
 end)
 
 test.it("struct fields must be ctype values", function()
-	test.equal(p("select(2, pcall(ffi.struct, { { 'x', 'i32' } }))"),
+	test.equal(p("select(2, pcall(ffi.cstruct, { { 'x', 'i32' } }))"),
 		"ffi: a type must be a ctype (ffi.u64, ffi.ptr, ...)")
 end)
 
 test.it("fields read and write with C layout", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
 		local p = P()
 		p.x = 41
 		p.y = p.x + 1
@@ -370,8 +370,8 @@ end)
 test.it("nested structs and struct assignment", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
-		local S = ffi.struct({ { 'p', P }, { 'tag', ffi.u8 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
+		local S = ffi.cstruct({ { 'p', P }, { 'tag', ffi.u8 } })
 		local s = S()
 		s.p = P({ x = 1, y = 2 })
 		s.tag = 7
@@ -382,7 +382,7 @@ end)
 test.it("ptr fields round-trip strings", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local R = ffi.struct({ { 'pos', ffi.ptr }, { 'len', ffi.u64 } })
+		local R = ffi.cstruct({ { 'pos', ffi.ptr }, { 'len', ffi.u64 } })
 		local libc = ffi.lib('c')
 		local strlen = libc:bind('strlen', { ffi.str }, ffi.u64)
 		local r = R()
@@ -395,7 +395,7 @@ end)
 test.it("struct constructors copy cdata of the same type", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 } })
 		local a = P({ x = 5 })
 		local b = P(a)
 		b.x = 9
@@ -408,7 +408,7 @@ test.it("struct cdata decays to its address for ptr parameters", function()
 		local ffi = require('ffi')
 		local libc = ffi.lib('c')
 		local memset = libc:bind('memset', { ffi.ptr, ffi.i32, ffi.u64 }, ffi.ptr)
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 		local p = P({ x = 1, y = 2 })
 		memset(p, 0, ffi.sizeof(P))
 		print(p.x, p.y)
@@ -417,9 +417,9 @@ end)
 
 test.it("unknown fields error on read and write", function()
 	test.equal(p("select(2, pcall(function() return P().nope end))",
-		"local P = require('ffi').struct({ { 'x', ffi.i32 } })"), "cdata has no such field")
+		"local P = require('ffi').cstruct({ { 'x', ffi.i32 } })"), "cdata has no such field")
 	test.equal(p("select(2, pcall(function() P().nope = 1 end))",
-		"local P = require('ffi').struct({ { 'x', ffi.i32 } })"), "cdata has no such field")
+		"local P = require('ffi').cstruct({ { 'x', ffi.i32 } })"), "cdata has no such field")
 end)
 
 test.it("ffi.sizeof works on scalars, structs and cdata", function()
@@ -483,13 +483,13 @@ test.it("a Lua function finalizer runs when the cdata dies", function()
 	-- be lost and the VM must not crash.
 	test.includes(out([[
 		local ffi = require('ffi')
-		local cd = ffi.struct({ { 'x', ffi.i64 } })()
+		local cd = ffi.cstruct({ { 'x', ffi.i64 } })()
 		ffi.gc(cd, function() print('fin ran') end)
 		print('done')
 	]]), "done")
 	test.includes(out([[
 		local ffi = require('ffi')
-		local cd = ffi.struct({ { 'x', ffi.i64 } })()
+		local cd = ffi.cstruct({ { 'x', ffi.i64 } })()
 		ffi.gc(cd, function() print('fin ran') end)
 	]]), "fin ran")
 end)
@@ -532,7 +532,7 @@ end)
 test.it("a struct constructor takes a record literal", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.f64 } })
 		local p = P { x = 7, y = 2.5 }
 		print(type(p), p.x, p.y)
 	]]), "cdata\t7\t2.5")
@@ -541,7 +541,7 @@ end)
 test.it("a record literal needs no parentheses", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 } })
 		print(P{ x = 3 }.x)
 	]]), "3")
 end)
@@ -558,7 +558,7 @@ end)
 test.it("a record literal keeps field evaluation order and duplicate fields", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 		local log = {}
 		local function e(v) log[#log + 1] = v return v end
 		local p = P { x = e(1), y = e(2) }
@@ -570,7 +570,7 @@ end)
 test.it("an unknown field in a record literal is rejected like a table initializer", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 } })
 		print(pcall(function() return P { nope = 1 } end))
 		print(pcall(function() return P({ nope = 1 }) end))
 	]]), "false\tffi: unknown struct field in constructor\nfalse\tffi: unknown struct field in constructor")
@@ -579,7 +579,7 @@ end)
 test.it("a record literal still copies from a cdata", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 		local a = P { x = 1, y = 2 }
 		local b = P(a)
 		print(a.x, b.x, a == b)

@@ -50,8 +50,8 @@ test.it("a fixed array ctype has C size and element alignment", function()
 	test.equal(p([[
 		local A = ffi.array(ffi.i32, 4)
 		print(ffi.sizeof(A), ffi.sizeof(A()), ffi.sizeof(ffi.array(ffi.u8, 0)))
-		print(ffi.sizeof(ffi.struct({ { 'c', ffi.u8 }, { 'a', A } })))
-		print(ffi.sizeof(ffi.struct({ { 'c', ffi.u8 }, { 'a', ffi.array(ffi.f64, 2) } })))
+		print(ffi.sizeof(ffi.cstruct({ { 'c', ffi.u8 }, { 'a', A } })))
+		print(ffi.sizeof(ffi.cstruct({ { 'c', ffi.u8 }, { 'a', ffi.array(ffi.f64, 2) } })))
 	]], FFI), "16\t16\t0\n20\n24")
 end)
 
@@ -72,7 +72,7 @@ end)
 
 test.it("type() and ffi.sizeof agree for array and union ctypes", function()
 	test.equal(p([[
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 		local A = ffi.array(P, 3)
 		local a = A()
 		local U = ffi.union({ { 'i', ffi.u32 }, { 'f', ffi.f32 } })
@@ -128,7 +128,7 @@ end)
 
 test.it("array-of-struct field writes reach the array storage", function()
 	test.equal(p([[
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 		local A = ffi.array(P, 2)
 		local a = A()
 		a[0].x = 7
@@ -142,7 +142,7 @@ end)
 
 test.it("a whole-element store copies; a reference write-through does not", function()
 	test.equal(p([[
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 		local A = ffi.array(P, 2)
 		local a = A()
 		a[0].x, a[0].y = 5, 6
@@ -166,7 +166,7 @@ end)
 test.it("a struct array field indexes in place and copies on assignment", function()
 	test.equal(p([[
 		local Vec = ffi.array(ffi.i32, 4)
-		local S = ffi.struct({ { 'tag', ffi.u8 }, { 'a', Vec } })
+		local S = ffi.cstruct({ { 'tag', ffi.u8 }, { 'a', Vec } })
 		local s = S()
 		s.tag = 5
 		s.a[0] = 1
@@ -198,14 +198,14 @@ end)
 test.it("a union's size and alignment follow its widest field", function()
 	test.equal(p([[
 		local U = ffi.union({ { 'i', ffi.u32 }, { 'w', ffi.u64 } })
-		print(ffi.sizeof(U), ffi.sizeof(ffi.struct({ { 'c', ffi.u8 }, { 'u', U } })))
+		print(ffi.sizeof(U), ffi.sizeof(ffi.cstruct({ { 'c', ffi.u8 }, { 'u', U } })))
 	]], FFI), "8\t16")
 end)
 
 test.it("a union as a struct field views its array member in place", function()
 	test.equal(p([[
 		local U = ffi.union({ { 'i', ffi.i32 }, { 'b', ffi.array(ffi.u8, 4) } })
-		local S = ffi.struct({ { 'tag', ffi.u8 }, { 'u', U } })
+		local S = ffi.cstruct({ { 'tag', ffi.u8 }, { 'u', U } })
 		print(ffi.sizeof(U), ffi.sizeof(S))
 		local s = S()
 		s.tag = 3
@@ -221,7 +221,7 @@ end)
 test.it("union field writes through a struct field reach storage", function()
 	test.equal(p([[
 		local U = ffi.union({ { 'i', ffi.u32 }, { 'f', ffi.f32 } })
-		local S = ffi.struct({ { 'u', U } })
+		local S = ffi.cstruct({ { 'u', U } })
 		local s = S()
 		s.u.f = 1.0
 		print(s.u.i == 1065353216)
@@ -290,12 +290,12 @@ end)
 -- can be computed independently by the host.
 local AGGREGATE_SRC = [[
 	local ffi = require('ffi')
-	local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+	local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 	local A = ffi.array(ffi.i32, 8)
 	local S = ffi.array(P, 4)
 	local U = ffi.union({ { 'i', ffi.u32 }, { 'f', ffi.f32 } })
 	local Vec = ffi.array(ffi.u8, 4)
-	local H = ffi.struct({ { 'tag', ffi.u8 }, { 'a', Vec } })
+	local H = ffi.cstruct({ { 'tag', ffi.u8 }, { 'a', Vec } })
 
 	local function spin(n)
 		local a, s, u, h = A(), S(), U(), H()

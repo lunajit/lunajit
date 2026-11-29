@@ -1,8 +1,8 @@
 -- lj — the LuaJIT-shaped FFI front-end: ffi.cdef/new/cast/typeof/sizeof/alignof/offsetof/istype/load/C.
 -- It is always reachable as require("ffi.luajit"), and as require("ffi") when the VM was started with LJ_COMPAT=luajit.
--- The native API (ffi.ptr, ffi.array, ffi.struct, ffi.union, ffi.fn, ffi.lib, ...) stays visible through the returned
+-- The native API (ffi.ptr, ffi.array, ffi.cstruct, ffi.struct, ffi.union, ffi.fn, ffi.callback, ffi.lib, ...) stays visible through the returned
 -- table.  Types are the VM's canonical ctypes in both spellings.
--- Not supported: data symbols, varargs, bitfields, callbacks, packing and runtime-sized arrays beyond ffi.new("T[?]", n).
+-- Not supported: data symbols, varargs, bitfields, packing and runtime-sized arrays beyond ffi.new("T[?]", n).
 -- cdef rejects those declarations rather than mis-laying them out.
 local M = {}
 function M.new(ffi, reg)
@@ -88,7 +88,11 @@ function M.new(ffi, reg)
 		if isFunc(ct) then
 			error("ffi.compat.cast: a function type cannot be cast to; use a function pointer type", 0)
 		end
+		-- A Lua function cast to a function pointer is a callback (ffi.cast).
 		return ffi.cast(ct, value)
+	end
+	function api.callback(v, fn)
+		return ffi.callback(ctypeOfValue(v, "ffi.compat.callback"), fn)
 	end
 	local function makeNamespace(name, open)
 		local lib, label = nil, name or "c"
