@@ -193,6 +193,10 @@ local function newState(J, ctx)
 		restores = {}, evictions = 0, slotOps = 0, evictOk = false,
 		constVals = {}, const64 = {}, constIndex = {}, snapOut = {},
 		snapDone = {}, lbl = 0, link = nil,
+		-- Snapshots are per guard (as every exit is): guards that share the
+		-- recorder's snapshot number may still have different live locations,
+		-- so each guard ref gets its own exit blob entry (and exit stub).
+		snapOf = {}, snapUsed = {}, snapSrc = {}, nsnap = #J.snaps,
 	}
 	S.freeG, S.freeX = {}, {}
 	for _, r in ipairs(GPRS) do S.freeG[r.n] = true end
@@ -424,13 +428,35 @@ local function constIndex(S, ref)
 	S.constIndex[ref] = idx
 	return idx
 end
+--- The exit snapshot number for guard `ref`, given the recorder's snapshot
+--- `baseSn`.  The first guard asking for `baseSn` keeps its number; every
+--- later guard that shares it gets a fresh entry cloned from the same pc,
+--- frames and entry refs, so its own (possibly different) live locations are
+--- encoded under its own exit number.
+local function snapFor(S, ref, baseSn)
+	local sn = S.snapOf[ref]
+	if sn then return sn end
+	if baseSn < 1 or baseSn > #S.J.snaps then
+		error({ asmerr = "asm: bad snapshot index" })
+	end
+	if not S.snapUsed[baseSn] then
+		sn = baseSn
+		S.snapUsed[baseSn] = ref
+	else
+		S.nsnap = S.nsnap + 1
+		sn = S.nsnap
+	end
+	S.snapOf[ref] = sn
+	S.snapSrc[sn] = S.J.snaps[baseSn]
+	return sn
+end
+
 local function snapNo(S, ref)
 	local J = S.J
 	local s = J.snap and J.snap[ref]
 	if not s and J.snapno then s = J.snapno[ref] end
 	if not s then nyi("guard without snapshot") end
-	if s < 1 or s > #J.snaps then error({ asmerr = "asm: bad snapshot index" }) end
-	return s
+	return snapFor(S, ref, s)
 end
 local function exitLabel(sn) return "exit" .. (sn - 1) end
 --- Encode one snapshot entry as {slot, kind, loc}.  Allocates a spill slot
@@ -469,7 +495,7 @@ end
 local function encodeSnap(S, ref, sn)
 	if S.snapDone[sn] then return end
 	local J = S.J
-	local snap = J.snaps[sn]
+	local snap = S.snapSrc[sn] or J.snaps[sn]
 	local words = { snap.pc, #snap.frames, #snap.entries }
 	for _, f in ipairs(snap.frames) do
 		words[#words + 1] = constIndex(S, f[1])
@@ -484,7 +510,7 @@ local function encodeSnap(S, ref, sn)
 end
 --- Touch every ref a snapshot names, so each gets a register or spill slot.
 local function touchSnap(S, ref, sn)
-	local entries = S.J.snaps[sn].entries
+	local entries = (S.snapSrc[sn] or S.J.snaps[sn]).entries
 	for _, e in ipairs(entries) do
 		local iref = e[2]
 		if type(iref) == "number" and iref >= REF_BIAS then
@@ -1189,8 +1215,10 @@ for _, opname in ipairs({ "ADD", "SUB", "MUL", "DIV", "MIN", "MAX" }) do
 	end
 end
 -- INT % positive constant: floor-mod by the classic multiply-high magic with a
--- sign correction and one conditional add.  No C helper, no register spills
--- around a call (the helper cost dominated `if i % 3 == 0` loops).
+-- sign correction and one conditional add.  No C helper and no register
+-- spills around a call (the helper cost dominated `if i % 3 == 0` loops).  The
+-- only temporaries are r10/r11, which are never allocatable: the dividend's
+-- register and every allocated value stay untouched.
 handlers[OP.MOD] = function(S, i)
 	local J = S.J
 	local ib = {}; S.body[i] = ib
@@ -1214,28 +1242,23 @@ handlers[OP.MOD] = function(S, i)
 			target = scratch(S, "gpr", used); used[target.n] = true
 		end
 	end
-	local p = scratch(S, "gpr", used); used[p.n] = true
-	local q = scratch(S, "gpr", used); used[q.n] = true
-	local t = scratch(S, "gpr", used); used[t.n] = true
-	-- M = ceil(2^32/k); q = (x*M >> 32) + (x < 0); r = x - q*k; r < 0 adds k.
-	-- The multiply error is below 0.5, so one correction is always enough.
+	-- M = ceil(2^32/k) fits imm32 for k >= 3 (powers of two are masked by the
+	-- recorder), so the product needs no constant register.
 	local M = floor((4294967296 + k - 1) / k)
-	local hi, lo = floor(M / 4294967296), M % 4294967296
 	itemBytes(ib, function(buf)
-		x64.movsxd(buf, p, ar)
-		x64.movabs(buf, q, x64.imm64(hi, lo))
-		x64.imul(buf, p, q)
-		x64.sar(buf, p, 32)
-		x64.mov32(buf, t, ar)
-		x64.shr32(buf, t, 31)
-		x64.add32(buf, p, t)
-		x64.imul32(buf, t, p, k)
+		x64.movsxd(buf, x64.r10, ar)
+		x64.imul(buf, x64.r10, x64.r10, M)
+		x64.sar(buf, x64.r10, 32)      -- floor(x*M / 2^32)
+		x64.mov32(buf, x64.r11, x64.r10)
+		x64.sar32(buf, x64.r11, 31)    -- -1 when x < 0
+		x64.sub32(buf, x64.r10, x64.r11) -- q = trunc(x/k)
+		x64.imul32(buf, x64.r11, x64.r10, k)
 		if target.n ~= ar.n then x64.mov32(buf, target, ar) end
-		x64.sub32(buf, target, t)
+		x64.sub32(buf, target, x64.r11)  -- truncating remainder
 		x64.test32(buf, target, target)
 		local ok = x64.newLabel("modp")
 		x64.jns(buf, ok)
-		x64.add32(buf, target, k)
+		x64.add32(buf, target, k)        -- floor-mod correction
 		x64.bind(buf, ok)
 	end)
 	putResult(S, ib, i, "gpr", target)
@@ -1715,7 +1738,7 @@ end
 handlers[OP.EXIT] = function(S, i)
 	local ib = {}
 	S.body[i] = ib
-	local sn = S.J.a[i]
+	local sn = snapFor(S, i, S.J.a[i])
 	touchSnap(S, i, sn)
 	encodeSnap(S, i, sn)
 	itemJmp(ib, exitLabel(sn))
@@ -1807,6 +1830,14 @@ local function noAdopt(J, b)
 	if CALLISH[op] then return true end
 	if op == OP.ADDOV or op == OP.SUBOV or op == OP.MULOV then return true end
 	if op == OP.CONV and isguard(J.t[b]) then return true end
+	-- A typed load stores the raw Value into its destination before testing
+	-- it (and unboxes in place), and HREFK writes its pointer before the
+	-- node-key compare: a PHI sharing that register would be clobbered on the
+	-- guard's exit path, whose snapshot restores the PHI.
+	if op == OP.SLOAD or op == OP.ALOAD or op == OP.HLOAD
+		or op == OP.ULOAD or op == OP.HREFK then
+		return true
+	end
 	return false
 end
 
@@ -2259,11 +2290,11 @@ local function realAssemble(J, ctx)
 	-- Snapshot blob (before sizing: snapEntry can still hand out spill slots
 	-- for values that only a snapshot names).
 	local snap = {}
-	for sn = 1, #J.snaps do
+	for sn = 1, S.nsnap do
 		local words = S.snapOut[sn]
 		if not words then
 			-- Unreferenced snapshot: keep its index but do not decode entries.
-			local s = J.snaps[sn]
+			local s = S.snapSrc[sn] or J.snaps[sn]
 			words = { s.pc, #s.frames, 0 }
 			for _, f in ipairs(s.frames) do
 				words[#words + 1] = constIndex(S, f[1])
@@ -2348,7 +2379,7 @@ local function realAssemble(J, ctx)
 	end
 	local suffix = {}
 	-- Exit stubs: push n and jump to the common exit.
-	for n = 0, #J.snaps - 1 do
+	for n = 0, S.nsnap - 1 do
 		itemLabel(suffix, "exit" .. n)
 		itemBytes(suffix, function(b) x64.pushImm(b, n) end)
 		itemJmp(suffix, "common")
@@ -2410,7 +2441,7 @@ local function realAssemble(J, ctx)
 	for _, it in ipairs(suffix) do all[#all + 1] = it end
 	local code, labels, relocs = assembleCode(all)
 	local exitOff = {}
-	for n = 0, #J.snaps - 1 do exitOff[n + 1] = labels["exit" .. n] end
+	for n = 0, S.nsnap - 1 do exitOff[n + 1] = labels["exit" .. n] end
 	return {
 		code = code,
 		loop = labels["loop"],
@@ -2422,7 +2453,7 @@ local function realAssemble(J, ctx)
 		consts = S.constVals,
 		consts64 = S.const64,
 		snap = snap,
-		nexit = #J.snaps,
+		nexit = S.nsnap,
 		slotops = S.slotOps,
 		evictions = S.evictions,
 	}
