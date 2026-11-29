@@ -742,3 +742,119 @@ local f = assert(load(
   "local t = {1, 2, 3, x = 'a', [10] = 'ten'} return #t, t.x, t[10], t[2]", "=c"))
 print(f())
 ]], false)
+
+-- ============================================================================
+-- FFI (PLAN.md Phase 4): cdata access, 64-bit integers, foreign calls
+-- ============================================================================
+
+case("cdata array, struct and union fields are read and written in a trace", [[
+local ffi = require('ffi')
+local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+local A = ffi.array(ffi.i32, 8)
+local S = ffi.array(P, 4)
+local U = ffi.union({ { 'i', ffi.u32 }, { 'f', ffi.f32 } })
+local a, s, u = A(), S(), U()
+local acc = 0
+for i = 1, 5000 do
+  local k = i % 8
+  a[k] = k * 3 + 1
+  acc = acc + a[k]
+  local j = i % 4
+  s[j].x = j + 1
+  s[j].y = j + 2
+  acc = acc + s[j].x + s[j].y
+  u.i = i % 251
+  acc = acc + u.i
+end
+print(acc)
+]], true)
+
+case("uint64 constructors, arithmetic, comparisons and tonumber in a trace", [[
+local ffi = require('ffi')
+local u64 = ffi.u64
+local one = u64(1)
+local s, c = 0, 0
+for i = 1, 5000 do
+  local x = u64(i % 1000) + one
+  if x < u64(500) then c = c + 1 end
+  s = s + tonumber(x)
+end
+print(s, c)
+]], true)
+
+case("a direct foreign call is traced with integer, double and u64 results", [[
+local ffi = require('ffi')
+local libc = ffi.lib('c', {
+  abs = ffi.fn({ ffi.i32 }, ffi.i32),
+  strlen = ffi.fn({ ffi.str }, ffi.u64),
+})
+local abs, strlen = libc.abs, libc.strlen
+local s, t = 0, 0
+for i = 1, 5000 do
+  s = s + abs(i % 1000 - 500)
+  local n = strlen('hello')
+  t = t + tonumber(n)
+end
+print(s, t)
+]], true)
+
+case("ffi.copy, ffi.fill and ffi.string in a trace", [[
+local ffi = require('ffi')
+local buf = ffi.array(ffi.u8, 64)()
+local src = ffi.array(ffi.u8, 64)()
+for i = 0, 63 do src[i] = (i * 7) % 251 end
+local s = 0
+for i = 1, 2000 do
+  ffi.copy(buf, src, 8)
+  s = s + buf[0] + buf[7]
+end
+local t = 0
+for i = 1, 2000 do
+  ffi.fill(buf, 8, 9)
+  t = t + buf[0] + buf[7]
+end
+local u = 0
+for i = 1, 2000 do
+  u = u + #ffi.string(buf, 4)
+end
+print(s, t, u)
+]], true)
+
+case("a foreign call that runs a Lua callback from a trace stays correct", [[
+local ffi = require('ffi')
+local libc = ffi.lib('c', {
+  qsort = ffi.fn({ ffi.ptr, ffi.u64, ffi.u64,
+    ffi.ptr(ffi.fn({ ffi.ptr, ffi.ptr }, ffi.i32)) }, ffi.void),
+})
+local i32 = ffi.ptr(ffi.i32)
+local cmp = ffi.callback(ffi.fn({ ffi.ptr, ffi.ptr }, ffi.i32), function(x, y)
+  local a, b = ffi.cast(i32, x), ffi.cast(i32, y)
+  if a[0] < b[0] then return -1 elseif a[0] > b[0] then return 1 end
+  return 0
+end)
+local A = ffi.array(ffi.i32, 6)
+local a = A()
+local s = 0
+for r = 1, 300 do
+  a[0],a[1],a[2],a[3],a[4],a[5] = 5,3,9,1,7,2
+  libc.qsort(a, 6, 4, cmp)
+  s = s + a[0] * 10 + a[5]
+end
+print(s)
+]], true)
+
+case("value struct fields never alias C memory and forward stores", [[
+local ffi = require('ffi')
+local V = ffi.struct({ { 'a', ffi.f64 }, { 'b', ffi.i32 } })
+local C = ffi.cstruct({ { 'a', ffi.f64 }, { 'b', ffi.i32 } })
+local v, c = V(), C()
+local s = 0
+for i = 1, 5000 do
+  v.a = i
+  v.b = i % 7
+  c.a = i * 0.5
+  c.b = i % 11
+  s = s + v.a + v.b + c.a + c.b
+end
+print(s)
+]], true)
