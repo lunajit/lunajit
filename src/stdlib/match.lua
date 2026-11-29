@@ -1,11 +1,15 @@
 local libc, bufferNew, pattern, matcher, scanBytes = ...
-local byte, substring = string.byte, string.sub
-local stringBytes, subjectView, compilePattern, describe =
-	pattern.stringBytes, pattern.subjectView, pattern.compilePattern, pattern.describe
-local findCaptures, findPlain, captureValues =
+local byte = string.byte
+local subjectView, programItems = pattern.subjectView, pattern.programItems
+-- Loaded before string.lua wraps string.sub; our positions are finite ints.
+local substring = pattern.substring
+local findCaptures, findPlainEngine, captureValues =
 	matcher.findCaptures, matcher.findPlain, matcher.captureValues
-local packRanges, singleItem, singleCaptureItem =
-	pattern.packRanges, pattern.singleItem, pattern.singleCaptureItem
+local patternCache, patternEntry, scanCache =
+	pattern.cache, pattern.entry, pattern.scanCache
+-- The literal search.  A plain find's whole budget is one function call plus
+-- one native call, so it has its own entry instead of a dispatcher mode.
+local findPlainNative = string._find_plain
 
 local function normalizeInit(init, length)
 	init = init ?? 1
@@ -14,14 +18,14 @@ local function normalizeInit(init, length)
 	return init
 end
 
---- The plain search: the native memmem route for the string shapes, and the
---- pointer route for the shapes it does not represent.  `init` is normalized.
+--- The last subject a fast path learned was a string: `type` costs a native
+--- call (~25 ns here, as much as the native search) and callers repeat their
+--- subject, so a remembered string turns the test into a pointer comparison.
+local stringSubject = ""
+
+--- The plain search for the shapes the native entry does not answer (a
+--- fractional init or a non-string subject): the pointer route.  Normalized.
 local function findLiteral(subject, literal, init)
-	if type(subject) == "string" and type(literal) == "string" and init % 1 == 0 then
-		local from, to = scanBytes("plain", subject, literal, init)
-		if not from then return nil end
-		return from, to
-	end
 	local patternLength = #literal
 	if init > #subject + 1 or patternLength > #subject - init + 1 then return nil end
 	local base = pattern.subjectPointer(subject)
@@ -34,149 +38,149 @@ local function findLiteral(subject, literal, init)
 	return from, from + patternLength - 1
 end
 
---- Whether a call may take the literal path.  A magic-free string is a
---- literal, but an empty pattern is left to the engine past the subject's end:
---- the engine reports a match there, while memmem reports none.  A fractional
---- init also stays on the engine, where subjectView gives the matcher a
---- 0-based byte table rather than a pointer.
-local function takeLiteralPath(subject, patternText, init, literal)
-	return type(subject) == "string" and literal
-		and init % 1 == 0
-		and (#patternText ~= 0 or init <= #subject + 1)
+local function plainSlow(subject, patternText, init)   -- _find_plain's fallback
+	return findLiteral(subject, patternText, normalizeInit(init, #subject))
 end
+string._set_plain(plainSlow)
 
---- describe()'s cached pieces, with the old direct compile for a non-string
---- pattern so that shape keeps its exact error.
-local function describePattern(patternText)
-	local literal, items, anchored, hasCaptures = describe(patternText)
-	if items then return literal, items, anchored, hasCaptures end
-	items, anchored, hasCaptures = compilePattern(stringBytes(patternText))
-	return false, items, anchored, hasCaptures
-end
-
-function string.find(subject, patternText, init, plain)
-	init = normalizeInit(init, #subject)
-	if plain then return findLiteral(subject, patternText, init) end
-	local literal, items, anchored, hasCaptures = describePattern(patternText)
-	if takeLiteralPath(subject, patternText, init, literal) then
-		return findLiteral(subject, patternText, init)
-	end
-	-- One bare/'*'/'+' item (optionally wrapped in one capture) is a single
-	-- native item scan, not an engine walk.
-	local nativeView = type(subject) == "string" and init % 1 == 0
-	if nativeView then
-		local item = hasCaptures and singleCaptureItem(items) or singleItem(items)
-		if item then
-			local from, to = scanBytes("pos", subject, init, item[5], item[3],
-				packRanges(item), anchored and 1 or 0)
-			if not from then return nil end
-			if not hasCaptures then return from, to end
-			return from, to, substring(subject, from, to)
-		end
-	end
+--- The engine walk behind find: positions, and capture values when any.
+local function engineFind(subject, items, anchored, captures, init)
 	local subjectPointer, subjectLength = subjectView(subject, init)
-	local from, to
-	if hasCaptures then
-		local captures
-		from, to, captures = findCaptures(subject, subjectPointer, subjectLength, items, anchored, init)
+	if captures then
+		local from, to, captureList =
+			findCaptures(subject, subjectPointer, subjectLength, items, anchored, init)
 		if not from then return nil end
-		if #captures == 0 then return from, to end
-		local values = captureValues(subject, captures, from, to)
+		if #captureList == 0 then return from, to end
+		local values = captureValues(subject, captureList, from, to)
 		return from, to, unpack(values, 1, values.n)
 	end
-	from, to = findPlain(subject, subjectPointer, subjectLength, items, anchored, init)
+	local from, to = findPlainEngine(subject, subjectPointer, subjectLength, items, anchored, init)
 	if not from then return nil end
 	return from, to
 end
 
-function string.match(subject, patternText, init)
-	-- The subject's length comes first, so a non-string subject fails here,
-	-- before any subject view is taken.
-	local length = #subject
-	local literal, items, anchored, hasCaptures = describePattern(patternText)
-	if type(subject) == "string" and literal then
-		local start = normalizeInit(init, length)
-		if start % 1 == 0 and (#patternText ~= 0 or start <= length + 1) then
-			local from, to = findLiteral(subject, patternText, start)
-			if not from then return nil end
-			-- The whole match is the literal itself.
-			return patternText
-		end
-	end
-	local start = normalizeInit(init, length)
-	if type(subject) == "string" and start % 1 == 0 then
-		local item = hasCaptures and singleCaptureItem(items) or singleItem(items)
-		if item then
-			local matched = scanBytes("str", subject, start, item[5], item[3],
-				packRanges(item), anchored and 1 or 0)
-			if matched == nil then return nil end
-			return matched
-		end
-	end
-	local subjectPointer, subjectLength = subjectView(subject, start)
-	if not hasCaptures then
-		local from, to = findPlain(subject, subjectPointer, subjectLength, items, anchored, start)
+--- The engine's match: the captures when any, else the whole match text.
+local function engineMatch(subject, items, anchored, captures, init)
+	local subjectPointer, subjectLength = subjectView(subject, init)
+	if captures then
+		local from, to, captureList =
+			findCaptures(subject, subjectPointer, subjectLength, items, anchored, init)
 		if not from then return nil end
-		return substring(subject, from, to)
+		local values = captureValues(subject, captureList, from, to)
+		return unpack(values, 1, values.n)
 	end
-	local from, to, captures = findCaptures(subject, subjectPointer, subjectLength, items, anchored, start)
+	local from, to = findPlainEngine(subject, subjectPointer, subjectLength, items, anchored, init)
 	if not from then return nil end
-	local values = captureValues(subject, captures, from, to)
-	return unpack(values, 1, values.n)
+	return substring(subject, from, to)
+end
+
+function string.find(subject, patternText, init, plain)
+	-- A plain call is the literal search alone, answered natively.
+	if plain then return findPlainNative(subject, patternText, init) end
+	local scan = scanCache[patternText or false]
+	if scan and (subject == stringSubject or type(subject) == "string")
+		and (init == nil or init % 1 == 0) then
+		stringSubject = subject
+		return scanBytes(1, subject, init, scan)
+	end
+	local descriptor = patternEntry(patternText)
+	local start = init ?? 1
+	if start < 0 then start = #subject + start + 1 end
+	if start < 1 then start = 1 end
+	if descriptor and (subject == stringSubject or type(subject) == "string")
+		and start % 1 == 0 then
+		stringSubject = subject
+		if descriptor.literal and not (descriptor.empty and start > #subject + 1) then
+			return findPlainNative(subject, patternText, start)
+		end
+	end
+	local items, anchored, captures = programItems(descriptor, patternText)
+	return engineFind(subject, items, anchored, captures, start)
+end
+
+function string.match(subject, patternText, init)
+	local scan = scanCache[patternText or false]
+	if scan and (subject == stringSubject or type(subject) == "string")
+		and (init == nil or init % 1 == 0) then
+		stringSubject = subject
+		return scanBytes(2, subject, init, scan)
+	end
+	local descriptor = patternEntry(patternText)
+	if not descriptor then
+		-- A non-string pattern compiles (and raises) before init is read.
+		local items, anchored, captures = programItems(nil, patternText)
+		return engineMatch(subject, items, anchored, captures,
+			normalizeInit(init, #subject))
+	end
+	local start = init ?? 1
+	if start < 0 then start = #subject + start + 1 end
+	if start < 1 then start = 1 end
+	if (subject == stringSubject or type(subject) == "string") and start % 1 == 0 then
+		stringSubject = subject
+		if descriptor.literal and not (descriptor.empty and start > #subject + 1) then
+			if findPlainNative(subject, patternText, start) then return patternText end
+			return nil
+		end
+	end
+	local items, anchored, captures = programItems(descriptor, patternText)
+	return engineMatch(subject, items, anchored, captures, start)
 end
 
 function string.gmatch(subject, patternText)
-	-- The pattern compiles once; one of the iterators below then scans.
-	local _, items, anchored, hasCaptures = describePattern(patternText)
-	local scanPos = 1
-	if not hasCaptures then
-		-- A single greedy class item -- "[^,]+", "%d*", "%a+" -- scans in C
-		-- through packed ranges; the iterator needs no engine walk.
-		if not anchored and #items == 1 then
-			local item = items[1]
-			local quantifier = item[5]
-			if (quantifier == 2 or quantifier == 3) and #item == 6 then
-				local packed = packRanges(item)
-				local negated = item[3]
-				local position = 1
-				return function()
-					local piece, nextPos = scanBytes("gmatch", subject, position,
-						quantifier, negated, packed)
-					if piece == nil then return nil end
-					position = nextPos
-					return piece
-				end
-			end
+	local descriptor = patternText ~= nil and patternCache[patternText]
+	if not descriptor then descriptor = patternEntry(patternText) end
+	local scan = descriptor and descriptor.scan
+	if scan and not descriptor.capture and not descriptor.anchored then
+		-- A single bare/'*'/'+' class item scans in C, one token per call.
+		local position = 1
+		return function()
+			local piece, nextPosition = scanBytes(3, subject, position, scan)
+			if piece == nil then return nil end
+			position = nextPosition
+			return piece
 		end
-		-- The generic scan reads the subject through a pointer, never a copy.
-		local subjectPointer, subjectLength = subjectView(subject, 1)
+	end
+	if descriptor and descriptor.literal and #patternText > 0
+		and (subject == stringSubject or type(subject) == "string") then
+		stringSubject = subject
+		-- A literal yields itself: no match text is allocated per iteration.
+		local literal = patternText
+		local position = 1
+		return function()
+			local from, to = findPlainNative(subject, literal, position)
+			if not from then return nil end
+			position = to + 1
+			return literal
+		end
+	end
+	local items, anchored, captures = programItems(descriptor, patternText)
+	local subjectPointer, subjectLength = subjectView(subject, 1)
+	local scanPos = 1
+	if not captures then
 		return function()
 			while scanPos <= subjectLength + 1 do
-				local from, to = findPlain(subject, subjectPointer, subjectLength, items, anchored, scanPos)
+				local from, to = findPlainEngine(subject, subjectPointer, subjectLength,
+					items, anchored, scanPos)
 				if not from then return nil end
 				scanPos = to < from ? from + 1 : to + 1
-				local matched = substring(subject, from, to)
-				return matched
+				return substring(subject, from, to)
 			end
 		end
 	end
-	local subjectPointer, subjectLength = subjectView(subject, 1)
 	return function()
 		while scanPos <= subjectLength + 1 do
-			local from, to, captures = findCaptures(subject, subjectPointer, subjectLength, items, anchored, scanPos)
+			local from, to, captureList = findCaptures(subject, subjectPointer,
+				subjectLength, items, anchored, scanPos)
 			if not from then return nil end
 			scanPos = to < from ? from + 1 : to + 1
-			local values = captureValues(subject, captures, from, to)
+			local values = captureValues(subject, captureList, from, to)
 			return unpack(values, 1, values.n)
 		end
 	end
 end
 
---- A parsed replacement template.  Each part is { kind, ... }: kind 1 is
---- literal text (the text follows), 2 is %0 (the whole match), 3 is %%, and 4
---- is a %1..%9 reference (the raw directive byte follows, or nothing at the end
---- of the string).  Validation stays at match time, so a bad directive only
---- fails once something is actually replaced.
+--- A parsed replacement template.  Each part is { kind, ... }: 1 literal text,
+--- 2 %0, 3 %%, 4 a %1..%9 reference.  Validation stays at match time.
 local function parseReplacement(replacement)
 	local parts = {}
 	local length = #replacement
@@ -206,9 +210,7 @@ local function parseReplacement(replacement)
 	return parts
 end
 
---- Appends a parsed replacement to `output`.  Literal parts and capture
---- references copy subject ranges directly, so a string replacement allocates
---- neither a per-match buffer nor the whole match.
+--- Appends a parsed replacement to `output`, copying subject ranges directly.
 local function appendTemplate(output, subject, parts, hasCaptures, captures, from, to)
 	for partIndex = 1, #parts do
 		local part = parts[partIndex]
@@ -237,28 +239,31 @@ end
 
 function string.gsub(subject, patternText, replacement, limit)
 	limit = limit ?? -1
-	-- The native gsub entries take a verbatim replacement and a numeric limit;
-	-- a template ('%'), a function/table replacement, or a non-number limit
-	-- keeps the Lua walk.
+	-- The native gsub entries take a verbatim replacement and a numeric limit.
 	local replacementType = type(replacement)
-	if type(subject) == "string" and type(replacement) == "string"
-		and type(limit) == "number" and not replacement:find("%", 1, true) then
-		local literal, items, anchored, hasCaptures = describePattern(patternText)
-		if not hasCaptures then
-			if literal and #patternText > 0 then
-				return scanBytes("gsubliteral", subject, patternText, replacement, limit)
-			end
-			local item = singleItem(items)
-			if item and item[5] == 0 then
-				return scanBytes("gsubitem", subject, replacement, packRanges(item),
-					item[3], anchored and 1 or 0, limit)
+	local descriptor
+	if (subject == stringSubject or type(subject) == "string")
+		and replacementType == "string"
+		and type(limit) == "number" and not findPlainNative(replacement, "%", 1) then
+		stringSubject = subject
+		descriptor = patternText ~= nil and patternCache[patternText]
+		if not descriptor then descriptor = patternEntry(patternText) end
+		if descriptor then
+			if descriptor.literal then
+				if not descriptor.empty then
+					return scanBytes(5, subject, patternText, replacement, limit)
+				end
+			elseif descriptor.zero then
+				return scanBytes(4, subject, replacement, descriptor.scan, limit)
 			end
 		end
 	end
-	-- Classified once: the replacement kind cannot change during the scan, so
-	-- the per-match type tests and template parsing are gone.
 	local subjectPointer, subjectLength = subjectView(subject, 1)
-	local _, items, anchored, hasCaptures = describePattern(patternText)
+	if not descriptor then
+		descriptor = patternText ~= nil and patternCache[patternText]
+		if not descriptor then descriptor = patternEntry(patternText) end
+	end
+	local items, anchored, hasCaptures = programItems(descriptor, patternText)
 	local output, scanPos, count = bufferNew(#subject), 1, 0
 	local template
 	while count ~= limit do
@@ -267,13 +272,11 @@ function string.gsub(subject, patternText, replacement, limit)
 		if hasCaptures then
 			from, to, captures = findCaptures(subject, subjectPointer, subjectLength, items, anchored, scanPos)
 		else
-			from, to = findPlain(subject, subjectPointer, subjectLength, items, anchored, scanPos)
+			from, to = findPlainEngine(subject, subjectPointer, subjectLength, items, anchored, scanPos)
 		end
 		if not from then break end
-		-- The old path materialized the whole match for every replacement kind,
-		-- so a non-string subject raised here before any replacement ran.  Only
-		-- the error is kept; a string subject takes the template/range path and
-		-- allocates nothing.
+		-- The old path materialized the whole match here, so a non-string
+		-- subject raised before any replacement ran; only that error is kept.
 		if type(subject) ~= "string" then substring(subject, from, to) end
 
 		local piece
@@ -297,10 +300,8 @@ function string.gsub(subject, patternText, replacement, limit)
 		if template then
 			appendTemplate(output, subject, template, hasCaptures, captures, from, to)
 		else
-			-- The exact expression the per-match path used, precedence included:
-			-- the ternary binds tighter than `or`, so a nil result puts "true",
-			-- false keeps the whole match, and a function/table result's
-			-- tostring runs once per match.
+			-- A nil/false result keeps the whole match; otherwise the result's
+			-- tostring is appended.
 			output:put(piece == nil or piece == false ? substring(subject, from, to) : tostring(piece))
 		end
 		count += 1
@@ -312,8 +313,8 @@ function string.gsub(subject, patternText, replacement, limit)
 		end
 		if scanPos > subjectLength + 1 then break end
 	end
-	-- The old tail appended sub(subject, scanPos), which rejected a non-string
-	-- subject even when nothing matched.
+	-- The old tail called sub() even when nothing matched, rejecting a
+	-- non-string subject.
 	if type(subject) ~= "string" then substring(subject, scanPos) end
 	if scanPos <= subjectLength then output:putRange(subject, scanPos, subjectLength) end
 	return output:tostring(), count

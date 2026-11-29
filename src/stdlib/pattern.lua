@@ -1,18 +1,16 @@
 local byte = string.byte
 
--- One refined byte-pointer ctype for every subject view: ffi.ptr(ffi.u8)
--- allocates a ctype object, and find/match/gsub would otherwise make a fresh
--- one per call.
-local BYTE_POINTER_TYPE = ffi.ptr(ffi.u8)
+-- Loaded before string.lua installs its index-checking wrapper: the matcher's
+-- positions are always finite integers, so the native entry is exact.
+local nativeSub = string.sub
 
--- The last subject string and its byte pointer.  Casting a string to a pointer
--- is the most expensive part of a short pattern call, and callers usually pass
--- the same subject repeatedly.  The cached string key keeps the bytes alive
--- for as long as the pointer is cached, so the pointer can never dangle.
+-- One refined byte-pointer ctype for every subject view: ffi.ptr(ffi.u8)
+-- allocates a ctype object, and the pointer view is taken per engine call.
+local BYTE_POINTER_TYPE = ffi.ptr(ffi.u8)
 local lastSubject, lastSubjectPointer
 
---- The subject as an ffi byte pointer.  Kept separate from subjectView so
---- gmatch's single-item scanners get the same cached pointer type.
+--- The subject as an ffi byte pointer.  The cached string key keeps the bytes
+--- alive for as long as the pointer is cached, so the pointer never dangles.
 local function subjectPointer(subject)
 	if subject ~= lastSubject then
 		lastSubjectPointer = ffi.cast(BYTE_POINTER_TYPE, subject)
@@ -21,14 +19,11 @@ local function subjectPointer(subject)
 	return lastSubjectPointer
 end
 
---- Decodes a string into an array of its bytes: string.byte returns at most
---- NRET values per call, so long strings decode in 64-byte chunks.  `offset`
---- selects the table's base: 0 is a 1-based array for pattern text, -1 is the
---- 0-based view the fractional-init compatibility path needs.
+--- Decodes a string into an array of its bytes in 64-byte chunks (string.byte
+--- returns at most NRET values).  `offset` 0 is the 1-based array pattern text
+--- compiles through, -1 the 0-based view a fractional init needs.
 local function decodeBytes(text, offset)
 	local length = #text
-	-- Preallocated: the fill below assigns by index, and growing the table by
-	-- doubling would copy the whole array repeatedly.
 	local bytes = table.new(length)
 	local position = 1
 	while position <= length do
@@ -40,34 +35,15 @@ local function decodeBytes(text, offset)
 	return bytes
 end
 
---- Pattern text is compiled through a 1-based byte array.
-local function stringBytes(text)
-	return decodeBytes(text, 0), #text
-end
-
---- The 0-based byte array for the fractional-init compatibility path: the old
---- table answered a fractional index with nil, and a table keeps that exact
---- behavior without a per-read integrality test.
-local function byteView(text)
-	return decodeBytes(text, -1)
-end
-
---- The subject read view: a pointer to the subject's bytes and its length, both
---- valid for the duration of the call because the caller keeps `subject`
---- referenced.  The pointer is never converted to a number.
----
---- A fractional `init` is not a byte position: the matcher used to answer such
---- reads with nil, so that (rare) path keeps a 0-based byte table instead.  A
---- non-string subject collapses to an empty subject when its old `#subject`
---- was zero; anything longer reproduced the old string.byte error, which is
---- raised here before the matcher runs.
+--- The subject read view and length, valid while the caller keeps `subject`
+--- referenced.  A fractional init is not a byte position, and those reads used
+--- to answer nil, so that path keeps a byte table.  A non-string subject
+--- collapses to empty at `#subject` 0, else it raises the old string.byte error.
 local function subjectView(subject, init)
 	local length = #subject
 	if type(subject) == "string" then
-		if init % 1 == 0 then
-			return subjectPointer(subject), length
-		end
-		return byteView(subject), length
+		if init % 1 == 0 then return subjectPointer(subject), length end
+		return decodeBytes(subject, -1), length
 	end
 	if length > 0 then byte(subject, 1, 1) end
 	return nil, length
@@ -77,15 +53,11 @@ end
 -- lowercase class byte: an uppercase class is the complement, and an unlisted
 -- class byte is a literal.
 local CHARACTER_CLASSES = {
-	[97]  = { 65, 90, 97, 122 },                   -- %a
-	[99]  = { 0, 31, 127, 127 },                   -- %c
-	[100] = { 48, 57 },                            -- %d
-	[108] = { 97, 122 },                           -- %l
-	[112] = { 33, 47, 58, 64, 91, 96, 123, 126 },  -- %p
-	[115] = { 9, 13, 32, 32 },                     -- %s
-	[117] = { 65, 90 },                            -- %u
-	[119] = { 48, 57, 65, 90, 97, 122 },           -- %w
-	[120] = { 48, 57, 65, 70, 97, 102 },           -- %x
+	[97] = { 65, 90, 97, 122 }, [99] = { 0, 31, 127, 127 },
+	[100] = { 48, 57 }, [108] = { 97, 122 },
+	[112] = { 33, 47, 58, 64, 91, 96, 123, 126 },
+	[115] = { 9, 13, 32, 32 }, [117] = { 65, 90 },
+	[119] = { 48, 57, 65, 90, 97, 122 }, [120] = { 48, 57, 65, 70, 97, 102 },
 }
 
 --- The flat ranges { first, last, first, last, ... } the class byte matches.
@@ -120,10 +92,9 @@ local function rangesItem(ranges, negated)
 	return item
 end
 
---- Compiles a pattern's bytes into the items the matcher walks.  An item is
---- { rangeLo, rangeHi, negated, rangeCount, quantifier, extraRanges }, with
---- quantifier 0 none, 1 '?', 2 '*', 3 '+', 4 '-'; the items without a range are
---- { 5 } '(', { 6 } ')', { 7, n } %n and { 8 } '$'.
+--- Compiles a pattern's bytes into the items the matcher walks: { rangeLo,
+--- rangeHi, negated, rangeCount, quantifier, extraRanges } (quantifier 0 none,
+--- 1 '?', 2 '*', 3 '+', 4 '-'), or { 5 } '(', { 6 } ')', { 7, n } %n, { 8 } '$'.
 local function compilePattern(patternBytes)
 	local patternLength = #patternBytes
 	local anchored = patternLength >= 1 and patternBytes[1] == 94
@@ -213,107 +184,134 @@ local function compilePattern(patternBytes)
 	return items, anchored, hasCaptures
 end
 
--- The bytes that give a Lua pattern meaning: `^$()%.[]*+-?`.  A pattern with
--- none of them is a literal, and `find`/`match` can search it with memmem
--- instead of compiling and walking items.
+-- `^$()%.[]*+-?`: a pattern with none of these bytes is a literal, so
+-- find/match can search it with memmem instead of compiling items.
 local MAGIC_BYTES = {
-	[36] = true,   -- $
-	[37] = true,   -- %
-	[40] = true,   -- (
-	[41] = true,   -- )
-	[42] = true,   -- *
-	[43] = true,   -- +
-	[45] = true,   -- -
-	[46] = true,   -- .
-	[63] = true,   -- ?
-	[91] = true,   -- [
-	[93] = true,   -- ]
-	[94] = true,   -- ^
+	[36] = true, [37] = true, [40] = true, [41] = true, [42] = true, [43] = true,
+	[45] = true, [46] = true, [63] = true, [91] = true, [93] = true, [94] = true,
 }
 
---- Whether a pattern is a literal string: it holds no magic byte, so every
---- byte matches itself.  A non-string is not routed here, even though the
---- pattern engine tolerates some; keeping it on the engine preserves its
---- behavior.
+--- Whether every byte of a pattern matches itself.
 local function isLiteral(patternText)
-	if type(patternText) ~= "string" then return false end
 	for position = 1, #patternText do
 		if MAGIC_BYTES[byte(patternText, position)] then return false end
 	end
 	return true
 end
 
--- Programs repeat a handful of pattern strings, and decoding + compiling one
--- per call was the largest part of a short match.  One bounded cache entry
--- holds the literal answer and the compiled items; dropping the whole map at
--- the limit keeps memory bounded.
-local CACHE_LIMIT = 64
-local describeCache, describeCount = {}, 0
-
---- The cache entry pieces for `patternText`, or nil for a non-string.
---- Returns literal, items, anchored, hasCaptures.
-local function describe(patternText)
-	if type(patternText) ~= "string" then return nil end
-	local entry = describeCache[patternText]
-	if entry then
-		return entry.literal, entry.items, entry.anchored, entry.hasCaptures
-	end
-	local items, anchored, hasCaptures = compilePattern(stringBytes(patternText))
-	local literal = isLiteral(patternText)
-	if describeCount >= CACHE_LIMIT then describeCache = {} describeCount = 0 end
-	describeCache[patternText] = {
-		literal = literal, items = items, anchored = anchored, hasCaptures = hasCaptures,
-	}
-	describeCount = describeCount + 1
-	return literal, items, anchored, hasCaptures
-end
-
--- Packed class ranges and the single-item shapes the native scanner handles.
+-- The native scanner's parameters, packed once per pattern: the header
+-- { quantifier, negation, anchored, capture } then the flat class ranges.
 local char, concat = string.char, table.concat
 
-local function packRanges(item)
-	if item.packed then return item.packed end
-	local bytes = { item[1], item[2] }
-	local extra = item[6]
-	for index = 1, #extra do bytes[index + 2] = extra[index] end
+local function packBytes(bytes)
 	local parts = {}
 	for index = 1, #bytes, 32 do
-		local last = index + 31 < #bytes and index + 31 or #bytes
-		parts[#parts + 1] = char(unpack(bytes, index, last))
+		parts[#parts + 1] = char(unpack(bytes, index,
+			index + 31 < #bytes and index + 31 or #bytes))
 	end
-	item.packed = concat(parts)
-	return item.packed
+	return concat(parts)
 end
 
---- A pattern that is one bare, '*' or '+' range item: the native one-item
---- scan can answer find/match without walking the engine.
-local function singleItem(items)
-	if #items ~= 1 then return nil end
-	local item = items[1]
-	if #item ~= 6 then return nil end
-	local quantifier = item[5]
-	if quantifier == 0 or quantifier == 2 or quantifier == 3 then return item end
-	return nil
+local function packScan(item, anchored, capture)
+	local bytes = { item[5], item[3], anchored, capture, item[1], item[2] }
+	local extra = item[6]
+	for index = 1, #extra do bytes[index + 6] = extra[index] end
+	return packBytes(bytes)
 end
 
---- The item inside `(<item>)`, when the capture covers the whole pattern.
-local function singleCaptureItem(items)
-	if #items ~= 3 then return nil end
-	local opened, item, closed = items[1], items[2], items[3]
-	if opened[1] ~= 5 or closed[1] ~= 6 or #item ~= 6 then return nil end
-	local quantifier = item[5]
-	if quantifier == 0 or quantifier == 2 or quantifier == 3 then return item end
-	return nil
+local function packedItem(item)   -- no anchor or capture: a run test
+	local packed = item.packed
+	if not packed then
+		packed = packScan(item, 0, 0)
+		item.packed = packed
+	end
+	return packed
+end
+
+-- Programs repeat a handful of pattern strings, and decoding + compiling one
+-- per call is the largest part of a short match.  One bounded cache entry holds
+-- the descriptor below; clearing it at the limit keeps memory bounded.  A
+-- pattern string is interned, so a lookup compares pointers.
+local CACHE_LIMIT = 64
+local cache, cacheCount = {}, 0
+-- The single-item fast path reads only this table: pattern text to its packed
+-- scan string, so that path pays one lookup, not a descriptor and two fields.
+local scanCache = {}
+
+--- The compiled descriptor for a string pattern.  Fields: literal (no magic byte,
+--- so memmem answers it; items stay nil until the engine path asks), empty (the
+--- empty pattern, which memmem disagrees about past the subject's end),
+--- items/anchored/captures, scan (the single range item a native scan answers,
+--- packed; nil otherwise), zero (scan's item is bare), capture (that item sits
+--- inside the pattern's only capture, so the match text is the capture text).
+local function compileEntry(patternText)
+	local descriptor
+	if isLiteral(patternText) then
+		descriptor = { literal = true, empty = #patternText == 0 }
+	else
+		local items, anchored, captures = compilePattern(decodeBytes(patternText, 0))
+		descriptor = { items = items, anchored = anchored, captures = captures }
+		local item, capture
+		if #items == 1 then
+			item = items[1]
+		elseif #items == 3 and items[1][1] == 5 and items[3][1] == 6 then
+			item, capture = items[2], true
+		end
+		if item and #item == 6 then
+			local quantifier = item[5]
+			if quantifier == 0 or quantifier == 2 or quantifier == 3 then
+				descriptor.capture = capture
+				descriptor.zero = quantifier == 0
+				if anchored or capture then
+					descriptor.scan = packScan(item, anchored and 1 or 0,
+						capture and 1 or 0)
+				else
+					descriptor.scan = packedItem(item)
+				end
+			end
+		end
+	end
+	-- Cleared in place: match.lua's hot paths hold these tables themselves, so
+	-- a rebind would leave them reading a dead map.
+	if cacheCount >= CACHE_LIMIT then
+		for key in next, cache do cache[key] = nil end
+		for key in next, scanCache do scanCache[key] = nil end
+		cacheCount = 0
+	end
+	cache[patternText] = descriptor
+	if descriptor.scan then scanCache[patternText] = descriptor.scan end
+	cacheCount = cacheCount + 1
+	return descriptor
+end
+
+local function entry(patternText)   -- cache lookup for the slow paths
+	if type(patternText) ~= "string" then return nil end
+	return cache[patternText] or compileEntry(patternText)
+end
+
+--- The items/anchored/captures an engine walk needs; a literal descriptor
+--- compiles on first engine use, and a non-string pattern compiles here (with
+--- the old error).
+local function programItems(descriptor, patternText)
+	if descriptor then
+		local items = descriptor.items
+		if items then return items, descriptor.anchored, descriptor.captures end
+		local anchored, captures
+		items, anchored, captures = compilePattern(decodeBytes(patternText, 0))
+		descriptor.items, descriptor.anchored, descriptor.captures =
+			items, anchored, captures
+		return items, anchored, captures
+	end
+	return compilePattern(decodeBytes(patternText, 0))
 end
 
 return {
-	stringBytes = stringBytes,
+	cache = cache,
+	scanCache = scanCache,
+	entry = entry,
+	substring = nativeSub,
 	subjectPointer = subjectPointer,
 	subjectView = subjectView,
-	compilePattern = compilePattern,
-	isLiteral = isLiteral,
-	describe = describe,
-	packRanges = packRanges,
-	singleItem = singleItem,
-	singleCaptureItem = singleCaptureItem,
+	programItems = programItems,
+	packRanges = packedItem,
 }

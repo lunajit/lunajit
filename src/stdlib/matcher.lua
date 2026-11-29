@@ -48,8 +48,7 @@ end
 --- answers the common case; the byte-table path is the fractional-init view.
 local function runLengthAt(subject, subjectPointer, subjectLength, item, subjectPos, quantifier)
 	if type(subjectPointer) == "cdata" then
-		local from, to = scanBytes("run", subject, subjectPos, quantifier,
-			item[3], packRanges(item))
+		local from, to = scanBytes(0, subject, subjectPos, packRanges(item))
 		if not from then return nil end
 		return to - from + 1
 	end
