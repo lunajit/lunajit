@@ -133,10 +133,10 @@ local function genops(out)
 		["_"] = "LJ_MODE_NONE", dst = "LJ_MODE_DST", reg = "LJ_MODE_REG", base = "LJ_MODE_BASE",
 		k = "LJ_MODE_K", kn = "LJ_MODE_KN", ks = "LJ_MODE_KS", kp = "LJ_MODE_KP",
 		lit = "LJ_MODE_LIT", jmp = "LJ_MODE_JMP", uv = "LJ_MODE_UV", proto = "LJ_MODE_PROTO",
-		cnt = "LJ_MODE_CNT", xk = "LJ_MODE_XK",
+		cnt = "LJ_MODE_CNT",
 	}
-	local flagOrder = { { "pairjmp", "LJ_OPF_PAIRJMP" }, { "rbo", "LJ_OPF_RBO" },
-		{ "term", "LJ_OPF_TERM" }, { "call", "LJ_OPF_CALL" }, { "wide", "LJ_OPF_WIDE" } }
+	local flagOrder = { { "pairjmp", "LJ_OPF_PAIRJMP" }, { "runtime", "LJ_OPF_RUNTIME" },
+		{ "term", "LJ_OPF_TERM" } }
 	local rows = {}
 	for i, op in ipairs(ops) do
 		local flags = {}
@@ -159,14 +159,11 @@ local function genops(out)
 // Operand modes; src/ops.lua is the normative description.
 typedef enum {
 	LJ_MODE_NONE = 0, LJ_MODE_DST, LJ_MODE_REG, LJ_MODE_BASE, LJ_MODE_K, LJ_MODE_KN,
-	LJ_MODE_KS, LJ_MODE_KP, LJ_MODE_LIT, LJ_MODE_JMP, LJ_MODE_UV, LJ_MODE_PROTO, LJ_MODE_CNT,
-	LJ_MODE_XK
+	LJ_MODE_KS, LJ_MODE_KP, LJ_MODE_LIT, LJ_MODE_JMP, LJ_MODE_UV, LJ_MODE_PROTO, LJ_MODE_CNT
 } LjOpMode;
 #define LJ_OPF_PAIRJMP 0x01u  // must be followed by JMP
-#define LJ_OPF_RBO     0x02u  // runtime-only micro-op; images reject it
+#define LJ_OPF_RUNTIME 0x02u  // runtime-only op; images reject it
 #define LJ_OPF_TERM    0x04u  // never falls through
-#define LJ_OPF_CALL    0x08u  // call site: the loader assigns a cfb index
-#define LJ_OPF_WIDE    0x10u  // RBO only: the next u32 word is a payload
 #define LJ_OPS(OP) \
 ]])
 	f:write(table.concat(rows, " \\\n"))
@@ -240,59 +237,14 @@ end
 	return table.concat(parts)
 end
 
---- The optimizer bundle: `lj.ops` plus every src/opt module, ending in
---- src/opt/init.lua, which receives `vm` as its argument.
-local OPT_MODULES = {
-	"decode", "types", "hoist", "lower", "emit", "init",
-}
-
----@return string source of the optimizer bundle
-local function optBundle()
-	local parts = { "-- The lj RBO optimizer, bundled into one chunk; generated, do not edit.\n" }
-	parts[#parts + 1] = "package = package or { preload = {} }\n"
-	parts[#parts + 1] = "package.preload['lj.ops'] = function()\n" .. readFile("src/ops.lua") .. "\nend\n"
-	for _, mod in ipairs(OPT_MODULES) do
-		parts[#parts + 1] = "package.preload['lj.opt." .. mod .. "'] = function()\n"
-		parts[#parts + 1] = readFile("src/opt/" .. mod .. ".lua")
-		parts[#parts + 1] = "\nend\n"
-	end
-	parts[#parts + 1] = [=[
-local vm = ...
-require("lj.opt.init")(vm)
-]=]
-	return table.concat(parts)
-end
-
---- The machine-code backend, in an image of its own: only tier 2 runs it, so
---- tier 0 and tier 1 never decode these modules (PLAN.md R1/R2).
-local JIT_MODULES = {
-	{ "lj.jit.x64", "x64" },
-	{ "lj.jit.decode", "decode" },
-	{ "lj.jit", "init" },
-}
-
----@return string source of the JIT bundle
-local function jitBundle()
-	local parts = { "-- The lj method JIT, bundled into one chunk; generated, do not edit.\n" }
-	parts[#parts + 1] = "package = package or { preload = {} }\n"
-	for _, mod in ipairs(JIT_MODULES) do
-		parts[#parts + 1] = "package.preload['" .. mod[1] .. "'] = function()\n"
-		parts[#parts + 1] = readFile("src/jit/" .. mod[2] .. ".lua")
-		parts[#parts + 1] = "\nend\n"
-	end
-	return table.concat(parts)
-end
-
---- Compiles the standard library bundle (run before the user's chunk), the
---- compiler bundle (loaded on demand for load()/loadstring()) and the optimizer
---- and JIT bundles into the images the VM embeds.
+--- Compiles the standard library bundle (run before the user's chunk) and the
+--- compiler bundle (loaded on demand for load()/loadstring()) into the images
+--- the VM embeds.
 ---@param out string  generated C file, e.g. "vm/target/images.c"
 local function embed(out)
 	writeImages({
 		{ name = "STDLIB", bytes = compileSource(stdlibBundle(), "<stdlib>"):bytecode({ debug = false }) },
 		{ name = "COMPILER", bytes = compileSource(compilerBundle(), "<compiler>"):bytecode({ debug = false }) },
-		{ name = "OPT", bytes = compileSource(optBundle(), "<opt>"):bytecode({ debug = false }) },
-		{ name = "JIT", bytes = compileSource(jitBundle(), "<jit>"):bytecode({ debug = false }) },
 	}, out)
 end
 

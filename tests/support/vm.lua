@@ -1,9 +1,6 @@
 -- Shared test helpers: compile source with the host compiler and run the
 -- resulting ljb4 image on the lj VM that `just build` produces.
 --
--- The tiering environment of the outer run is passed through to the child VM,
--- so `LJ_TIER=0 lde test` exercises every test at tier 0 without each test
--- having to know about it.
 ---
 ---@module "tests.support.vm"
 
@@ -12,23 +9,16 @@ local process = require("process")
 
 local VM = os.getenv("LJ_VM") or "vm/target/lj"
 
---- Variables the VM reads at start-up; inherited from the outer run.
-local PASS_THROUGH = { "LJ_TIER", "LJ_HOT", "LJ_HOT2", "LJ_JITLOG" }
-
 local vm = {}
 
 --- The VM binary tests should spawn (tests that exec scripts directly).
 vm.binary = VM
 
---- The child process environment: the tiering knobs plus `extra`.
+--- The child process environment: `extra`.
 ---@param extra? table<string, string>
 ---@return table<string, string>
 local function childEnv(extra)
 	local env = {}
-	for _, name in ipairs(PASS_THROUGH) do
-		local value = os.getenv(name)
-		if value then env[name] = value end
-	end
 	for name, value in pairs(extra or {}) do env[name] = value end
 	return env
 end

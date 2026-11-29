@@ -127,18 +127,11 @@ M.PLATFORMS = {
 		note = "lj (default tier)",
 	},
 	{
-		id = "lj-rbo",
-		label = "lj-rbo",
-		kind = "lj",
-		note = "lj with the RBO tier",
-		env = { LJ_TIER = "1" },
-	},
-	{
 		id = "lj-int",
 		label = "lj-int",
 		kind = "lj",
 		note = "lj interpreter",
-		env = { LJ_TIER = "0" },
+		env = { LJ_JIT = "0" },
 	},
 	{
 		id = "luajit",

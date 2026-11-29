@@ -1,10 +1,6 @@
-// lj — the slow paths machine code calls, shared by the interpreter and by
-// vm/rt.c (the vm.rt table).  One copy of each body: interp.c gets them as
-// file-local inlines that GCC specializes for its one caller (which the
-// tier-0/1 instruction counts depend on), and rt.c compiles the same bodies to
-// publish their addresses.  Never make these external in interp.c's
-// translation unit: that alone costs the interpreter instructions, because GCC
-// then drops its .isra clones and reallocates the handlers (vm/jit.c section 4).
+// lj — the interpreter's slow paths.  interp.c includes them as file-local
+// inlines that GCC specializes for their one caller; keep them static inline so
+// the handlers stay lean.
 
 #pragma once
 
@@ -22,48 +18,6 @@
 #define LJ_INLINE inline
 #define LJ_NOINLINE
 #endif
-
-// Proto.hint bit 31: this site has seen a non-number (src/ops.lua).
-#define HNONNUM 0x80000000u
-
-// Proto.hint type mask bits (high 8 bits), shared with src/ops.lua.
-#define T_NIL 0x01u
-#define T_BOOL 0x02u
-#define T_NUM 0x04u
-#define T_STR 0x08u
-#define T_TAB 0x10u
-#define T_FUN 0x20u
-#define T_NAT 0x40u
-#define T_CD 0x80u
-
-static inline uint32_t typeBit(Value v) {
-    if (isNum(v)) return T_NUM;
-    if (v == NIL) return T_NIL;
-    if (v == FALSE || v == TRUE) return T_BOOL;
-    if (isObj(v)) {
-        switch (((GCHead *)asObj(v))->kind) {
-        case O_STR: return T_STR;
-        case O_TAB: return T_TAB;
-        case O_CLO: return T_FUN;
-        case O_NAT: return T_NAT;
-        case O_FFN: return T_FUN;
-        case O_CT: case O_CD: case O_CDV: return T_CD;
-        default: return 0;
-        }
-    }
-    return 0;
-}
-
-static inline void recordTypeIndex(Proto *p, uint32_t i, Value v) {
-    if (!G.feedback) return;
-    if (p->pflags & PF_NOOPT) return;
-    if (G.frame && G.frame->inrbo) return;  // feedback belongs to baseline pcs
-    uint32_t bit = typeBit(v) << 24;
-    if (!bit) return;
-    uint32_t *hp = &p->hint[i], h = *hp;
-    if (!(h & bit)) *hp = h | bit;
-}
-
 
 static const int MM_OF_ARITH[] = {
     MM_ADD, MM_SUB, MM_MUL, MM_DIV, MM_IDIV, MM_MOD, MM_POW
@@ -96,8 +50,7 @@ static inline double arith(double x, double y, int kind) {
     }
 }
 
-static inline Value arithSlow(Proto *p, uint32_t i, int kind, Value x, Value y) {
-    if (!G.frame || !G.frame->inrbo) p->hint[i] |= HNONNUM;
+static inline Value arithSlow(int kind, Value x, Value y) {
     double a, b;
     if (coerce(x, &a) && coerce(y, &b))
         return arithResult(x, y, kind, arith(a, b, kind));
@@ -105,8 +58,7 @@ static inline Value arithSlow(Proto *p, uint32_t i, int kind, Value x, Value y) 
                    "attempt to perform arithmetic on a non-number");
 }
 
-static inline Value bitSlow(Proto *p, uint32_t i, int op, Value x, Value y) {
-    if (!G.frame || !G.frame->inrbo) p->hint[i] |= HNONNUM;
+static inline Value bitSlow(int op, Value x, Value y) {
     int64_t a = cdataToI64(x, "attempt to perform bitwise op on a non-number");
     int64_t b = cdataToI64(y, "attempt to perform bitwise op on a non-number");
     int64_t r;
@@ -210,7 +162,7 @@ static Value concatValues(Value x, Value y) {
 
 // R[a] = R[b] .. ... .. R[c]; plain values make one allocation, otherwise the
 // operands fold right-to-left so metamethods see Lua's order.
-static Value concatRange(Proto *p, uint32_t hint, Value *base, uint32_t b, uint32_t c) {
+static Value concatRange(Value *base, uint32_t b, uint32_t c) {
     int n = (int)c - (int)b + 1;
     if (n <= 0) return newStr("", 0);
     if (n == 2 && isKind(base[b], O_STR) && isKind(base[c], O_STR)) {
@@ -255,7 +207,6 @@ static Value concatRange(Proto *p, uint32_t hint, Value *base, uint32_t b, uint3
         if (buf != small) free(buf);
         return out;
     }
-    (void)p; (void)hint;
     Value acc = base[c];
     for (int i = n - 2; i >= 0; i--) acc = concatValues(base[b + i], acc);
     return acc;
@@ -336,9 +287,8 @@ static LJ_INLINE void setIndex(Value t, Value k, Value v) {
 }
 
 // Constant-string get/set with the per-pc slot cache; hits are revalidated.
-// The _H forms let an RBO frame use its ownership hint array.
-// One specialized ITERN/ITERI step, shared by the interpreter's handlers and
-// by machine code (vm/rt.c).  Returns 0 when this is not the specialized shape
+// One specialized ITERN/ITERI step, shared by the interpreter's handlers.
+// Returns 0 when this is not the specialized shape
 // and the caller must run the generic ITERC path - no register is written in
 // that case - 1 when it stepped and found a pair, 2 when the iteration ended.
 // R[a-3..a-1] are f, state and control; the step writes R[a], R[a+1] and the
@@ -402,7 +352,7 @@ static LJ_INLINE int iterI(Value *base, uint32_t a) {
     return 1;
 }
 
-static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key) {
+static LJ_NOINLINE Value getStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value key) {
     uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
@@ -413,20 +363,18 @@ static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Va
                 if (n->key == key && !isNil(n->val))
                     hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
             }
-            recordTypeIndex(p, i, v);
             return v;
         }
         // One-level __index table, the instance -> class shape.
         Value mm = getmeta(t, MM_INDEX);
-        if (isNil(mm)) { recordTypeIndex(p, i, NIL); return NIL; }
+        if (isNil(mm)) return NIL;
         if (isKind(mm, O_TAB)) {
             Table *it = (Table *)asObj(mm);
             v = tabGetRaw(it, key);
-            if (!isNil(v) || !it->meta) { recordTypeIndex(p, i, v); return v; }
+            if (!isNil(v) || !it->meta) return v;
         }
         if (isKind(mm, O_CLO) || isKind(mm, O_NAT) || isKind(mm, O_FFN)) {
             v = call1(mm, t, key);
-            recordTypeIndex(p, i, v);
             return v;
         }
     }
@@ -439,11 +387,10 @@ static LJ_NOINLINE Value getStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Va
                 hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
         }
     }
-    recordTypeIndex(p, i, v);
     return v;
 }
 
-static LJ_INLINE Value getStrHint(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key) {
+static LJ_INLINE Value getStrHint(uint32_t *hint, uint32_t i, Value t, Value key) {
     uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
@@ -451,16 +398,14 @@ static LJ_INLINE Value getStrHint(Proto *p, uint32_t *hint, uint32_t i, Value t,
         if (slot && tab->node && slot - 1 <= tab->hmask) {
             Node *n = &tab->node[slot - 1];
             if (n->key == key && !isNil(n->val)) {
-                recordTypeIndex(p, i, n->val);
                 return n->val;
             }
         }
     }
-    return getStrHintSlow(p, hint, i, t, key);
+    return getStrHintSlow(hint, i, t, key);
 }
 
-static LJ_NOINLINE void setStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
-    (void)p;
+static LJ_NOINLINE void setStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
     uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
@@ -488,7 +433,7 @@ static LJ_NOINLINE void setStrHintSlow(Proto *p, uint32_t *hint, uint32_t i, Val
     newindex(t, key, v);
 }
 
-static LJ_INLINE void setStrHint(Proto *p, uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
+static LJ_INLINE void setStrHint(uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
     uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
@@ -513,6 +458,6 @@ static LJ_INLINE void setStrHint(Proto *p, uint32_t *hint, uint32_t i, Value t, 
             }
         }
     }
-    setStrHintSlow(p, hint, i, t, key, v);
+    setStrHintSlow(hint, i, t, key, v);
 }
 

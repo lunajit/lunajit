@@ -47,7 +47,7 @@ usage: lde -C ./benchmarks run -- [options]
   --full                 the whole catalog (default)
   --only <prefix>        restrict to matching case ids; repeatable and
                          comma-separated (e.g. --only tables/unpack,arith)
-  --platforms <ids>      comma-separated: lj, lj-rbo, lj-int, luajit, luajit-int, lua
+  --platforms <ids>      comma-separated: lj, lj-int, luajit, luajit-int, lua
   --reps <n>             measured runs per cell (default 9)
   --warmup <n>           discarded warm-up runs per cell (default 2)
   --target-ms <ms>       calibration target per measured run (default: case)

@@ -19,8 +19,8 @@ API: C libraries bind through the FFI.
 
 ## The rules
 
-- **Simple interpreter.** The dispatch loop stays small. The JIT returns in a
-  later phase of the rewrite; until then every program runs in the interpreter.
+- **Simple interpreter.** The dispatch loop stays small. The tracing JIT
+  arrives in a later phase; see `PLAN.md` for the plan that drives it.
 - **Self-hosted.** The standard library and the compiler are Lua.
 - **Modular.** GC is the one part allowed to be intricate, because
   performance depends on it; the allocator and the mark/sweep pass live in

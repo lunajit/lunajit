@@ -1,5 +1,5 @@
 -- The lj bytecode ISA: the single source of truth for opcodes, operand modes and flags.
--- `genops` emits vm/target/ops.h; the compiler, verifier, disassembler, optimizer and JIT read it.
+-- `genops` emits vm/target/ops.h; the compiler, verifier and disassembler read it.
 --
 -- Word: 32 bits, u32 little-endian in an image.  ABC = op:8 a:8 b:8 c:8, i.e.
 -- op in bits 0-7, a 8-15, b 16-23, c 24-31; AD = op:8 a:8 d:16, d in bits
@@ -12,13 +12,11 @@
 -- Unused operand fields are 0.  Modes: _ unused | dst A written | reg read | base range start |
 -- k any K index (d field) | kn number K | ks string K | kp primitive (0 nil, 1 false, 2 true) |
 -- lit literal (KSHORT's d is int16) | jmp target = pc + 1 + (d - 0x8000) | uv upvalue index |
--- proto K holding a Proto | cnt biased count n-1 (0 = to top/all only where stated) | xk extra
--- constant index.  Registers are < framesize (<= 250).  K indexes are
+-- proto K holding a Proto | cnt biased count n-1 (0 = to top/all only where stated).
+-- Registers are < framesize (<= 250).  K indexes are
 -- 1..nk, and K[0] is the implicit nil constant, so only `k`-mode operands may name 0; uv indexes
 -- are < nupvals; proto-mode operands name a 1..nk K holding a tag-5 Proto.  Flags: pairjmp (must
--- be followed by JMP) | rbo (runtime-only; images reject it) | term (never falls through) | call
--- (a call site: the loader assigns it a cfb index; only CALL, CALLT and ITERC carry it) | wide
--- (rbo only: the following u32 word is a payload, not an instruction).
+-- be followed by JMP) | runtime (runtime-only; images reject it) | term (never falls through).
 --
 -- Semantics:
 --   MOV a d    R[a] = R[d];  KGET a d: R[a] = K[d] (never a Proto);  KSHORT a d:
@@ -40,8 +38,8 @@
 --              primitive d; IST/ISF test R[d]; ISTC/ISFC copy R[d] to R[a], then test it
 --              (true/false).
 --   JMP a d    jump; a != 0 also closes open upvalues at or above R[a]
---   LOOP a d   while/repeat header: tier-0 hot count and OSR point only.  a is the register
---              watermark, d the loop extent (first instruction after the latch); no branch.
+--   LOOP a d   while/repeat header marker: no branch and no effect at run time.  a is the
+--              register watermark, d the loop extent (first instruction after the latch).
 --   FORI a d   R[a]=idx, R[a+1]=limit, R[a+2]=step, R[a+3]=visible.  If the loop cannot run,
 --              jump to d (the exit, after FORL); else R[a+3]=R[a] and fall through.
 --              Numbers and numeric strings are accepted (coerced in place);
@@ -88,12 +86,9 @@
 -- numparams-1] arrive in place), isvararg (0/1; a vararg frame moves its fixed params above the
 -- actuals at entry), nupvals and i16 uvdesc (see FNEW; the root proto has nupvals == 0), nk
 -- constants (tag 0 nil, 1 false, 2 true, 3 f64, 4 u16 pool index 1-based, 5 nested Proto), ncode
--- u32 words plus a zeroed hint[ncode], and lines/cols only when debug is kept.  hint low 24 bits
--- = IC payload (slot+1 for the string GET/SET/SELF ops, 0x800000|field+1 on cdata, the cfb index
--- for call sites); high 8 bits = result type mask T_NIL=1 T_BOOL=2 T_NUM=4 T_STR=8 T_TAB=16
--- T_FUN=32 T_NAT=64 T_CD=128; bit 31 also means "saw a non-number" on arithmetic and compare ops.
--- pflags: PF_HASFNEW when FNEW occurs; hot starts at LJ_HOT.  name is not serialized; tagProto
--- sets it on every proto.
+-- u32 words plus a zeroed hint[ncode], and lines/cols only when debug is kept.  hint is the
+-- per-pc inline-cache payload: slot+1 for the string GET/SET/SELF ops.  name is not serialized;
+-- tagProto sets it on every proto.
 --
 -- ljb4 image (little-endian, loaded in place, never trusted):
 --   "ljb4", u8 flags (bit 0: debug runs present, other bits 0), u16 nstrings,
@@ -107,55 +102,10 @@
 -- Every count is range-checked, the image must be consumed exactly, nesting is <= 128, and the
 -- last instruction must be a `term` op.  Jump d is 16-bit, so one jump reaches +-32767 words.
 
--- RBO micro-ops (flag rbo).  RBO code is a different instruction stream owned by Rbo, never
--- by Proto.code; `map`, `osr` and `xk` below describe how it maps back to baseline code.
---
--- Guards: GNUM a | GNUM2 a b c | GSTR a | GTAB a | GNOMT a | GVAL a d | GFUN a d | GCT a d.
---   Success is a no-op; failure deopts (frame.pc = map[pc], inrbo = 0) and increments
---   rbo.deopts.  GNUM: R[a] is a number.  GNUM2: all three are numbers (b = c = a allowed).
---   GSTR: interned string.  GTAB: table.  GNOMT: table whose meta is NULL.  GVAL: R[a] is
---   bit-for-bit identical to XK[d] (any value: scalar, closure, native, FFun).  GFUN: R[a] is a closure whose
---   proto equals the closure XK[d]'s proto.  GCT: R[a] is cdata whose ctype equals XK[d].
--- XK: extra constants, 0-based 0..nxk-1; XK[0] is always nil and vm.install's `xk` array supplies
---   XK[1..].  Kinds: any immutable identity for GVAL (scalars, closures, Native/FFun
---   values for intrinsic callees), closure for GFUN, ctype for GCT, and a Lua table
---   { offset = <u32>, ct = <ctype> } for CDGET/CDSET.
--- F-ops (unchecked numeric; operands must satisfy the dominating guards, else behavior is
---   undefined): FADD FSUB FMUL FDIV FMOD FPOW a b c; FADDK FSUBK FMULK FDIVK FMODK a b c (R[b] op
---   K[c]); FSUBKV FDIVKV a b c (K[b] op R[c]); FUNM a d.  FMOD is Lua's modulo (modDouble), FPOW
---   is pow.  FLT FGE FLE FGT FEQ FNE a d and FLTK FGEK FLEK FGTK FEQK FNEK a d (K[d]) are paired
---   with JMP: enter the JMP iff the condition holds.  FLT is a < d, FLE is a <= d, FEQ is a == d,
---   FNE is a ~= d; FGE is NOT(a < d) and FGT is NOT(a <= d), the NaN-exact negation convention
---   (source >/>= lowering uses swapped FLT/FLE instead).
--- Typed tables: TGETA/TSETA a b c (known table, number key; array fast path, else TGETV/TSETV
---   semantics including the store barrier); TGETH/TSETH a b c (TGETS/TSETS with the slot IC in
---   Rbo.hint[pc]); CDGET/CDSET a b c (phase 7 only; c = field descriptor XK[c]).
--- Calls: CALLL a b c = CALL semantics with R[a] proven a closure (a non-closure deopts);
---   INTR a b c: c = intrinsic id, arguments as CALL (b-1 from R[a+1], b = 0 to top), exactly one
---   result in R[a]; an intrinsic precondition failure deopts.  R[a] must be bit-identical to the
---   value vm.natives mapped to that id, else INTR deopts.  Ids: 0 string.byte(s,i),
---   1 math.floor, 2 math.ceil, 3 math.sqrt, 4 math.abs, 5 math.min(x,y), 6 math.max(x,y),
---   7 type(v), 8 string.sub(s,i,j), 9 select('#',...).  RBO call ops never collect cfb.
--- Fused (flag wide; the next u32 is a payload word, not an instruction): GCALL a b c stores
---   G[K[payload]] in R[a] then calls CALL a b c; TGETH2 a b c stores R[b][K[c]] in R[a] then
---   R[a][K[payload]] in R[a]; payload is a baseline K index (1..nk) of a string.  MOV2 a d:
---   R[a] = R[d]; R[a+1] = R[d+1].
--- map: one u32 per code word (payload words repeat their owner's entry).  A normal entry is the
---   baseline pc whose pre-state equals this RBO word's pre-state; phase-7 inline entries use
---   bit 31 | calleePc << 8 | a.  osr: flat { basePc, rboPc, ... } ascending, both loop-body
---   starts.  framesize: RBO register-file size (>= Proto.framesize, <= 250).  A preheader is
---   ordinary code before the loop, and OSR selects an entry from osr; there is no
---   deopt/preheader/OSR opcode.  Legal inside RBO code: every baseline op (including
---   runtime-only ITERN/ITERI), plus the RBO ops above.
-
 -- Flag sets shared by the entries below.
 local P = { pairjmp = true }
-local C = { call = true }
-local CT = { call = true, term = true }
 local T = { term = true }
-local R = { rbo = true }
-local W = { rbo = true, wide = true }
-local RP = { rbo = true, pairjmp = true }
+local RT = { runtime = true }
 
 local ops = {
 	-- move/const
@@ -226,7 +176,7 @@ local ops = {
 	{ name = "FORI", a = "base", d = "jmp" },
 	{ name = "FORL", a = "base", d = "jmp" },
 	{ name = "ISNEXT", a = "base", d = "jmp", flags = T },
-	{ name = "ITERC", a = "base", b = "cnt", c = "cnt", flags = C },
+	{ name = "ITERC", a = "base", b = "cnt", c = "cnt" },
 	{ name = "ITERL", a = "base", d = "jmp" },
 	-- tables
 	{ name = "TNEW", a = "dst", b = "lit", c = "lit" },
@@ -246,53 +196,16 @@ local ops = {
 	{ name = "UCLO", a = "base" },
 	{ name = "FNEW", a = "dst", d = "proto" },
 	-- calls and returns
-	{ name = "CALL", a = "base", b = "cnt", c = "cnt", flags = C },
-	{ name = "CALLT", a = "base", b = "cnt", flags = CT },
+	{ name = "CALL", a = "base", b = "cnt", c = "cnt" },
+	{ name = "CALLT", a = "base", b = "cnt", flags = T },
 	{ name = "RET", a = "base", d = "cnt", flags = T },
 	{ name = "RET0", flags = T },
 	{ name = "RET1", a = "reg", flags = T },
 	{ name = "VARG", a = "base", b = "cnt" },
 	{ name = "VARGT", a = "dst" },
 	-- runtime-only (created by ISNEXT; the image loader rejects them)
-	{ name = "ITERN", a = "base", b = "cnt", c = "cnt", flags = R },
-	{ name = "ITERI", a = "base", b = "cnt", c = "cnt", flags = R },
+	{ name = "ITERN", a = "base", b = "cnt", c = "cnt", flags = RT },
+	{ name = "ITERI", a = "base", b = "cnt", c = "cnt", flags = RT },
 }
-
--- RBO micro-ops (never in images; vm.install is the only entry point).
-ops[#ops + 1] = { name = "GNUM", a = "reg", flags = R }
-ops[#ops + 1] = { name = "GNUM2", a = "reg", b = "reg", c = "reg", flags = R }
-ops[#ops + 1] = { name = "GSTR", a = "reg", flags = R }
-ops[#ops + 1] = { name = "GTAB", a = "reg", flags = R }
-ops[#ops + 1] = { name = "GNOMT", a = "reg", flags = R }
-ops[#ops + 1] = { name = "GVAL", a = "reg", d = "xk", flags = R }
-ops[#ops + 1] = { name = "GFUN", a = "reg", d = "xk", flags = R }
-ops[#ops + 1] = { name = "GCT", a = "reg", d = "xk", flags = R }
-for _, name in ipairs({ "FADD", "FSUB", "FMUL", "FDIV", "FMOD", "FPOW" }) do
-	ops[#ops + 1] = { name = name, a = "dst", b = "reg", c = "reg", flags = R }
-end
-for _, name in ipairs({ "FADDK", "FSUBK", "FMULK", "FDIVK", "FMODK" }) do
-	ops[#ops + 1] = { name = name, a = "dst", b = "reg", c = "kn", flags = R }
-end
-for _, name in ipairs({ "FSUBKV", "FDIVKV" }) do
-	ops[#ops + 1] = { name = name, a = "dst", b = "kn", c = "reg", flags = R }
-end
-ops[#ops + 1] = { name = "FUNM", a = "dst", d = "reg", flags = R }
-for _, name in ipairs({ "FLT", "FGE", "FLE", "FGT", "FEQ", "FNE" }) do
-	ops[#ops + 1] = { name = name, a = "reg", d = "reg", flags = RP }
-end
-for _, name in ipairs({ "FLTK", "FGEK", "FLEK", "FGTK", "FEQK", "FNEK" }) do
-	ops[#ops + 1] = { name = name, a = "reg", d = "kn", flags = RP }
-end
-ops[#ops + 1] = { name = "TGETA", a = "dst", b = "reg", c = "reg", flags = R }
-ops[#ops + 1] = { name = "TSETA", a = "reg", b = "reg", c = "reg", flags = R }
-ops[#ops + 1] = { name = "TGETH", a = "dst", b = "reg", c = "ks", flags = R }
-ops[#ops + 1] = { name = "TSETH", a = "reg", b = "reg", c = "ks", flags = R }
-ops[#ops + 1] = { name = "CDGET", a = "dst", b = "reg", c = "xk", flags = R }
-ops[#ops + 1] = { name = "CDSET", a = "reg", b = "reg", c = "xk", flags = R }
-ops[#ops + 1] = { name = "CALLL", a = "base", b = "cnt", c = "cnt", flags = R }
-ops[#ops + 1] = { name = "INTR", a = "base", b = "cnt", c = "lit", flags = R }
-ops[#ops + 1] = { name = "GCALL", a = "base", b = "cnt", c = "cnt", flags = W }
-ops[#ops + 1] = { name = "TGETH2", a = "dst", b = "reg", c = "ks", flags = W }
-ops[#ops + 1] = { name = "MOV2", a = "dst", d = "reg", flags = R }
 
 return ops

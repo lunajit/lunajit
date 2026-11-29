@@ -61,14 +61,11 @@ static void poolStr(Reader *r, uint16_t index, const uint8_t **out, uint32_t *le
     fail("bad string index");
 }
 
-// Operand-mode validation shared by the image verifier and vm.install.  A
-// NULL payload/xk means "image"; frames is the RBO frame size for runtime
-// programs.  Returns 1 or 0 with a message.
+// Operand-mode validation shared by the image verifier: returns 1 or 0 with a
+// message.
 typedef struct {
     Proto *p;
-    uint32_t ncode, frames, nxk;
-    const uint8_t *payload;
-    const Value *xk;
+    uint32_t ncode, frames;
 } OpCtx;
 
 static int checkOperands(OpCtx *v, uint32_t i, uint32_t ins, char *msg, size_t cap) {
@@ -89,9 +86,7 @@ static int checkOperands(OpCtx *v, uint32_t i, uint32_t ins, char *msg, size_t c
 #define NEEDJMP(x) do { \
         int64_t t = (int64_t)i + 1 + ((int32_t)(x) - 0x8000); \
         if (t < 0 || t >= (int64_t)v->ncode) BAD("branch target out of range"); \
-        if (v->payload && v->payload[t]) BAD("branch into payload at %u", i); \
     } while (0)
-#define NEEDXK(x) do { if ((x) >= v->nxk) BAD("xk out of range at %u", i); } while (0)
 #define CHECKMODE(m, x) do { switch (m) { \
     case LJ_MODE_REG: NEEDREG(x); break; \
     case LJ_MODE_BASE: if ((x) > v->frames) BAD("base out of range"); break; \
@@ -102,7 +97,6 @@ static int checkOperands(OpCtx *v, uint32_t i, uint32_t ins, char *msg, size_t c
     case LJ_MODE_UV: NEEDUV(x); break; \
     case LJ_MODE_PROTO: NEEDPROTO(x); break; \
     case LJ_MODE_JMP: NEEDJMP(x); break; \
-    case LJ_MODE_XK: NEEDXK(x); break; \
     default: break; } } while (0)
 
     if (oi->a == LJ_MODE_NONE) UNUSED("A", a);
@@ -131,12 +125,11 @@ static int checkOperands(OpCtx *v, uint32_t i, uint32_t ins, char *msg, size_t c
 #undef NEEDUV
 #undef NEEDPROTO
 #undef NEEDJMP
-#undef NEEDXK
 #undef CHECKMODE
     return 1;
 }
 
-// Opcode-specific operand rules shared by images and RBO programs.
+// Opcode-specific operand rules.
 static int checkSpecial(Proto *p, uint32_t i, uint32_t op,
                         uint32_t a, uint32_t b, uint32_t c, uint32_t d,
                         uint32_t fs, char *msg, size_t cap) {
@@ -186,13 +179,13 @@ static void verifyProto(Proto *p) {
         uint32_t op = ins & 0xFF;
         if (op >= OP_COUNT) fail("bad opcode");
         const OpInfo *oi = &opInfo[op];
-        if (oi->flags & LJ_OPF_RBO) fail("runtime-only opcode in image");
+        if (oi->flags & LJ_OPF_RUNTIME) fail("runtime-only opcode in image");
         uint32_t a = (ins >> 8) & 0xFF;
         uint32_t b = (ins >> 16) & 0xFF;
         uint32_t c = (ins >> 24) & 0xFF;
         uint32_t d = ins >> 16;
 
-        OpCtx oc = { p, p->ncode, p->framesize, 0, NULL, NULL };
+        OpCtx oc = { p, p->ncode, p->framesize };
         char vmsg[96];
         if (!checkOperands(&oc, i, ins, vmsg, sizeof vmsg)) fail(vmsg);
         if (oi->flags & LJ_OPF_PAIRJMP) {
@@ -248,100 +241,6 @@ static void verifyProto(Proto *p) {
 
 
 
-// Validate an RBO program against the proto it belongs to.  Unlike the image
-// verifier this allows the runtime-only ops; it returns 0 or -1 with a message.
-int verifyRbo(Proto *p, Rbo *r, char *msg, size_t cap) {
-    uint32_t n = r->ncode, fs = r->framesize;
-    if (n == 0) { snprintf(msg, cap, "empty RBO code"); return -1; }
-    if (fs > 250) { snprintf(msg, cap, "RBO frame too large"); return -1; }
-    if (fs < p->framesize) { snprintf(msg, cap, "RBO frame smaller than proto frame"); return -1; }
-    uint8_t *payload = calloc(n, 1);
-    if (!payload) { snprintf(msg, cap, "out of memory"); return -1; }
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t ins = r->code[i], op = ins & 0xFF;
-        if (op >= OP_COUNT) { snprintf(msg, cap, "bad RBO opcode %u at %u", op, i); goto bad; }
-        if (opInfo[op].flags & LJ_OPF_WIDE) {
-            if (i + 1 >= n) { snprintf(msg, cap, "truncated wide op at %u", i); goto bad; }
-            payload[i + 1] = 1;
-            i++;
-        }
-    }
-    for (uint32_t i = 0; i < n; i++) {
-        if (payload[i]) continue;
-        uint32_t ins = r->code[i], op = ins & 0xFF;
-        const OpInfo *oi = &opInfo[op];
-        uint32_t a = (ins >> 8) & 0xFF, b = (ins >> 16) & 0xFF, c = (ins >> 24) & 0xFF;
-        uint32_t d = ins >> 16;
-        uint32_t mapv = r->map[i];
-        if (mapv & 0x80000000u) { snprintf(msg, cap, "inline map unsupported at %u", i); goto bad; }
-        if (mapv >= p->ncode) { snprintf(msg, cap, "map out of range at %u", i); goto bad; }
-        OpCtx oc = { p, n, fs, r->nxk, payload, r->xk };
-        if (!checkOperands(&oc, i, ins, msg, cap)) goto bad;
-#define FAILAT(...) do { snprintf(msg, cap, __VA_ARGS__); goto bad; } while (0)
-        if (oi->flags & LJ_OPF_PAIRJMP) {
-            if (i + 2 > n || payload[i + 1] || (r->code[i + 1] & 0xFF) != OP_JMP)
-                FAILAT("compare not followed by JMP at %u", i);
-        }
-        if (oi->flags & LJ_OPF_WIDE) {
-            uint32_t w = r->code[i + 1];
-            if (w < 1 || w > p->nk || !isKind(p->k[w], O_STR))
-                FAILAT("bad payload K at %u", i);
-            if (r->map[i + 1] != mapv)
-                FAILAT("payload map mismatch at %u", i);
-        }
-        if (!checkSpecial(p, i, op, a, b, c, d, fs, msg, cap)) goto bad;
-        switch (op) {
-        case OP_CALLL: case OP_GCALL:
-            if (a >= fs) FAILAT("call base at %u", i);
-            if (b && a + b > fs) FAILAT("call args at %u", i);
-            if (c > 1 && a + c - 2 >= fs) FAILAT("call results at %u", i);
-            break;
-        case OP_ITERN: case OP_ITERI:
-            if (a < 3 || a >= fs) FAILAT("iterator base at %u", i);
-            break;
-        case OP_MOV2:
-            if (a + 1 >= fs || d + 1 >= fs) FAILAT("MOV2 range at %u", i);
-            break;
-        case OP_INTR:
-            if (a >= fs || (b && a + b > fs) || c > 9) FAILAT("INTR range/id at %u", i);
-            break;
-        case OP_GVAL:
-            if (d >= r->nxk) FAILAT("GVAL xk at %u", i);
-            break;
-        case OP_GFUN:
-            if (d < 1 || d >= r->nxk || !isKind(r->xk[d], O_CLO)) FAILAT("GFUN xk at %u", i);
-            break;
-        case OP_GCT:
-            if (d < 1 || d >= r->nxk || !isKind(r->xk[d], O_CT)) FAILAT("GCT xk at %u", i);
-            break;
-        case OP_CDGET: case OP_CDSET: {
-            if (c >= r->nxk || !isKind(r->xk[c], O_TAB)) FAILAT("CD descriptor at %u", i);
-            Table *dt = (Table *)asObj(r->xk[c]);
-            Value off = tabGet(dt, str("offset")), ct = tabGet(dt, str("ct"));
-            if (!isNum(off) || !isKind(ct, O_CT)) FAILAT("CD descriptor shape at %u", i);
-            break;
-        }
-        default: break;
-        }
-#undef FAILAT
-    }
-    for (uint32_t i = 0; i < r->nosr; i++)
-        if (r->osr[i * 2 + 1] < n && payload[r->osr[i * 2 + 1]]) {
-            snprintf(msg, cap, "osr entry is a payload word");
-            goto bad;
-        }
-    if (payload[n - 1]) { snprintf(msg, cap, "code ends in payload"); goto bad; }
-    if (!(opInfo[r->code[n - 1] & 0xFF].flags & LJ_OPF_TERM)) {
-        snprintf(msg, cap, "RBO does not end in a terminator");
-        goto bad;
-    }
-    free(payload);
-    return 0;
-bad:
-    free(payload);
-    return -1;
-}
-
 static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, int isRoot) {
     if (++r->depth > MAX_PROTO_DEPTH) fail("proto nesting too deep");
 
@@ -364,8 +263,6 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
     p->nupvals = nupvals;
     p->nk = nk;
     p->ncode = ncode;
-    p->hot = G.hot ? G.hot : LJ_HOT_DEFAULT;
-    if (!G.tier) p->pflags |= PF_NOOPT;
 
     if (nupvals) {
         p->uvdesc = malloc((size_t)nupvals * sizeof(int16_t));
@@ -437,21 +334,6 @@ static Proto *readProto(Reader *r, uint32_t parentFrames, uint32_t parentUps, in
             }
             at += count;
         }
-    }
-
-    // Count call sites before verification assigns their hint payloads.
-    uint32_t calls = 0;
-    for (uint32_t i = 0; i < ncode; i++) {
-        uint32_t op = p->code[i] & 0xFF;
-        if (op < OP_COUNT && (opInfo[op].flags & LJ_OPF_CALL)) {
-            p->hint[i] = calls++;
-        }
-    }
-    p->ncallsites = calls;
-    if (calls) {
-        p->cfb = malloc((size_t)calls * sizeof(Value));
-        if (!p->cfb) fail("out of memory");
-        for (uint32_t i = 0; i < calls; i++) p->cfb[i] = NIL;
     }
 
     verifyProto(p);

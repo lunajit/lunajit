@@ -1111,7 +1111,7 @@ test.it("a covered hash shadow is released on rehash", function()
 		collectgarbage("collect")
 		print(collectgarbage("count") < base + 64 and "released" or "held")
 		print(t[1] == 1 and t[4] == 4 and t.k40 == 40 and #t == 4 and "state ok" or "state broken")
-	]], { LJ_TIER = "0" }), "released\nstate ok")
+	]]), "released\nstate ok")
 end)
 
 -- ============================================================================
