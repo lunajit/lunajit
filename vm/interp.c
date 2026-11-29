@@ -20,8 +20,13 @@
 #define LJ_HANDLER __attribute__((preserve_none))
 
 typedef struct Dispatch_ Dispatch;
+// hb is the byte delta that turns a pc into its hint word: hint - code - 4, so
+// `*(uint32_t *)(hb + pc)` is the IC payload of the instruction at pc - 1.
+// Pinned because every string/global access needs it and the alternative
+// (G.frame->cl->p->hint with p->code) is four dependent loads.
 typedef LJ_HANDLER void Handler(Value *base, const uint32_t *pc,
-                                const Value *k, Dispatch *disp, uint32_t ins);
+                                const Value *k, Dispatch *disp, uint32_t ins,
+                                uintptr_t hb, Frame *fp);
 typedef Handler *HandlerP;
 
 struct Dispatch_ { HandlerP fn[256]; };
@@ -42,25 +47,39 @@ static Dispatch normalDisp;
 
 #define HANDLER(name) \
     static LJ_HANDLER void h_##name(Value *base, const uint32_t *pc, \
-                                    const Value *k, Dispatch *disp, uint32_t ins)
+                                    const Value *k, Dispatch *disp, uint32_t ins, \
+                                    uintptr_t hb __attribute__((unused)), \
+                                    Frame *fp __attribute__((unused)))
+
+// A slow path entered by a musttail call: the same pinned arguments, never
+// inlined, and placed with the other cold code.
+#define SLOW_HANDLER(name) \
+    static LJ_SLOW LJ_HANDLER void name(Value *base, const uint32_t *pc, \
+                                        const Value *k, Dispatch *disp, \
+                                        uint32_t ins, uintptr_t hb, Frame *fp)
 
 // The canonical frame pointer is G.frame, read again after any call that can
 // switch frames.  pc points at the instruction after `ins`; a saved frame pc
 // names the instruction itself, so a suspended frame resumes at pc + 1.
-#define SAVEPC() (G.frame->pc = pc - 1)
+#define SAVEPC() (fp->pc = pc - 1)
 
 #define NEXT() do { \
         uint32_t i_ = *pc; \
         __attribute__((musttail)) \
-        return disp->fn[i_ & 0xFF](base, pc + 1, k, disp, i_); \
+        return disp->fn[i_ & 0xFF](base, pc + 1, k, disp, i_, hb, fp); \
     } while (0)
 
 // Enter the frame G.frame from its first instruction (after pushFrame).
-#define NEXT_FRAME() do { \
-        Frame *fr_ = G.frame; \
+#define NEXT_FRAME() NEXT_ENTER(G.frame)
+// Enter a just-pushed frame held in a register: no reload of G.frame, and
+// base/pc/k/hb/fp all come from the caller's own knowledge of the new frame.
+#define NEXT_ENTER(f_) do { \
+        Frame *fr_ = (f_); \
         base = fr_->base; \
         pc = fr_->pc; \
         k = fr_->cl->p->k; \
+        hb = fr_->hb; \
+        fp = fr_; \
         NEXT(); \
     } while (0)
 
@@ -71,6 +90,8 @@ static Dispatch normalDisp;
         base = fr_->base; \
         pc = fr_->pc + 1; \
         k = fr_->cl->p->k; \
+        hb = fr_->hb; \
+        fp = fr_; \
         NEXT(); \
     } while (0)
 
@@ -97,8 +118,7 @@ void interpMarkRoots(void) {
     Value *end = G.top;
     for (int i = 0; i < G.nframes; i++) {
         Frame *fr = &G.frames[i];
-        Value *fend = fr->base + fr->cl->p->framesize;
-        if (fend > end) end = fend;
+        if (fr->end > end) end = fr->end;
     }
     if (end > G.stack + LJ_STACK) end = G.stack + LJ_STACK;
     for (Value *v = G.stack; v < end; v++) gcMarkValue(*v);
@@ -144,26 +164,37 @@ static LJ_SLOW void fillParams(Value *base, int nargs, uint32_t numparams) {
     for (int i = nargs; i < (int)numparams; i++) base[i] = NIL;
 }
 
-static LJ_INLINE void pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
-    Proto *p = cl->p;
-    Value *base;
-    if (UNLIKELY(p->isvararg || G.nframes >= LJ_MAXFRAMES ||
-                 func + 1 + nargs + p->framesize > G.stack + LJ_STACK)) {
-        if (G.nframes >= LJ_MAXFRAMES) fail("stack overflow");
-        if (func + 1 + nargs + p->framesize > G.stack + LJ_STACK) fail("stack overflow");
-        base = pushFrameSlow(cl, func, nargs);
-    } else {
-        base = func + 1;
-        if (UNLIKELY(nargs < p->numparams)) fillParams(base, nargs, p->numparams);
-    }
+// Layout a frame whose bounds the caller checked and whose parameters are in
+// place.  The FUNCF prologue at code[0] is a no-op, so execution enters past it
+// (hand-built images need not have one); a frame resumes at pc + 1 either way.
+static LJ_INLINE Frame *pushFrameFast(Closure *cl, Proto *p, Value *func,
+                                      Value *base, uint32_t fs, int32_t nres) {
     Frame *f = &G.frames[G.nframes++];
     f->cl = cl;
-    f->pc = p->code;
+    f->pc = (p->code[0] & 0xFF) == OP_FUNCF ? p->code + 1 : p->code;
     f->base = base;
     f->func = func;
+    f->end = base + fs;
+    f->hb = (uintptr_t)p->hint - (uintptr_t)p->code - 4;
     f->nres = nres;
     G.frame = f;
-    G.top = base + p->framesize;
+    G.top = f->end;
+    return f;
+}
+
+static LJ_INLINE Frame *pushFrame(Closure *cl, Value *func, int nargs, int32_t nres) {
+    Proto *p = cl->p;
+    uint32_t fs = p->framesize;
+    Value *base = func + 1;
+    if (UNLIKELY(p->isvararg | (G.nframes >= LJ_MAXFRAMES) |
+                 ((size_t)(base - G.stack) + fs > LJ_STACK))) {
+        if (G.nframes >= LJ_MAXFRAMES) fail("stack overflow");
+        // pushFrameSlow lays out a vararg frame and re-validates the bound.
+        base = pushFrameSlow(cl, func, nargs);
+    } else if (UNLIKELY(nargs < p->numparams)) {
+        fillParams(base, nargs, p->numparams);
+    }
+    return pushFrameFast(cl, p, func, base, fs, nres);
 }
 
 // One sorted list, descending by stack address; one compare decides whether anything closes.
@@ -181,31 +212,44 @@ static LJ_SLOW void padResults(Value *func, int n, int want) {
     for (int i = n; i < want; i++) func[i] = NIL;
 }
 
-// Finish a returning frame: move n results to func, pad/truncate to the
-// requested count, and make the caller current.  Returns 1 at the C entry.
-static LJ_INLINE int finishFrame(Value *src, int n) {
-    Frame *f = G.frame;
+// Finish the returning frame `f`: move n results to func, pad/truncate to the
+// requested count, and make the caller current.  Returns the caller frame, or
+// NULL when f was the C entry's frame.
+static LJ_INLINE Frame *finishFrame(Frame *f, Value *src, int n) {
     Value *func = f->func;
     int32_t want = f->nres;
     if (n == 1) func[0] = src[0];
     else if (n > 1) moveResults(func, src, n);
-    G.nframes--;
-    if (UNLIKELY(G.nframes == runBaseFrames)) {
-        G.frame = G.nframes ? &G.frames[G.nframes - 1] : NULL;
+    int nf = G.nframes - 1;
+    G.nframes = nf;
+    if (UNLIKELY(nf == runBaseFrames)) {
+        G.frame = nf ? f - 1 : NULL;
         if (want > n) padResults(func, n, want);
         G.top = func + (want >= 0 && n < want ? want : n);
-        return 1;
+        return NULL;
     }
-    Frame *caller = &G.frames[G.nframes - 1];
+    Frame *caller = f - 1;
     G.frame = caller;
     if (want >= 0) {
         if (want > n) padResults(func, n, want);
-        G.top = caller->base + caller->cl->p->framesize;
+        G.top = caller->end;
     } else {
         G.top = func + n;
     }
-    return 0;
+    return caller;
 }
+
+// Resume the caller frame returned by finishFrame; RET handlers use this so
+// the frame they return into never comes back through G.frame.
+#define NEXT_CALLER(c_) do { \
+        Frame *fr_ = (c_); \
+        base = fr_->base; \
+        pc = fr_->pc + 1; \
+        k = fr_->cl->p->k; \
+        hb = fr_->hb; \
+        fp = fr_; \
+        NEXT(); \
+    } while (0)
 
 // --- cold paths ------------------------------------------------------------
 // Everything below runs with the frame's pc already saved, and takes the state
@@ -308,6 +352,25 @@ static LJ_SLOW void varargTSlow(Value *base, uint32_t a) {
     tabSet(t, str("n"), num((double)nva));
 }
 
+// A native called from bytecode: results land at base[a].  Inline, because a
+// library call in a loop would otherwise pay a cold-path round trip.
+static LJ_INLINE void callNative(Frame *fr, Value *base, uint32_t a, int nargs, int32_t want) {
+    Value *end = fr->end;
+    Value *slot = base + a;
+    Value *argEnd = slot + 1 + nargs;
+    if (argEnd > end) end = argEnd;
+    G.top = end;
+    G.nativeRetCap = (int)(G.stack + LJ_STACK - slot);
+    int got = ((Native *)asObj(slot[0]))->fn(slot + 1, nargs, slot);
+    if (got < 0) got = 0;
+    if (want >= 0) {
+        if (got < want) padResults(slot, got, want);
+        G.top = fr->end;
+    } else {
+        G.top = slot + got;
+    }
+}
+
 // A call to a native, a bound foreign function or a value with __call.  The
 // callee writes its results at base[a], the call slot.
 static LJ_SLOW void callSlow(Value *base, uint32_t a, int nargs, int32_t want) {
@@ -395,8 +458,7 @@ HANDLER(KSHORT) {
 }
 
 HANDLER(KPRI) {
-    uint32_t d = OP_D(ins);
-    base[OP_A(ins)] = d == 0 ? NIL : d == 1 ? FALSE : TRUE;
+    base[OP_A(ins)] = kpVal[OP_D(ins)];
     NEXT();
 }
 
@@ -421,6 +483,13 @@ HANDLER(NOT) {
     NEXT();
 }
 
+SLOW_HANDLER(h_UNM_SLOW) {
+    uint32_t a = OP_A(ins);
+    SAVEPC();
+    base[a] = unmSlow(base[OP_D(ins)]);
+    NEXT();
+}
+
 HANDLER(UNM) {
     (void)k;
     uint32_t a = OP_A(ins);
@@ -429,9 +498,7 @@ HANDLER(UNM) {
         base[a] = num(-asNum(x));
         NEXT();
     }
-    SAVEPC();
-    base[a] = unmSlow(x);
-    NEXT();
+    __attribute__((musttail)) return h_UNM_SLOW(base, pc, k, disp, ins, hb, fp);
 }
 
 HANDLER(LEN) {
@@ -464,44 +531,83 @@ HANDLER(BNOT) {
 // VV takes both operands from registers; VK has the constant on the right and
 // KV on the left (src/ops.lua).
 
+// Both operands are numbers: the plain mask test beats the shifted-range form
+// here because clang shares one 64-bit mask register between the two tests.
+#define ISNUM(v) (((v) & QNAN) != QNAN)
+
+// Every arithmetic and bitwise handler hands its non-number case to one cold
+// handler by a musttail call, so the hot path keeps nothing live across a call
+// and needs no prologue to preserve the pinned arguments.
+enum { AR_FORM_VV, AR_FORM_VK, AR_FORM_KV };
+
+typedef struct { uint8_t form, kind; } ArOpInfo;
+
+#define AR(f, k) { AR_FORM_##f, k }
+static const ArOpInfo arithInfo[] = {
+    AR(VV, A_ADD), AR(VV, A_SUB), AR(VV, A_MUL), AR(VV, A_DIV),
+    AR(VV, A_MOD), AR(VV, A_POW), AR(VV, A_IDIV),
+    AR(VK, A_ADD), AR(VK, A_SUB), AR(VK, A_MUL), AR(VK, A_DIV),
+    AR(VK, A_MOD), AR(VK, A_POW), AR(VK, A_IDIV),
+    AR(KV, A_SUB), AR(KV, A_DIV),
+};
+
+static const ArOpInfo bitInfo[] = {
+    AR(VV, BIT_BAND), AR(VV, BIT_BOR), AR(VV, BIT_BXOR),
+    AR(VV, BIT_SHL), AR(VV, BIT_SHR), AR(VV, BIT_SAR),
+    AR(VK, BIT_BAND), AR(VK, BIT_BOR), AR(VK, BIT_BXOR),
+    AR(VK, BIT_SHL), AR(VK, BIT_SHR), AR(VK, BIT_SAR),
+};
+#undef AR
+
+SLOW_HANDLER(h_ARITH_SLOW) {
+    uint32_t op = ins & 0xFF, a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
+    int isBit = op >= OP_BANDVV;
+    uint32_t i = isBit ? (uint32_t)(op - OP_BANDVV) : (uint32_t)(op - OP_ADDVV);
+    const ArOpInfo *info = &(isBit ? bitInfo : arithInfo)[i];
+    Value x = info->form == AR_FORM_KV ? k[b] : base[b];
+    Value y = info->form == AR_FORM_VK ? k[c] : base[c];
+    SAVEPC();
+    base[a] = isBit ? bitSlow(info->kind, x, y) : arithSlow(info->kind, x, y);
+    NEXT();
+}
+
 #define ARITH_VV(name, kind, EXPR) \
     HANDLER(name) { \
         (void)k; \
         uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins); \
         Value x = base[b], y = base[c]; \
-        if (LIKELY(isNum(x) && isNum(y))) { \
+        if (LIKELY(ISNUM(x) && ISNUM(y))) { \
             base[a] = num(EXPR); \
             NEXT(); \
         } \
-        SAVEPC(); \
-        base[a] = arithSlow(kind, x, y); \
-        NEXT(); \
+        __attribute__((musttail)) \
+        return h_ARITH_SLOW(base, pc, k, disp, ins, hb, fp); \
     }
 
+// The K operand of a VK/KV form is verified to be a number at load time, so
+// only the register side needs a type test.
 #define ARITH_VK(name, kind, EXPR) \
     HANDLER(name) { \
         uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins); \
         Value x = base[b], y = k[c]; \
-        if (LIKELY(isNum(x) && isNum(y))) { \
+        if (LIKELY(ISNUM(x))) { \
             base[a] = num(EXPR); \
             NEXT(); \
         } \
-        SAVEPC(); \
-        base[a] = arithSlow(kind, x, y); \
-        NEXT(); \
+        __attribute__((musttail)) \
+        return h_ARITH_SLOW(base, pc, k, disp, ins, hb, fp); \
     }
 
 #define ARITH_KV(name, kind, EXPR) \
     HANDLER(name) { \
         uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins); \
         Value x = k[b], y = base[c]; \
-        if (LIKELY(isNum(x) && isNum(y))) { \
+        if (LIKELY(ISNUM(y))) { \
             base[a] = num(EXPR); \
             NEXT(); \
         } \
-        SAVEPC(); \
-        base[a] = arithSlow(kind, x, y); \
-        NEXT(); \
+        __attribute__((musttail)) \
+        return h_ARITH_SLOW(base, pc, k, disp, ins, hb, fp); \
     }
 
 ARITH_VV(ADDVV, A_ADD, asNum(x) + asNum(y))
@@ -529,28 +635,26 @@ ARITH_KV(DIVKV, A_DIV, asNum(x) / asNum(y))
         (void)k; \
         uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins); \
         Value x = base[b], y = base[c]; \
-        if (LIKELY(isNum(x) && isNum(y))) { \
+        if (LIKELY(ISNUM(x) && ISNUM(y))) { \
             int64_t ix_ = (int64_t)asNum(x), iy_ = (int64_t)asNum(y); \
             base[a] = bitResult(x, y, EXPR); \
             NEXT(); \
         } \
-        SAVEPC(); \
-        base[a] = bitSlow(bitop, x, y); \
-        NEXT(); \
+        __attribute__((musttail)) \
+        return h_ARITH_SLOW(base, pc, k, disp, ins, hb, fp); \
     }
 
 #define BIT_VK(name, bitop, EXPR) \
     HANDLER(name) { \
         uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins); \
         Value x = base[b], y = k[c]; \
-        if (LIKELY(isNum(x) && isNum(y))) { \
+        if (LIKELY(ISNUM(x))) { \
             int64_t ix_ = (int64_t)asNum(x), iy_ = (int64_t)asNum(y); \
             base[a] = bitResult(x, y, EXPR); \
             NEXT(); \
         } \
-        SAVEPC(); \
-        base[a] = bitSlow(bitop, x, y); \
-        NEXT(); \
+        __attribute__((musttail)) \
+        return h_ARITH_SLOW(base, pc, k, disp, ins, hb, fp); \
     }
 
 BIT_VV(BANDVV, BIT_BAND, ix_ & iy_)
@@ -579,63 +683,67 @@ HANDLER(CAT) {
 // --- comparisons -----------------------------------------------------------
 // Each compare is followed by its JMP (src/ops.lua): true enters the JMP pair.
 
+// The non-number compare runs entirely cold (compare, branch, dispatch).
+SLOW_HANDLER(h_CMP_SLOW) {
+    uint32_t op = ins & 0xFF, a = OP_A(ins), d = OP_D(ins);
+    int isK = op >= OP_ISLTK && op <= OP_ISGTK;
+    Value x = base[a], y = isK ? k[d] : base[d];
+    int cmp, neg = 0, cond;
+    switch (op) {
+    case OP_ISLT: case OP_ISLTK: cmp = CMP_LT; break;
+    case OP_ISGE: case OP_ISGEK: cmp = CMP_LT; neg = 1; break;
+    case OP_ISLE: case OP_ISLEK: cmp = CMP_LE; break;
+    case OP_ISGT: case OP_ISGTK: cmp = CMP_LE; neg = 1; break;
+    case OP_ISNEV: cmp = CMP_NE; break;
+    default: cmp = CMP_EQ; break;
+    }
+    SAVEPC();
+    cond = cmpSlow(cmp, x, y) ^ neg;
+    if (cond) PAIR_ENTER(); else pc += 1;
+    NEXT();
+}
+
+// The negated compares (ISGE/ISGT) enter the JMP when the base compare is false.
 #define CMP_VV(name, cmp, EXPR) \
     HANDLER(name) { \
         (void)k; \
         Value x = base[OP_A(ins)], y = base[OP_D(ins)]; \
-        int cond_; \
-        if (LIKELY(isNum(x) && isNum(y))) { \
-            cond_ = (EXPR); \
-        } else { \
-            SAVEPC(); \
-            cond_ = cmpSlow(cmp, x, y); \
+        if (LIKELY(ISNUM(x) && ISNUM(y))) { \
+            if (EXPR) PAIR_ENTER(); else pc += 1; \
+            NEXT(); \
         } \
-        if (cond_) PAIR_ENTER(); else pc += 1; \
-        NEXT(); \
+        __attribute__((musttail)) return h_CMP_SLOW(base, pc, k, disp, ins, hb, fp); \
     }
 
-// The negated compares (ISGE/ISGT) enter the JMP when the base compare is false.
 #define CMP_VV_NOT(name, cmp, EXPR) \
     HANDLER(name) { \
         (void)k; \
         Value x = base[OP_A(ins)], y = base[OP_D(ins)]; \
-        int skip_; \
-        if (LIKELY(isNum(x) && isNum(y))) { \
-            skip_ = (EXPR); \
-        } else { \
-            SAVEPC(); \
-            skip_ = cmpSlow(cmp, x, y); \
+        if (LIKELY(ISNUM(x) && ISNUM(y))) { \
+            if (!(EXPR)) PAIR_ENTER(); else pc += 1; \
+            NEXT(); \
         } \
-        if (!skip_) PAIR_ENTER(); else pc += 1; \
-        NEXT(); \
+        __attribute__((musttail)) return h_CMP_SLOW(base, pc, k, disp, ins, hb, fp); \
     }
 
 #define CMP_VK(name, cmp, EXPR) \
     HANDLER(name) { \
         Value x = base[OP_A(ins)], y = k[OP_D(ins)]; \
-        int cond_; \
-        if (LIKELY(isNum(x) && isNum(y))) { \
-            cond_ = (EXPR); \
-        } else { \
-            SAVEPC(); \
-            cond_ = cmpSlow(cmp, x, y); \
+        if (LIKELY(ISNUM(x))) { \
+            if (EXPR) PAIR_ENTER(); else pc += 1; \
+            NEXT(); \
         } \
-        if (cond_) PAIR_ENTER(); else pc += 1; \
-        NEXT(); \
+        __attribute__((musttail)) return h_CMP_SLOW(base, pc, k, disp, ins, hb, fp); \
     }
 
 #define CMP_VK_NOT(name, cmp, EXPR) \
     HANDLER(name) { \
         Value x = base[OP_A(ins)], y = k[OP_D(ins)]; \
-        int skip_; \
-        if (LIKELY(isNum(x) && isNum(y))) { \
-            skip_ = (EXPR); \
-        } else { \
-            SAVEPC(); \
-            skip_ = cmpSlow(cmp, x, y); \
+        if (LIKELY(ISNUM(x))) { \
+            if (!(EXPR)) PAIR_ENTER(); else pc += 1; \
+            NEXT(); \
         } \
-        if (!skip_) PAIR_ENTER(); else pc += 1; \
-        NEXT(); \
+        __attribute__((musttail)) return h_CMP_SLOW(base, pc, k, disp, ins, hb, fp); \
     }
 
 CMP_VV(ISLT, CMP_LT, asNum(x) < asNum(y))
@@ -649,59 +757,88 @@ CMP_VK_NOT(ISGEK, CMP_LT, asNum(x) < asNum(y))
 CMP_VK(ISLEK, CMP_LE, asNum(x) <= asNum(y))
 CMP_VK_NOT(ISGTK, CMP_LE, asNum(x) <= asNum(y))
 
-HANDLER(ISEQK) {
-    Value x = base[OP_A(ins)], y = k[OP_D(ins)];
-    int cond_;
-    if (LIKELY(isNum(x) && isNum(y))) cond_ = asNum(x) == asNum(y);
-    else {
-        SAVEPC();
-        cond_ = (isCdata(x) || isCdata(y)) ? valueEq(x, y) : (x == y);
-    }
-    if (!cond_) pc += 1;
+// Every comparison falls into or skips its paired JMP; a plain JMP (a == 0) is
+// folded here by PAIR_ENTER, so the common taken branch never dispatches it.
+
+// The cdata comparison runs cold: the string/number paths hold nothing across.
+SLOW_HANDLER(h_CMPK_SLOW) {
+    uint32_t op = ins & 0xFF;
+    SAVEPC();
+    int eq = valueEq(base[OP_A(ins)], k[OP_D(ins)]);
+    if (op == OP_ISNEK) eq = !eq;
+    if (eq) PAIR_ENTER(); else pc += 1;
     NEXT();
 }
 
-HANDLER(ISNEK) {
-    Value x = base[OP_A(ins)], y = k[OP_D(ins)];
-    int cond_;
-    if (LIKELY(isNum(x) && isNum(y))) cond_ = asNum(x) != asNum(y);
-    else {
-        SAVEPC();
-        cond_ = (isCdata(x) || isCdata(y)) ? !valueEq(x, y) : (x != y);
+// K[d] is a number or an interned string, so outside the cdata case a numeric
+// compare or a bit compare is exact (strings are interned).
+#define CMPK(name, CMP) \
+    HANDLER(name) { \
+        Value x = base[OP_A(ins)], y = k[OP_D(ins)]; \
+        if (LIKELY(isNum(x) && isNum(y))) { \
+            if (asNum(x) CMP asNum(y)) PAIR_ENTER(); else pc += 1; \
+            NEXT(); \
+        } \
+        if (UNLIKELY(isCdata(x))) \
+            __attribute__((musttail)) return h_CMPK_SLOW(base, pc, k, disp, ins, hb, fp); \
+        if (x CMP y) PAIR_ENTER(); else pc += 1; \
+        NEXT(); \
     }
-    if (!cond_) pc += 1;
+
+CMPK(ISEQK, ==)
+CMPK(ISNEK, !=)
+
+// A null pointer cdata equals nil even though the bits differ, so a
+// not-bit-equal cdata with a nil primitive needs the full test (nil is the only
+// primitive a cdata can equal).
+SLOW_HANDLER(h_CMPP_SLOW) {
+    uint32_t op = ins & 0xFF;
+    SAVEPC();
+    int eq = valueEq(base[OP_A(ins)], kpVal[OP_D(ins)]);
+    if (op == OP_ISNEP) eq = !eq;
+    if (eq) PAIR_ENTER(); else pc += 1;
     NEXT();
 }
 
+// A cdata can only equal nil, so it needs the full test only when the bits
+// differ and d names nil; the JMP is entered when the comparison holds.
 HANDLER(ISEQP) {
     (void)k;
-    uint32_t d = OP_D(ins);
-    Value want = d == 0 ? NIL : d == 1 ? FALSE : TRUE;
     Value x = base[OP_A(ins)];
-    int cond_ = isCdata(x) ? valueEq(x, want) : (x == want);
-    if (!cond_) pc += 1;
+    uint32_t d = OP_D(ins);
+    if (LIKELY(x != kpVal[d])) {
+        if (UNLIKELY(d == 0 && isCdata(x)))
+            __attribute__((musttail)) return h_CMPP_SLOW(base, pc, k, disp, ins, hb, fp);
+        pc += 1;
+        NEXT();
+    }
+    PAIR_ENTER();
     NEXT();
 }
 
 HANDLER(ISNEP) {
     (void)k;
-    uint32_t d = OP_D(ins);
-    Value want = d == 0 ? NIL : d == 1 ? FALSE : TRUE;
     Value x = base[OP_A(ins)];
-    int cond_ = isCdata(x) ? !valueEq(x, want) : (x != want);
-    if (!cond_) pc += 1;
+    uint32_t d = OP_D(ins);
+    if (LIKELY(x != kpVal[d])) {
+        if (UNLIKELY(d == 0 && isCdata(x)))
+            __attribute__((musttail)) return h_CMPP_SLOW(base, pc, k, disp, ins, hb, fp);
+        PAIR_ENTER();
+        NEXT();
+    }
+    pc += 1;
     NEXT();
 }
 
 HANDLER(IST) {
     (void)k;
-    if (isFalsy(base[OP_D(ins)])) pc += 1;
+    if (!isFalsy(base[OP_D(ins)])) PAIR_ENTER(); else pc += 1;
     NEXT();
 }
 
 HANDLER(ISF) {
     (void)k;
-    if (!isFalsy(base[OP_D(ins)])) pc += 1;
+    if (isFalsy(base[OP_D(ins)])) PAIR_ENTER(); else pc += 1;
     NEXT();
 }
 
@@ -709,7 +846,7 @@ HANDLER(ISTC) {
     (void)k;
     Value v = base[OP_D(ins)];
     base[OP_A(ins)] = v;
-    if (isFalsy(v)) pc += 1;
+    if (!isFalsy(v)) PAIR_ENTER(); else pc += 1;
     NEXT();
 }
 
@@ -717,7 +854,7 @@ HANDLER(ISFC) {
     (void)k;
     Value v = base[OP_D(ins)];
     base[OP_A(ins)] = v;
-    if (!isFalsy(v)) pc += 1;
+    if (isFalsy(v)) PAIR_ENTER(); else pc += 1;
     NEXT();
 }
 
@@ -824,9 +961,22 @@ HANDLER(ITERC) {
     int32_t want = (int32_t)OP_B(ins) - 1;
     Value fn = base[a];
     if (LIKELY(isKind(fn, O_CLO))) {
-        SAVEPC();
-        pushFrame((Closure *)asObj(fn), base + a, 2, want);
-        NEXT_FRAME();
+        Closure *cl = (Closure *)asObj(fn);
+        Proto *p = cl->p;
+        Value *nb = base + a + 1;
+        uint32_t fs = p->framesize;
+        if (LIKELY(!(p->isvararg | (2 < p->numparams) |
+                     (G.nframes >= LJ_MAXFRAMES) |
+                     ((size_t)(nb - G.stack) + fs > LJ_STACK)))) {
+            SAVEPC();
+            Frame *f = pushFrameFast(cl, p, base + a, nb, fs, want);
+            base = nb;
+            pc = f->pc;
+            k = p->k;
+            hb = f->hb;
+            fp = f;
+            NEXT();
+        }
     }
     SAVEPC();
     callSlow(base, a, 2, want);
@@ -843,55 +993,86 @@ HANDLER(TNEW) {
     NEXT();
 }
 
+SLOW_HANDLER(h_GGET_SLOW) {
+    SAVEPC();
+    base[OP_A(ins)] = getStrHintSlow((uint32_t *)(hb + (uintptr_t)(pc - 1)),
+                                     G.globals, k[OP_D(ins)]);
+    NEXT();
+}
+
 HANDLER(GGET) {
     uint32_t a = OP_A(ins);
-    Proto *p = G.frame->cl->p;
-    uint32_t i = (uint32_t)(pc - 1 - p->code);
+    uint32_t *hp = (uint32_t *)(hb + (uintptr_t)(pc - 1));
     Value v;
-    if (LIKELY(getStrHintFast(p->hint, i, G.globals, k[OP_D(ins)], &v))) {
+    if (LIKELY(getStrHintFast(*hp, G.globals, k[OP_D(ins)], &v))) {
         base[a] = v;
         NEXT();
     }
+    __attribute__((musttail)) return h_GGET_SLOW(base, pc, k, disp, ins, hb, fp);
+}
+
+SLOW_HANDLER(h_GSET_SLOW) {
     SAVEPC();
-    base[a] = getStrHintSlow(p->hint, i, G.globals, k[OP_D(ins)]);
+    setStrHintSlow((uint32_t *)(hb + (uintptr_t)(pc - 1)), G.globals,
+                   k[OP_D(ins)], base[OP_A(ins)]);
     NEXT();
 }
 
 HANDLER(GSET) {
-    Proto *p = G.frame->cl->p;
-    uint32_t i = (uint32_t)(pc - 1 - p->code);
     uint32_t a = OP_A(ins);
-    if (LIKELY(setStrHintFast(p->hint, i, G.globals, k[OP_D(ins)], base[a]))) NEXT();
+    uint32_t *hp = (uint32_t *)(hb + (uintptr_t)(pc - 1));
+    if (LIKELY(setStrHintFast(*hp, G.globals, k[OP_D(ins)], base[a]))) NEXT();
+    __attribute__((musttail)) return h_GSET_SLOW(base, pc, k, disp, ins, hb, fp);
+}
+
+SLOW_HANDLER(h_TGETV_SLOW) {
+    uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
     SAVEPC();
-    setStrHintSlow(p->hint, i, G.globals, k[OP_D(ins)], base[a]);
+    base[a] = getIndex(base[b], base[c]);
     NEXT();
 }
 
 HANDLER(TGETV) {
     (void)k;
     uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
-    Value t = base[b], key = base[c], v;
-    if (LIKELY(tabGetFast(t, key, &v))) {
-        base[a] = v;
-        NEXT();
+    Value t = base[b], key = base[c];
+    if (LIKELY(isKind(t, O_TAB))) {
+        Table *tab = (Table *)asObj(t);
+        uint32_t ai;
+        if (LIKELY(arrayKey(key, &ai) && ai <= tab->asize)) {
+            base[a] = tab->arr[ai - 1];
+            NEXT();
+        }
+        // No __index: the raw probe is the whole answer, so probe here rather
+        // than take the call that would put a prologue on the array path.
+        if (LIKELY(!tab->meta)) {
+            if (!tab->node || isNil(key)) {
+                base[a] = NIL;
+                NEXT();
+            }
+            base[a] = findNode(tab->node, tab->hmask, normKey(key))->val;
+            NEXT();
+        }
     }
+    __attribute__((musttail)) return h_TGETV_SLOW(base, pc, k, disp, ins, hb, fp);
+}
+
+SLOW_HANDLER(h_TGETS_SLOW) {
+    uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
     SAVEPC();
-    base[a] = getIndex(t, key);
+    base[a] = getStrHintSlow((uint32_t *)(hb + (uintptr_t)(pc - 1)), base[b], k[c]);
     NEXT();
 }
 
 HANDLER(TGETS) {
     uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
-    Proto *p = G.frame->cl->p;
-    uint32_t i = (uint32_t)(pc - 1 - p->code);
+    uint32_t *hp = (uint32_t *)(hb + (uintptr_t)(pc - 1));
     Value v;
-    if (LIKELY(getStrHintFast(p->hint, i, base[b], k[c], &v))) {
+    if (LIKELY(getStrHintFast(*hp, base[b], k[c], &v))) {
         base[a] = v;
         NEXT();
     }
-    SAVEPC();
-    base[a] = getStrHintSlow(p->hint, i, base[b], k[c]);
-    NEXT();
+    __attribute__((musttail)) return h_TGETS_SLOW(base, pc, k, disp, ins, hb, fp);
 }
 
 HANDLER(TGETI) {
@@ -911,24 +1092,40 @@ HANDLER(TGETI) {
     NEXT();
 }
 
+SLOW_HANDLER(h_TSETV_SLOW) {
+    uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
+    SAVEPC();
+    setIndex(base[b], base[c], base[a]);
+    NEXT();
+}
+
 HANDLER(TSETV) {
     (void)k;
     uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
     Value t = base[b], key = base[c], v = base[a];
     if (LIKELY(setIndexFast(t, key, v))) NEXT();
+    __attribute__((musttail)) return h_TSETV_SLOW(base, pc, k, disp, ins, hb, fp);
+}
+
+SLOW_HANDLER(h_TSETS_SLOW) {
+    uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
     SAVEPC();
-    setIndex(t, key, v);
+    setStrHintSlow((uint32_t *)(hb + (uintptr_t)(pc - 1)), base[b], k[c], base[a]);
     NEXT();
 }
 
 HANDLER(TSETS) {
     uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
-    Proto *p = G.frame->cl->p;
-    uint32_t i = (uint32_t)(pc - 1 - p->code);
+    uint32_t *hp = (uint32_t *)(hb + (uintptr_t)(pc - 1));
     Value t = base[b], v = base[a];
-    if (LIKELY(setStrHintFast(p->hint, i, t, k[c], v))) NEXT();
+    if (LIKELY(setStrHintFast(*hp, t, k[c], v))) NEXT();
+    __attribute__((musttail)) return h_TSETS_SLOW(base, pc, k, disp, ins, hb, fp);
+}
+
+SLOW_HANDLER(h_TSETI_SLOW) {
+    uint32_t a = OP_A(ins), b = OP_B(ins);
     SAVEPC();
-    setStrHintSlow(p->hint, i, t, k[c], v);
+    setIndex(base[b], num((double)OP_C(ins)), base[a]);
     NEXT();
 }
 
@@ -938,25 +1135,28 @@ HANDLER(TSETI) {
     Value t = base[b], v = base[a];
     Value key = num((double)idx);
     if (LIKELY(setIndexFast(t, key, v))) NEXT();
+    __attribute__((musttail)) return h_TSETI_SLOW(base, pc, k, disp, ins, hb, fp);
+}
+
+SLOW_HANDLER(h_SELF_SLOW) {
+    uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
+    Value receiver = base[b];
     SAVEPC();
-    setIndex(t, key, v);
+    base[a] = getStrHintSlow((uint32_t *)(hb + (uintptr_t)(pc - 1)), receiver, k[c]);
+    base[a + 1] = receiver;
     NEXT();
 }
 
 HANDLER(SELF) {
     uint32_t a = OP_A(ins), b = OP_B(ins), c = OP_C(ins);
-    Proto *p = G.frame->cl->p;
-    uint32_t i = (uint32_t)(pc - 1 - p->code);
+    uint32_t *hp = (uint32_t *)(hb + (uintptr_t)(pc - 1));
     Value receiver = base[b], fn;
-    if (LIKELY(getStrHintFast(p->hint, i, receiver, k[c], &fn))) {
+    if (LIKELY(getStrHintFast(*hp, receiver, k[c], &fn))) {
         base[a] = fn;
         base[a + 1] = receiver;
         NEXT();
     }
-    SAVEPC();
-    base[a] = getStrHintSlow(p->hint, i, receiver, k[c]);
-    base[a + 1] = receiver;
-    NEXT();
+    __attribute__((musttail)) return h_SELF_SLOW(base, pc, k, disp, ins, hb, fp);
 }
 
 HANDLER(SETLIST) {
@@ -970,15 +1170,24 @@ HANDLER(SETLIST) {
 
 HANDLER(UGET) {
     (void)k;
-    base[OP_A(ins)] = *G.frame->cl->uv[OP_D(ins)]->v;
+    base[OP_A(ins)] = *fp->cl->uv[OP_D(ins)]->v;
+    NEXT();
+}
+
+SLOW_HANDLER(h_USET_SLOW) {
+    Upval *u = fp->cl->uv[OP_D(ins)];
+    Value v = base[OP_A(ins)];
+    gcBarrier(&u->head, v);
+    *u->v = v;
     NEXT();
 }
 
 HANDLER(USET) {
     (void)k;
-    Upval *u = G.frame->cl->uv[OP_D(ins)];
+    Upval *u = fp->cl->uv[OP_D(ins)];
     Value v = base[OP_A(ins)];
-    if (u->v == &u->closed) gcBarrier(&u->head, v);
+    if (UNLIKELY(u->v == &u->closed))
+        __attribute__((musttail)) return h_USET_SLOW(base, pc, k, disp, ins, hb, fp);
     *u->v = v;
     NEXT();
 }
@@ -998,20 +1207,53 @@ HANDLER(FNEW) {
 
 // --- calls and returns -----------------------------------------------------
 
-HANDLER(CALL) {
-    (void)k;
+// Every call that is not a fixed-arity Lua closure -- open arguments, natives,
+// foreign functions, __call, vararg layout, a missing parameter, a limit --
+// runs here, so the hot handler has no slow path to keep arguments alive.
+SLOW_HANDLER(h_CALL_SLOW) {
     uint32_t a = OP_A(ins), b = OP_B(ins);
     int nargs = b ? (int)b - 1 : (int)(G.top - (base + a + 1));
     int32_t want = OP_C(ins) ? (int32_t)OP_C(ins) - 1 : -1;
     Value fn = base[a];
-    if (LIKELY(isKind(fn, O_CLO))) {
-        SAVEPC();
-        pushFrame((Closure *)asObj(fn), base + a, nargs, want);
-        NEXT_FRAME();
-    }
     SAVEPC();
+    if (isKind(fn, O_CLO)) {
+        NEXT_ENTER(pushFrame((Closure *)asObj(fn), base + a, nargs, want));
+    }
+    if (isKind(fn, O_NAT)) {
+        callNative(fp, base, a, nargs, want);
+        NEXT();
+    }
     callSlow(base, a, nargs, want);
     NEXT();
+}
+
+HANDLER(CALL) {
+    (void)k;
+    uint32_t a = OP_A(ins), b = OP_B(ins);
+    Value fn = base[a];
+    if (UNLIKELY(b == 0)) {
+        __attribute__((musttail)) return h_CALL_SLOW(base, pc, k, disp, ins, hb, fp);
+    }
+    if (LIKELY(isKind(fn, O_CLO))) {
+        Closure *cl = (Closure *)asObj(fn);
+        Proto *p = cl->p;
+        Value *nb = base + a + 1;
+        uint32_t fs = p->framesize, nargs = b - 1;
+        if (LIKELY(!(p->isvararg | (nargs < p->numparams) |
+                     (G.nframes >= LJ_MAXFRAMES) |
+                     ((size_t)(nb - G.stack) + fs > LJ_STACK)))) {
+            SAVEPC();
+            Frame *f = pushFrameFast(cl, p, base + a, nb, fs,
+                                     OP_C(ins) ? (int32_t)OP_C(ins) - 1 : -1);
+            base = nb;
+            pc = f->pc;
+            k = p->k;
+            hb = f->hb;
+            fp = f;
+            NEXT();
+        }
+    }
+    __attribute__((musttail)) return h_CALL_SLOW(base, pc, k, disp, ins, hb, fp);
 }
 
 HANDLER(CALLT) {
@@ -1037,42 +1279,73 @@ HANDLER(CALLT) {
     NEXT_RESUME();
 }
 
-HANDLER(RET) {
-    (void)k;
-    uint32_t a = OP_A(ins), d = OP_D(ins);
-    int n = d ? (int)d - 1 : (int)(G.top - (base + a));
+// A return that closes open upvalues, pads or moves results, or leaves the C
+// entry frame: everything the one-result fast paths below do not do.
+SLOW_HANDLER(h_RET_SLOW) {
+    uint32_t op = ins & 0xFF;
+    int n;
+    if (op == OP_RET0) n = 0;
+    else if (op == OP_RET1) n = 1;
+    else n = OP_D(ins) ? (int)OP_D(ins) - 1 : (int)(G.top - (base + OP_A(ins)));
     closeAt(base);
-    if (UNLIKELY(finishFrame(base + a, n))) {
+    Frame *caller = finishFrame(fp, op == OP_RET0 ? base : base + OP_A(ins), n);
+    if (UNLIKELY(!caller)) {
         runResult = n;
         return;
     }
-    NEXT_RESUME();
+    NEXT_CALLER(caller);
+}
+
+HANDLER(RET) {
+    (void)k;
+    __attribute__((musttail)) return h_RET_SLOW(base, pc, k, disp, ins, hb, fp);
+}
+
+// No open upvalue to close, exactly one result wanted, not the C entry frame.
+HANDLER(RET1) {
+    (void)k;
+    uint32_t a = OP_A(ins);
+    if (UNLIKELY((G.openupval && G.openupval->v >= base) | (fp->nres != 1)))
+        __attribute__((musttail)) return h_RET_SLOW(base, pc, k, disp, ins, hb, fp);
+    Value *func = fp->func;
+    func[0] = base[a];
+    int nf = G.nframes - 1;
+    G.nframes = nf;
+    if (UNLIKELY(nf == runBaseFrames)) {
+        G.frame = nf ? fp - 1 : NULL;
+        G.top = func + 1;
+        runResult = 1;
+        return;
+    }
+    Frame *caller = fp - 1;
+    G.frame = caller;
+    G.top = caller->end;
+    NEXT_CALLER(caller);
 }
 
 HANDLER(RET0) {
     (void)k;
     (void)ins;
-    closeAt(base);
-    if (UNLIKELY(finishFrame(base, 0))) {
+    if (UNLIKELY((G.openupval && G.openupval->v >= base) | (fp->nres != 0)))
+        __attribute__((musttail)) return h_RET_SLOW(base, pc, k, disp, ins, hb, fp);
+    Value *func = fp->func;
+    int nf = G.nframes - 1;
+    G.nframes = nf;
+    if (UNLIKELY(nf == runBaseFrames)) {
+        G.frame = nf ? fp - 1 : NULL;
+        G.top = func;
         runResult = 0;
         return;
     }
-    NEXT_RESUME();
-}
-
-HANDLER(RET1) {
-    (void)k;
-    closeAt(base);
-    if (UNLIKELY(finishFrame(base + OP_A(ins), 1))) {
-        runResult = 1;
-        return;
-    }
-    NEXT_RESUME();
+    Frame *caller = fp - 1;
+    G.frame = caller;
+    G.top = caller->end;
+    NEXT_CALLER(caller);
 }
 
 HANDLER(VARG) {
     (void)k;
-    Frame *fr = G.frame;
+    Frame *fr = fp;
     Proto *p = fr->cl->p;
     uint32_t a = OP_A(ins), b = OP_B(ins);
     int nva = (int)(fr->base - fr->func) - 1 - (int)p->numparams;
@@ -1130,6 +1403,8 @@ HANDLER(ITERI) {
         base = fr_->base; \
         pc = fr_->pc;                 /* NEXT() reads *pc */ \
         k = fr_->cl->p->k; \
+        hb = fr_->hb; \
+        fp = fr_; \
         disp = &normalDisp; \
         NEXT(); \
     } while (0)
@@ -1184,7 +1459,7 @@ HANDLER(REC) {
     int r = traceRecordIns(pci);
     Dispatch *nd = r == 0 ? &recDisp : &normalDisp;
     // Always execute the real handler; `nd` is the table its NEXT() must use.
-    __attribute__((musttail)) return normalDisp.fn[op](base, pc, k, nd, ins);
+    __attribute__((musttail)) return normalDisp.fn[op](base, pc, k, nd, ins, hb, fp);
 }
 
 HANDLER(BAD) {
@@ -1241,7 +1516,7 @@ static void interpRun(int baseFrames) {
     Dispatch *d = runDisp();
     const uint32_t *pc = f->pc;
     uint32_t ins = *pc;
-    d->fn[ins & 0xFF](f->base, pc + 1, f->cl->p->k, d, ins);
+    d->fn[ins & 0xFF](f->base, pc + 1, f->cl->p->k, d, ins, f->hb, f);
     runBaseFrames = savedBase;
 }
 

@@ -216,17 +216,20 @@ static inline bool isCdata(Value v) {
                         ((GCHead *)asObj(v))->kind == O_CDV);
 }
 
-// One interpreted frame: registers at base[r], results at func+1.  For a
+// One interpreted frame: registers at base[r], results at func[0..].  For a
 // vararg callee base sits above the actuals (PUC 5.1 scheme), so
 // base - func - 1 is the live vararg count.  pc is the instruction being
-// executed; a suspended frame resumes at pc + 1.  The interpreter is a
-// musttail chain of per-op handlers (vm/interp.c), so the frame holds no
-// resume information beyond this.
+// executed; a suspended frame resumes at pc + 1.  end and hb are copies of
+// base + framesize and hint - code - 4 so a return and a hint access do not
+// chase cl->p.  The interpreter is a musttail chain of per-op handlers
+// (vm/interp.c), so the frame holds no resume information beyond this.
 typedef struct Frame {
     Closure *cl;
     const uint32_t *pc;
     Value *base;
-    Value *func;
+    Value *func;       // the call slot: results land at func[0..]
+    Value *end;        // base + cl->p->framesize, the frame's G.top
+    uintptr_t hb;      // hint - code - 4: hint[i] = *(uint32_t *)(hb + pc + 4)
     int32_t nres;      // requested results; -1 = all
 } Frame;
 
