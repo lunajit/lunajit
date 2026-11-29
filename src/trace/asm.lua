@@ -70,6 +70,10 @@ local FIELD_KEY = {
 	[1] = "tab_arr", [2] = "tab_asize", [3] = "tab_node", [4] = "tab_hmask",
 	[5] = "tab_meta", [6] = "up_val", [7] = "str_len", [8] = "str_hash",
 	[9] = "clo_uv", [10] = "tab_acap",
+	-- FFI: the ctype and the payload/data pointer both live at fixed offsets
+	-- in CData, CDataRef and VStruct (PLAN.md §FFI), so one field id serves
+	-- all three; STRREF/str_data yields the address of a string's bytes.
+	[11] = "cdata_ct", [12] = "cdata_data", [13] = "str_data",
 }
 -- ExitState layout, kept in sync with the struct in the C side.
 local ES_GPR, ES_XMM, ES_SPILL, ES_EXITNO = 0, 128, 256, 264
@@ -305,6 +309,24 @@ local function loadConstGPR(S, b, dst, ref)
 		error({ asmerr = "asm: bad constant " .. tostring(op) })
 	end
 end
+-- A double from C memory or a foreign return must not carry a NaN pattern
+-- that collides with lj's Value tags (lj.h NUM_CANON_NAN): the interpreter
+-- canonicalises it on the same path, and a raw signalling NaN could otherwise
+-- be mistaken for an object once it reaches a stack slot.
+local function canonNum(S, ib, reg)
+	local skip = "nan" .. (S.lbl + 1)
+	S.lbl = S.lbl + 1
+	itemBytes(ib, function(b)
+		x64.ucomisd(b, reg, reg)
+	end)
+	itemJcc(ib, "np", skip)
+	itemBytes(ib, function(b)
+		x64.movabs(b, x64.r11, x64.imm64(0x7FF80000, 0))
+		x64.movq(b, reg, x64.r11)
+	end)
+	itemLabel(ib, skip)
+end
+
 local function storeSlot(S, ib, cls, r, slot)
 	S.slotOps = S.slotOps + 1
 	local m = slotMem(S, slot)
@@ -613,7 +635,33 @@ local function typedLoad(S, ib, addr, off, ref)
 			itemBytes(ib, function(b)
 				x64.movzxb(b, tmp, x64.mem(raw, 0)); x64.cmp32(b, tmp, k, "imm8")
 			end)
-			itemJcc(ib, "ne", exit)
+			if tt == T.CDATA and S.layout.kind_CDV ~= nil
+				and S.layout.kind_VSTRUCT ~= nil then
+				-- Every cdata-like object (owned cdata, a reference view, a
+				-- value struct and a ctype used as a constructor) shares the
+				-- object kind space; the recorder guards the ctype pointer
+				-- itself where it matters.
+				local ok = "cd" .. (S.lbl + 1); S.lbl = S.lbl + 1
+				itemJcc(ib, "e", ok)
+				itemBytes(ib, function(b)
+					x64.cmp32(b, tmp, S.layout.kind_CDV, "imm8")
+				end)
+				itemJcc(ib, "e", ok)
+				itemBytes(ib, function(b)
+					x64.cmp32(b, tmp, S.layout.kind_VSTRUCT, "imm8")
+				end)
+				itemJcc(ib, "e", ok)
+				if S.layout.kind_CT ~= nil then
+					itemBytes(ib, function(b)
+						x64.cmp32(b, tmp, S.layout.kind_CT, "imm8")
+					end)
+					itemJcc(ib, "e", ok)
+				end
+				itemJcc(ib, "ne", exit)
+				itemLabel(ib, ok)
+			else
+				itemJcc(ib, "ne", exit)
+			end
 		end
 		putResult(S, ib, ref, "gpr", raw)
 	elseif tt == T.NIL or tt == T.FALSE or tt == T.TRUE then
@@ -855,6 +903,8 @@ local function emitCompare(S, i)
 	local cls
 	if at == T.NUM and bt == T.NUM then
 		cls = "xmm"
+	elseif (at == T.I64 or at == T.U64) and (bt == T.I64 or bt == T.U64) then
+		cls = "gpr"
 	elseif at == T.INT and bt == T.INT then
 		cls = "gpr"
 	elseif (isPtrType(at) or isPriType(at))
@@ -881,6 +931,7 @@ local function emitCompare(S, i)
 	local ar = fetchInto(S, ib, a, cls, used)
 	local br = fetchInto(S, ib, b, cls, used)
 	local wide = isPtrType(at) or isPtrType(bt) or isPriType(at) or isPriType(bt)
+		or at == T.I64 or at == T.U64 or bt == T.I64 or bt == T.U64
 	if g then
 		if cls == "xmm" then
 			numGuard(S, ib, name, ar, br, exit)
@@ -975,8 +1026,10 @@ handlers[OP.AREF] = function(S, i)
 	local a, b = J.a[i], J.b[i]
 	-- Fold `AREF base (SUB idx k)` into the displacement: Lua's 1-based array
 	-- index then costs no separate subtract (the inner-loop hot path).
+	local scale = J.ascale and J.ascale[i] or 8
+	if os.getenv("LJ_ASMDEBUG") then io.stderr:write("aref "..i.." scale "..tostring(scale).."\n") end
 	local idx, disp = b, 0
-	if J.op[b] == OP.SUB and basetype(J.t[b]) == T.INT then
+	if scale == 8 and J.op[b] == OP.SUB and basetype(J.t[b]) == T.INT then
 		local sb, k = J.a[b], J.b[b]
 		if isConst(S, k) and J.op[k] == IR.OP.KINT
 			and basetype(J.t[sb]) == T.INT then
@@ -1007,9 +1060,21 @@ handlers[OP.AREF] = function(S, i)
 	local d = S.reg[i]
 	local target = d
 	if not target then target = scratch(S, "gpr", used) end
-	itemBytes(ib, function(buf)
-		x64.lea(buf, target, x64.mem(ar, br, 8, disp))
-	end)
+	local SCL = { [1] = true, [2] = true, [4] = true, [8] = true }
+	if SCL[scale] then
+		itemBytes(ib, function(buf)
+			x64.lea(buf, target, x64.mem(ar, br, scale, disp))
+		end)
+	else
+		-- An element type with an arbitrary size (a struct): idx * size,
+		-- then the byte address.
+		itemBytes(ib, function(buf)
+			x64.mov(buf, target, br)
+			x64.imul(buf, target, target, scale)
+			x64.add(buf, target, ar)
+			if disp ~= 0 then x64.add(buf, target, disp) end
+		end)
+	end
 	putResult(S, ib, i, "gpr", target)
 end
 -- STRREF is the address of a string's bytes at a 0-based index (STRREF.a is a
@@ -1043,18 +1108,118 @@ handlers[OP.STRREF] = function(S, i)
 	end)
 	putResult(S, ib, i, "gpr", target)
 end
+-- XLOAD: a raw C load at [address + offset].  J.xkind[i] names the C width
+-- and signedness (a scalar ctype), or the floating-point form; absent means
+-- the original single unsigned byte (string.byte).  Results are the IR type
+-- the recorder chose: INT for i8..u32/bool, I64/U64 for 64-bit integers,
+-- NUM for f32/f64 and PTR for pointers.
 handlers[OP.XLOAD] = function(S, i)
 	local J = S.J
 	local ib = {}; S.body[i] = ib
 	local a, off = J.a[i], J.b[i]
-	if basetype(J.t[i]) ~= T.INT then nyi("XLOAD type") end
+	local k = J.xkind and J.xkind[i] or { sz = 1 }
+	if os.getenv("LJ_ASMDEBUG") then io.stderr:write("xload "..i.." sz "..tostring(k.sz).." fp "..tostring(k.fp).."\n") end
+	local tt = basetype(J.t[i])
 	touch(S, a, "gpr", i)
 	if not (S.reg[i] or S.slot[i]) then return end
 	local used = {}
 	local ar = fetchInto(S, ib, a, "gpr", used)
+	local m = x64.mem(ar, off)
+	if tt == T.NUM then
+		local d = S.reg[i]
+		local x = d or (S.slot[i] and scratch(S, "xmm", used))
+		if not x then return end
+		if k.fp == "f32" then
+			itemBytes(ib, function(b) x64.cvtss2sd(b, x, m) end)
+		else
+			itemBytes(ib, function(b) x64.movsd(b, x, m) end)
+		end
+		canonNum(S, ib, x)
+		if not d then storeSlot(S, ib, "xmm", x, S.slot[i]) end
+		return
+	end
 	local d = S.reg[i] or scratch(S, "gpr", used)
-	itemBytes(ib, function(buf) x64.movzxb(buf, d, x64.mem(ar, off)) end)
+	local sz = k.sz or 1
+	local wide = tt == T.I64 or tt == T.U64 or tt == T.PTR
+	local sgn = k.sgn
+	itemBytes(ib, function(buf)
+		if sz == 1 then
+			if sgn then
+				if wide then x64.movsxb64(buf, d, m) else x64.movsxb(buf, d, m) end
+			else x64.movzxb(buf, d, m) end
+		elseif sz == 2 then
+			if sgn then
+				if wide then x64.movsxw64(buf, d, m) else x64.movsxw(buf, d, m) end
+			else x64.movzxw(buf, d, m) end
+		elseif sz == 4 then
+			if sgn and wide then x64.movsxd(buf, d, m)
+			else x64.mov32(buf, d, m) end
+		else
+			x64.mov(buf, d, m)
+		end
+	end)
 	putResult(S, ib, i, "gpr", d)
+end
+-- XSTORE: a raw C store of J.b[i] at [J.a[i] + J.xoff[i]].  J.xkind[i] names
+-- the field's C type.  A widenable INT/I64/U64 truncates to the field width;
+-- a bool field takes the interpreter's `value != 0`.
+handlers[OP.XSTORE] = function(S, i)
+	local J = S.J
+	local ib = {}; S.body[i] = ib
+	local a, b = J.a[i], J.b[i]
+	local off = J.xoff and J.xoff[i] or 0
+	local k = J.xkind and J.xkind[i] or { sz = 8 }
+	if os.getenv("LJ_ASMDEBUG") then io.stderr:write("xstore "..i.." sz "..tostring(k.sz).." bool "..tostring(k.bool).."\n") end
+	local vt = basetype(J.t[b])
+	touch(S, a, "gpr", i)
+	touch(S, b, classOf(J.t[b]), i)
+	local used = {}
+	local ar = fetchInto(S, ib, a, "gpr", used)
+	local m = x64.mem(ar, off)
+	if k.fp then
+		local x = fetchInto(S, ib, b, "xmm", used)
+		itemBytes(ib, function(buf)
+			if k.fp == "f32" then x64.cvtsd2ss(buf, x64.xmm15, x); x64.movss(buf, m, x64.xmm15)
+			else x64.movsd(buf, m, x) end
+		end)
+		return
+	end
+	if k.bool then
+		if vt == T.NUM then nyi("bool store of a double")
+		elseif vt == T.NIL or vt == T.FALSE or vt == T.TRUE then
+			local v = vt == T.TRUE and 1 or 0
+			itemBytes(ib, function(buf)
+				x64.mov(buf, x64.r11, v)
+				x64.mov8(buf, m, x64.r11)
+			end)
+		else
+			local g = fetchInto(S, ib, b, "gpr", used)
+			local t = scratch(S, "gpr", used)
+			itemBytes(ib, function(buf)
+				if vt == T.INT then x64.test32(buf, g, g) else x64.test(buf, g, g) end
+				x64.setcc(buf, "ne", t)
+				x64.mov8(buf, m, t)
+			end)
+		end
+		return
+	end
+	if vt == T.NUM then nyi("XSTORE num")
+	elseif vt == T.NIL or vt == T.FALSE or vt == T.TRUE then
+		local v = vt == T.TRUE and 1 or 0
+		itemBytes(ib, function(buf)
+			x64.mov(buf, x64.r11, v)
+			x64.mov32(buf, m, x64.r11)
+		end)
+		return
+	end
+	local g = fetchInto(S, ib, b, "gpr", used)
+	local sz = k.sz or 8
+	itemBytes(ib, function(buf)
+		if sz == 1 then x64.mov8(buf, m, g)
+		elseif sz == 2 then x64.mov16(buf, m, g)
+		elseif sz == 4 then x64.mov32(buf, m, g)
+		else x64.mov(buf, m, g) end
+	end)
 end
 handlers[OP.ALOAD] = function(S, i)
 	local J = S.J
@@ -1209,6 +1374,13 @@ for _, opname in ipairs({ "ADD", "SUB", "MUL", "DIV", "MIN", "MAX" }) do
 			local m = nm == "ADD" and "add32" or (nm == "SUB" and "sub32" or "imul32")
 			binaryGPR(S, ib, i, function(b, dst, src) x64[m](b, dst, src) end,
 				nm ~= "MUL")
+		elseif (tt == T.I64 or tt == T.U64)
+			and (nm == "ADD" or nm == "SUB" or nm == "MUL") then
+			-- 64-bit integer cdata arithmetic is two's-complement: the low 64
+			-- bits of MUL are exact for both signednesses.
+			local m = nm == "ADD" and "add" or (nm == "SUB" and "sub" or "imul")
+			binaryGPR(S, ib, i, function(b, dst, src) x64[m](b, dst, src) end,
+				nm ~= "MUL")
 		else
 			nyi(nm .. "/" .. IR.typeName(tt))
 		end
@@ -1327,12 +1499,15 @@ handlers[OP.FPMATH] = function(S, i)
 		nyi("FPMATH")
 	end
 end
-local BIT_BIN = { BAND = "band32", BOR = "bor32", BXOR = "bxor32" }
+local BIT_BIN = { BAND = { "band32", "band" }, BOR = { "bor32", "bor" },
+	BXOR = { "bxor32", "bxor" } }
 for name, method in pairs(BIT_BIN) do
-	local nm, meth = name, method
+	local nm, meths = name, method
 	handlers[OP[nm]] = function(S, i)
 		local ib = {}; S.body[i] = ib
-		if basetype(S.J.t[i]) ~= T.INT then nyi(nm .. " type") end
+		local tt = basetype(S.J.t[i])
+		if tt ~= T.INT and tt ~= T.I64 and tt ~= T.U64 then nyi(nm .. " type") end
+		local meth = tt == T.INT and meths[1] or meths[2]
 		binaryGPR(S, ib, i, function(b, dst, src, style)
 			x64[meth](b, dst, src, style)
 		end)
@@ -1340,17 +1515,24 @@ for name, method in pairs(BIT_BIN) do
 end
 handlers[OP.BNOT] = function(S, i)
 	local ib = {}; S.body[i] = ib
-	if basetype(S.J.t[i]) ~= T.INT then nyi("BNOT type") end
-	unaryGPR(S, ib, i, function(b, dst) x64.not32(b, dst) end)
+	local tt = basetype(S.J.t[i])
+	if tt ~= T.INT and tt ~= T.I64 and tt ~= T.U64 then nyi("BNOT type") end
+	unaryGPR(S, ib, i, function(b, dst)
+		if tt == T.INT then x64.not32(b, dst) else x64["not"](b, dst) end
+	end)
 end
-local SHIFT = { BSHL = "shl32", BSHR = "shr32", BSAR = "sar32" }
-for name, method in pairs(SHIFT) do
-	local opname, meth = name, method
+local SHIFT = { BSHL = { "shl32", "shl" }, BSHR = { "shr32", "shr" },
+	BSAR = { "sar32", "sar" } }
+for name, methods in pairs(SHIFT) do
+	local opname, meths = name, methods
 	handlers[OP[opname]] = function(S, i)
 		local J = S.J
 		local ib = {}
 		S.body[i] = ib
-		if basetype(J.t[i]) ~= T.INT then nyi(opname .. " type") end
+		local tt = basetype(J.t[i])
+		if tt ~= T.INT and tt ~= T.I64 and tt ~= T.U64 then nyi(opname .. " type") end
+		local wide = tt ~= T.INT
+		local meth = wide and meths[2] or meths[1]
 		local a, b = J.a[i], J.b[i]
 		touch(S, a, "gpr", i)
 		touch(S, b, "gpr", i)
@@ -1361,7 +1543,7 @@ for name, method in pairs(SHIFT) do
 		local rcx = x64.rcx
 		local imm
 		if isConst(S, b) and J.op[b] == IR.OP.KINT then
-			imm = J.kvals[b] % 32
+			imm = J.kvals[b] % (wide and 64 or 32)
 		end
 		if imm then
 			local ar = fetchInto(S, ib, a, "gpr", used)
@@ -1454,6 +1636,36 @@ handlers[OP.CONV] = function(S, i)
 		end
 		putResult(S, ib, i, "gpr", target)
 		if g then encodeSnap(S, i, snapNo(S, i)) end
+	elseif src == T.NUM and dst == T.I64 then
+		-- ffiNumToI64: a truncating conversion; out-of-range/NaN map to
+		-- INT64_MIN, which is what cvttsd2si's indefinite result is.
+		local ar = fetchInto(S, ib, a, "xmm", used)
+		local target = d or scratch(S, "gpr", used)
+		itemBytes(ib, function(b) x64.cvttsd2si(b, target, ar) end)
+		putResult(S, ib, i, "gpr", target)
+	elseif src == T.NUM and dst == T.INT and (mode >= IR.CONV.ANY) then
+		-- An unchecked truncation for an FFI argument (C casts a double).
+		local ar = fetchInto(S, ib, a, "xmm", used)
+		local target = d or scratch(S, "gpr", used)
+		itemBytes(ib, function(b) x64.cvttsd2si32(b, target, ar) end)
+		putResult(S, ib, i, "gpr", target)
+	elseif src == T.INT and (dst == T.I64 or dst == T.U64) then
+		local ar = fetchInto(S, ib, a, "gpr", used)
+		local target = d or scratch(S, "gpr", used)
+		itemBytes(ib, function(b)
+			x64.movsxd(b, target, ar)
+		end)
+		putResult(S, ib, i, "gpr", target)
+	elseif (src == T.I64 or src == T.U64) and dst == T.NUM then
+		local ar = fetchInto(S, ib, a, "gpr", used)
+		local target = d or scratch(S, "xmm", used)
+		itemBytes(ib, function(b) x64.cvtsi2sd(b, target, ar) end)
+		putResult(S, ib, i, "xmm", target)
+	elseif (src == T.I64 or src == T.U64) and dst == T.INT then
+		local ar = fetchInto(S, ib, a, "gpr", used)
+		local target = d or scratch(S, "gpr", used)
+		itemBytes(ib, function(b) x64.mov32(b, target, ar) end)
+		putResult(S, ib, i, "gpr", target)
 	else
 		nyi("CONV mode")
 	end
@@ -1571,6 +1783,145 @@ end
 handlers[OP.CALLN] = emitCall
 handlers[OP.CALLL] = emitCall
 handlers[OP.CALLS] = emitCall
+
+-- CALLXS: an FFI call to the C function pointer in J.a[i] with the CARG-chain
+-- arguments in J.b[i].  J.xcall[i] carries the SysV signature:
+--   { ret = F_*, args = { F_*, ... }, flagAddr = cbErrorFlag, check = bool }
+-- Integer-class arguments are 64-bit GPR values (INT canonical, I64/U64 raw,
+-- PTR/CDATA as raw pointers); floating arguments are doubles in XMM (converted
+-- to single precision in place for an F_F32 parameter).  The result lands in
+-- rax (integer classes, raw pointer) or xmm0 (floating), and an F_F32/F_DOUBLE
+-- result is canonicalised to a double.  The pending-callback guard after the
+-- call is a plain byte load of the VM's error flag: if a callback raised, the
+-- exit handler rethrows the error (PLAN.md §FFI re-entrancy).
+handlers[OP.CALLXS] = function(S, i)
+	local J = S.J
+	local ib = {}
+	S.body[i] = ib
+	local sig = J.xcall and J.xcall[i]
+	if not sig then nyi("CALLXS signature") end
+	local fnref = J.b[i]
+	local list = callArgs(S, i)
+	local args = sig.args or {}
+	if #list ~= #args then nyi("CALLXS arity") end
+	for k = 1, #list do
+		-- F_F32 == 5, F_DOUBLE == 6 (ffi.h's signature kinds).
+		local cls = (args[k] == 5 or args[k] == 6) and "xmm" or "gpr"
+		touch(S, list[k], cls, i)
+	end
+	touch(S, fnref, "gpr", i)
+	local saved = saveLive(S, ib, i)
+	local g, x = 0, 0
+	for k = 1, #list do
+		local r = list[k]
+		local kind = args[k]
+		if kind == 6 then -- F_DOUBLE
+			x = x + 1
+			local target = XARG[x]
+			if x > 8 then nyi("CALLXS float arity") end
+			if isConst(S, r) then
+				local hi, lo = IR.numbits(J.kvals[r])
+				itemBytes(ib, function(b)
+					x64.movabs(b, x64.r11, x64.imm64(hi, lo))
+					x64.movq(b, target, x64.r11)
+				end)
+			else
+				itemBytes(ib, function(b)
+					x64.movsd(b, target, slotMem(S, S.slot[r]))
+				end)
+			end
+		elseif kind == 5 then -- F_F32
+			-- The recorder hands a NUM ref; convert to single on the way in.
+			x = x + 1
+			local target = XARG[x]
+			if x > 8 then nyi("CALLXS float arity") end
+			if isConst(S, r) then
+				local hi, lo = IR.numbits(J.kvals[r])
+				itemBytes(ib, function(b)
+					x64.movabs(b, x64.r11, x64.imm64(hi, lo))
+					x64.movq(b, target, x64.r11)
+				end)
+			else
+				itemBytes(ib, function(b)
+					x64.movsd(b, target, slotMem(S, S.slot[r]))
+				end)
+			end
+			itemBytes(ib, function(b) x64.cvtsd2ss(b, target, target) end)
+		else
+			g = g + 1
+			local target = GARG[g]
+			if g > 6 then nyi("CALLXS int arity") end
+			if isConst(S, r) then
+				itemBytes(ib, function(b) loadConstGPR(S, b, target, r) end)
+			else
+				itemBytes(ib, function(b)
+					x64.mov(b, target, slotMem(S, S.slot[r]))
+				end)
+			end
+		end
+	end
+	-- The target address is either a constant or a live pointer value.
+	if isConst(S, fnref) then
+		itemBytes(ib, function(b)
+			loadConstGPR(S, b, x64.r11, fnref)
+			x64.call(b, x64.r11)
+		end)
+	else
+		itemBytes(ib, function(b)
+			x64.mov(b, x64.r11, slotMem(S, S.slot[fnref]))
+			x64.call(b, x64.r11)
+		end)
+	end
+	local rt = basetype(J.t[i])
+	if rt == T.NUM then
+		local d = S.reg[i]
+		if sig.ret == 5 then -- F_F32
+			local target = d or x64.xmm15
+			itemBytes(ib, function(b) x64.cvtss2sd(b, target, x64.xmm0) end)
+			canonNum(S, ib, target)
+			if not d and S.slot[i] then storeSlot(S, ib, "xmm", target, S.slot[i]) end
+		else
+			if d then
+				itemBytes(ib, function(b) x64.movsd(b, d, x64.xmm0) end)
+				canonNum(S, ib, d)
+			elseif S.slot[i] then
+				canonNum(S, ib, x64.xmm0)
+				storeSlot(S, ib, "xmm", x64.xmm0, S.slot[i])
+			end
+		end
+	elseif rt == T.INT then
+		local target = S.reg[i] or (S.slot[i] and scratch(S, "gpr", {}))
+		if target then
+			itemBytes(ib, function(b) x64.mov32(b, target, x64.rax) end)
+			if not S.reg[i] then storeSlot(S, ib, "gpr", target, S.slot[i]) end
+		end
+	elseif rt ~= T.NIL and rt ~= T.FALSE and rt ~= T.TRUE then
+		local d = S.reg[i]
+		if d then
+			itemBytes(ib, function(b) x64.mov(b, d, x64.rax) end)
+		elseif S.slot[i] then
+			storeSlot(S, ib, "gpr", x64.rax, S.slot[i])
+		end
+	end
+	-- The callback-error flag: a byte set by the trampoline.  A guard (not a
+	-- branch) keeps the trace's exit protocol uniform; traceExit rethrows.
+	if sig.check then
+		local sn = snapNo(S, i)
+		touchSnap(S, i, sn)
+		local flagRef = J:kptr(sig.flagAddr)
+		local used2 = {}
+		local ar = scratch(S, "gpr", used2)
+		local tmp = scratch(S, "gpr", used2)
+		itemBytes(ib, function(b)
+			loadConstGPR(S, b, ar, flagRef)
+			x64.movzxb(b, tmp, x64.mem(ar, 0))
+			x64.test32(b, tmp, tmp)
+		end)
+		itemJcc(ib, "ne", exitLabel(sn))
+		encodeSnap(S, i, sn)
+	end
+	reloadLive(S, ib, saved)
+end
 -- HREF/NEWREF are C helper calls whose arguments are the direct a/b operands:
 -- the recorder names the helper in J.helper.  HREF returns a Node* (HLOAD
 -- reads its val); NEWREF inserts the key and returns the node to store into.
@@ -1624,6 +1975,52 @@ handlers[OP.TDUP] = function(S, i)
 end
 handlers[OP.SNEW] = function(S, i)
 	emitAlloc(S, i, "strNew", { { ref = S.J.a[i] }, { ref = S.J.b[i] } })
+end
+
+-- CNEW/CNEWI: the FFI constructor allocations (PLAN.md "JIT").  CNEW takes a
+-- ctype constant and returns zeroed cdata (or, with J.xnew[i] == "vs", a value
+-- struct); CNEWI takes a ctype constant and a 64-bit integer value.  The sink
+-- pass removes these when the box never escapes.
+local function emitCnew(S, i, name, specs)
+	local J = S.J
+	local ib = {}
+	S.body[i] = ib
+	for _, sp in ipairs(specs) do
+		if sp.ref then touch(S, sp.ref, classOf(J.t[sp.ref]), i) end
+	end
+	local addr = S.ctx.helpers and S.ctx.helpers[name]
+	if addr == nil then nyi("helper " .. name) end
+	local saved = saveLive(S, ib, i)
+	for k, sp in ipairs(specs) do
+		local target = GARG[k]
+		if isConst(S, sp.ref) then
+			itemBytes(ib, function(b) loadConstGPR(S, b, target, sp.ref) end)
+		else
+			itemBytes(ib, function(b)
+				x64.mov(b, target, slotMem(S, S.slot[sp.ref]))
+			end)
+		end
+	end
+	local hi, lo = splitAddress(addr)
+	itemBytes(ib, function(b)
+		x64.movabs(b, x64.rax, x64.imm64(hi, lo)); x64.call(b, x64.rax)
+	end)
+	local d = S.reg[i]
+	if d then
+		if d.n ~= x64.rax.n then
+			itemBytes(ib, function(b) x64.mov(b, d, x64.rax) end)
+		end
+	elseif S.slot[i] then
+		storeSlot(S, ib, "gpr", x64.rax, S.slot[i])
+	end
+	reloadLive(S, ib, saved)
+end
+handlers[OP.CNEW] = function(S, i)
+	local name = (S.J.xnew and S.J.xnew[i] == "vs") and "vsNew" or "cnew"
+	emitCnew(S, i, name, { { ref = S.J.a[i] } })
+end
+handlers[OP.CNEWI] = function(S, i)
+	emitCnew(S, i, "cnewI64", { { ref = S.J.a[i] }, { ref = S.J.b[i] } })
 end
 
 -- Record-store barrier.  The parent is old when its GCHead.mark equals the
@@ -2243,7 +2640,8 @@ local function realAssemble(J, ctx)
 		[OP.CALLS] = true, [OP.TNEW] = true, [OP.TDUP] = true,
 		[OP.SNEW] = true, [OP.TBAR] = true, [OP.NOP] = true,
 		[OP.BASE] = true, [OP.HREFK] = true, [OP.LINK] = true,
-		[OP.EXIT] = true,
+		[OP.EXIT] = true, [OP.XSTORE] = true, [OP.CALLXS] = true,
+		[OP.CNEW] = true, [OP.CNEWI] = true,
 	}
 	local COMPARE = {
 		[OP.LT] = true, [OP.GE] = true, [OP.LE] = true, [OP.GT] = true,

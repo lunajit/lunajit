@@ -34,6 +34,14 @@ return function(R)
 	--- self-contained so that merge is a straight replacement.
 	R.op.CALL = function(J, ins, a, b, c)
 		local calleeValue = R.vm.slot(a)
+		-- FFI calls, constructors and the ffi.* natives are recorded by
+		-- rec_ffi.lua; it returns nil to fall through to the fast-function
+		-- registry below.  (The call-inlining recorder must offer the same
+		-- hook in its native call path.)
+		if b ~= 0 and c ~= 0 and R.callHook then
+			local done = R.callHook(J, ins, a, b, c)
+			if done ~= nil then return done end
+		end
 		local ff = R.ffLookup(calleeValue)
 		if not ff then R.fail("CALL") end
 		if b == 0 or c == 0 then R.fail("CALL") end

@@ -153,6 +153,17 @@ function M.run(J, st)
 				elseif r >= REF_BIAS and r ~= ins then
 					if J.helper[ins] then J.helper[r] = J.helper[ins] end
 					if J.keep and J.keep[ins] then J.keep[r] = true end
+					-- Per-op FFI metadata lives outside the IR arrays: the C
+					-- width/sign of an XLOAD/XSTORE, the byte scale of an
+					-- AREF, a CALLXS signature and a value-struct construct.
+					if J.xkind and J.xkind[ins] then J.xkind[r] = J.xkind[ins] end
+					if J.xoff and J.xoff[ins] then J.xoff[r] = J.xoff[ins] end
+					if J.ascale and J.ascale[ins] then J.ascale[r] = J.ascale[ins] end
+					if J.xcall and J.xcall[ins] then J.xcall[r] = J.xcall[ins] end
+					if J.xnew and J.xnew[ins] then J.xnew[r] = J.xnew[ins] end
+					if J.vbase and J.vbase[J.a[ins]] and isinst(a) then
+						J.vbase[a] = true
+					end
 				end
 			end
 			subst[ins] = r or ins

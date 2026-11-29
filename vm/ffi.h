@@ -78,6 +78,19 @@ static inline bool ctIsUnsigned(int ct) {
     return ct >= CT_U8 && ct <= CT_U64 && ((ct - CT_I8) & 1) != 0;
 }
 
+
+// --- trace-side support (vm/trace_ffi.c) -----------------------------------
+// A callback error is caught by cbDispatch and left pending for the enclosing
+// FFI call; a traced CALLXS cannot rethrow there, so it checks this byte and
+// traceExit rethrows the value.  The C-layout value-struct conversion is
+// shared with the interpreter's pointer-argument marshalling.
+uint8_t *ffiCbFlagRef(void);
+int ffiCbHasError(void);
+Value ffiCbTakeError(void);
+uint32_t ffiVsCSize(const CType *t);
+void ffiVsToC(const CType *vs, const uint8_t *packed, uint8_t *c);
+void ffiVsFromC(const CType *vs, const uint8_t *c, uint8_t *packed);
+
 // The native table entries vm/lib.c publishes under ffi.*.
 int nativeNewCdata(Value *args, int nargs, Value *ret);
 int nativeFfiLib(Value *args, int nargs, Value *ret);

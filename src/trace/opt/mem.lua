@@ -170,9 +170,91 @@ local function fwdFload(J, want, a, b)
 	end)
 end
 
+--- A cdata raw load: XLOAD at base `a` plus the literal offset `b`.
+-- Two accesses through a value struct never alias C memory (PLAN.md §FFI):
+-- a VSTRUCT base's bytes have no C address, so a store through one cannot be
+-- observed by any other base, and vice versa.  Two different VSTRUCT base refs
+-- are different objects.  For an ordinary cdata base only the same ref can
+-- alias, and then the constant byte ranges decide.
+local function xrange(J, ref)
+	local k = J.xkind and J.xkind[ref]
+	local size = k and k.sz
+	if not size then
+		if k and k.fp then size = k.fp == "f32" and 4 or 8
+		else size = 1 end
+	end
+	return (J.xoff and J.xoff[ref]) or 0, size
+end
+
+local function xalias(J, storeBase, loadBase)
+	if storeBase == loadBase then return true end
+	if J.vbase and (J.vbase[storeBase] or J.vbase[loadBase]) then return false end
+	return true
+end
+
+local function fwdXload(J, want, a, b)
+	local top = J.nins - 1
+	-- The recorder sets J.xnext around the fold, so the new load's C width is
+	-- known here (two NUM loads of f32 and f64 differ in size).
+	local nk = J.xnext
+	local sz = 8
+	if nk then
+		sz = nk.sz or (nk.fp and (nk.fp == "f32" and 4 or 8)) or 1
+	end
+	local function rangeOf(ref)
+		return xrange(J, ref)
+	end
+	return walk(J, top, function(ref)
+		local o = J.op[ref]
+		if o == OP.XLOAD then
+			local oa = J.a[ref]
+			if oa == a then
+				local ooff = J.xoff and J.xoff[ref] or J.b[ref]
+				local _, osz = rangeOf(ref)
+				if ooff == b and osz == sz then
+					if basetype(J.t[ref]) == want then return ref end
+					return false
+				end
+				if ooff + osz <= b or b + sz <= ooff then
+					-- Disjoint constant ranges do not alias.
+				else
+					return false
+				end
+			elseif not xalias(J, oa, a) then
+				-- No alias (a value struct vs. anything else).
+			else
+				return false
+			end
+		elseif o == OP.XSTORE then
+			local oa = J.a[ref]
+			if oa == a then
+				local ooff, osz = rangeOf(ref)
+				if ooff == b and osz == sz then
+					return storeValue(J, ref, want) or false
+				end
+				if ooff + osz <= b or b + sz <= ooff then
+					-- Disjoint.
+				else
+					return false
+				end
+			elseif not xalias(J, oa, a) then
+				-- A value-struct store never aliases this load.
+			else
+				return false
+			end
+		elseif CALL_STOP[o] then
+			return false
+		end
+		return nil
+	end)
+end
+
 --- Forward or common a load.  Returns an existing ref or nil.
 function M.fwd(J, op, t, a, b)
 	local want = basetype(t)
+	if op == OP.XLOAD then
+		return fwdXload(J, want, a, b)
+	end
 	if op == OP.ALOAD then
 		return fwdAload(J, want, a, b)
 	elseif op == OP.HLOAD then
