@@ -35,11 +35,12 @@ end
 local function parse(body)
 	local ins = {}
 	for line in body:gmatch("[^\n]+") do
-		local ref, typ, op, rest =
-			line:match("^(%d+) >%s+(%S+)%s+(%S+)%s*(.*)$")
+		local ref, mark, typ, op, rest =
+			line:match("^(%d+) ([> ])%s+(%S+)%s+(%S+)%s*(.*)$")
 		if ref then
 			ins[#ins + 1] = {
-				ref = tonumber(ref), type = typ, op = op, operands = rest,
+				ref = tonumber(ref), guard = mark == ">", type = typ,
+				op = op, operands = rest,
 			}
 		end
 	end
@@ -127,6 +128,32 @@ print(s)
 	test.truthy(addov.type:find("int"))
 	for _, i in ipairs(body) do
 		if i.op == "ADD" then test.truthy(i.type:find("num")) end
+	end
+end)
+
+test.it("the dump marks guards only in the > column", function()
+	local list = dumps([[
+local s = 0
+for i = 1, 1000000 do s = s + i end
+print(s)
+]])
+	local raw
+	for _, b in ipairs(list) do
+		local ins = parse(b)
+		local _, bdy = split(ins)
+		if count(bdy, "ADDOV") == 1 and count(ins, "SLOAD") >= 4 then
+			raw = ins
+		end
+	end
+	test.truthy(raw, "no narrowed sum trace in the log")
+	for _, i in ipairs(raw) do
+		if i.op == "SLOAD" or i.op == "ADDOV" or i.op == "LE"
+			or i.op == "GT" or i.op == "GE" then
+			test.truthy(i.guard, i.op .. " is a guard")
+		elseif i.op == "ADD" or i.op == "CONV" or i.op == "PHI"
+			or i.op == "LOOP" then
+			test.falsy(i.guard, i.op .. " is not a guard")
+		end
 	end
 end)
 

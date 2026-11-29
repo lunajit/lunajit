@@ -130,17 +130,17 @@ test.it("dump prints one -jdump-style line per instruction", function()
 	local c = J:emit("PHI", T.INT, b, b)
 	J:emit("LOOP", T.NIL)
 	test.equal(J:dump(), table.concat({
-		"0001 >  int SLOAD  +0 +0",
-		"0002 >  int ADD    0001 0001",
-		"0003 >  int PHI    0002 0002",
-		"0004 >  nil LOOP",
+		"0001    int SLOAD  +0 +0",
+		"0002    int ADD    0001 0001",
+		"0003    int PHI    0002 0002",
+		"0004    nil LOOP",
 	}, "\n"))
 	-- A constant operand is shown by value; a literal with a leading +.
 	local K = IR.new()
 	local k = K:kint(7)
 	local a2 = K:emit("SLOAD", T.INT, 0, 0)
 	K:emit("ADD", T.INT, a2, k)
-	test.includes(K:dump(), "0002 >  int ADD    0001 7")
+	test.includes(K:dump(), "0002    int ADD    0001 7")
 end)
 
 -- -------------------------------------------------------- numeric folding

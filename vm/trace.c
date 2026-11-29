@@ -127,9 +127,11 @@ static uint32_t traceExit(ExitState *st);
 // Upvalue helpers: the recorder guards the value class with uvtype, then reads
 // the value with uvnum/uvobj.  No calls into Lua happen in between, so the
 // upvalue cannot change.
-static int uvType(Upval *u) { return typeCode(*u->v); }
-static double uvNum(Upval *u) { return asNum(*u->v); }
-static void *uvObj(Upval *u) { return asObj(*u->v); }
+// The recorder hands these the address of the closure's uv slot (Closure.uv
+// is a flexible array of raw Upval*, so AREF yields Upval**).
+static int uvType(Upval **p) { return typeCode(*(*p)->v); }
+static double uvNum(Upval **p) { return asNum(*(*p)->v); }
+static void *uvObj(Upval **p) { return asObj(*(*p)->v); }
 
 // Table write barrier for a traced store of an object: the store itself is an
 // ASTORE/HSTORE, so the parent must be remembered for the next minor GC.

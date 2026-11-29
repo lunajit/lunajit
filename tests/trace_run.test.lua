@@ -102,6 +102,44 @@ end
 print(f(20))
 ]], true)
 
+case("two upvalues read in a loop", [[
+local a, b = 3, 5
+local s = 0
+for i = 1, 200000 do s = s + a + b end
+print(s)
+]], true)
+
+case("closed upvalue read in a loop", [[
+local function make()
+  local x = 7
+  return function(n)
+    local s = 0
+    for i = 1, n do s = s + x * i end
+    return s
+  end
+end
+print(make()(100))
+]], true)
+
+case("multiple assignment swaps loop-carried values", [[
+local function fib(k)
+  local a, b = 0, 1
+  for j = 1, k do a, b = b, a + b end
+  return a
+end
+print(fib(10))
+]], true)
+
+case("priority table values in a loop-carried slot", [[
+local t = { false, 4 }
+local s = 0
+for i = 1, 200 do
+  local v = t[i % 2 + 1]
+  if v ~= nil then s = s + 1 else s = s + 100 end
+end
+print(s)
+]], true)
+
 case("table field read and write by string key", [[
 local t = {x = 10, y = 20}
 local s = 0

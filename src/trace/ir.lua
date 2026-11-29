@@ -477,9 +477,12 @@ function JMT:dump()
 	for ref = IR.REF_BIAS, self.nins - 1 do
 		local id = self.op[ref]
 		local m = MODE[id]
+		-- The marker column flags guards only, as in -jdump.
+		local guard = self.t[ref] % 0x100 >= IR.GUARD and ">" or " "
 		local parts = {
-			string.format("%04d >  %-3s %-6s",
-				ref - IR.REF_BIAS + 1, IR.typeName(self.t[ref]), IR.NAME[id]),
+			string.format("%04d %s  %-3s %-6s",
+				ref - IR.REF_BIAS + 1, guard,
+				IR.typeName(self.t[ref]), IR.NAME[id]),
 		}
 		if m and m.a ~= "none" then
 			parts[#parts + 1] = " " .. operandStr(self, self.a[ref])

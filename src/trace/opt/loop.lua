@@ -70,7 +70,10 @@ local function copySnap(J, st, os, loopRef, subst, phis, want)
 	for _, e in ipairs(os.entries) do
 		local slot, r = e[1], e[2]
 		local nr
-		if isinst(r) and r < loopRef and J.op[r] == OP.SLOAD then
+		if isinst(r) and r < loopRef and J.op[r] == OP.SLOAD
+			and J.a[r] == slot then
+			-- A slot read but not written before this guard: its value is the
+			-- one carried into the iteration (the SLOAD's final slot ref).
 			local f = final[slot]
 			if f == nil then return nil, "loop:unstable" end
 			if basetype(J.t[f]) ~= basetype(J.t[r]) then

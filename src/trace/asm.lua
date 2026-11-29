@@ -33,6 +33,8 @@
 -- 9 CLOUV.  SLOAD.a is the 0-based stack slot at [r14+8*a].  HREFK.b is a
 -- KSLOT whose a/b are the key ref and node slot index.  AREF.a is a raw array
 -- pointer and AREF.b a 0-based index; ALOAD/ASTORE use that address directly,
+-- FREF is the address of a field (object + layout offset; used for the
+-- Closure.uv pointer array, whose elements are not boxed Values).
 -- HLOAD/HSTORE add node_val and ULOAD adds up_val.  CALLN/CALLL/CALLS take
 -- their helper name from J.helper[ref] and their arguments from a right-nested
 -- CARG chain (outermost CARG = last argument; 6 integer + 8 float max).
@@ -872,6 +874,22 @@ handlers[OP.FLOAD] = function(S, i)
 		storeSlot(S, ib, "gpr", t, S.slot[i])
 	end
 end
+handlers[OP.FREF] = function(S, i)
+	local J = S.J
+	local ib = {}; S.body[i] = ib
+	local a, fid = J.a[i], J.b[i]
+	local key = FIELD_KEY[fid]
+	if not key then nyi("FREF field " .. tostring(fid)) end
+	local off = S.layout[key]
+	if off == nil then error({ asmerr = "asm: layout missing " .. key }) end
+	touch(S, a, "gpr", i)
+	if not (S.reg[i] or S.slot[i]) then return end
+	local used = {}
+	local ar = fetchInto(S, ib, a, "gpr", used)
+	local d = S.reg[i] or scratch(S, "gpr", used)
+	itemBytes(ib, function(b) x64.lea(b, d, x64.mem(ar, off)) end)
+	putResult(S, ib, i, "gpr", d)
+end
 handlers[OP.AREF] = function(S, i)
 	local J = S.J
 	local ib = {}; S.body[i] = ib
@@ -1574,6 +1592,17 @@ end
 
 local function classifyPhis(S, endPos)
 	local slotOwn = {}
+	-- A PHI used as another PHI's back edge must keep its loop value in a
+	-- register of its own: adopting its body definition's register would
+	-- overwrite that value before the dependent back-edge copy reads it (the
+	-- classic swap `a, b = b, a + b`).
+	local phiAsRight = {}
+	for _, phi in ipairs(S.phi) do
+		local b = S.J.b[phi]
+		if type(b) == "number" and b >= REF_BIAS and S.J.op[b] == OP.PHI then
+			phiAsRight[b] = true
+		end
+	end
 	for _, phi in ipairs(S.phi) do
 		local cls = classOf(S.J.t[phi])
 		local b = S.J.b[phi]
@@ -1602,7 +1631,10 @@ local function classifyPhis(S, endPos)
 				S.slot[phi] = newSlot(S)
 			end
 		end
-		if rb and not S.phiAdopt[regKey(rb)] then
+		if phiAsRight[phi] then
+			own()
+			if validB and b ~= phi then S.phiCopy[phi] = true end
+		elseif rb and not S.phiAdopt[regKey(rb)] then
 			S.reg[phi] = rb
 			S.phiAdopt[regKey(rb)] = phi
 		elseif rb then
@@ -1629,16 +1661,20 @@ end
 -- A register destination must not be a source of a pending move; a cycle is
 -- broken by parking one destination in a temporary slot (a scratch location).
 local function parallelCopy(S, ib, moves)
+	-- Register numbers are per class: GPR 0 (rax) and XMM 0 share the number
+	-- but not the register.  regKey() makes the comparison class-aware.
 	local function conflict(k)
-		local d = moves[k].dst.n
+		local d = regKey(moves[k].dst)
 		for j, o in ipairs(moves) do
-			if j ~= k and o.srcReg and o.srcReg.n == d then return true end
+			if j ~= k and o.srcReg and regKey(o.srcReg) == d then return true end
 		end
 		return false
 	end
 	for k = #moves, 1, -1 do
 		local m = moves[k]
-		if m.srcReg and m.srcReg.n == m.dst.n then table.remove(moves, k) end
+		if m.srcReg and regKey(m.srcReg) == regKey(m.dst) then
+			table.remove(moves, k)
+		end
 	end
 	while #moves > 0 do
 		local progress = false
@@ -1674,7 +1710,7 @@ local function parallelCopy(S, ib, moves)
 			local slot = newSlot(S)
 			storeSlot(S, ib, m.cls, m.dst, slot)
 			for _, o in ipairs(moves) do
-				if o.srcReg and o.srcReg.n == m.dst.n then
+				if o.srcReg and regKey(o.srcReg) == regKey(m.dst) then
 					o.srcReg = nil
 					o.b = nil
 					o.srcSlot = slot

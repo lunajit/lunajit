@@ -271,10 +271,15 @@ function readUpvalue(s, uvIdx)
 	if not code then fail("slottype") end
 	local J = s.J
 	local pc = s.pci
-	local clo = guard(s, pc, "SLOAD", T.FUNC + GUARD, -1, 0)
-	if not clo then fail("slottype") end
-	s.slots[-1] = clo
-	local arr = emit(s, "FLOAD", T.PTR, clo, 9) -- Closure.uv
+	local clo = s.slots[-1]
+	if not clo then
+		clo = guard(s, pc, "SLOAD", T.FUNC + GUARD, -1, 0)
+		if not clo then fail("slottype") end
+		s.slots[-1] = clo
+	end
+	-- Closure.uv is a flexible array of raw Upval*: take its address, then
+	-- AREF selects the slot (a Upval**), which the C helpers dereference.
+	local arr = emit(s, "FREF", T.PTR, clo, 9)
 	if not arr then fail("arith") end
 	local uref = emit(s, "AREF", T.PTR, arr, J:kint(uvIdx))
 	if not uref then fail("arith") end
@@ -349,12 +354,21 @@ local function typeOf(v)
 end
 
 --- Load a Value from an array element or a hash node, guarded by its type.
+--- A priority value (nil/false/true) becomes a constant after the guard: the
+--- backend keeps no register for it, and a snapshot can only restore priority
+--- values as constants.
 local function loadValue(s, pc, addr, v)
-	return guard(s, pc, "ALOAD", typeOf(v) + GUARD, addr, 0)
+	local t = typeOf(v)
+	local r = guard(s, pc, "ALOAD", t + GUARD, addr, 0)
+	if r and isPriType(t) then return s.J:kpri(t) end
+	return r
 end
 
 local function loadNode(s, pc, node, v)
-	return guard(s, pc, "HLOAD", typeOf(v) + GUARD, node, 0)
+	local t = typeOf(v)
+	local r = guard(s, pc, "HLOAD", t + GUARD, node, 0)
+	if r and isPriType(t) then return s.J:kpri(t) end
+	return r
 end
 
 --- The write barrier for an object value: the store itself is an ASTORE or
