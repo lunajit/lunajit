@@ -500,6 +500,7 @@ NAT(nativeTraceInstall) {
     Value exitsV = tabGet(out, str("exits"));
     Table *exitsT = isKind(exitsV, O_TAB) ? (Table *)asObj(exitsV) : NULL;
     Value entryV = tabGet(out, str("entry"));
+    Value bodyV = tabGet(out, str("body"));
     Value ssizeV = tabGet(out, str("ssize"));
 
     Trace *t = NULL;
@@ -635,6 +636,7 @@ NAT(nativeTraceInstall) {
     t->exitOff = exitOff;
     t->sides = sides;
     t->entryOff = isNum(entryV) ? (uint32_t)asNum(entryV) : 0;
+    t->bodyOff = isNum(bodyV) ? (uint32_t)asNum(bodyV) : t->entryOff;
     t->ssize = isNum(ssizeV) ? (uint32_t)asNum(ssizeV) : 0;
     t->nconst = nconst;
     t->consts = consts;
@@ -648,7 +650,9 @@ NAT(nativeTraceInstall) {
         if (rno < 0) {
             a = (uint64_t)no;  // this side trace's number
         } else {
-            a = (uint64_t)(uintptr_t)G.traces[rno].mcode;
+            // A LINK tail-jump enters the target's body, past its prologue:
+            // both traces already share one native frame.
+            a = (uint64_t)(uintptr_t)(G.traces[rno].mcode + G.traces[rno].bodyOff);
             G.traces[rno].nlinkers++;
         }
         memcpy(mem + relocOff[i], &a, 8);
@@ -790,10 +794,11 @@ uint32_t traceExit(ExitState *st) {
     return exitno;
 }
 
-// Called from the per-exit stub of a trace whose exit was patched to a side
-// trace: restore the parent's snapshot into the Lua stack, make the side trace
-// current and return its entry address.  The stub then unwinds the parent
-// frame and tail-jumps there with rdi = BASE (the restored stack base).
+// Called from the fallback stub of a side trace whose parent exit snapshot the
+// inherited path cannot express (a multi-frame exit): restore the parent's
+// snapshot into the Lua stack, make the side trace current and return BASE.
+// The stub then unwinds the parent frame and enters the side trace through its
+// normal prologue with rdi = BASE.
 uint64_t traceExitToSide(ExitState *st) {
     uint32_t no = G.curTrace, exitno = st->exitno;
     Trace *t = &G.traces[no];
@@ -807,7 +812,7 @@ uint64_t traceExitToSide(ExitState *st) {
     G.curTrace = side;
     if (G.jitlog)
         fprintf(stderr, "trace %u exit %u -> side %u\n", no, exitno, side);
-    return (uint64_t)(uintptr_t)(s->mcode + s->entryOff);
+    return st->gpr[14];
 }
 
 // The interpreter is back at the restored pc of a hot exit: record a side
@@ -877,7 +882,8 @@ uint32_t traceEnter(uint32_t traceno, Value *base) {
         fail("trace: bad trace number");
     uint32_t prev = G.curTrace;
     Trace *t = &G.traces[traceno];
-    uint32_t (*fn)(Value *) = (uint32_t (*)(Value *))(void *)t->mcode;
+    uint32_t (*fn)(Value *) =
+        (uint32_t (*)(Value *))(void *)(t->mcode + t->entryOff);
     G.curTrace = traceno;
     G.traceDepth++;
     t->entries++;

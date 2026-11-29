@@ -584,10 +584,41 @@ end)
 
 mcReady("unsupported IR returns a nyi reason", function()
 	local J = newTrace()
-	J:emit("MOD", T.NUM, J:knum(5), J:knum(2))
+	-- Keep the value live (snapshotted), or the allocator never asks the
+	-- backend to encode it.
+	local m = J:emit("MOD", T.NUM, J:knum(5), J:knum(2))
+	local g = J:emit("EQ", T.NUM + IR.GUARD, m, J:knum(0))
+	local sn = snap(J, 0, { { 0, m } })
+	guard(J, g, sn)
 	local out, why = asm.assemble(J, ctx())
 	test.equal(out, nil)
-	test.equal(why, "nyi:MOD")
+	test.equal(why, "nyi:MOD type")
+end)
+
+mcReady("INT MOD by a constant is exact floor-mod for every sign", function()
+	local cases = { 3, 5, 7, 100, 1000 }
+	local values = {
+		-2147483647, -2147483646, -1001, -1000, -7, -3, -2, -1, 0, 1, 2, 3,
+		7, 1000, 1001, 2147483646,
+	}
+	for _, d in ipairs(cases) do
+		local J = newTrace()
+		local x = J:emit("SLOAD", T.INT, 0, 0)
+		local m = J:emit("MOD", T.INT, x, J:kint(d))
+		-- Always-exit guard (m < d cannot be 2^31-1) so the snapshot decodes.
+		local g = J:emit("EQ", T.INT + IR.GUARD, m, J:kint(2147483647))
+		local sn = snap(J, 1, { { 0, x }, { 1, m } })
+		guard(J, g, sn)
+		local out = assemble(J)
+		for _, v in ipairs(values) do
+			local r = execute(out, { vnum(v) })
+			test.equal(r.exit, sn - 1)
+			local want = v % d
+			if want < 0 then want = want + d end
+			test.equal(r.snap[0], vnum(v))
+			test.equal(r.snap[1], vnum(want))
+		end
+	end
 end)
 
 mcReady("snapshot frames carry their closure constant, pc and base", function()

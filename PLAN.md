@@ -200,11 +200,13 @@ Order and reference:
   slot when out of registers. Constants rematerialize instead of spilling.
 - Registers: GPR `rax rcx rdx rbx rsi rdi r8–r15` minus `rsp`; `r14` pinned to
   `BASE` (Lua stack base of the trace's entry frame); XMM0–15 for numbers.
-- **Trace ABI.** Entry from C: `uint32_t trace(Value *base)` (SysV). Prologue
-  saves `rbx rbp r12–r15`, sets `r14 = rdi`, reserves the spill area (16-byte
-  aligned). Loop traces jump back to the `LOOP` label. Exit stub `n`: store all
-  16 GPRs and 16 XMMs to `G.exitState` (absolute address, constant), `mov eax,
-  n`, epilogue, `ret`. C then calls `traceRestore(trace, n)`.
+- **Trace ABI.** Entry from C: `uint32_t trace(Value *base)` (SysV). Every
+  trace runs in one shared native frame (see "Trace ABI" below): the entry
+  prologue saves `rbx rbp r12–r15`, sets `r14 = rdi`, reserves the fixed
+  256-slot spill area; trace-to-trace transfers are plain `jmp`s to another
+  trace's body. Loop traces jump back to the `LOOP` label. Exit stub `n`: store
+  all 16 GPRs and 16 XMMs to `G.exitState` (absolute address, constant), `mov
+  eax, n`, epilogue, `ret`. C then calls `traceRestore(trace, n)`.
 - **Calls from traces** to C helpers use the SysV ABI. Rule: before any call
   that can allocate, raise, or call back (CALLL/CALLS/CALLXS/TNEW/…), every
   live value holding a GC reference is in a spill slot (the conservative
@@ -227,8 +229,16 @@ Order and reference:
 
 #### Trace ABI (normative; `asm.lua` and `vm/trace.c` are written against it)
 - Entry: C calls `uint32_t trace(Value *base)` (SysV). Prologue `push rbx, rbp,
-  r12, r13, r14, r15; sub rsp, S; mov r14, rdi` (S keeps rsp 16-aligned at
-  calls). `r14` = BASE for the whole trace.
+  r12, r13, r14, r15; sub rsp, 2056; mov r14, rdi` (8 mod 16, so rsp is
+  16-aligned at calls). The spill area is **fixed for every trace** (256
+  slots, 2048 bytes; the extra 8 bytes are alignment). `r14` = BASE for the
+  whole trace. All traces share this frame: a trace-to-trace transfer (an exit
+  patched to a side trace, or a LINK into a loop trace) is a plain `jmp` to the
+  target's *body* — no epilogue/prologue runs, and the spill-slot offsets are
+  the same in parent and child. A trace that needs more than 256 slots aborts
+  `nyi:spill`. The last exit unwinds the one frame with the common epilogue.
+  A root trace's C entry is at mcode offset 0; a side trace whose parent exit
+  is entered directly starts at offset 0 with its body (inheritance head).
 - In registers: NUM in XMM, INT in GPR (int32), TAB/STR/FUNC/PTR/CDATA as raw
   unboxed pointers in GPR; NIL/FALSE/TRUE have no register.
 - Guards jump to exit stub n → common exit: save 16 GPRs and 16 XMMs into
@@ -258,10 +268,36 @@ Order and reference:
   it would jump back, calls `traceEnter(traceno, base)` which runs the trace
   and resumes the interpreter at the restored frame/pc.
 - Side traces: each exit has a counter; at `LJ_HOTEXIT=10` the recorder starts
-  a side trace from that snapshot (the side trace begins with `SLOAD`s of the
-  restored slots). When installed, the exit's jump is patched to a stub that
-  stores the snapshot's slots to the Lua stack and `jmp`s to the side trace.
-  (No register inheritance — simpler than LuaJIT, measured cost first.)
+  a side trace from that snapshot. The side trace **inherits** the parent
+  snapshot's live values exactly as `lj_snap_replay` does: for each snapshot
+  entry the recorder emits one plain `SLOAD` at the trace head flagged
+  `J.inherit[ref] = {kind, loc}` (a constant entry becomes a constant ref); the
+  kind/location is the parent's location at the exit — GPR, XMM or a spill
+  slot of the shared frame. Slots absent from the snapshot are SLOADed from
+  the Lua stack on first use as before. The backend starts those values at the
+  parent's locations: after allocation, its head shuffles each inherited value
+  from the parent register/spill slot to the location the side trace chose
+  (parallel-copy order; a cycle is broken with `r10`/`r11`, `xmm14`/`xmm15` or
+  a fresh spill slot), then the body runs. The side trace's own snapshots name
+  the side trace's locations, and its entry snapshot writes every inherited
+  slot back (the parent's restore stores are skipped on a direct transfer).
+  When installed, the parent exit's 5-byte stub prefix is patched to
+  `jmp side_body` — no stub, no stores, no C call. Only an exit snapshot with
+  more than one frame (which a direct transfer cannot express) keeps the C
+  fallback stub: it saves ExitState, calls `traceExitToSide` (which restores
+  the snapshot and returns BASE), unwinds the parent frame and enters the side
+  trace through its normal prologue.
+- A LINK stores the final snapshot's slots (boxed) to the Lua stack and
+  tail-jumps to the target loop trace's body; the target's pre-roll SLOADs
+  reload them.
+- Side recording through uncompiled loop ops: in side mode a `FORL`/`LOOP`/
+  `ITERL` that is not patched to a `J*` op is recorded as an ordinary branch —
+  `FORL` emits its index add and range guard (exit resumes after the loop op,
+  the leaving path; a recording that actually leaves aborts `forleave`),
+  `ITERL` re-reads the control and guards its class so a nil control exits
+  back to the ITERL itself, `LOOP` has no semantics. A patched `J*` op still
+  links to its trace. `FORI` is recorded normally, so a nested loop's setup
+  runs in the side trace before the J-op link.
 - Flush: `traceFlushAll()` on mcode area full; never while a trace is on the C
   stack (`G.traceDepth`).
 

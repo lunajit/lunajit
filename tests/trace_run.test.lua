@@ -513,6 +513,130 @@ end
 print(t.x, t.y, s)
 ]], true, assertSide)
 
+--- Count the occurrences of a plain substring in `text`.
+local function count(text, needle)
+	local n = 0
+	for _ in text:gmatch(needle:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0") .. "") do
+		n = n + 1
+	end
+	return n
+end
+
+--- A side trace inherited a value of snapshot kind `kind` from its parent.
+local function assertInherited(log, kind)
+	if not log:find("side inherit slot %d+ kind " .. kind .. " loc %d+") then
+		error("no side trace inherited a snapshot value of kind " .. kind
+			.. ":\n" .. log)
+	end
+end
+
+case("both unrecorded arms of a branch become side traces", [[
+local y, z, w = 0, 0, 0
+for i = 1, 20000 do
+  local m = i % 3
+  if m == 0 then y = y + 1 elseif m == 1 then z = z + 1 else w = w + 1 end
+end
+print(y, z, w)
+]], true, function(log, src)
+  if count(log, "side link ") < 2 then
+    error("expected a side trace for each unrecorded arm:\n" .. src
+      .. "\nlog:\n" .. log)
+  end
+end)
+
+test.it("side traces inherit the parent's NUM, INT and TAB locations", function()
+	local src = [[
+local p1, p2, p3, p4 = 1.5, 2.5, 3.5, 4.5
+local t = { 10, 20, 30, 40 }
+local s = 0
+for i = 1, 20000 do
+  p1 = p1 + 1 p2 = p2 + 1 p3 = p3 + 1 p4 = p4 + 1
+  local v = t[(i % 4) + 1]
+  if i % 2 == 0 then s = s + v + p1 + p2 + p3 + p4 else s = s - v end
+end
+print(s, p1, p4)
+]]
+	local env = { LJ_JIT = "1", LJ_HOTLOOP = "1", LJ_JITLOG = "2" }
+	local code, stdout, stderr = vm.run(src, env)
+	test.equal(code, 0)
+	test.equal(stdout, runOff(src))
+	test.truthy(stderr:find("side link ", 1, true), stderr)
+	assertInherited(stderr, 4) -- NUM in an XMM register
+	assertInherited(stderr, 3) -- INT in a GPR (the narrowed FOR index)
+	assertInherited(stderr, 2) -- table pointer in a GPR
+end)
+
+test.it("side traces inherit spilled parent values from the shared frame", function()
+	local src = [[
+local p1,p2,p3,p4,p5,p6,p7,p8 = 1.5,2.5,3.5,4.5,5.5,6.5,7.5,8.5
+local q1,q2,q3,q4,q5,q6,q7,q8 = 9.5,10.5,11.5,12.5,13.5,14.5,15.5,16.5
+local s = 0
+local t = {1,2,3,4}
+for i = 1, 20000 do
+  p1=p1+1 p2=p2+1 p3=p3+1 p4=p4+1 p5=p5+1 p6=p6+1 p7=p7+1 p8=p8+1
+  q1=q1+1 q2=q2+1 q3=q3+1 q4=q4+1 q5=q5+1 q6=q6+1 q7=q7+1 q8=q8+1
+  local v = t[(i % 4) + 1]
+  if i % 2 == 0 then s = s + v + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8
+  else s = s - v end
+end
+print(s, p1, q8)
+]]
+	local env = { LJ_JIT = "1", LJ_HOTLOOP = "1", LJ_JITLOG = "2" }
+	local code, stdout, stderr = vm.run(src, env)
+	test.equal(code, 0)
+	test.equal(stdout, runOff(src))
+	test.truthy(stderr:find("side link ", 1, true), stderr)
+	assertInherited(stderr, 7) -- NUM in a spill slot of the shared frame
+end)
+
+case("a nested loop's side trace records through the outer FORL and links", [[
+local a = {}
+for i = 1, 1000 do a[i] = i end
+local x = 0
+for k = 1, 400 do
+  for i = 1, 300 do x = x + a[i] end
+end
+print(x)
+]], true, function(log, src)
+  if log:find("innerloop", 1, true) then
+    error("a side trace aborted on the outer loop op instead of recording"
+      .. " it as a branch:\n" .. src .. "\nlog:\n" .. log)
+  end
+  if not log:find("side link ", 1, true) then
+    error("the inner loop's exit did not link a side trace:\n" .. src
+      .. "\nlog:\n" .. log)
+  end
+end)
+
+test.it("a side of one root links to another root (deep chain)", function()
+	local src = [[
+local a = {}
+for i = 1, 1000 do a[i] = i end
+local s = 0
+for k = 1, 600 do
+  if k % 2 == 0 then
+    for i = 1, 300 do s = s + a[i] end
+  else
+    for i = 1, 300 do s = s - a[i] end
+  end
+end
+print(s)
+]]
+	local env = { LJ_JIT = "1", LJ_HOTLOOP = "1", LJ_JITLOG = "2" }
+	local code, stdout, stderr = vm.run(src, env)
+	test.equal(code, 0)
+	test.equal(stdout, runOff(src))
+	-- A side trace that links onward to a root trace (LJ_JITLOG=2 logs the
+	-- LINK target and its kind): the two inner loops ping-pong through their
+	-- sides.
+	local sides, rootLinks = 0, 0
+	for _ in stderr:gmatch("side link %d+/%d+ %-> %d+") do sides = sides + 1 end
+	for _ in stderr:gmatch("link side %d+ %-> %d+ root") do rootLinks = rootLinks + 1 end
+	test.truthy(sides >= 2, stderr)
+	test.truthy(rootLinks >= 1,
+		"expected a side trace linking onward to a root:\n" .. stderr)
+end)
+
 test.it("LJ_HOTEXIT sets how hot an exit must be for a side trace", function()
   local src = [[
 local s, t = 0, 0

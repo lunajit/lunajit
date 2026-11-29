@@ -253,8 +253,9 @@ typedef struct Trace {
     uint32_t exitsTotal;    // times it exited (any exit)
     uint32_t nconst;
     Value *consts;
-    uint32_t entryOff;      // side trace: prologue offset in mcode
-    uint32_t ssize;         // stack bytes the prologue reserves (stub unwind)
+    uint32_t entryOff;      // C entry (prologue) offset in mcode
+    uint32_t bodyOff;       // body entry: LINK target (no prologue)
+    uint32_t ssize;         // fixed frame bytes the prologue reserves
     uint32_t nlinkers;      // traces with a LINK into this one (pin it)
     uint32_t parent, pexit; // side trace: parent trace and its exit
     uint8_t isSide;

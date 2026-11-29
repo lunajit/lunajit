@@ -49,8 +49,10 @@ return function(R)
 
 	--- MOD of two INT refs.  A positive divisor makes floor-mod exact in
 	--- int32 (the interpreter's integer fast path and its floor fallback agree
-	--- there): a power-of-two divisor is a mask, anything else is the modint
-	--- helper.  A non-positive divisor exits to the interpreter.
+	--- there): a power-of-two divisor is a mask, another *constant* divisor is
+	--- the backend's inline multiply-high floor-mod, and a variable divisor
+	--- uses the modint helper (after a positive guard).  A non-positive
+	--- divisor exits to the interpreter.
 	local function modInt(J, x, y)
 		local IR = J.J
 		if IR:isconst(y) then
@@ -61,9 +63,9 @@ return function(R)
 			if b & (b - 1) == 0 then
 				return R.emit(J, "BAND", T.INT, x, IR:kint(b - 1))
 			end
-		else
-			R.guard(J, J.pci, "GT", T.INT + GUARD, y, IR:kint(0))
+			return R.emit(J, "MOD", T.INT, x, y)
 		end
+		R.guard(J, J.pci, "GT", T.INT + GUARD, y, IR:kint(0))
 		local r = R.emit(J, "CALLN", T.INT, x, y)
 		if not r then return nil end
 		IR.helper[r] = "modint"
@@ -236,10 +238,12 @@ return function(R)
 
 	--- Emit the guard asserting the comparison's recorded direction.  `pos` is
 	--- the IR op for the bytecode's own condition; its negation is used when the
-	--- JMP was not taken.  Guards resume at the compare instruction itself, so
-	--- the interpreter re-evaluates it and takes its own branch -- exact for
-	--- NaN, since ISGE/ISGT are the NaN-correct negations.
-	local function cmpGuard(J, pc, pos, neg, x, y, taken)
+	--- JMP was not taken.  The guard's exit resumes at the instruction the
+	--- *other* direction executes: the JMP target when the compare was not
+	--- taken, the instruction after the compare+JMP pair when it was.  Both
+	--- skip the compare itself, so an exit (and a side trace recorded from it)
+	--- never re-evaluates the condition.
+	local function cmpGuard(J, pc, outPc, pos, neg, x, y, taken)
 		local IR = J.J
 		local tx, ty = R.basetype(IR.t[x]), R.basetype(IR.t[y])
 		if tx == T.CDATA or ty == T.CDATA then R.fail("cdataeq") end
@@ -248,9 +252,9 @@ return function(R)
 		if numeric then
 			local op = taken and pos or neg
 			if tx == T.INT and ty == T.INT then
-				R.guard(J, pc, op, T.INT + GUARD, x, y)
+				R.guard(J, outPc, op, T.INT + GUARD, x, y)
 			else
-				R.guard(J, pc, op, T.NUM + GUARD, R.toNum(J, x), R.toNum(J, y))
+				R.guard(J, outPc, op, T.NUM + GUARD, R.toNum(J, x), R.toNum(J, y))
 			end
 			return
 		end
@@ -258,7 +262,7 @@ return function(R)
 		if pos ~= "EQ" and pos ~= "NE" then R.fail("cmp") end
 		local op = taken and pos or neg
 		if R.isPriType(IR.t[x]) and R.isPriType(IR.t[y]) then
-			local r = R.guard(J, pc, op, T.NIL + GUARD, x, y)
+			local r = R.guard(J, outPc, op, T.NIL + GUARD, x, y)
 			if not r then R.fail("cmp") end
 			return
 		end
@@ -267,7 +271,7 @@ return function(R)
 			if op == "EQ" then R.fail("cmp") end
 			return
 		end
-		R.guard(J, pc, op, tx + GUARD, x, y)
+		R.guard(J, outPc, op, tx + GUARD, x, y)
 	end
 
 	local POS = {
@@ -327,7 +331,10 @@ return function(R)
 		elseif name == "ISNEV" or name == "ISNEK" then taken = xv ~= yv
 		else R.fail("cmp") end
 		local pos = POS[name]
-		cmpGuard(J, pci, pos, NEG[pos], x, y, taken)
+		-- The direction not recorded: skipping the JMP resumes at pci + 2,
+		-- taking it resumes at the JMP target (the JMP itself is at pci + 1).
+		local outPc = taken and pci + 2 or pci + 2 + R.dOf(jins) - 0x8000
+		cmpGuard(J, pci, outPc, pos, NEG[pos], x, y, taken)
 	end
 
 	-- -------------------------------------------------------- loop closing

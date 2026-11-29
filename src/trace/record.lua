@@ -204,10 +204,20 @@ function snapFor(s, pc)
 end
 
 --- The trace-entry snapshot: nothing has been assigned yet, so an entry guard
---- exit restores nothing and the interpreter re-runs the iteration.
+--- exit restores nothing and the interpreter re-runs the iteration.  A side
+--- trace is entered from the parent's patched exit *without* the parent's
+--- snapshot being stored to the Lua stack, so its entry state is the parent's
+--- exit state: an entry exit must write every inherited slot back.
 function entrySnap(s)
 	if not s.entrySnapNo then
-		s.entrySnapNo = s.J:snapshot(s.entryPc, {}, { { s.cloRef, s.entryPc, 0 } })
+		local entries = {}
+		if s.entryRows then
+			for i, row in ipairs(s.entryRows) do
+				entries[i] = { row[1], row[2] }
+			end
+		end
+		s.entrySnapNo = s.J:snapshot(s.entryPc, entries,
+			{ { s.cloRef, s.entryPc, 0 } })
 	end
 	return s.entrySnapNo
 end
@@ -514,6 +524,12 @@ local function endLink(s, target)
 	local sn = snapFor(s, s.pci)
 	s.J:emit("LINK", T.NIL, target, sn)
 	s.ended = "link"
+	if vm and vm.jitlog >= 2 then
+		local used, _, tside = vm.traceinfo(target)
+		io.stderr:write(string.format("link %s %d -> %d %s\n",
+			s.side and "side" or "path", s.loopPc, target,
+			not used and "missing" or (tside and "side" or "root")))
+	end
 	return 1
 end
 
@@ -556,6 +572,53 @@ local function linkLoop(s, pci, ins, op)
 	end
 end
 
+--- A numeric FOR loop op that is *not* compiled (an outer loop a side trace
+--- walked into): record its semantics as a branch instead of aborting.  The
+--- index add and the range test are emitted exactly as the loop's own close
+--- does, but the guard's exit resumes after the loop op (the leaving path)
+--- and recording continues with the iteration the interpreter actually took.
+--- If that iteration leaves the loop there is no continuing path to record,
+--- so the session aborts "forleave" and is not installed.
+local function foreignForl(s, pci, ins)
+	local a = aOf(ins)
+	local stepv = vm.slot(a + 2)
+	if type(stepv) ~= "number" or stepv == 0 or stepv ~= stepv then
+		fail("forstep")
+	end
+	local idx, limit, step =
+		numSlot(s, a), numSlot(s, a + 1), numSlot(s, a + 2)
+	local J = s.J
+	local newIdx = emit(s, "ADD", T.NUM, idx, step)
+	if not newIdx then fail("arith") end
+	writeSlot(s, a, newIdx)
+	local idxv, limv = vm.slot(a) + stepv, vm.slot(a + 1)
+	if stepv > 0 and idxv > limv then fail("forleave") end
+	if stepv < 0 and idxv < limv then fail("forleave") end
+	-- The guard snapshot is the leaving state: index stored, visible slot
+	-- still the previous one (the interpreter writes it only on the back
+	-- edge), pc after the loop op.
+	guard(s, pci + 1, stepv > 0 and "LE" or "GE", T.NUM + GUARD, newIdx, limit)
+	writeSlot(s, a + 3, newIdx)
+	return nil
+end
+
+--- A generic-for loop op that is not compiled.  The recorded control value
+--- must be non-nil (otherwise the interpreter leaves and there is no path to
+--- record); readSlot's type guard proves that on every later entry and exits
+--- back to the ITERL itself, which re-runs the real test.  Then copy the
+--- control to the iterator's slot exactly as the interpreter's back edge does.
+local function foreignIterl(s, pci, ins)
+	local a = aOf(ins)
+	local v = vm.slot(a)
+	if v == nil then fail("iterleave") end
+	local ref = readSlot(s, a)
+	local prevop = opOf(vm.ins(s.fn, pci - 1))
+	if prevop ~= O.ITERN and prevop ~= O.ITERI then
+		writeSlot(s, a - 1, ref)
+	end
+	return nil
+end
+
 -- ---------------------------------------------------------------- driver
 
 --- Record one instruction.  Returns 0 to continue or 1 when the trace closed.
@@ -582,10 +645,11 @@ local function record(s, pci)
 		if h then
 			return h(s, ins, aOf(ins), bOf(ins), cOf(ins), dOf(ins))
 		end
-		if name == "FORI" or name == "FORL" or name == "LOOP" or name == "ITERL"
-			or name == "ISNEXT" then
-			fail("innerloop")
-		end
+		-- A loop op of an uncompiled loop (an outer loop the parent exit
+		-- walked into) is recorded as an ordinary branch; only a J* op links.
+		if op == O.FORL then return foreignForl(s, pci, ins) end
+		if op == O.ITERL then return foreignIterl(s, pci, ins) end
+		if op == O.LOOP then return nil end
 		fail(name)
 	end
 	if pci == s.loopPc then
@@ -713,6 +777,59 @@ local function setup(fn, loopPc)
 	return true
 end
 
+--- Inherit the parent exit's live slot values.  `psnap` (vm.exitsnap) gives
+--- each slot the location the parent trace left it in: a register, or a spill
+--- slot of the shared frame.  Each becomes the side trace's initial value:
+--- a constant for a constant snapshot entry, otherwise one plain SLOAD at the
+--- trace head flagged J.inherit so the backend emits the head move instead of
+--- a stack load (PLAN.md "Side traces").  Slots absent from the snapshot stay
+--- stack-backed and are SLOADed on first use as usual.
+local function inheritParent(s, psnap)
+	if not psnap then return end
+	local J = s.J
+	J.inherit = {}
+	local rows = {}
+	for _, e in ipairs(psnap) do
+		local slot, kind, loc = e.slot, e.kind, e.loc
+		local v = vm.slot(slot)
+		local code, t = valueClass(v)
+		if not code then fail("inherit") end
+		if kind == 0 or kind == 1 then
+			-- A constant the parent snapshot restores: the same value is in
+			-- the stack right now.
+			local ref
+			if code <= C_TRUE then ref = J:kpri(t)
+			elseif t == T.NUM then ref = J:knum(v)
+			elseif t == T.STR or t == T.TAB or t == T.FUNC or t == T.CDATA then
+				ref = kgc(s, v, t)
+			else fail("inherit") end
+			s.slots[slot] = ref
+			rows[#rows + 1] = { slot, ref }
+		else
+			if vm.jitlog >= 2 then
+				io.stderr:write(string.format(
+					"side inherit slot %d kind %d loc %d\n", slot, kind, loc))
+			end
+			local it
+			if kind == 4 or kind == 7 then
+				if t ~= T.NUM then fail("inherit") end
+				it = T.NUM
+			elseif kind == 3 or kind == 6 then
+				if t ~= T.NUM then fail("inherit") end
+				it = T.INT
+			else -- kind 2 / 5: an unboxed object pointer
+				if not isObjType(t) then fail("inherit") end
+				it = t
+			end
+			local ref = J:emit("SLOAD", it, slot, 0)
+			J.inherit[ref] = { kind = kind, loc = loc }
+			s.slots[slot] = ref
+			rows[#rows + 1] = { slot, ref }
+		end
+	end
+	s.entryRows = rows
+end
+
 --- Create a side-trace session.  It starts at the parent exit's snapshot pc
 --- with the Lua stack already restored, records linearly, and stops at the
 --- first compiled loop op (LINK), its own start pc (sideloop, unsupported) or
@@ -743,6 +860,7 @@ local function setupSide(fn, parent, exitno, startPc, psize, psnap)
 		fail = fail,
 		sloadInt = function(ss, key) return sloadAt(ss, key, T.INT, true) end,
 	}
+	inheritParent(s, psnap)
 	S = s
 	return true
 end
