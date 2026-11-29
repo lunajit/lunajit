@@ -637,6 +637,29 @@ print(s)
 		"expected a side trace linking onward to a root:\n" .. stderr)
 end)
 
+test.it("a loop of load() calls stays correct with side traces", function()
+	-- Regression: the compiler's own traced loops must not restore a clobbered
+	-- register on an exit (per-guard exit snapshots, and no PHI adopting a
+	-- typed load's destination). This was a reproducible SIGSEGV.
+	local src = [[
+local n = 0
+local kept = {}
+for i = 1, 40 do
+  kept[i] = load("local t = {} for k = 1, 20 do t[k] = 'x' .. k end return #t + " .. i)
+end
+for i = 1, 40 do n = n + kept[i]() end
+print(n)
+]]
+	for _, extra in ipairs({ {}, { LJ_HOTLOOP = "1" }, { LJ_HOTEXIT = "1" } }) do
+		local env = { LJ_JIT = "1" }
+		for k, v in pairs(extra) do env[k] = v end
+		local code, stdout, stderr = vm.run(src, env)
+		test.equal(code, 0)
+		test.equal(stdout, "1620\n")
+		if not stdout:find("1620") then error(stderr) end
+	end
+end)
+
 test.it("LJ_HOTEXIT sets how hot an exit must be for a side trace", function()
   local src = [[
 local s, t = 0, 0
