@@ -156,7 +156,13 @@ function M.run(J, st)
 				end
 			end
 			subst[ins] = r or ins
-			if isguard(t) and r and r > loopRef and J.snap[ins] then
+			-- Copy the snapshot of every re-emitted instruction that has one,
+			-- not only those whose type carries the GUARD bit: HREFK is emitted
+			-- with a snapshot while its type stays T.PTR, and the backend needs
+			-- that snapshot for the copied guard as well.  J.snap is set only at
+			-- recorder exit points, so this cannot copy a snapshot onto a
+			-- non-guard instruction that has none.
+			if r and r > loopRef and J.snap[ins] then
 				snaps[#snaps + 1] = { orig = J.snap[ins], ref = r }
 			end
 		end

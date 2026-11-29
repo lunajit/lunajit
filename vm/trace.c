@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 
 #include "lj.h"
+#include "trace_str.h"
 
 // --- ExitState (normative ABI layout) --------------------------------------
 
@@ -251,9 +252,11 @@ NAT(nativeTraceLayout) {
     LN("node_val", offsetof(Node, val));
     LN("kind_TAB", O_TAB); LN("kind_STR", O_STR); LN("kind_CLO", O_CLO);
     LN("kind_CD", O_CD);
+    LN("kind_NAT", O_NAT); LN("kind_FFN", O_FFN);
     LN("up_v", offsetof(Upval, v)); LN("up_val", offsetof(Upval, closed));
     LN("clo_uv", offsetof(Closure, uv));
     LN("str_len", offsetof(Str, len)); LN("str_hash", offsetof(Str, hash));
+    LN("str_data", offsetof(Str, data));
 #undef LN
     return 1;
 }
@@ -277,6 +280,30 @@ NAT(nativeTraceCtx) {
     tabSet(h, str("uvtype"), addrPair((uint64_t)(uintptr_t)&uvType));
     tabSet(h, str("uvnum"), addrPair((uint64_t)(uintptr_t)&uvNum));
     tabSet(h, str("uvobj"), addrPair((uint64_t)(uintptr_t)&uvObj));
+    tabSet(h, str("sin"), addrPair((uint64_t)(uintptr_t)&sin));
+    tabSet(h, str("cos"), addrPair((uint64_t)(uintptr_t)&cos));
+    tabSet(h, str("tan"), addrPair((uint64_t)(uintptr_t)&tan));
+    tabSet(h, str("exp"), addrPair((uint64_t)(uintptr_t)&exp));
+    tabSet(h, str("log"), addrPair((uint64_t)(uintptr_t)&log));
+    tabSet(h, str("atan"), addrPair((uint64_t)(uintptr_t)&atan));
+    tabSet(h, str("numstr"), addrPair((uint64_t)(uintptr_t)&traceNumStr));
+    tabSet(h, str("concat2"), addrPair((uint64_t)(uintptr_t)&traceConcat2));
+    tabSet(h, str("concat3"), addrPair((uint64_t)(uintptr_t)&traceConcat3));
+    tabSet(h, str("concat4"), addrPair((uint64_t)(uintptr_t)&traceConcat4));
+    tabSet(h, str("concat5"), addrPair((uint64_t)(uintptr_t)&traceConcat5));
+    tabSet(h, str("concat6"), addrPair((uint64_t)(uintptr_t)&traceConcat6));
+    tabSet(h, str("strsub"), addrPair((uint64_t)(uintptr_t)&traceStrSub));
+    tabSet(h, str("strchar1"), addrPair((uint64_t)(uintptr_t)&traceStrChar1));
+    tabSet(h, str("strchar2"), addrPair((uint64_t)(uintptr_t)&traceStrChar2));
+    tabSet(h, str("strchar3"), addrPair((uint64_t)(uintptr_t)&traceStrChar3));
+    tabSet(h, str("strchar4"), addrPair((uint64_t)(uintptr_t)&traceStrChar4));
+    tabSet(h, str("findplain"), addrPair((uint64_t)(uintptr_t)&traceFindPlain));
+    tabSet(h, str("bitop"), addrPair((uint64_t)(uintptr_t)&traceBitOp));
+    tabSet(h, str("bitnot"), addrPair((uint64_t)(uintptr_t)&traceBitNot));
+    tabSet(h, str("modint"), addrPair((uint64_t)(uintptr_t)&traceModInt));
+    tabSet(h, str("getmeta"), addrPair((uint64_t)(uintptr_t)&traceGetMeta));
+    tabSet(h, str("setmeta"), addrPair((uint64_t)(uintptr_t)&traceSetMeta));
+    tabSet(h, str("setmetanil"), addrPair((uint64_t)(uintptr_t)&traceSetMetaNil));
     tabSet(t, str("exitState"), addrPair((uint64_t)(uintptr_t)&exitState));
     tabSet(t, str("exitHandler"), addrPair((uint64_t)(uintptr_t)&traceExit));
     tabSet(t, str("helpers"), obj(h));
