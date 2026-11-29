@@ -134,6 +134,7 @@ typedef struct Proto {
     Value *k;
     uint32_t *code, *hint, *lines, *cols;
     Str *name;
+    uint32_t jtrace;           // installed function-entry root trace, 0 = none
 } Proto;
 
 typedef struct Upval {
@@ -237,11 +238,15 @@ typedef struct Frame {
 // marks the constants and the patched prototype through traceMarkGC.
 #define LJ_MAXTRACE 4096
 
+// A trace with this pc is a function-entry root trace: it is not patched into
+// the bytecode, it is entered from the CALL handler for its recorded closure.
+#define LJ_TRACE_ROOT 0xFFFFFFFFu
+
 typedef struct Trace {
     uint8_t *mcode;         // executable code, page aligned
     uint32_t mcsize;
     Proto *proto;           // prototype whose loop op is patched (marked)
-    uint32_t pc;            // patched instruction index
+    uint32_t pc;            // patched instruction index, or LJ_TRACE_ROOT
     uint32_t origIns;       // the original loop op word
     uint32_t *snap;         // snapshot blob, ABI words
     uint32_t *snapOff;      // per-exit offset into snap
@@ -251,6 +256,8 @@ typedef struct Trace {
     uint32_t exitsTotal;    // times it exited (any exit)
     uint32_t nconst;
     Value *consts;
+    Value rootClo;          // root trace: the closure it was recorded for
+    uint16_t rootNargs;     // root trace: the call arity it was recorded with
     uint8_t used;
 } Trace;
 
@@ -272,8 +279,11 @@ typedef struct GState {
     int nativeRetCap;                // result capacity at the current native call
 
     // --- tracing (vm/trace.c) ---
-    uint16_t hotcount[64];      // loop hot counters, indexed by (pc >> 2) & 63
+    uint16_t hotcount[64];      // loop hot counters, keyed by (pc >> 2) & 63
+    uint16_t hotcallCount[64];  // call hot counters, keyed by proto code
     uint16_t hotloop;           // LJ_HOTLOOP: iterations between hot events
+    uint16_t hotcall;           // LJ_HOTCALL: calls between function hot events
+    int traceBaseFrame;         // frame index a running trace started from
     uint8_t jitOn;              // LJ_JIT: 0 = never record
     uint8_t jitPaused;          // nonzero while an embedded image is loading
     uint8_t jitlog;             // LJ_JITLOG: 1 events, 2 also IR dumps

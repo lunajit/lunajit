@@ -10,6 +10,7 @@
 
 #include "lj.h"
 #include "rt.h"  // the interpreter's out-of-line slow paths
+#include "trace_call.h"
 
 // --- dispatch --------------------------------------------------------------
 // A handler runs with the registers pinned by preserve_none; the next handler
@@ -249,6 +250,53 @@ static LJ_INLINE Frame *finishFrame(Frame *f, Value *src, int n) {
         hb = fr_->hb; \
         fp = fr_; \
         NEXT(); \
+    } while (0)
+
+// --- trace entry from the interpreter --------------------------------------
+// A J* op runs the original loop semantics and, when the loop jumps back,
+// enters the compiled trace.  traceExit restores the frames and the pc (the
+// exit may land inside a call the trace inlined), so the handler reloads
+// base/pc/k from the restored frame and continues in the normal table.
+
+#define TRACE_RESUME(no_) do { \
+        Frame *fr_ = G.frame; \
+        fr_->pc = pc;                 /* the pc the trace entry expects */ \
+        traceEnter(no_, base); \
+        fr_ = G.frame;                /* traceExit may have added frames */ \
+        base = fr_->base; \
+        pc = fr_->pc;                 /* NEXT() reads *pc */ \
+        k = fr_->cl->p->k; \
+        hb = fr_->hb; \
+        fp = fr_; \
+        disp = &normalDisp; \
+        NEXT(); \
+    } while (0)
+
+#define TRACE_CHECK(no_) \
+    if (UNLIKELY((no_) == 0 || (no_) >= LJ_MAXTRACE || !G.traces[no_].used)) \
+        fail("bad trace opcode")
+
+// A call to a Lua closure from interpreted code: enter its function-entry
+// root trace when one is installed for this closure and arity, otherwise
+// count the call and start recording when its proto is hot.  `disp` is
+// switched to the recording table when a session starts; the caller's NEXT()
+// then records the callee's first instruction.
+#define CALL_TRACE(fr0_, cl_, nargs_) do { \
+        Proto *p_ = (cl_)->p; \
+        uint32_t no_ = p_->jtrace; \
+        if (UNLIKELY(no_ != 0)) { \
+            Trace *t_ = &G.traces[no_]; \
+            if (!G.recording && G.traceDepth == 0 && t_->used && \
+                t_->pc == LJ_TRACE_ROOT && t_->rootClo == obj(cl_) && \
+                t_->rootNargs == (uint16_t)(nargs_)) { \
+                Frame *fx_ = (fr0_); \
+                base = fx_->base; pc = fx_->pc; k = fx_->cl->p->k; \
+                hb = fx_->hb; fp = fx_; \
+                TRACE_RESUME(no_); \
+            } \
+        } else if (UNLIKELY(--G.hotcallCount[((uintptr_t)p_->code >> 2) & 63] == 0)) { \
+            if (traceHotcall(cl_, (int)(nargs_))) disp = &recDisp; \
+        } \
     } while (0)
 
 // --- cold paths ------------------------------------------------------------
@@ -1217,7 +1265,10 @@ SLOW_HANDLER(h_CALL_SLOW) {
     Value fn = base[a];
     SAVEPC();
     if (isKind(fn, O_CLO)) {
-        NEXT_ENTER(pushFrame((Closure *)asObj(fn), base + a, nargs, want));
+        Closure *cl = (Closure *)asObj(fn);
+        Frame *f = pushFrame(cl, base + a, nargs, want);
+        if (G.jitOn) CALL_TRACE(f, cl, nargs);
+        NEXT_ENTER(f);
     }
     if (isKind(fn, O_NAT)) {
         callNative(fp, base, a, nargs, want);
@@ -1227,57 +1278,69 @@ SLOW_HANDLER(h_CALL_SLOW) {
     NEXT();
 }
 
-HANDLER(CALL) {
-    (void)k;
-    uint32_t a = OP_A(ins), b = OP_B(ins);
-    Value fn = base[a];
-    if (UNLIKELY(b == 0)) {
-        __attribute__((musttail)) return h_CALL_SLOW(base, pc, k, disp, ins, hb, fp);
-    }
-    if (LIKELY(isKind(fn, O_CLO))) {
-        Closure *cl = (Closure *)asObj(fn);
-        Proto *p = cl->p;
-        Value *nb = base + a + 1;
-        uint32_t fs = p->framesize, nargs = b - 1;
-        if (LIKELY(!(p->isvararg | (nargs < p->numparams) |
-                     (G.nframes >= LJ_MAXFRAMES) |
-                     ((size_t)(nb - G.stack) + fs > LJ_STACK)))) {
-            SAVEPC();
-            Frame *f = pushFrameFast(cl, p, base + a, nb, fs,
-                                     OP_C(ins) ? (int32_t)OP_C(ins) - 1 : -1);
-            base = nb;
-            pc = f->pc;
-            k = p->k;
-            hb = f->hb;
-            fp = f;
-            NEXT();
-        }
-    }
-    __attribute__((musttail)) return h_CALL_SLOW(base, pc, k, disp, ins, hb, fp);
+// The fixed-arity fast path is generated twice: h_CALL counts calls for the
+// JIT, h_CALL_NC (used when LJ_JIT=0) has the counting block folded away, so
+// a pure interpreter run carries none of it.
+#define DEFINE_CALL(suffix, JIT) \
+HANDLER(CALL##suffix) { \
+    (void)k; \
+    uint32_t a = OP_A(ins), b = OP_B(ins); \
+    Value fn = base[a]; \
+    if (UNLIKELY(b == 0)) { \
+        __attribute__((musttail)) return h_CALL_SLOW(base, pc, k, disp, ins, hb, fp); \
+    } \
+    if (LIKELY(isKind(fn, O_CLO))) { \
+        Closure *cl = (Closure *)asObj(fn); \
+        Proto *p = cl->p; \
+        Value *nb = base + a + 1; \
+        uint32_t fs = p->framesize, nargs = b - 1; \
+        if (LIKELY(!(p->isvararg | (nargs < p->numparams) | \
+                     (G.nframes >= LJ_MAXFRAMES) | \
+                     ((size_t)(nb - G.stack) + fs > LJ_STACK)))) { \
+            SAVEPC(); \
+            Frame *f = pushFrameFast(cl, p, base + a, nb, fs, \
+                                     OP_C(ins) ? (int32_t)OP_C(ins) - 1 : -1); \
+            if (JIT) CALL_TRACE(f, cl, nargs); \
+            base = nb; \
+            pc = f->pc; \
+            k = p->k; \
+            hb = f->hb; \
+            fp = f; \
+            NEXT(); \
+        } \
+    } \
+    __attribute__((musttail)) return h_CALL_SLOW(base, pc, k, disp, ins, hb, fp); \
 }
+DEFINE_CALL(, 1)
+DEFINE_CALL(_NC, 0)
 
-HANDLER(CALLT) {
-    (void)k;
-    uint32_t a = OP_A(ins), b = OP_B(ins);
-    int nargs = b ? (int)b - 1 : (int)(G.top - (base + a + 1));
-    Value fn = base[a];
-    if (LIKELY(isKind(fn, O_CLO))) {
-        Frame *fr = G.frame;
-        Value *func = fr->func;
-        int32_t want = fr->nres;
-        closeAt(base);
-        G.nframes--;
-        G.frame = G.nframes ? &G.frames[G.nframes - 1] : NULL;
-        // The replaced frame's call slot is func; the callee's arguments must
-        // sit at func+1, so move them down out of the abandoned window.
-        if (nargs > 0) memmove(func + 1, base + a + 1, (size_t)nargs * sizeof(Value));
-        *func = fn;
-        pushFrame((Closure *)asObj(fn), func, nargs, want);
-        NEXT_FRAME();
-    }
-    if (callTailSlow(base, a, nargs)) return;
-    NEXT_RESUME();
+#define DEFINE_CALLT(suffix, JIT) \
+HANDLER(CALLT##suffix) { \
+    (void)k; \
+    uint32_t a = OP_A(ins), b = OP_B(ins); \
+    int nargs = b ? (int)b - 1 : (int)(G.top - (base + a + 1)); \
+    Value fn = base[a]; \
+    if (LIKELY(isKind(fn, O_CLO))) { \
+        Closure *cl = (Closure *)asObj(fn); \
+        Frame *fr = G.frame; \
+        Value *func = fr->func; \
+        int32_t want = fr->nres; \
+        closeAt(base); \
+        G.nframes--; \
+        G.frame = G.nframes ? &G.frames[G.nframes - 1] : NULL; \
+        /* The replaced frame's call slot is func; the callee's arguments must */ \
+        /* sit at func+1, so move them down out of the abandoned window. */ \
+        if (nargs > 0) memmove(func + 1, base + a + 1, (size_t)nargs * sizeof(Value)); \
+        *func = fn; \
+        Frame *f = pushFrame(cl, func, nargs, want); \
+        if (JIT) CALL_TRACE(f, cl, nargs); \
+        NEXT_ENTER(f); \
+    } \
+    if (callTailSlow(base, a, nargs)) return; \
+    NEXT_RESUME(); \
 }
+DEFINE_CALLT(, 1)
+DEFINE_CALLT(_NC, 0)
 
 // A return that closes open upvalues, pads or moves results, or leaves the C
 // entry frame: everything the one-result fast paths below do not do.
@@ -1392,26 +1455,8 @@ HANDLER(ITERI) {
 }
 
 // --- traces ----------------------------------------------------------------
-// A J* op runs the original loop semantics and, when the loop jumps back,
-// enters the compiled trace.  traceExit restores the frame's slots and pc, so
-// the handler reloads base/pc/k and continues in the normal table.
-
-#define TRACE_RESUME(no_) do { \
-        Frame *fr_ = G.frame; \
-        fr_->pc = pc;                 /* the pc the trace entry expects */ \
-        traceEnter(no_, base); \
-        base = fr_->base; \
-        pc = fr_->pc;                 /* NEXT() reads *pc */ \
-        k = fr_->cl->p->k; \
-        hb = fr_->hb; \
-        fp = fr_; \
-        disp = &normalDisp; \
-        NEXT(); \
-    } while (0)
-
-#define TRACE_CHECK(no_) \
-    if (UNLIKELY((no_) == 0 || (no_) >= LJ_MAXTRACE || !G.traces[no_].used)) \
-        fail("bad trace opcode")
+// The J* handlers below enter compiled loop traces; TRACE_RESUME and the
+// call-entry macro live with the other dispatch macros above.
 
 HANDLER(JFORL) {
     uint32_t a = OP_A(ins), no = OP_D(ins);
@@ -1497,6 +1542,8 @@ static void initIntDisp(void) {
     intDisp.fn[OP_FORL] = h_FORL_NC;
     intDisp.fn[OP_LOOP] = h_LOOP_NC;
     intDisp.fn[OP_ITERL] = h_ITERL_NC;
+    intDisp.fn[OP_CALL] = h_CALL_NC;
+    intDisp.fn[OP_CALLT] = h_CALLT_NC;
 }
 
 // The table a fresh run starts with.  G.jitOn never changes after main().

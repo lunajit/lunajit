@@ -32,6 +32,10 @@ return function(vm)
 		if not asm then return nil, "nyi:backend" end
 		local out, why = asm.assemble(J, ctx)
 		if not out then return nil, why or "asm" end
+		-- A function-entry root trace is entered from the CALL handler, not
+		-- by patching a loop op; the runtime keys it by closure and arity.
+		out.root = info.root
+		out.rootNargs = info.rootNargs
 		local no = vm.install(info.fn, info.loopPc, out)
 		if type(no) ~= "number" or no <= 0 then return nil, "install" end
 		if vm.jitlog >= 2 then

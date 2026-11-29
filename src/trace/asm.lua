@@ -1515,6 +1515,16 @@ end
 -- Pure ops with no code -----------------------------------------------------
 handlers[OP.NOP] = function(S, i) S.body[i] = {} end
 handlers[OP.BASE] = function(S, i) S.body[i] = {} end
+-- Function-entry root traces end with an unconditional exit at the start
+-- frame's RET: hand the interpreter a snapshot and let it run the RET.
+handlers[OP.EXIT] = function(S, i)
+	local ib = {}
+	S.body[i] = ib
+	local sn = snapNo(S, i)
+	touchSnap(S, i, sn)
+	encodeSnap(S, i, sn)
+	itemJmp(ib, exitLabel(sn))
+end
 local function flatten(S, prologue, tail)
 	local list = {}
 	for _, it in ipairs(prologue) do list[#list + 1] = it end
@@ -1863,7 +1873,7 @@ local function realAssemble(J, ctx)
 		[OP.SUBOV] = true, [OP.CALLN] = true, [OP.CALLL] = true,
 		[OP.CALLS] = true, [OP.TNEW] = true, [OP.TDUP] = true,
 		[OP.SNEW] = true, [OP.TBAR] = true, [OP.NOP] = true,
-		[OP.BASE] = true, [OP.HREFK] = true,
+		[OP.BASE] = true, [OP.HREFK] = true, [OP.EXIT] = true,
 	}
 	local COMPARE = {
 		[OP.LT] = true, [OP.GE] = true, [OP.LE] = true, [OP.GT] = true,

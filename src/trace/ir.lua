@@ -59,8 +59,9 @@ local OPNAMES = {
 	-- misc
 	"LOOP", "PHI", "NOP", "BASE", "KGC", "KNUM", "KINT", "KPTR", "KNULL",
 	"KPRI", "KSLOT",
-	-- appended after the PLAN order: a right-nested call argument chain node
-	"CARG",
+	-- appended after the PLAN order: a right-nested call argument chain node,
+	-- and the function-entry trace's final unconditional exit
+	"CARG", "EXIT",
 }
 IR.OP = {}
 IR.NAME = {}
@@ -191,6 +192,10 @@ mode("KSLOT", "ref", "lit", { "cse" })
 -- CARG.a is the previous chain node (or the call's function ref) and CARG.b
 -- the argument value; CALL* walks the chain from its a operand.
 mode("CARG", "ref", "ref")
+-- EXIT: leave the trace at its snapshot unconditionally.  A function-entry
+-- root trace ends with one at its start frame's RET; the interpreter executes
+-- the RET itself.  "store" keeps DCE from removing it.
+mode("EXIT", "none", "none", { "store" })
 
 -- ---------------------------------------------------------------- constants
 

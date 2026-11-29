@@ -156,6 +156,51 @@ local function dOf(ins) return floor(ins / 65536) % 65536 end
 
 local function fail(reason) error({ traceAbort = reason }, 0) end
 
+-- --------------------------------------------------------------- frames
+-- A trace may inline Lua calls: s.frames is the pending frame list, innermost
+-- last, each entry the virtual counterpart of an interpreter Frame.  Slots in
+-- the trace's IR are addressed from the trace's entry base, so every frame
+-- carries its base offset (and its call-slot offset, which is the frame's
+-- func slot).  The recorder's slot cache is one flat map over that address
+-- space: a callee's argument registers are its caller's call slots.
+
+--- Make the extension-visible session fields describe the current frame.
+local function syncFrame(s)
+	local f = s.frames[#s.frames]
+	s.baseOff = f.baseOff
+	s.fn = f.fnv
+	s.lo = f.lo
+	s.hi = f.hi
+	s.loopPc = f.loopPc
+	return f
+end
+
+--- The snapshot frame-list: callers saved at the instruction after their
+--- CALL, the innermost at the instruction the exit re-executes.  A frame
+--- closure is normally a constant ref; a closure the trace created itself is
+--- named by the slot that holds it (the backend sets bit 31).
+local function frameList(s, innerPc)
+	local out = {}
+	local n = #s.frames
+	for k = 1, n do
+		local f = s.frames[k]
+		local pc = (k == n) and innerPc or f.pc
+		out[k] = { f.car or f.cloRef, pc, f.baseOff }
+	end
+	return out
+end
+
+--- Highest slot address any live frame's register window reaches.
+local function slotLimit(s)
+	local lim = 0
+	for k = 1, #s.frames do
+		local f = s.frames[k]
+		local e = f.baseOff + f.framesize
+		if e > lim then lim = e end
+	end
+	return lim
+end
+
 -- --------------------------------------------------------------- snapshots
 
 local snapFor, entrySnap, writeSlot, readSlot, numSlot, tabSlot, readUpvalue
@@ -164,15 +209,16 @@ local snapFor, entrySnap, writeSlot, readSlot, numSlot, tabSlot, readUpvalue
 --- written since (the plan's "coalesce consecutive guards").
 function snapFor(s, pc)
 	if s.snap and s.snapPc == pc and not s.dirty then return s.snap end
+	local lim = slotLimit(s)
 	local keys = {}
 	for key in pairs(s.slots) do
-		if key >= 0 and key < s.framesize then keys[#keys + 1] = key end
+		if key >= 0 and key < lim then keys[#keys + 1] = key end
 	end
 	table.sort(keys)
 	local entries = {}
 	for i = 1, #keys do entries[i] = { keys[i], s.slots[keys[i]] } end
 	local J = s.J
-	s.snap = J:snapshot(pc, entries, { { s.cloRef, pc, 0 } })
+	s.snap = J:snapshot(pc, entries, frameList(s, pc))
 	s.snapPc = pc
 	s.dirty = false
 	return s.snap
@@ -182,14 +228,18 @@ end
 --- exit restores nothing and the interpreter re-runs the iteration.
 function entrySnap(s)
 	if not s.entrySnapNo then
-		s.entrySnapNo = s.J:snapshot(s.entryPc, {}, { { s.cloRef, s.entryPc, 0 } })
+		local f = s.frames[1]
+		s.entrySnapNo = s.J:snapshot(s.entryPc, {},
+			{ { f.car or f.cloRef, s.entryPc, 0 } })
 	end
 	return s.entrySnapNo
 end
 
+--- Write a slot of the current frame (relative key, as bytecode addresses it).
 function writeSlot(s, key, ref)
-	s.slots[key] = ref
-	s.written[key] = true
+	local phys = s.baseOff + key
+	s.slots[phys] = ref
+	s.written[phys] = true
 	s.dirty = true
 end
 
@@ -212,7 +262,7 @@ local function attach(s, r, op, pc)
 	local J = s.J
 	if type(r) ~= "number" or r < REF_BIAS then return end
 	if J.op[r] ~= op or J.snap[r] then return end
-	if pc == s.entryPc then
+	if #s.frames == 1 and pc == s.entryPc then
 		J.snap[r] = entrySnap(s)
 	else
 		J.snap[r] = snapFor(s, pc)
@@ -242,17 +292,18 @@ end
 --- Load slot `key` as an SLOAD of type `t`, guarded.  An entry load (used by
 --- FOR narrowing) exits to the trace entry; a body load exits at its own pc.
 local function sloadAt(s, key, t, entry)
-	local ref = s.slots[key]
+	local phys = s.baseOff + key
+	local ref = s.slots[phys]
 	if ref then return ref end
 	local J = s.J
 	local r
 	if entry then
-		r = guardEntry(s, "SLOAD", t + GUARD, key, 0)
+		r = guardEntry(s, "SLOAD", t + GUARD, phys, 0)
 	else
-		r = guard(s, s.pci, "SLOAD", t + GUARD, key, 0)
+		r = guard(s, s.pci, "SLOAD", t + GUARD, phys, 0)
 	end
 	if not r then fail("slottype") end
-	s.slots[key] = r
+	s.slots[phys] = r
 	return r
 end
 
@@ -261,20 +312,22 @@ end
 --- Priority values (nil/false/true) become constants after the type guard, as
 --- the backend keeps no register for them.
 function readSlot(s, key)
-	local ref = s.slots[key]
+	local phys = s.baseOff + key
+	local ref = s.slots[phys]
 	if ref then return ref end
 	local v = vm.slot(key)
 	local code, t = valueClass(v)
 	if not code then fail("slottype") end
-	if s.intSlots[key] and t == T.NUM then t = T.INT end
-	local r = guard(s, s.pci, "SLOAD", t + GUARD, key, 0)
+	local cur = s.frames[#s.frames]
+	if cur.intSlots and cur.intSlots[key] and t == T.NUM then t = T.INT end
+	local r = guard(s, s.pci, "SLOAD", t + GUARD, phys, 0)
 	if not r then fail("slottype") end
 	if code <= C_TRUE then
 		ref = s.J:kpri(t)
 	else
 		ref = r
 	end
-	s.slots[key] = ref
+	s.slots[phys] = ref
 	return ref
 end
 
@@ -308,25 +361,22 @@ function tabSlot(s, key)
 	return r
 end
 
---- One upvalue read, as a loop-invariant value: guard the class, read the
---- value through a C helper.  The chain starts from the closure in slot -1,
---- so a trace entered from another closure reads *its* upvalue and exits when
---- the class differs.  The chain is loop-invariant (no USET is recorded), so
---- the loop copy hoists it.
+--- One upvalue read of the current frame: guard the class, read the value
+--- through a C helper.  The closure ref is the frame's own (a constant for a
+--- guarded call site, the FNEW result for a closure the trace made), so each
+--- upvalue is read from the closure that is actually executing.  The read is
+--- loop-invariant until a USET records a write: USET marks every upvalue read
+--- so far `keep`, which stops the loop copy from hoisting it out of the body.
 function readUpvalue(s, uvIdx)
-	local ref = s.uvrefs[uvIdx]
+	local cur = s.frames[#s.frames]
+	local ref = cur.uvrefs[uvIdx]
 	if ref then return ref end
-	local v = vm.uv(s.fn, uvIdx)
+	local v = vm.uv(cur.fnv, uvIdx)
 	local code, t = valueClass(v)
 	if not code then fail("slottype") end
 	local J = s.J
 	local pc = s.pci
-	local clo = s.slots[-1]
-	if not clo then
-		clo = guard(s, pc, "SLOAD", T.FUNC + GUARD, -1, 0)
-		if not clo then fail("slottype") end
-		s.slots[-1] = clo
-	end
+	local clo = cur.cloRef
 	-- Closure.uv is a flexible array of raw Upval*: take its address, then
 	-- AREF selects the slot (a Upval**), which the C helpers dereference.
 	local arr = emit(s, "FREF", T.PTR, clo, 9)
@@ -337,6 +387,7 @@ function readUpvalue(s, uvIdx)
 	if not tcode then fail("arith") end
 	J.helper[tcode] = "uvtype"
 	guard(s, pc, "EQ", T.INT + GUARD, tcode, J:kint(code))
+	s.uvAll[#s.uvAll + 1] = tcode
 	if code <= C_TRUE then
 		ref = J:kpri(t)
 	else
@@ -344,10 +395,20 @@ function readUpvalue(s, uvIdx)
 		local val = emit(s, "CALLN", code == C_NUM and T.NUM or t, uref, 0)
 		if not val then fail("arith") end
 		J.helper[val] = name
+		s.uvAll[#s.uvAll + 1] = val
 		ref = val
 	end
-	s.uvrefs[uvIdx] = ref
+	cur.uvrefs[uvIdx] = ref
 	return ref
+end
+
+--- A recorded USET: mark the upvalue read chains so the loop copy re-reads
+--- them in the body, and drop the per-frame caches (later reads see the new
+--- value).
+function invalidateUpvalues(s)
+	for k = 1, #s.frames do s.frames[k].uvrefs = {} end
+	for _, r in ipairs(s.uvAll) do s.J.keep[r] = true end
+	s.uvMut = true
 end
 
 --- A constant pool entry as an IR ref.
@@ -390,7 +451,22 @@ local R = {
 	numSlot = numSlot, numRef = numRef, tabSlot = tabSlot, toNum = toNum,
 	snapFor = snapFor, entrySnap = entrySnap,
 	kgc = kgc, constRef = constRef,
-	readUpvalue = readUpvalue,
+	readUpvalue = readUpvalue, invalidateUpvalues = invalidateUpvalues,
+	curFrame = function(s) return s.frames[#s.frames] end,
+	pushFrame = function(s, f)
+		s.frames[#s.frames + 1] = f
+		syncFrame(s)
+		return f
+	end,
+	popFrame = function(s)
+		local f = s.frames[#s.frames]
+		s.frames[#s.frames] = nil
+		syncFrame(s)
+		return f
+	end,
+	-- Physical slot access: a key is relative to the *current* frame on entry
+	-- to getslot/setslot; call/return move results by computing the relative
+	-- key from the physical one each time.
 	narrow = narrow,
 	op = {},
 	close = {},
@@ -451,14 +527,17 @@ R.op.NOT = function(J, ins, a, b, c, d) return recordNot(J, a, d) end
 --- Record one instruction.  Returns 0 to continue or 1 when the trace closed.
 local function record(s, pci)
 	s.pci = pci
-	if pci == s.loopPc then
+	local cur = syncFrame(s)
+	if cur.isStart and s.loopPc and pci == s.loopPc then
 		local close = R.close[s.loopName]
 		if not close then fail("notloop") end
-		return close(s, pci, vm.ins(s.fn, pci))
+		return close(s, pci, vm.ins(cur.fnv, pci))
 	end
-	if pci < s.lo or pci > s.hi then fail("loop-left") end
+	if pci < cur.lo or pci > cur.hi then
+		fail(cur.isStart and "loop-left" or "pc-out")
+	end
 
-	local ins = vm.ins(s.fn, pci)
+	local ins = vm.ins(cur.fnv, pci)
 	local op = opOf(ins)
 	local name = opName(op)
 
@@ -523,28 +602,56 @@ local function assignedSlots(fn, lo, hi)
 	return set
 end
 
---- Create the session.  For a FORL the step direction (and, when the values
---- are integral, the whole INT range proof) is a loop-entry invariant, so its
---- guards are emitted at the entry pc: exiting there re-runs the iteration
---- with nothing executed yet.
-local function setup(fn, loopPc)
-	local shape, entryPc, lo, hi, loopSlot = loopShape(fn, loopPc)
-	if not shape then fail("notloop") end
-	local _, framesize, _, ncode = vm.pinfo(fn)
-	if not ncode or entryPc < 0 or entryPc >= ncode then fail("badloop") end
-
+--- A fresh session built around one start frame.
+local function newSession(fn, entryPc, lo, hi, loopName, loopPc, abortKey)
 	local J = IR.new()
 	J.snap = {}
 	J.helper = {}
 	J.keep = {}
 	local s = {
-		J = J, vm = vm, fn = fn, loopPc = loopPc, loopName = shape,
-		entryPc = entryPc, lo = lo, hi = hi, loopSlot = loopSlot,
-		framesize = framesize, slots = {}, written = {}, intSlots = {},
-		hoist = {}, uvrefs = {}, dirty = true, snapPc = -1, snap = nil,
-		pci = entryPc, aborts = aborts[fn] or {},
+		J = J, vm = vm, fn = fn, startFn = fn,
+		loopPc = loopPc, loopName = loopName,
+		entryPc = entryPc, lo = lo, hi = hi,
+		slots = {}, written = {}, hoist = {}, uvAll = {}, fresh = {},
+		frames = {}, dirty = true, snapPc = -1, snap = nil,
+		pci = entryPc, aborts = aborts[fn] or {}, abortKey = abortKey,
+		gtop = 0, uvMut = false,
 	}
 	s.cloRef = kgc(s, fn, T.FUNC)
+	return s
+end
+
+--- The start frame descriptor.  `actual` is the interpreter's vararg layout
+--- count (base - func - 1): 0 for a plain frame.
+local function startFrame(s, fn, actual, lo, hi, loopPc, entryPc)
+	local np, framesize, isvararg, ncode = vm.pinfo(fn)
+	return {
+		fnv = fn, cloRef = s.cloRef, car = s.cloRef, baseOff = 0,
+		funcOff = -1 - actual, framesize = framesize, numparams = np,
+		isvararg = isvararg == 1, ncode = ncode,
+		lo = lo, hi = hi, loopPc = loopPc, pc = entryPc,
+		uvrefs = {}, intSlots = {}, isStart = true, bottom = true,
+	}
+end
+
+--- Create the session for a hot loop.  For a FORL the step direction (and,
+--- when the values are integral, the whole INT range proof) is a loop-entry
+--- invariant, so its guards are emitted at the entry pc: exiting there re-runs
+--- the iteration with nothing executed yet.
+local function setup(fn, loopPc)
+	local shape, entryPc, lo, hi, loopSlot = loopShape(fn, loopPc)
+	if not shape then fail("notloop") end
+	local np, framesize, isvararg, ncode = vm.pinfo(fn)
+	if not ncode or entryPc < 0 or entryPc >= ncode then fail("badloop") end
+
+	local s = newSession(fn, entryPc, lo, hi, shape, loopPc, loopPc)
+	s.framesize = framesize
+	s.loopSlot = loopSlot
+	local actual = 0
+	if isvararg == 1 then actual = vm.vargcount() end
+	s.frames[1] = startFrame(s, fn, actual, lo, hi, loopPc, entryPc)
+	s.gtop = s.frames[1].baseOff + framesize
+	syncFrame(s)
 	s.assigned = assignedSlots(fn, lo, hi)
 	s.api = {
 		emit = emit,
@@ -562,7 +669,7 @@ local function setup(fn, loopPc)
 			end
 			local step = sloadAt(s, loopSlot + 2, T.NUM, true)
 			guard(s, entryPc, stepv > 0 and "GT" or "LT", T.NUM + GUARD,
-				step, J:knum(0))
+				step, s.J:knum(0))
 		end
 	end
 
@@ -571,16 +678,52 @@ local function setup(fn, loopPc)
 	return true
 end
 
---- TRACE.start(fn, loopPc) -> true | false, backoff, reason
-function M.start(fn, loopPc)
+--- Create the session for a hot Lua function entry.  It records from the
+--- first real instruction until the start frame's RET, where an unconditional
+--- exit hands the RET to the interpreter.
+local function rootSetup(fn, pci, nargs)
+	local np, framesize, isvararg, ncode = vm.pinfo(fn)
+	if not ncode or ncode <= 0 then fail("badroot") end
+	local ins0 = vm.ins(fn, 0)
+	local entryPc = (opOf(ins0) == O.FUNCF) and 1 or 0
+	if entryPc >= ncode then fail("badroot") end
+	local actual = 0
+	if isvararg == 1 then actual = vm.vargcount() end
+	local s = newSession(fn, entryPc, entryPc, ncode - 1, nil, nil, pci or 0)
+	s.root = true
+	s.rootNargs = nargs or 0
+	s.framesize = framesize
+	s.frames[1] = startFrame(s, fn, actual, entryPc, ncode - 1, nil, entryPc)
+	s.gtop = framesize
+	syncFrame(s)
+	s.api = {
+		emit = emit,
+		guard = guard,
+		numSlot = numSlot,
+		fail = fail,
+		sloadInt = function(ss, key) return sloadAt(ss, key, T.INT, true) end,
+	}
+	aborts[fn] = s.aborts
+	S = s
+	return true
+end
+
+--- TRACE.start(fn, pc, mode, nargs) -> true | false, backoff, reason
+function M.start(fn, loopPc, mode, nargs)
 	if S then return false, BIG_BACKOFF end
 	-- Blacklisted after MAX_ABORTS: back the loop off with a huge period so it
 	-- stays interpreted for the rest of the run (PLAN "Blacklisting").
+	local key = loopPc or 0
 	local counts = aborts[fn]
-	if counts and (counts[loopPc] or 0) >= MAX_ABORTS then
+	if counts and (counts[key] or 0) >= MAX_ABORTS then
 		return false, BIG_BACKOFF
 	end
-	local ok, res = pcall(setup, fn, loopPc)
+	local ok, res
+	if mode == "root" then
+		ok, res = pcall(rootSetup, fn, key, nargs)
+	else
+		ok, res = pcall(setup, fn, loopPc)
+	end
 	if ok then return true end
 	if type(res) == "table" and res.traceAbort then
 		local counts = aborts[fn]
@@ -588,8 +731,8 @@ function M.start(fn, loopPc)
 			counts = {}
 			aborts[fn] = counts
 		end
-		counts[loopPc] = (counts[loopPc] or 0) + 1
-		if counts[loopPc] >= MAX_ABORTS then
+		counts[key] = (counts[key] or 0) + 1
+		if counts[key] >= MAX_ABORTS then
 			return false, BIG_BACKOFF, res.traceAbort
 		end
 		return false, nil, res.traceAbort
@@ -602,42 +745,52 @@ function M.ins(pci)
 	local s = S
 	if not s then return 2, "nosession" end
 	if vm.jitlog >= 3 then
+		local cur = s.frames[#s.frames]
 		io.stderr:write("ins " .. tostring(pci) .. " " ..
-			opName(opOf(vm.ins(s.fn, pci))) .. "\n")
+			opName(opOf(vm.ins(cur.fnv, pci))) .. "\n")
 	end
 	local ok, res = pcall(record, s, pci)
 	if not ok then
 		S = nil
-		s.aborts[s.loopPc] = (s.aborts[s.loopPc] or 0) + 1
+		s.aborts[s.abortKey] = (s.aborts[s.abortKey] or 0) + 1
 		if type(res) == "table" and res.traceAbort then
 			return 2, "nyi:" .. res.traceAbort
 		end
 		error(res, 0)
 	end
 	if res == nil or res == 0 then return 0 end
-	-- The trace closed: loop-optimize it (copy-substitution, PHIs), then hand
-	-- the finished IR to the backend.
+	-- The trace closed.  A function-entry root trace is finished as recorded
+	-- (its EXIT already ends it); a loop trace is loop-optimized first
+	-- (copy-substitution, PHIs).
 	S = nil
-	local okl, lres, lwhy = pcall(loopopt.run, s.J, s)
-	if not okl then error(lres, 0) end
-	if not lres then
-		s.aborts[s.loopPc] = (s.aborts[s.loopPc] or 0) + 1
-		return 2, "nyi:" .. tostring(lwhy)
+	if s.uvMut and not s.root then
+		-- An upvalue was written in the recorded iteration: its reads must
+		-- stay in the loop body and be re-evaluated every iteration.
+		for _, r in ipairs(s.uvAll) do s.J.keep[r] = true end
+	end
+	if not s.root then
+		local okl, lres, lwhy = pcall(loopopt.run, s.J, s)
+		if not okl then error(lres, 0) end
+		if not lres then
+			s.aborts[s.abortKey] = (s.aborts[s.abortKey] or 0) + 1
+			return 2, "nyi:" .. tostring(lwhy)
+		end
 	end
 	if not finish then return 2, "nyi:backend" end
 	local okf, done, why = pcall(finish, s.J, {
-		fn = s.fn, loopPc = s.loopPc, entryPc = s.entryPc,
+		fn = s.frames[1].fnv, loopPc = s.loopPc or 0, entryPc = s.entryPc,
+		root = s.root, rootNargs = s.rootNargs,
 		nsnap = #s.J.snaps, nins = s.J.nins - REF_BIAS,
 	})
 	if not okf then
 		if type(done) == "table" and done.traceAbort then
-			s.aborts[s.loopPc] = (s.aborts[s.loopPc] or 0) + 1
+			s.aborts[s.abortKey] = (s.aborts[s.abortKey] or 0) + 1
 			return 2, "nyi:" .. done.traceAbort
 		end
 		error(done, 0)
 	end
 	if not done then
-		s.aborts[s.loopPc] = (s.aborts[s.loopPc] or 0) + 1
+		s.aborts[s.abortKey] = (s.aborts[s.abortKey] or 0) + 1
 		return 2, "nyi:" .. tostring(why)
 	end
 	return 1
