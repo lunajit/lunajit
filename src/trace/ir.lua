@@ -59,6 +59,10 @@ local OPNAMES = {
 	-- misc
 	"LOOP", "PHI", "NOP", "BASE", "KGC", "KNUM", "KINT", "KPTR", "KNULL",
 	"KPRI", "KSLOT",
+	-- appended for side traces: LINK jumps to another trace's entry after
+	-- storing the snapshot slots (a = trace number, b = snapshot number);
+	-- EXIT is an unconditional exit to the interpreter (a = snapshot number).
+	"LINK", "EXIT",
 	-- appended after the PLAN order: a right-nested call argument chain node
 	"CARG",
 }
@@ -191,6 +195,10 @@ mode("KSLOT", "ref", "lit", { "cse" })
 -- CARG.a is the previous chain node (or the call's function ref) and CARG.b
 -- the argument value; CALL* walks the chain from its a operand.
 mode("CARG", "ref", "ref")
+-- LINK is terminal: it stores the snapshot's slots and tail-jumps into another
+-- trace.  EXIT is terminal too: it always exits to the interpreter.
+mode("LINK", "lit", "lit", { "store" })
+mode("EXIT", "lit", "none", { "store" })
 
 -- ---------------------------------------------------------------- constants
 

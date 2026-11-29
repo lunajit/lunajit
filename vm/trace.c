@@ -29,6 +29,14 @@ _Static_assert(offsetof(ExitState, exitno) == 264, "ExitState.exitno offset");
 
 static ExitState exitState;
 
+// Side traces are recorded from an exit that has become hot (LJ_HOTEXIT, as
+// LuaJIT's hotexit).  traceExit notes the request; traceEnter starts the
+// recorder once the frame is restored and the trace frame is gone.
+static uint32_t hotexit = 10;
+static uint32_t pendingParent, pendingExit;
+// Parent/exit of the side session the recorder is running (for LJ_JITLOG).
+static uint32_t curSideParent, curSideExit;
+
 // --- machine-code area -----------------------------------------------------
 // One 64 MiB PROT_NONE reservation; each trace gets whole pages flipped to
 // RW, filled and flipped to RX.  A flush rewinds and hands the pages out
@@ -60,6 +68,23 @@ static bool mcSeal(void *p, size_t n) {
     size_t need = (n + MC_PAGE - 1) & ~(size_t)(MC_PAGE - 1);
     if (!need) need = MC_PAGE;
     return mprotect(p, need, PROT_READ | PROT_EXEC) == 0;
+}
+
+// Overwrite the 5-byte jmp at `site` with a rel32 jump to `target`.  Both live
+// in the arena, so the displacement always fits.  The page is flipped RW for
+// the write and back to RX (patched code is still reachable from a trace that
+// sits on the C stack: single-threaded, its instruction bytes are not the
+// ones being rewritten).
+static bool mcPatchJump(void *site, const void *target) {
+    int64_t rel = (int64_t)((uintptr_t)target - ((uintptr_t)site + 5));
+    if (rel < -2147483647LL - 1 || rel > 2147483647LL) return false;
+    void *page = (void *)((uintptr_t)site & ~(uintptr_t)(MC_PAGE - 1));
+    if (mprotect(page, MC_PAGE, PROT_READ | PROT_WRITE) != 0) return false;
+    uint8_t *p = (uint8_t *)site;
+    p[0] = 0xE9;
+    int32_t r = (int32_t)rel;
+    memcpy(p + 1, &r, 4);
+    return mprotect(page, MC_PAGE, PROT_READ | PROT_EXEC) == 0;
 }
 
 // --- logging ---------------------------------------------------------------
@@ -123,6 +148,8 @@ static double traceMod(double x, double y) {
 }
 
 static uint32_t traceExit(ExitState *st);
+static uint64_t traceExitToSide(ExitState *st);
+static Value decodeEntry(const Trace *t, const ExitState *st, uint32_t word);
 
 // Upvalue helpers: the recorder guards the value class with uvtype, then reads
 // the value with uvnum/uvobj.  No calls into Lua happen in between, so the
@@ -224,6 +251,70 @@ NAT(nativeTraceHslot) {
     return 1;
 }
 
+// Trace lookup for the recorder's link and side-trace decisions:
+// used, patched pc, is-side, snapshot count.
+NAT(nativeTraceInfo) {
+    (void)nargs;
+    if (!isNum(ARG(0))) fail("trace: vm.traceinfo wants a number");
+    uint32_t no = (uint32_t)asNum(ARG(0));
+    if (no == 0 || no >= LJ_MAXTRACE || !G.traces[no].used) {
+        RET(0, FALSE);
+        return 1;
+    }
+    Trace *t = &G.traces[no];
+    RET(0, TRUE);
+    RET(1, num((double)t->pc));
+    RET(2, boo(t->isSide != 0));
+    RET(3, num((double)t->nexit));
+    RET(4, num((double)t->ssize));
+    return 5;
+}
+
+// vm.exitsnap(trace, exit) -> array of {slot, kind, loc, hi, lo} | false.
+// The side-trace fast stub reads the parent's live locations directly instead
+// of saving/decoding all of ExitState.  Only a single-frame exit is expressible
+// that way; anything else returns false and the C path is used.
+NAT(nativeTraceExitSnap) {
+    (void)nargs;
+    if (!isNum(ARG(0)) || !isNum(ARG(1)))
+        fail("trace: vm.exitsnap wants two numbers");
+    uint32_t no = (uint32_t)asNum(ARG(0));
+    uint32_t exitno = (uint32_t)asNum(ARG(1));
+    if (no == 0 || no >= LJ_MAXTRACE || !G.traces[no].used) {
+        RET(0, FALSE);
+        return 1;
+    }
+    Trace *t = &G.traces[no];
+    if (exitno >= t->nexit) { RET(0, FALSE); return 1; }
+    const uint32_t *snap = t->snap + t->snapOff[exitno];
+    uint32_t nframes = snap[1], nent = snap[2];
+    if (nframes > 1) { RET(0, FALSE); return 1; }
+    Table *arr = newTablePrealloc(nent, 0);
+    const uint32_t *words = snap + 3 + 3 * nframes;
+    for (uint32_t i = 0; i < nent; i++) {
+        uint32_t word = words[i];
+        uint32_t slot = word >> 16, kind = (word >> 12) & 15, loc = word & 4095;
+        if (kind > 7) { RET(0, FALSE); return 1; }
+        uint64_t hi = 0, lo = 0;
+        if (kind == 0) {
+            if (loc >= t->nconst) { RET(0, FALSE); return 1; }
+            hi = (uint64_t)t->consts[loc] >> 32;
+            lo = (uint64_t)t->consts[loc] & 0xFFFFFFFFu;
+        }
+        if (G.jitlog >= 3)
+            fprintf(stderr, "  exitsnap slot %u kind %u loc %u\n", slot, kind, loc);
+        Table *row = newTablePrealloc(0, 5);
+        tabSet(row, str("slot"), num((double)slot));
+        tabSet(row, str("kind"), num((double)kind));
+        tabSet(row, str("loc"), num((double)loc));
+        tabSet(row, str("hi"), num((double)hi));
+        tabSet(row, str("lo"), num((double)lo));
+        tabSet(arr, num((double)i + 1), obj(row));
+    }
+    RET(0, obj(arr));
+    return 1;
+}
+
 NAT(nativeTraceAddr) {
     (void)nargs;
     Value v = ARG(0);
@@ -277,15 +368,21 @@ NAT(nativeTraceCtx) {
     tabSet(h, str("uvtype"), addrPair((uint64_t)(uintptr_t)&uvType));
     tabSet(h, str("uvnum"), addrPair((uint64_t)(uintptr_t)&uvNum));
     tabSet(h, str("uvobj"), addrPair((uint64_t)(uintptr_t)&uvObj));
+    tabSet(h, str("exitToSide"), addrPair((uint64_t)(uintptr_t)&traceExitToSide));
     tabSet(t, str("exitState"), addrPair((uint64_t)(uintptr_t)&exitState));
     tabSet(t, str("exitHandler"), addrPair((uint64_t)(uintptr_t)&traceExit));
+    // A LINK tail-jump must make the target the current trace for its exits.
+    tabSet(t, str("curTrace"), addrPair((uint64_t)(uintptr_t)&G.curTrace));
     tabSet(t, str("helpers"), obj(h));
     RET(0, obj(t));
     return 1;
 }
 
-// install(fn, pc, out): copy the backend's output into the arena, store the
-// snapshot blob and constants, patch the loop op and return the trace number.
+// install(fn, pc, out, side?): copy the backend's output into the arena,
+// store the snapshot blob and constants, patch the loop op (root/path trace)
+// or the parent's exit stub (side trace) and return the trace number.
+// `side` = { parent = traceno, exit = exitno } marks a side trace; such a
+// trace is not reachable through a loop op, only from the patched exit.
 NAT(nativeTraceInstall) {
     (void)nargs;
     Closure *cl = checkClo(ARG(0));
@@ -299,28 +396,81 @@ NAT(nativeTraceInstall) {
     Str *code = (Str *)asObj(codeV);
     if (!code->len) fail("trace: install: empty code");
 
+    // Side-trace install: validate the parent and its exit before allocating.
+    int isSide = 0;
+    uint32_t sideParent = 0, sideExit = 0;
+    Value sideV = ARG(3);
+    if (isKind(sideV, O_TAB)) {
+        Table *st = (Table *)asObj(sideV);
+        Value pv = tabGet(st, str("parent")), ev = tabGet(st, str("exit"));
+        if (!isNum(pv) || !isNum(ev)) fail("trace: install: bad side info");
+        sideParent = (uint32_t)asNum(pv);
+        sideExit = (uint32_t)asNum(ev);
+        if (sideParent == 0 || sideParent >= LJ_MAXTRACE) return 0;
+        Trace *pt = &G.traces[sideParent];
+        if (!pt->used || !pt->sides || sideExit >= pt->nexit || !pt->exitOff)
+            return 0;
+        if (pt->sides[sideExit] != 0 && pt->sides[sideExit] != 0xFFFFFFFFu)
+            return 0;
+        isSide = 1;
+    }
+
+    // Relocatable 8-byte immediates: a LINK target's mcode address (no >= 0)
+    // or the installed trace's own number for a direct side stub (no == -1).
+    // A LINK target must exist and survive the install (a flush would free it,
+    // and the arena may be flushed by mcAlloc below).
+    Value relocsV = tabGet(out, str("relocs"));
+    Table *relocsT = isKind(relocsV, O_TAB) ? (Table *)asObj(relocsV) : NULL;
+    uint32_t *relocOff = NULL, *relocNo = NULL, nreloc = 0;
+    if (relocsT) {
+        nreloc = (uint32_t)tabLen(relocsT);
+        if (nreloc) {
+            relocOff = malloc(nreloc * sizeof *relocOff);
+            relocNo = malloc(nreloc * sizeof *relocNo);
+            if (!relocOff || !relocNo) {
+                free(relocOff); free(relocNo);
+                return 0;
+            }
+        }
+        for (uint32_t i = 0; i < nreloc; i++) {
+            Value rv = tabGet(relocsT, num((double)i + 1));
+            if (!isKind(rv, O_TAB)) { free(relocOff); free(relocNo); fail("trace: install: bad reloc"); }
+            Table *rt = (Table *)asObj(rv);
+            Value ov = tabGet(rt, str("off")), nv = tabGet(rt, str("no"));
+            if (!isNum(ov) || !isNum(nv)) { free(relocOff); free(relocNo); fail("trace: install: bad reloc"); }
+            relocOff[i] = (uint32_t)asNum(ov);
+            int32_t rno = (int32_t)asNum(nv);
+            relocNo[i] = (uint32_t)rno;
+            if (relocOff[i] + 8 > code->len) { free(relocOff); free(relocNo); return 0; }
+            if (rno >= 0) {
+                if (rno == 0 || rno >= LJ_MAXTRACE || !G.traces[rno].used) {
+                    free(relocOff); free(relocNo);
+                    return 0;
+                }
+            }
+        }
+    }
+
+    // The backend's per-exit stub offsets, needed to patch a hot exit later.
+    Value exitsV = tabGet(out, str("exits"));
+    Table *exitsT = isKind(exitsV, O_TAB) ? (Table *)asObj(exitsV) : NULL;
+    Value entryV = tabGet(out, str("entry"));
+    Value ssizeV = tabGet(out, str("ssize"));
+
     Trace *t = NULL;
     for (uint32_t i = 1; i < LJ_MAXTRACE; i++)
         if (!G.traces[i].used) { t = &G.traces[i]; break; }
     if (!t) return 0;
 
-    int jop;
-    switch (p->code[pci] & 0xFF) {
-    case OP_FORL: jop = OP_JFORL; break;
-    case OP_LOOP: jop = OP_JLOOP; break;
-    case OP_ITERL: jop = OP_JITERL; break;
-    default: fail("trace: install: not a loop op");
+    int jop = 0;
+    if (!isSide) {
+        switch (p->code[pci] & 0xFF) {
+        case OP_FORL: jop = OP_JFORL; break;
+        case OP_LOOP: jop = OP_JLOOP; break;
+        case OP_ITERL: jop = OP_JITERL; break;
+        default: fail("trace: install: not a loop op");
+        }
     }
-
-    // Code pages first: installing is the only allocation that can fail here.
-    uint8_t *mem = mcAlloc(code->len);
-    if (!mem) {
-        traceFlushAll();
-        mem = mcAlloc(code->len);
-        if (!mem) return 0;
-    }
-    memcpy(mem, code->data, code->len);
-    if (!mcSeal(mem, code->len)) return 0;
 
     // Snapshot blob: copy the words and compute the per-exit offsets.
     Value snapV = tabGet(out, str("snap"));
@@ -328,11 +478,11 @@ NAT(nativeTraceInstall) {
     Value nexitV = tabGet(out, str("nexit"));
     uint32_t nexit = isNum(nexitV) ? (uint32_t)asNum(nexitV) : 0;
     uint32_t nwords = snapT ? (uint32_t)tabLen(snapT) : 0;
-    uint32_t *snap = NULL, *off = NULL;
+    uint32_t *snap = NULL, *off = NULL, *exitOff = NULL, *sides = NULL;
     if (nwords) {
         snap = malloc((size_t)nwords * sizeof *snap);
         off = malloc((size_t)(nexit ? nexit : 1) * sizeof *off);
-        if (!snap || !off) { free(snap); free(off); return 0; }
+        if (!snap || !off) { free(snap); free(off); free(relocOff); free(relocNo); return 0; }
         for (uint32_t i = 0; i < nwords; i++) {
             Value w = tabGet(snapT, num((double)i + 1));
             if (!isNum(w)) { free(snap); free(off); fail("trace: install: bad snap"); }
@@ -349,6 +499,21 @@ NAT(nativeTraceInstall) {
         free(snap); free(off);
         fail("trace: install: missing snapshots");
     }
+    if (nexit) {
+        exitOff = calloc(nexit, sizeof *exitOff);
+        sides = calloc(nexit, sizeof *sides);
+        if (!exitOff || !sides) { free(snap); free(off); free(exitOff); free(sides); return 0; }
+        if (exitsT && (uint32_t)tabLen(exitsT) >= nexit) {
+            for (uint32_t i = 0; i < nexit; i++) {
+                Value v = tabGet(exitsT, num((double)i + 1));
+                if (isNum(v)) exitOff[i] = (uint32_t)asNum(v);
+            }
+        } else if (isSide) {
+            // Patching the parent needs every exit's stub offset.
+            free(snap); free(off); free(exitOff); free(sides);
+            return 0;
+        }
+    }
 
     // Constants: the backend hands over the boxed Value bits, 8 bytes each.
     Value constsV = tabGet(out, str("consts64"));
@@ -357,11 +522,12 @@ NAT(nativeTraceInstall) {
     Value *consts = NULL;
     if (nconst) {
         consts = malloc((size_t)nconst * sizeof *consts);
-        if (!consts) { free(snap); free(off); return 0; }
+        if (!consts) { free(snap); free(off); free(exitOff); free(sides);
+            free(relocOff); free(relocNo); return 0; }
         for (uint32_t i = 0; i < nconst; i++) {
             Value bv = tabGet(constsT, num((double)i + 1));
             if (!isKind(bv, O_STR) || ((Str *)asObj(bv))->len != 8) {
-                free(snap); free(off); free(consts);
+                free(snap); free(off); free(exitOff); free(sides); free(consts);
                 fail("trace: install: bad consts64");
             }
             Str *s = (Str *)asObj(bv);
@@ -371,11 +537,41 @@ NAT(nativeTraceInstall) {
         }
     }
     uint32_t *exits = nexit ? calloc(nexit, sizeof *exits) : NULL;
-    if (nexit && !exits) { free(snap); free(off); free(consts); return 0; }
+    if (nexit && !exits) {
+        free(snap); free(off); free(exitOff); free(sides); free(consts);
+        return 0;
+    }
+
+    // Code pages last: this is the only allocation that can flush the arena,
+    // which would free a LINK target or a side-trace parent.
+    uint8_t *mem = mcAlloc(code->len);
+    if (!mem) {
+        traceFlushAll();
+        mem = mcAlloc(code->len);
+        if (!mem) {
+            free(snap); free(off); free(exitOff); free(sides); free(consts); free(exits);
+            free(relocOff); free(relocNo);
+            return 0;
+        }
+    }
+    if (isSide && !G.traces[sideParent].used) {
+        free(relocOff); free(relocNo);
+        free(snap); free(off); free(exitOff); free(sides); free(consts); free(exits);
+        return 0;
+    }
+    for (uint32_t i = 0; i < nreloc; i++) {
+        if ((int32_t)relocNo[i] >= 0 && !G.traces[relocNo[i]].used) {
+            free(relocOff); free(relocNo);
+            free(snap); free(off); free(exitOff); free(sides);
+            free(consts); free(exits);
+            return 0;
+        }
+    }
+    memcpy(mem, code->data, code->len);
 
     if (G.jitlog >= 2)
-        fprintf(stderr, "---- TRACE code %u bytes, %u snaps, %u consts\n",
-                code->len, nexit, nconst);
+        fprintf(stderr, "---- TRACE code %u bytes, %u snaps, %u consts%s\n",
+                code->len, nexit, nconst, isSide ? " (side)" : "");
     if (G.jitlog >= 3)
         for (uint32_t i = 0; i < nwords; i++)
             fprintf(stderr, "  snap[%u] = %u\n", i, snap[i]);
@@ -391,10 +587,38 @@ NAT(nativeTraceInstall) {
     t->nsnap = nexit;
     t->nexit = nexit;
     t->exits = exits;
+    t->exitOff = exitOff;
+    t->sides = sides;
+    t->entryOff = isNum(entryV) ? (uint32_t)asNum(entryV) : 0;
+    t->ssize = isNum(ssizeV) ? (uint32_t)asNum(ssizeV) : 0;
     t->nconst = nconst;
     t->consts = consts;
+    t->isSide = (uint8_t)isSide;
+    t->parent = sideParent;
+    t->pexit = sideExit;
     t->used = 1;
-    p->code[pci] = (uint32_t)jop | (t->origIns & 0x0000FF00u) | (no << 16);
+    for (uint32_t i = 0; i < nreloc; i++) {
+        int32_t rno = (int32_t)relocNo[i];
+        uint64_t a;
+        if (rno < 0) {
+            a = (uint64_t)no;  // this side trace's number
+        } else {
+            a = (uint64_t)(uintptr_t)G.traces[rno].mcode;
+            G.traces[rno].nlinkers++;
+        }
+        memcpy(mem + relocOff[i], &a, 8);
+    }
+    free(relocOff); free(relocNo);
+    if (!mcSeal(mem, code->len)) return 0;
+    if (isSide) {
+        Trace *pt = &G.traces[sideParent];
+        if (!mcPatchJump(pt->mcode + pt->exitOff[sideExit], mem)) return 0;
+        pt->sides[sideExit] = no;
+        if (G.jitlog)
+            fprintf(stderr, "side link %u/%u -> %u\n", sideParent, sideExit, no);
+    } else {
+        p->code[pci] = (uint32_t)jop | (t->origIns & 0x0000FF00u) | (no << 16);
+    }
     lastInstalled = (int)no;
     RET(0, num((double)no));
     return 1;
@@ -402,40 +626,36 @@ NAT(nativeTraceInstall) {
 
 // --- trace entry and exit --------------------------------------------------
 
+static int recorderCall(Value fn, Value *args, int nargs, Value *res, int nres);
+static void traceStartSide(uint32_t parent, uint32_t exitno);
+
+// True while an exit is still warming towards LJ_HOTEXIT: dropping the trace
+// now would throw away the side-trace opportunity the counter is building.
+static bool traceWantsSides(Trace *t) {
+    if (!t->sides) return false;
+    uint32_t half = hotexit / 2 ? hotexit / 2 : 1;
+    for (uint32_t i = 0; i < t->nexit; i++)
+        if (t->sides[i] == 0 && t->exits[i] >= half) return true;
+    return false;
+}
+
 // Give up on a trace that almost always exits immediately: entering it costs
 // more than the interpreter iteration it replaces.  Only called with no trace
-// on the C stack; the machine code stays in the arena until a flush.
+// on the C stack; the machine code stays in the arena until a flush.  A trace
+// other traces LINK into is never dropped: their tail-jumps would land in a
+// Trace record that no longer describes the code.
 static void traceUninstall(uint32_t no) {
     Trace *t = &G.traces[no];
-    if (!t->used) return;
+    if (!t->used || t->nlinkers) return;
     t->proto->code[t->pc] = t->origIns;
     G.hotcount[((uintptr_t)(t->proto->code + t->pc + 1) >> 2) & 63] = 0xFFFFu;
     free(t->snap);
     free(t->snapOff);
     free(t->exits);
+    free(t->exitOff);
+    free(t->sides);
     free(t->consts);
     memset(t, 0, sizeof *t);
-}
-
-uint32_t traceEnter(uint32_t traceno, Value *base) {
-    if (traceno == 0 || traceno >= LJ_MAXTRACE || !G.traces[traceno].used)
-        fail("trace: bad trace number");
-    uint32_t prev = G.curTrace;
-    Trace *t = &G.traces[traceno];
-    uint32_t (*fn)(Value *) = (uint32_t (*)(Value *))(void *)t->mcode;
-    G.curTrace = traceno;
-    G.traceDepth++;
-    t->entries++;
-    uint32_t exitno = fn(base);
-    t->exitsTotal++;
-    G.traceDepth--;
-    G.curTrace = prev;
-    // A trace that exits on (nearly) every entry is a net loss; the plan's
-    // side traces are Phase 3, so fall back to the interpreter for this loop.
-    if (G.traceDepth == 0 && t->entries >= 16
-        && (uint64_t)t->exitsTotal * 4 >= (uint64_t)t->entries * 3)
-        traceUninstall(traceno);
-    return exitno;
 }
 
 static Value decodeEntry(const Trace *t, const ExitState *st, uint32_t word) {
@@ -470,10 +690,11 @@ static Value decodeEntry(const Trace *t, const ExitState *st, uint32_t word) {
     }
 }
 
-// Called from the trace's common exit stub with the trace frame still live.
-uint32_t traceExit(ExitState *st) {
-    uint32_t no = G.curTrace, exitno = st->exitno;
-    Trace *t = &G.traces[no];
+// Restore the Lua stack and frame from the snapshot of the exit in `st`.
+// Called with the trace frame still live (its spill slots are readable), from
+// the common exit stub or from the exit-to-side stub.
+static uint32_t restoreExit(uint32_t no, Trace *t, ExitState *st) {
+    uint32_t exitno = st->exitno;
     if (!t->used || exitno >= t->nsnap) fail("trace: bad exit");
     const uint32_t *snap = t->snap + t->snapOff[exitno];
     uint32_t pcIndex = snap[0], nframes = snap[1], nent = snap[2];
@@ -485,9 +706,6 @@ uint32_t traceExit(ExitState *st) {
         base[word >> 16] = decodeEntry(t, st, word);
     }
     Frame *fr = G.frame;
-    // One frame: the snapshot's frame entry names the instruction the
-    // interpreter executes next (same index as the snapshot pc).
-    if (nframes == 1) pcIndex = snap[3 + 1];
     if (G.jitlog >= 3) {
         fprintf(stderr, "trace %u exit %u: off %u pc %u nf %u ne %u\n", no,
                 exitno, t->snapOff[exitno], pcIndex, nframes, nent);
@@ -497,14 +715,142 @@ uint32_t traceExit(ExitState *st) {
                     (unsigned long long)base[word >> 16], asNum(base[word >> 16]));
         }
     }
+    // One frame: the snapshot's frame entry names the instruction the
+    // interpreter executes next (same index as the snapshot pc).
+    if (nframes == 1) pcIndex = snap[3 + 1];
     fr->base = base;
     fr->pc = (uint32_t *)fr->cl->p->code + pcIndex;
     fr->end = base + fr->cl->p->framesize;
     fr->hb = (uintptr_t)fr->cl->p->hint - (uintptr_t)fr->cl->p->code - 4;
     G.top = fr->end;
+    return exitno;
+}
+
+// Called from a trace's common exit stub with the trace frame still live.
+uint32_t traceExit(ExitState *st) {
+    uint32_t no = G.curTrace;
+    Trace *t = &G.traces[no];
+    uint32_t exitno = restoreExit(no, t, st);
     t->exits[exitno]++;
+    pendingParent = pendingExit = 0;
+    // First time this exit is hot: the interpreter records a side trace from
+    // the restored pc once the trace has returned (see traceEnter).
+    if (!t->isSide && t->sides && exitno < t->nexit && t->sides[exitno] == 0
+        && t->exits[exitno] == hotexit) {
+        pendingParent = no;
+        pendingExit = exitno;
+    }
     if (G.jitlog)
         fprintf(stderr, "trace %u exit %u\n", no, exitno);
+    return exitno;
+}
+
+// Called from the per-exit stub of a trace whose exit was patched to a side
+// trace: restore the parent's snapshot into the Lua stack, make the side trace
+// current and return its entry address.  The stub then unwinds the parent
+// frame and tail-jumps there with rdi = BASE (the restored stack base).
+uint64_t traceExitToSide(ExitState *st) {
+    uint32_t no = G.curTrace, exitno = st->exitno;
+    Trace *t = &G.traces[no];
+    if (!t->used || !t->sides || exitno >= t->nexit || !t->sides[exitno])
+        fail("trace: no side trace");
+    uint32_t side = t->sides[exitno];
+    restoreExit(no, t, st);
+    t->exits[exitno]++;
+    Trace *s = &G.traces[side];
+    s->entries++;
+    G.curTrace = side;
+    if (G.jitlog)
+        fprintf(stderr, "trace %u exit %u -> side %u\n", no, exitno, side);
+    return (uint64_t)(uintptr_t)(s->mcode + s->entryOff);
+}
+
+// The interpreter is back at the restored pc of a hot exit: record a side
+// trace from there.  Recording runs the real handlers, so the session observes
+// the same state the compiled trace would have seen from this exit.
+static void traceStartSide(uint32_t parent, uint32_t exitno) {
+    if (!G.jitOn || G.jitPaused || G.recording || G.inRecorder) return;
+    if (parent == 0 || parent >= LJ_MAXTRACE) return;
+    Trace *pt = &G.traces[parent];
+    if (!pt->used || pt->isSide || !pt->sides || exitno >= pt->nexit) return;
+    if (pt->sides[exitno] != 0) return;
+    Frame *fr = G.frame;
+    if (!fr || !fr->cl) return;
+    Proto *p = fr->cl->p;
+    if (fr->pc < p->code) return;
+    uint32_t pci = (uint32_t)(fr->pc - p->code);
+    if (pci >= p->ncode) return;
+    loadTraceBundle();
+    if (isNil(G.traceFn) || !isKind(G.traceFn, O_TAB)) return;
+    Value sidefn = tabGetRaw((Table *)asObj(G.traceFn), str("side"));
+    if (isNil(sidefn)) return;
+    Value *savedTop = G.top;
+    G.top = fr->base + p->framesize;
+    recFrame = fr;
+    Value args[4] = { obj(fr->cl), num((double)parent), num((double)exitno),
+                      num((double)pci) };
+    Value res[3];
+    G.inRecorder = 1;
+    recorderCall(sidefn, args, 4, res, 3);
+    G.inRecorder = 0;
+    G.top = savedTop;
+    recFrame = NULL;
+    if (!isFalsy(res[0])) {
+        // One attempt per exit: the sentinel means "tried", so a failed
+        // recording neither retries forever nor blocks the drop heuristic.
+        pt->sides[exitno] = 0xFFFFFFFFu;
+        curSideParent = parent;
+        curSideExit = exitno;
+        G.recording = 1;
+        if (G.jitlog) {
+            Proto *p2 = fr->cl->p;
+            Str *name = p2->name;
+            uint32_t line = (p2->lines && pci < p2->ncode) ? p2->lines[pci] : 0;
+            fprintf(stderr, "side start %u/%u %.*s:%u\n", parent, exitno,
+                    name ? (int)name->len : 1, name ? name->data : "?", line);
+        }
+        return;
+    }
+    if (G.jitlog) {
+        Proto *p2 = fr->cl->p;
+        Str *name = p2->name;
+        uint32_t line = (p2->lines && pci < p2->ncode) ? p2->lines[pci] : 0;
+        if (isKind(res[2], O_STR)) {
+            Str *s = (Str *)asObj(res[2]);
+            fprintf(stderr, "side abort %u/%u %.*s at %.*s:%u\n", parent,
+                    exitno, (int)s->len, s->data, name ? (int)name->len : 1,
+                    name ? name->data : "?", line);
+        } else {
+            fprintf(stderr, "side abort %u/%u %.*s:%u\n", parent, exitno,
+                    name ? (int)name->len : 1, name ? name->data : "?", line);
+        }
+    }
+}
+
+uint32_t traceEnter(uint32_t traceno, Value *base) {
+    if (traceno == 0 || traceno >= LJ_MAXTRACE || !G.traces[traceno].used)
+        fail("trace: bad trace number");
+    uint32_t prev = G.curTrace;
+    Trace *t = &G.traces[traceno];
+    uint32_t (*fn)(Value *) = (uint32_t (*)(Value *))(void *)t->mcode;
+    G.curTrace = traceno;
+    G.traceDepth++;
+    t->entries++;
+    uint32_t exitno = fn(base);
+    // A LINK may have made another trace the one that actually exited.
+    uint32_t fin = G.curTrace;
+    if (fin < LJ_MAXTRACE && G.traces[fin].used) G.traces[fin].exitsTotal++;
+    G.traceDepth--;
+    G.curTrace = prev;
+    uint32_t pp = pendingParent, pe = pendingExit;
+    pendingParent = pendingExit = 0;
+    if (pp) traceStartSide(pp, pe);
+    // A trace that exits on (nearly) every entry is a net loss.  Do not drop
+    // one a side trace is about to be recorded for.
+    if (!G.recording && G.traceDepth == 0 && !t->isSide && t->entries >= 16
+        && !traceWantsSides(t)
+        && (uint64_t)t->exitsTotal * 4 >= (uint64_t)t->entries * 3)
+        traceUninstall(traceno);
     return exitno;
 }
 
@@ -516,7 +862,8 @@ void traceFlushAll(void) {
         Trace *t = &G.traces[i];
         if (!t->used) continue;
         t->proto->code[t->pc] = t->origIns;
-        free(t->snap); free(t->snapOff); free(t->exits); free(t->consts);
+        free(t->snap); free(t->snapOff); free(t->exits);
+        free(t->exitOff); free(t->sides); free(t->consts);
         memset(t, 0, sizeof *t);
     }
     mcUsed = 0;  // pages are handed out (and re-protected) again by mcAlloc
@@ -611,9 +958,25 @@ int traceRecordIns(uint32_t pcIndex) {
         recFrame = NULL;
         if (G.jitlog) {
             Proto *p = fr->cl->p;
-            if (code == 1) {
-                Str *name = p->name;
-                uint32_t line = (p->lines && pcIndex < p->ncode) ? p->lines[pcIndex] : 0;
+            Str *name = p->name;
+            uint32_t line = (p->lines && pcIndex < p->ncode) ? p->lines[pcIndex] : 0;
+            if (curSideParent) {
+                if (code == 1) {
+                    fprintf(stderr, "side stop %d (%u/%u) %.*s:%u\n",
+                            lastInstalled, curSideParent, curSideExit,
+                            name ? (int)name->len : 1, name ? name->data : "?", line);
+                } else if (n >= 2 && isKind(res[1], O_STR)) {
+                    Str *s = (Str *)asObj(res[1]);
+                    fprintf(stderr, "side abort %u/%u %.*s at %.*s:%u\n",
+                            curSideParent, curSideExit, (int)s->len, s->data,
+                            name ? (int)name->len : 1, name ? name->data : "?", line);
+                } else {
+                    fprintf(stderr, "side abort %u/%u %.*s:%u\n", curSideParent,
+                            curSideExit, name ? (int)name->len : 1,
+                            name ? name->data : "?", line);
+                }
+                curSideParent = curSideExit = 0;
+            } else if (code == 1) {
                 fprintf(stderr, "trace stop %d %.*s:%u\n", lastInstalled,
                         name ? (int)name->len : 1, name ? name->data : "?", line);
             } else if (n >= 2 && isKind(res[1], O_STR)) {
@@ -621,6 +984,8 @@ int traceRecordIns(uint32_t pcIndex) {
             } else {
                 logProto("trace abort", p, pcIndex);
             }
+        } else {
+            curSideParent = curSideExit = 0;
         }
     }
     return code;
@@ -644,6 +1009,8 @@ Value traceVmTable(void) {
     NATIVE("layout", nativeTraceLayout);
     NATIVE("ctx", nativeTraceCtx);
     NATIVE("install", nativeTraceInstall);
+    NATIVE("traceinfo", nativeTraceInfo);
+    NATIVE("exitsnap", nativeTraceExitSnap);
 #undef NATIVE
     tabSet(t, str("globals"), G.globals);
     tabSet(t, str("jitlog"), num((double)G.jitlog));
@@ -652,6 +1019,12 @@ Value traceVmTable(void) {
 
 void traceInit(void) {
     size_t i;
+    const char *he = getenv("LJ_HOTEXIT");
+    if (he) {
+        long v = strtol(he, NULL, 10);
+        if (v >= 1 && v <= 1000000) hotexit = (uint32_t)v;
+    }
+    pendingParent = pendingExit = 0;
     for (i = 0; i < sizeof G.hotcount / sizeof G.hotcount[0]; i++)
         G.hotcount[i] = G.jitOn ? G.hotloop : 0xFFFFu;
     G.traceFn = NIL;

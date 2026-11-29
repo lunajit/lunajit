@@ -101,6 +101,9 @@ local vm -- the private native table (set by lj.trace.init)
 local finish -- the backend hook: finish(J, info) -> true | nil, reason
 local S -- the active session, or nil
 local aborts = setmetatable({}, { __mode = "k" }) -- fn -> { [loopPc] = count }
+-- Side-trace aborts per function, keyed "<parent pc>/<exitno>" so a hot exit
+-- is not retried forever after the recorder gives up on it.
+local sideAborts = setmetatable({}, { __mode = "k" })
 local MAX_ABORTS = 4
 local BIG_BACKOFF = 0xFFFF
 
@@ -431,6 +434,30 @@ local function recordNot(s, a, d)
 	writeSlot(s, a, J:kpri(truthy and T.FALSE or T.TRUE))
 end
 
+--- Numeric-for entry (FORI).  Not this trace's own loop op (that is the FORL
+--- at the end of the body), but recording it lets a path trace record a nested
+--- loop's setup, run its first body iteration and link into the compiled inner
+--- trace at the JFORL.  The entry test becomes a guard whose exit re-runs the
+--- FORI instruction, so an empty range falls back to the interpreter.
+local function recordFori(s, ins, a, b, c, d)
+	local J = s.J
+	local pc = s.pci
+	local stepv = vm.slot(a + 2)
+	if type(stepv) ~= "number" or stepv == 0 or stepv ~= stepv then
+		fail("forstep")
+	end
+	local idx = numSlot(s, a)
+	local limit = numSlot(s, a + 1)
+	local step = numSlot(s, a + 2)
+	guard(s, pc, stepv > 0 and "GT" or "LT", T.NUM + GUARD, step, J:knum(0))
+	guard(s, pc, stepv > 0 and "LE" or "GE", T.NUM + GUARD, idx, limit)
+	writeSlot(s, a + 3, idx)
+end
+
+R.op.FORI = function(J, ins, a, b, c, d)
+	return recordFori(J, ins, a, b, c, d)
+end
+
 R.op.MOV = function(J, ins, a, b, c, d) return recordMove(J, a, d) end
 R.op.KGET = function(J, ins, a, b, c, d)
 	return recordK(J, ins, O.KGET, a, d)
@@ -446,20 +473,110 @@ R.op.KNIL = function(J, ins, a, b, c, d)
 end
 R.op.NOT = function(J, ins, a, b, c, d) return recordNot(J, a, d) end
 
+-- --------------------------------------------------------- side traces, links
+
+--- The unconditional-exit ending: the trace always resumes the interpreter at
+--- `pc` with the current slot state (a return below the start frame).
+local function endExit(s, pc)
+	local sn = snapFor(s, pc)
+	s.J:emit("EXIT", T.NIL, sn, 0)
+	s.ended = "exit"
+	return 1
+end
+
+--- Store the final slot state and tail-jump to trace `target`'s entry.
+local function endLink(s, target)
+	local sn = snapFor(s, s.pci)
+	s.J:emit("LINK", T.NIL, target, sn)
+	s.ended = "link"
+	return 1
+end
+
+--- Record a patched loop op (JFORL/JLOOP/JITERL): its own semantics, exactly
+--- as the interpreter's J-handler runs them, then a link into its trace.  The
+--- loop is a *different* loop from the session's own, so its FOR values are
+--- read as generic numbers: the session's narrowed FOR refs belong to its own
+--- loop op and must not be reused here.  When the loop is leaving, the trace
+--- ends with an unconditional exit at the instruction after the loop op.
+local function linkLoop(s, pci, ins, op)
+	local target = dOf(ins)
+	local used = vm.traceinfo(target)
+	if not used then fail("link") end
+	local J = s.J
+	if op == O.JFORL then
+		local a = aOf(ins)
+		local stepv = vm.slot(a + 2)
+		if type(stepv) ~= "number" or stepv == 0 or stepv ~= stepv then
+			fail("forstep")
+		end
+		local idx, limit, step =
+			numSlot(s, a), numSlot(s, a + 1), numSlot(s, a + 2)
+		local newIdx = emit(s, "ADD", T.NUM, idx, step)
+		if not newIdx then fail("arith") end
+		R.setslot(s, a, newIdx)
+		local ge = stepv > 0 and "LE" or "GE"
+		local g = fold(J, ge, T.NUM + GUARD, newIdx, limit)
+		if g == fold.FAIL then return endExit(s, pci + 1) end
+		if g ~= fold.DROP then attach(s, g, OP[ge], pci + 1) end
+		R.setslot(s, a + 3, newIdx)
+		return endLink(s, target)
+	elseif op == O.JITERL then
+		local a = aOf(ins)
+		local v = R.getslot(s, a)
+		if basetype(J.t[v]) == T.NIL then return endExit(s, pci + 1) end
+		if not isPriType(J.t[v]) then R.setslot(s, a - 1, v) end
+		return endLink(s, target)
+	else -- JLOOP: the marker has no semantics of its own
+		return endLink(s, target)
+	end
+end
+
 -- ---------------------------------------------------------------- driver
 
 --- Record one instruction.  Returns 0 to continue or 1 when the trace closed.
 local function record(s, pci)
 	s.pci = pci
+	if s.side then
+		-- A side trace runs from the parent's exit pc back to a compiled loop
+		-- op (link) or a return.  Reaching its own start pc means it closed a
+		-- loop of its own; that looping shape is not supported yet.
+		if s.nrec > 0 and pci == s.startPc then fail("sideloop") end
+		s.nrec = s.nrec + 1
+		local ins = vm.ins(s.fn, pci)
+		local op = opOf(ins)
+		if op >= O.JFORL and op <= O.JITERL then
+			return linkLoop(s, pci, ins, op)
+		end
+		local name = opName(op)
+		if op == O.RET or op == O.RET0 or op == O.RET1 then
+			-- Nothing inlines calls today, so any return leaves the frame the
+			-- side trace started in: always exit so the interpreter returns.
+			return endExit(s, pci)
+		end
+		local h = R.op[name]
+		if h then
+			return h(s, ins, aOf(ins), bOf(ins), cOf(ins), dOf(ins))
+		end
+		if name == "FORI" or name == "FORL" or name == "LOOP" or name == "ITERL"
+			or name == "ISNEXT" then
+			fail("innerloop")
+		end
+		fail(name)
+	end
 	if pci == s.loopPc then
 		local close = R.close[s.loopName]
 		if not close then fail("notloop") end
 		return close(s, pci, vm.ins(s.fn, pci))
 	end
-	if pci < s.lo or pci > s.hi then fail("loop-left") end
 
 	local ins = vm.ins(s.fn, pci)
 	local op = opOf(ins)
+	-- A nested loop that is already compiled: stop and link into it instead
+	-- of aborting, so the inner loop runs compiled from here on.
+	if op >= O.JFORL and op <= O.JITERL then
+		return linkLoop(s, pci, ins, op)
+	end
+	if pci < s.lo or pci > s.hi then fail("loop-left") end
 	local name = opName(op)
 
 	local h = R.op[name]
@@ -571,6 +688,79 @@ local function setup(fn, loopPc)
 	return true
 end
 
+--- Create a side-trace session.  It starts at the parent exit's snapshot pc
+--- with the Lua stack already restored, records linearly, and stops at the
+--- first compiled loop op (LINK), its own start pc (sideloop, unsupported) or
+--- a return (unconditional EXIT).
+local function setupSide(fn, parent, exitno, startPc, psize, psnap)
+	local _, framesize, _, ncode = vm.pinfo(fn)
+	if startPc < 0 or startPc >= ncode then fail("badpc") end
+	local J = IR.new()
+	J.snap = {}
+	J.helper = {}
+	J.keep = {}
+	J.sideInfo = { parent = parent, exit = exitno, psize = psize or 0,
+		psnap = psnap }
+	local s = {
+		J = J, vm = vm, fn = fn, side = true,
+		sideParent = parent, sideExit = exitno,
+		startPc = startPc, entryPc = startPc, loopPc = startPc,
+		loopName = nil, lo = 0, hi = ncode - 1,
+		framesize = framesize, slots = {}, written = {}, intSlots = {},
+		hoist = {}, uvrefs = {}, dirty = true, snapPc = -1, snap = nil,
+		pci = startPc, nrec = 0, aborts = {}, assigned = {},
+	}
+	s.cloRef = kgc(s, fn, T.FUNC)
+	s.api = {
+		emit = emit,
+		guard = guard,
+		numSlot = numSlot,
+		fail = fail,
+		sloadInt = function(ss, key) return sloadAt(ss, key, T.INT, true) end,
+	}
+	S = s
+	return true
+end
+
+--- TRACE.startSide(fn, parent, exitno, startPc) -> true | false, backoff, why
+function M.startSide(fn, parent, exitno, startPc)
+	if S then return false, nil, "busy" end
+	local used, ppc, pside, _, psize = vm.traceinfo(parent)
+	if not used or pside then return false, nil, "sideparent" end
+	-- The fast exit stub can store the parent's snapshot slots from their live
+	-- locations without a C call; the C path remains for anything else.
+	local psnap = vm.exitsnap(parent, exitno)
+	if psnap and not pcall(function()
+		for _, e in ipairs(psnap) do
+			if e.kind < 0 or e.kind > 7 then error("kind") end
+		end
+	end) then
+		psnap = nil
+	end
+	local key = tostring(ppc) .. "/" .. tostring(exitno)
+	local counts = sideAborts[fn]
+	if not counts then
+		counts = {}
+		sideAborts[fn] = counts
+	end
+	if (counts[key] or 0) >= MAX_ABORTS then
+		return false, BIG_BACKOFF, "blacklisted"
+	end
+	local ok, res = pcall(setupSide, fn, parent, exitno, startPc, psize, psnap)
+	if ok then
+		S.sideKey = key
+		return true
+	end
+	if type(res) == "table" and res.traceAbort then
+		counts[key] = (counts[key] or 0) + 1
+		if counts[key] >= MAX_ABORTS then
+			return false, BIG_BACKOFF, res.traceAbort
+		end
+		return false, nil, res.traceAbort
+	end
+	error(res, 0)
+end
+
 --- TRACE.start(fn, loopPc) -> true | false, backoff, reason
 function M.start(fn, loopPc)
 	if S then return false, BIG_BACKOFF end
@@ -597,6 +787,48 @@ function M.start(fn, loopPc)
 	error(res, 0)
 end
 
+--- Count one failure of session `s`.  Side traces are also counted per hot
+--- exit so a parent does not retry a path the recorder cannot handle.
+local function sessionAbort(s, why)
+	s.aborts[s.loopPc] = (s.aborts[s.loopPc] or 0) + 1
+	if s.side and s.sideKey then
+		local counts = sideAborts[s.fn]
+		if not counts then
+			counts = {}
+			sideAborts[s.fn] = counts
+		end
+		counts[s.sideKey] = (counts[s.sideKey] or 0) + 1
+	end
+	return 2, "nyi:" .. tostring(why)
+end
+
+--- DCE, assemble and install a closed session.  `withLoopOpt` runs the
+--- copy-substitution loop pass first (root loop traces only).
+local function install(s, withLoopOpt)
+	if withLoopOpt then
+		local okl, lres, lwhy = pcall(loopopt.run, s.J, s)
+		if not okl then error(lres, 0) end
+		if not lres then return sessionAbort(s, lwhy) end
+	end
+	if not finish then return 2, "nyi:backend" end
+	local okf, done, why = pcall(finish, s.J, {
+		fn = s.fn,
+		loopPc = s.side and s.startPc or s.loopPc,
+		entryPc = s.entryPc,
+		nsnap = #s.J.snaps, nins = s.J.nins - REF_BIAS,
+		side = s.side and { parent = s.sideParent, exit = s.sideExit }
+			or nil,
+	})
+	if not okf then
+		if type(done) == "table" and done.traceAbort then
+			return sessionAbort(s, done.traceAbort)
+		end
+		error(done, 0)
+	end
+	if not done then return sessionAbort(s, why or "install") end
+	return 1
+end
+
 --- TRACE.ins(pcIndex) -> 0 continue | 1 stop | 2, reason abort
 function M.ins(pci)
 	local s = S
@@ -608,39 +840,27 @@ function M.ins(pci)
 	local ok, res = pcall(record, s, pci)
 	if not ok then
 		S = nil
-		s.aborts[s.loopPc] = (s.aborts[s.loopPc] or 0) + 1
 		if type(res) == "table" and res.traceAbort then
-			return 2, "nyi:" .. res.traceAbort
+			return sessionAbort(s, res.traceAbort)
 		end
 		error(res, 0)
 	end
 	if res == nil or res == 0 then return 0 end
-	-- The trace closed: loop-optimize it (copy-substitution, PHIs), then hand
-	-- the finished IR to the backend.
 	S = nil
-	local okl, lres, lwhy = pcall(loopopt.run, s.J, s)
-	if not okl then error(lres, 0) end
-	if not lres then
-		s.aborts[s.loopPc] = (s.aborts[s.loopPc] or 0) + 1
-		return 2, "nyi:" .. tostring(lwhy)
+	-- A trace that ends with an unconditional exit would add a transfer and
+	-- still run the interpreter: never install one (a side trace would cost
+	-- two C transfers per parent exit).
+	if s.ended == "exit" then return sessionAbort(s, "endexit") end
+	if s.side then
+		if s.ended ~= "link" then return sessionAbort(s, "sideret") end
+		return install(s, false)
 	end
-	if not finish then return 2, "nyi:backend" end
-	local okf, done, why = pcall(finish, s.J, {
-		fn = s.fn, loopPc = s.loopPc, entryPc = s.entryPc,
-		nsnap = #s.J.snaps, nins = s.J.nins - REF_BIAS,
-	})
-	if not okf then
-		if type(done) == "table" and done.traceAbort then
-			s.aborts[s.loopPc] = (s.aborts[s.loopPc] or 0) + 1
-			return 2, "nyi:" .. done.traceAbort
-		end
-		error(done, 0)
-	end
-	if not done then
-		s.aborts[s.loopPc] = (s.aborts[s.loopPc] or 0) + 1
-		return 2, "nyi:" .. tostring(why)
-	end
-	return 1
+	-- A root trace that ran into an already-compiled nested loop is a straight
+	-- path (it stopped before its own loop op): no loop optimization.
+	if s.ended == "link" then return install(s, false) end
+	-- The trace closed at its own loop op: loop-optimize it
+	-- (copy-substitution, PHIs), then hand the finished IR to the backend.
+	return install(s, true)
 end
 
 --- Called once by lj.trace.init with the private vm table and the backend.
@@ -654,6 +874,7 @@ end
 function M.reset()
 	S = nil
 	aborts = setmetatable({}, { __mode = "k" })
+	sideAborts = setmetatable({}, { __mode = "k" })
 end
 
 return M

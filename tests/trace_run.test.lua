@@ -41,12 +41,25 @@ local function assertTraced(stderr, src)
 end
 
 --- One case: identical output, and a traced run when `compiling` is true.
-local function case(name, src, compiling)
+--- `check` (optional) inspects the event log for a feature the case exercises.
+local function case(name, src, compiling, check)
 	test.it(name, function()
 		local jitOut, jitLog = runJit(src)
 		test.equal(jitOut, runOff(src))
 		if compiling then assertTraced(jitLog, src) end
+		if check then check(jitLog, src) end
 	end)
+end
+
+--- A hot exit recorded a side trace and the parent exit was patched into it.
+local function assertSide(stderr, src)
+	if not stderr:find("side start ") then
+		error("no side trace was recorded for:\n" .. src .. "\nlog:\n" .. stderr)
+	end
+	if not stderr:find("side link ") then
+		error("no parent exit was patched to a side trace for:\n" .. src
+			.. "\nlog:\n" .. stderr)
+	end
 end
 
 -- ---------------------------------------------------------------- cases
@@ -187,3 +200,91 @@ local acc = 0
 for i = 1, 20 do acc = acc + math.floor(i / 2) end
 print(acc)
 ]], false)
+
+case("branchy loop records and enters side traces", [[
+local s, t = 0, 0
+for i = 1, 20000 do
+  if i % 2 == 0 then s = s + i else t = t + 1 end
+end
+print(s, t)
+]], true, assertSide)
+
+case("side trace ending at a loop op links back through the Lua stack", [[
+-- The alternating branch means every transfer crosses the same parent exit;
+-- a mis-unwound mcode frame would corrupt the stack within a few hundred
+-- iterations.
+local a, b = 0, 0
+for i = 1, 50000 do
+  if i % 3 == 0 then a = a + i elseif i % 3 == 1 then b = b + i end
+end
+print(a, b)
+]], true, assertSide)
+
+case("a hot outer loop links into the compiled inner loop", [[
+local s = 0
+for i = 1, 40 do
+  for j = 1, 40 do s = s + j end
+end
+print(s)
+]], true, function(log, src)
+  if log:find("nyi:innerloop", 1, true) then
+    error("the outer trace aborted on the inner loop instead of linking:\n"
+      .. src .. "\nlog:\n" .. log)
+  end
+  local traces = 0
+  for _ in log:gmatch("trace stop %d+ %-:") do traces = traces + 1 end
+  if traces < 2 then
+    error("expected an inner trace and a link path trace, got:\n" .. log)
+  end
+end)
+
+case("side trace restores table and string slots from live registers", [[
+local t = {x = 0, y = 0}
+local s = 0
+local str = "xyz"
+for i = 1, 20000 do
+  t.x = t.x + 1
+  if i % 2 == 0 then
+    t.y = t.y + i
+    s = s + #str
+  else
+    s = s + 1
+  end
+end
+print(t.x, t.y, s)
+]], true, assertSide)
+
+test.it("LJ_HOTEXIT sets how hot an exit must be for a side trace", function()
+  local src = [[
+local s, t = 0, 0
+for i = 1, 5000 do
+  if i % 2 == 0 then s = s + i else t = t + 1 end
+end
+print(s, t)
+]]
+  local base = { LJ_JIT = "1", LJ_HOTLOOP = "1", LJ_JITLOG = "1" }
+  local function logWith(hotexit)
+    local env = {}
+    for k, v in pairs(base) do env[k] = v end
+    env.LJ_HOTEXIT = hotexit
+    local code, _, stderr = vm.run(src, env)
+    test.equal(code, 0)
+    return stderr
+  end
+  local hot = logWith("1")
+  test.truthy(hot:find("side start ", 1, true), hot)
+  local cold = logWith("1000000")
+  test.equal(cold:find("side start ", 1, true), nil, cold)
+end)
+
+case("return from inside a hot loop exits a side trace cleanly", [[
+local function f(n)
+  local s = 0
+  for i = 1, n do
+    if i == 60 then return s, i end
+    s = s + i
+  end
+  return s, n
+end
+print(f(100000))
+]], true)

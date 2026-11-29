@@ -32,7 +32,7 @@ return function(vm)
 		if not asm then return nil, "nyi:backend" end
 		local out, why = asm.assemble(J, ctx)
 		if not out then return nil, why or "asm" end
-		local no = vm.install(info.fn, info.loopPc, out)
+		local no = vm.install(info.fn, info.loopPc, out, info.side)
 		if type(no) ~= "number" or no <= 0 then return nil, "install" end
 		if vm.jitlog >= 2 then
 			io.stderr:write(string.format(
@@ -43,5 +43,8 @@ return function(vm)
 	end
 
 	record.init(vm, finish)
-	return { start = record.start, ins = record.ins, reset = record.reset }
+	return {
+		start = record.start, ins = record.ins, reset = record.reset,
+		side = record.startSide,
+	}
 end
