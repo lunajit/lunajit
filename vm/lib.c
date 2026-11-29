@@ -343,104 +343,93 @@ static int scanItem(const uint8_t *d, uint32_t len, uint32_t from, int quant,
         pos++;
     }
 }
-static int scanMode(const char *m, uint32_t len) {
-    static const char *const names[] = {
-        "plain", "run", "pos", "str", "gmatch", "gsubitem", "gsubliteral"
-    };
-    for (int i = 0; i < 7; i++)
-        if (strlen(names[i]) == len && memcmp(m, names[i], len) == 0) return i;
-    return -1;
+// The stdlib's one scanner entry.  Modes (a number, not a name: a mode string
+// costs more than the scan of a short subject):
+//   0 run at a position        1 find item (positions)   2 match item (text)
+//   3 gmatch token             4 gsub one-byte item       5 gsub literal
+// Modes 0..4 read their class/quantifier parameters from one packed string:
+// { quantifier, negation, anchored, capture, first, last, ...more ranges },
+// built once by the Lua compiler.
+static uint32_t unpackScan(Str *scan, int *quant, int *neg, int *anchored,
+                           int *capture) {
+    if (scan->len < 4) fail("string._scan: bad scan parameters");
+    const uint8_t *h = (const uint8_t *)scan->data;
+    *quant = h[0];
+    *neg = h[1];
+    *anchored = h[2];
+    *capture = h[3];
+    return (scan->len - 4) / 2;
 }
 NAT(nativeStringScan) {
-    if (!isKind(ARG(0), O_STR)) fail("string._scan: a mode string expected");
-    Str *m = asObj(ARG(0));
-    int mode = scanMode(m->data, m->len);
-    if (mode == 4 && nargs == 6) {                       // gmatch token
-        Str *s = checkStr(ARG(1), "string.gmatch expects a string");
-        uint32_t from = (uint32_t)argNum(ARG(2), "string.gmatch expects a number");
-        int quant = (int)argNum(ARG(3), "string.gmatch expects a number");
-        int neg = (int)argNum(ARG(4), "string.gmatch expects a number");
-        Str *packed = checkStr(ARG(5), "string._scan expects ranges");
-        if (from < 1) from = 1;
-        if (from > s->len + 1) return 0;
-        uint32_t f, t;
-        if (!scanItem((const uint8_t *)s->data, s->len, from, quant, neg,
-                      (const uint8_t *)packed->data, packed->len / 2, 0, &f, &t))
-            return 0;
-        RET(0, newStr(s->data + f - 1, t >= f ? t - f + 1 : 0));
-        RET(1, num(t >= f ? (double)t + 1 : (double)f + 1));
-        return 2;
-    }
-    if (mode == 0 && nargs == 4) {                       // plain
-        Str *s = checkStr(ARG(1), "string.find expects a string");
-        Str *p = checkStr(ARG(2), "string.find expects a string");
-        double init = argNum(ARG(3), "string.find expects a number");
+    if (!isNum(ARG(0))) fail("string._scan: a numeric mode expected");
+    int mode = (int)asNum(ARG(0));
+    if ((mode == 0 || mode == 1 || mode == 2 || mode == 3) && nargs == 4) {
+        Str *s = checkStr(ARG(1), "string._scan expects a string");
+        double init = 1;
+        if (!isNil(ARG(2))) init = argNum(ARG(2), "string._scan expects a number");
+        Str *scan = checkStr(ARG(3), "string._scan expects ranges");
+        int quant, neg, anchored, capture;
+        uint32_t pairs = unpackScan(scan, &quant, &neg, &anchored, &capture);
+        const uint8_t *ranges = (const uint8_t *)scan->data + 4;
+        // init normalization lives here: the Lua caller passes it verbatim, so
+        // its hot path has no clamp to run.
+        if (init < 0) init = (double)s->len + init + 1;
         if (!(init >= 1)) init = 1;
-        if (!(init <= (double)s->len + 1)) return 0;
-        uint32_t i = (uint32_t)init;
-        if (!p->len) { RET(0, num(i)); RET(1, num((double)i - 1)); return 2; }
-        if (p->len > s->len - i + 1) return 0;
-        const char *base = s->data + i - 1;
-        const char *hit = findBytes(base, s->len - i + 1, p->data, p->len);
-        if (!hit) return 0;
-        double from = (double)i + (double)(hit - base);
-        RET(0, num(from));
-        RET(1, num(from + (double)p->len - 1));
-        return 2;
-    }
-    if (mode == 1 && nargs == 6) {                       // run at a position
-        Str *s = checkStr(ARG(1), "string._scan expects a string");
-        uint32_t from = (uint32_t)argNum(ARG(2), "string._scan expects a number");
-        int quant = (int)argNum(ARG(3), "string._scan expects a number");
-        int neg = (int)argNum(ARG(4), "string._scan expects a number");
-        Str *packed = checkStr(ARG(5), "string._scan expects ranges");
-        if (from < 1) from = 1;
-        uint32_t n = 0;
-        if (from <= s->len + 1)
-            n = runLength((const uint8_t *)s->data, s->len, from, quant, neg,
-                          (const uint8_t *)packed->data, packed->len / 2);
-        if (quant == 3 && n == 0) return 0;
-        RET(0, num(from));
-        RET(1, num((double)(from + n) - 1));
-        return 2;
-    }
-    if ((mode == 2 || mode == 3) && nargs == 7) {        // find position / text
-        Str *s = checkStr(ARG(1), "string._scan expects a string");
-        uint32_t from = (uint32_t)argNum(ARG(2), "string._scan expects a number");
-        int quant = (int)argNum(ARG(3), "string._scan expects a number");
-        int neg = (int)argNum(ARG(4), "string._scan expects a number");
-        Str *packed = checkStr(ARG(5), "string._scan expects ranges");
-        int anchored = (int)argNum(ARG(6), "string._scan expects a number");
-        if (from < 1) from = 1;
+        uint32_t from = (uint32_t)init;
+        if (mode == 0) {                                 // run at a position
+            uint32_t n = 0;
+            if (from <= s->len + 1)
+                n = runLength((const uint8_t *)s->data, s->len, from, quant, neg,
+                              ranges, pairs);
+            if (quant == 3 && n == 0) { RET(0, NIL); return 1; }
+            RET(0, num(from));
+            RET(1, num((double)(from + n) - 1));
+            return 2;
+        }
+        if (mode == 3 && from > s->len + 1) { RET(0, NIL); return 1; }
         uint32_t f, t;
-        if (!scanItem((const uint8_t *)s->data, s->len, from, quant, neg,
-                      (const uint8_t *)packed->data, packed->len / 2, anchored, &f, &t))
-            return 0;
-        if (mode == 3) {
-            RET(0, newStr(s->data + f - 1, t >= f ? t - f + 1 : 0));
+        if (!scanItem((const uint8_t *)s->data, s->len, from, quant, neg, ranges,
+                      pairs, mode == 3 ? 0 : anchored, &f, &t)) {
+            // One nil, not no values: the callers tail-return this.
+            RET(0, NIL);
             return 1;
         }
-        RET(0, num(f));
-        RET(1, num(t));
-        return 2;
+        if (mode == 1) {                                 // find positions
+            RET(0, num(f));
+            RET(1, num(t));
+            if (capture) {                               // the capture is the match
+                RET(2, newStr(s->data + f - 1, t >= f ? t - f + 1 : 0));
+                return 3;
+            }
+            return 2;
+        }
+        RET(0, newStr(s->data + f - 1, t >= f ? t - f + 1 : 0));
+        if (mode == 3) {                                 // next gmatch position
+            RET(1, num(t >= f ? (double)t + 1 : (double)f + 1));
+            return 2;
+        }
+        return 1;                                        // match text
     }
-    if (mode == 5 && nargs == 7) {                       // gsub, one byte item
+    if (mode == 4 && nargs == 5) {                       // gsub, one byte item
         Str *s = checkStr(ARG(1), "string.gsub expects a string");
         Str *rep = checkStr(ARG(2), "string.gsub expects a string");
-        Str *packed = checkStr(ARG(3), "string._scan expects ranges");
-        int neg = (int)argNum(ARG(4), "string._scan expects a number");
-        int anchored = (int)argNum(ARG(5), "string._scan expects a number");
-        double limit = argNum(ARG(6), "string.gsub expects a number");
+        Str *scan = checkStr(ARG(3), "string._scan expects ranges");
+        double limit = argNum(ARG(4), "string.gsub expects a number");
+        int quant, neg, anchored, capture;
+        uint32_t pairs = unpackScan(scan, &quant, &neg, &anchored, &capture);
+        (void)quant;
+        (void)capture;
+        const uint8_t *r = (const uint8_t *)scan->data + 4;
         if (limit == 0) { RET(0, obj(s)); RET(1, num(0)); return 2; }
-        const uint8_t *d = (const uint8_t *)s->data, *r = (const uint8_t *)packed->data;
-        uint32_t pairs = packed->len / 2, len = s->len;
+        const uint8_t *d = (const uint8_t *)s->data, *r0 = r;
+        uint32_t len = s->len;
         uint64_t outLen = 0, cap = (uint64_t)len + 16;
         char *out = malloc((size_t)cap);
         if (!out) fail("out of memory");
         uint32_t count = 0, pos = 1;
         while (pos <= len) {
             if ((double)count == limit) break;
-            if (packedMatch(r, pairs, d[pos - 1], neg)) {
+            if (packedMatch(r0, pairs, d[pos - 1], neg)) {
                 if (rep->len) concatAppend(&out, &outLen, &cap, rep->data, rep->len);
                 count++;
             } else if (anchored) break;
@@ -455,7 +444,7 @@ NAT(nativeStringScan) {
         RET(1, num((double)count));
         return 2;
     }
-    if (mode == 6 && nargs == 5) {                       // gsub, literal
+    if (mode == 5 && nargs == 5) {                       // gsub, literal
         Str *s = checkStr(ARG(1), "string.gsub expects a string");
         Str *lit = checkStr(ARG(2), "string.gsub expects a string");
         Str *rep = checkStr(ARG(3), "string.gsub expects a string");
@@ -465,15 +454,15 @@ NAT(nativeStringScan) {
         uint64_t outLen = 0, cap = (uint64_t)s->len + 16;
         char *out = malloc((size_t)cap);
         if (!out) fail("out of memory");
-        uint32_t count = 0, last = 1, scan = 1;
-        while ((double)count != limit && scan <= s->len + 1 && lit->len <= s->len - scan + 1) {
-            const char *base = s->data + scan - 1;
-            const char *hit = findBytes(base, s->len - scan + 1, lit->data, lit->len);
+        uint32_t count = 0, last = 1, scan1 = 1;
+        while ((double)count != limit && scan1 <= s->len + 1 && lit->len <= s->len - scan1 + 1) {
+            const char *base = s->data + scan1 - 1;
+            const char *hit = findBytes(base, s->len - scan1 + 1, lit->data, lit->len);
             if (!hit) break;
-            uint32_t from = scan + (uint32_t)(hit - base), to = from + lit->len - 1;
+            uint32_t from = scan1 + (uint32_t)(hit - base), to = from + lit->len - 1;
             if (from > last) concatAppend(&out, &outLen, &cap, s->data + last - 1, from - last);
             if (rep->len) concatAppend(&out, &outLen, &cap, rep->data, rep->len);
-            count++; last = to + 1; scan = last;
+            count++; last = to + 1; scan1 = last;
         }
         if (last <= s->len) concatAppend(&out, &outLen, &cap, s->data + last - 1, s->len - last + 1);
         if (outLen > 0xFFFFFFFFu) fail("out of memory");
@@ -485,6 +474,66 @@ NAT(nativeStringScan) {
     }
     fail("string._scan: bad mode or argument count");
     return 0;
+}
+
+// The Lua shape-fallback of string._find_plain: a non-string subject or
+// pattern, or a fractional init, keeps the pointer route (and its errors).
+static Value plainFallback = NIL;
+static int plainFallbackRooted;
+NAT(nativeSetPlainFallback) {
+    (void)ret;
+    if (!plainFallbackRooted) {
+        gcRoot(&plainFallback);
+        plainFallbackRooted = 1;
+    }
+    plainFallback = ARG(0);
+    return 0;
+}
+
+// string._find_plain(s, p, init): the literal search of string.find/string.match
+// when the pattern has no magic byte.  It is its own entry rather than an _scan
+// mode so the hot path pays no mode string and no per-argument re-check; a
+// short subject's memmem is cheaper than that dispatch.  Strings with an
+// integral (or missing) init are answered here; any other shape goes to the Lua
+// fallback, so those calls keep their old behavior.  A miss returns one nil,
+// which lets the caller tail-return it.
+NAT(nativeFindPlain) {
+    Value subjectValue = ARG(0), patternValue = ARG(1), initValue = ARG(2);
+    if (isKind(subjectValue, O_STR) && isKind(patternValue, O_STR)) {
+        double init = 1;
+        int fast = 1;
+        if (!isNil(initValue)) {
+            if (isNum(initValue)) {
+                init = asNum(initValue);
+                if (!isfinite(init) || init != floor(init)) fast = 0;
+            } else {
+                fast = 0;
+            }
+        }
+        if (fast) {
+            Str *s = asObj(subjectValue), *p = asObj(patternValue);
+            if (!(init >= 1)) {
+                if (init < 0) init = (double)s->len + init + 1;
+                if (!(init >= 1)) init = 1;
+            }
+            // Past the subject's end memmem reports no match, while the engine
+            // reports an empty match there; find leaves that call to the engine
+            // before reaching here.
+            if (!(init <= (double)s->len + 1)) { RET(0, NIL); return 1; }
+            uint32_t i = (uint32_t)init;
+            if (!p->len) { RET(0, num(i)); RET(1, num((double)i - 1)); return 2; }
+            if (p->len > s->len - i + 1) { RET(0, NIL); return 1; }
+            const char *base = s->data + i - 1;
+            const char *hit = findBytes(base, s->len - i + 1, p->data, p->len);
+            if (!hit) { RET(0, NIL); return 1; }
+            double from = (double)i + (double)(hit - base);
+            RET(0, num(from));
+            RET(1, num(from + (double)p->len - 1));
+            return 2;
+        }
+    }
+    if (isNil(plainFallback)) fail("string.find: no plain fallback");
+    return callBound(plainFallback, args, nargs, ret, -1, G.nativeRetCap);
 }
 
 NAT(nativeTableConcat) {
@@ -621,6 +670,8 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { NULL, "select", nativeSelect },
     { NULL, "setIntrinsic", nativeSetIntrinsic },
     { "string", "sub", nativeStringSub },
+    { "string", "_find_plain", nativeFindPlain },
+    { "string", "_set_plain", nativeSetPlainFallback },
     { NULL, "_scan", nativeStringScan },
     { "string", "byte", nativeStringByte },
     { "string", "char", nativeStringChar },
