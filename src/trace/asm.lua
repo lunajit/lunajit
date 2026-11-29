@@ -533,7 +533,24 @@ local function typedLoad(S, ib, addr, off, ref)
 			itemJcc(ib, "ne", exit)
 		end
 		itemBytes(ib, function(b) x64.shl(b, raw, 16); x64.shr(b, raw, 16) end)
-		if g and tt ~= T.PTR then
+		if g and tt == T.FUNC then
+			-- T.FUNC covers every callable object kind: Lua closures, C
+			-- natives and bound FFI functions (a native function read as a
+			-- value must not exit every iteration).
+			local k = kindField(S, tt)
+			local kn, kf = S.layout.kind_NAT, S.layout.kind_FFN
+			if kn == nil or kf == nil then nyi("function kinds") end
+			local ok = "k" .. (S.lbl + 1); S.lbl = S.lbl + 1
+			itemBytes(ib, function(b)
+				x64.movzxb(b, tmp, x64.mem(raw, 0)); x64.cmp32(b, tmp, k, "imm8")
+			end)
+			itemJcc(ib, "e", ok)
+			itemBytes(ib, function(b) x64.cmp32(b, tmp, kn, "imm8") end)
+			itemJcc(ib, "e", ok)
+			itemBytes(ib, function(b) x64.cmp32(b, tmp, kf, "imm8") end)
+			itemJcc(ib, "ne", exit)
+			itemLabel(ib, ok)
+		elseif g and tt ~= T.PTR then
 			local k = kindField(S, tt)
 			itemBytes(ib, function(b)
 				x64.movzxb(b, tmp, x64.mem(raw, 0)); x64.cmp32(b, tmp, k, "imm8")
@@ -919,6 +936,50 @@ handlers[OP.AREF] = function(S, i)
 	end)
 	putResult(S, ib, i, "gpr", target)
 end
+-- STRREF is the address of a string's bytes at a 0-based index (STRREF.a is a
+-- raw Str pointer, .b an INT index); XLOAD.a is that address and .b a literal
+-- byte offset, and the loaded byte comes back as an INT.
+handlers[OP.STRREF] = function(S, i)
+	local J = S.J
+	local ib = {}; S.body[i] = ib
+	local a, b = J.a[i], J.b[i]
+	touch(S, a, "gpr", i)
+	touch(S, b, "gpr", i)
+	if not (S.reg[i] or S.slot[i]) then return end
+	local off = S.layout.str_data
+	if off == nil then error({ asmerr = "asm: layout missing str_data" }) end
+	local used = {}
+	local ar = fetchInto(S, ib, a, "gpr", used)
+	local br = fetchInto(S, ib, b, "gpr", used)
+	if br.n % 8 == 4 then
+		-- r12 cannot be a SIB index: copy it to a scratch.
+		local tmp = scratch(S, "gpr", used)
+		itemBytes(ib, function(buf) x64.mov(buf, tmp, br) end)
+		br = tmp
+	end
+	local d = S.reg[i]
+	local target = d or scratch(S, "gpr", used)
+	used[target.n] = true
+	-- Str.data is an inline byte array at str_data: the address is base + off
+	-- + index, not a pointer load.
+	itemBytes(ib, function(buf)
+		x64.lea(buf, target, x64.mem(ar, br, 1, off))
+	end)
+	putResult(S, ib, i, "gpr", target)
+end
+handlers[OP.XLOAD] = function(S, i)
+	local J = S.J
+	local ib = {}; S.body[i] = ib
+	local a, off = J.a[i], J.b[i]
+	if basetype(J.t[i]) ~= T.INT then nyi("XLOAD type") end
+	touch(S, a, "gpr", i)
+	if not (S.reg[i] or S.slot[i]) then return end
+	local used = {}
+	local ar = fetchInto(S, ib, a, "gpr", used)
+	local d = S.reg[i] or scratch(S, "gpr", used)
+	itemBytes(ib, function(buf) x64.movzxb(buf, d, x64.mem(ar, off)) end)
+	putResult(S, ib, i, "gpr", d)
+end
 handlers[OP.ALOAD] = function(S, i)
 	local J = S.J
 	local ib = {}; S.body[i] = ib
@@ -1093,6 +1154,14 @@ handlers[OP.SUBOV] = function(S, i)
 	itemJcc(ib, "o", exitLabel(sn))
 	encodeSnap(S, i, sn)
 end
+handlers[OP.MULOV] = function(S, i)
+	local ib = {}; S.body[i] = ib
+	local sn = snapNo(S, i)
+	touchSnap(S, i, sn)
+	binaryGPR(S, ib, i, function(b, dst, src) x64.imul32(b, dst, src) end, nil, true)
+	itemJcc(ib, "o", exitLabel(sn))
+	encodeSnap(S, i, sn)
+end
 handlers[OP.NEG] = function(S, i)
 	local ib = {}; S.body[i] = ib
 	local tt = basetype(S.J.t[i])
@@ -1192,9 +1261,12 @@ for name, method in pairs(SHIFT) do
 		itemBytes(ib, function(buf)
 			if target.n ~= ar.n then x64.mov(buf, target, ar) end
 		end)
+		-- Only a GPR can own rcx: XMM registers share the register *number*
+		-- but not the class, and matching one here would move a number value
+		-- into a GPR and corrupt its representation.
 		local owner
 		for r, rr in pairs(S.reg) do
-			if rr.n == rcx.n then owner = r; break end
+			if rr.n == rcx.n and rr.kind == "gpr" then owner = r; break end
 		end
 		local saved
 		if owner == b then

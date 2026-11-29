@@ -13,6 +13,62 @@ return function(R)
 	}
 	local ARITH_OP = { ADD = "ADD", SUB = "SUB", MUL = "MUL", DIV = "DIV" }
 	local HELPER = { MOD = "fmod", POW = "pow" }
+	local INT_MAX = 2147483647
+
+	--- A multiplication by an integral constant is representable in INT when
+	--- the other operand stays inside +-floor((2^31-1)/|k|); one unsigned range
+	--- guard proves it, and ADDOV-style wrap arithmetic makes the check exact.
+	--- Both-operand MULs (i * i) stay in NUM: narrowing them would exit on
+	--- every large index.
+	local function mulConst(J, x, y)
+		local IR = J.J
+		local kref, vref
+		if IR:isconst(y) and IR.op[y] == R.OP.KINT then
+			kref, vref = y, x
+		elseif IR:isconst(x) and IR.op[x] == R.OP.KINT then
+			kref, vref = x, y
+		else
+			return nil
+		end
+		if R.basetype(IR.t[vref]) ~= T.INT then return nil end
+		local k = IR.kvals[kref]
+		if k == 0 then return IR:kint(0) end
+		if k == 1 then return vref end
+		local ak = k < 0 and -k or k
+		if ak < 2 then return nil end -- k == -1 can overflow INT_MIN
+		local limit = R.floor(INT_MAX / ak)
+		if limit < 1 then return nil end
+		local t = R.emit(J, "ADD", T.INT, vref, IR:kint(limit))
+		if not t then return nil end
+		if not R.guard(J, J.pci, "ULE", T.INT + GUARD, t,
+			IR:kint(2 * limit)) then
+			return nil
+		end
+		return R.emit(J, "MUL", T.INT, vref, kref)
+	end
+
+	--- MOD of two INT refs.  A positive divisor makes floor-mod exact in
+	--- int32 (the interpreter's integer fast path and its floor fallback agree
+	--- there): a power-of-two divisor is a mask, anything else is the modint
+	--- helper.  A non-positive divisor exits to the interpreter.
+	local function modInt(J, x, y)
+		local IR = J.J
+		if IR:isconst(y) then
+			local b = IR.kvals[y]
+			if b <= 0 then return nil end
+			-- A power of two is a mask (b is a positive int32 here, so the
+			-- native bit operator stays inside the portable range).
+			if b & (b - 1) == 0 then
+				return R.emit(J, "BAND", T.INT, x, IR:kint(b - 1))
+			end
+		else
+			R.guard(J, J.pci, "GT", T.INT + GUARD, y, IR:kint(0))
+		end
+		local r = R.emit(J, "CALLN", T.INT, x, y)
+		if not r then return nil end
+		IR.helper[r] = "modint"
+		return r
+	end
 
 	--- Arithmetic on the bytecode operand shapes.  INT+INT ADD/SUB go through
 	--- narrow.arith (ADDOV/SUBOV with an overflow exit); everything else is a
@@ -33,7 +89,13 @@ return function(R)
 			x = R.narrow.numConst(J, kv, y)
 		end
 		local IR = J.J
-		local r = R.narrow.arith(J, J.pci, name, x, y)
+		local r
+		if name == "MUL" then r = mulConst(J, x, y)
+		elseif name == "MOD" and R.basetype(IR.t[x]) == T.INT
+			and R.basetype(IR.t[y]) == T.INT then
+			r = modInt(J, x, y)
+		end
+		if r == nil then r = R.narrow.arith(J, J.pci, name, x, y) end
 		if r == nil then
 			x, y = R.toNum(J, x), R.toNum(J, y)
 			if name == "IDIV" then
@@ -51,6 +113,116 @@ return function(R)
 			end
 		end
 		if not r then R.fail("arith") end
+		R.setslot(J, a, r)
+	end
+
+	-- ------------------------------------------------------------- bitwise
+	-- lj's bit operators are 64-bit integer operations on numbers (vm/rt.h:
+	-- bitSlow/bitResult).  INT operands are 32-bit values sign-extended to 64
+	-- bits, so AND/OR/XOR/BNOT/arithmetic-shift agree with the 32-bit IR ops;
+	-- shifts additionally need their count and range conditions guarded.  Any
+	-- other shape goes to a C helper that repeats the int64 conversion exactly
+	-- (numbers truncate; results are doubles).
+	local BIT_OP = { BAND = "BAND", BOR = "BOR", BXOR = "BXOR",
+		SHL = "BSHL", SHR = "BSHR", SAR = "BSAR" }
+	local BIT_ID = { BAND = 0, BOR = 1, BXOR = 2, SHL = 3, SHR = 4, SAR = 5 }
+
+	--- Guard an INT shift count into [lo, hi]; constants are checked here.
+	local function intCount(J, pci, y, lo, hi)
+		local IR = J.J
+		if IR:isconst(y) then
+			local k = IR.kvals[y]
+			return k >= lo and k <= hi, k
+		end
+		R.guard(J, pci, "GE", T.INT + GUARD, y, IR:kint(lo))
+		R.guard(J, pci, "LE", T.INT + GUARD, y, IR:kint(hi))
+		return true
+	end
+
+	--- INT -> INT for the shapes where the 64-bit result is exactly the 32-bit
+	--- one; nil asks for the generic helper.
+	local function bitInt(J, pci, name, x, y)
+		local IR = J.J
+		if name == "BAND" or name == "BOR" or name == "BXOR" then
+			return R.emit(J, BIT_OP[name], T.INT, x, y)
+		end
+		if name == "SAR" then
+			local ok = intCount(J, pci, y, 0, 31)
+			if not ok then return nil end
+			return R.emit(J, "BSAR", T.INT, x, y)
+		end
+		if name == "SHR" then
+			-- The 64-bit logical shift sees the sign extension; a non-negative
+			-- operand is the only case where it equals the 32-bit shift.
+			local ok = intCount(J, pci, y, 0, 31)
+			if not ok then return nil end
+			R.guard(J, pci, "GE", T.INT + GUARD, x, IR:kint(0))
+			return R.emit(J, "BSHR", T.INT, x, y)
+		end
+		-- SHL overflows int32 unless the multiplicand fits; only a constant
+		-- count lets the recorder emit the two range guards.
+		if not IR:isconst(y) then return nil end
+		local k = IR.kvals[y]
+		if k < 0 or k > 31 then return nil end
+		if k == 0 then return x end
+		local pow = 2 ^ (31 - k)
+		R.guard(J, pci, "GE", T.INT + GUARD, x, IR:kint(-pow))
+		R.guard(J, pci, "LE", T.INT + GUARD, x, IR:kint(pow - 1))
+		return R.emit(J, "BSHL", T.INT, x, y)
+	end
+
+	--- The 64-bit helper call: op (INT literal), x and y as doubles.
+	local function bitGeneric(J, name, x, y)
+		local IR = J.J
+		-- CARG chain rooted at 0: every argument (including fixed-width
+		-- operand 1) is a CARG node; the root is not an argument.
+		local chain = R.emit(J, "CARG", T.NIL, 0, x)
+		chain = R.emit(J, "CARG", T.NIL, chain, y)
+		chain = R.emit(J, "CARG", T.NIL, chain, IR:kint(BIT_ID[name]))
+		local r = R.emit(J, "CALLN", T.NUM, chain, 0)
+		if not r then R.fail("bit") end
+		IR.helper[r] = "bitop"
+		return r
+	end
+
+	local function recordBit(J, ins, name, shape, a, b, c)
+		local x, y
+		if shape == "VV" then
+			x, y = R.numRef(J, b), R.numRef(J, c)
+		else -- VK
+			x = R.numRef(J, b)
+			local kv = R.vm.k(J.fn, c)
+			if type(kv) ~= "number" then R.fail("bit") end
+			y = R.narrow.numConst(J, kv, x)
+		end
+		local IR = J.J
+		local tx, ty = R.basetype(IR.t[x]), R.basetype(IR.t[y])
+		if tx == T.CDATA or ty == T.CDATA then R.fail("bitcdata") end
+		local r
+		if tx == T.INT and ty == T.INT then r = bitInt(J, J.pci, name, x, y) end
+		if r == nil then
+			if (tx ~= T.NUM and tx ~= T.INT) or (ty ~= T.NUM and ty ~= T.INT) then
+				R.fail("bit")
+			end
+			r = bitGeneric(J, name, R.toNum(J, x), R.toNum(J, y))
+		end
+		R.setslot(J, a, r)
+	end
+
+	local function recordBnot(J, a, d)
+		local x = R.numRef(J, d)
+		local IR = J.J
+		local t = R.basetype(IR.t[x])
+		local r
+		if t == T.INT then
+			r = R.emit(J, "BNOT", T.INT, x, 0)
+		elseif t == T.NUM then
+			r = R.emit(J, "CALLN", T.NUM, x, 0)
+			if r then IR.helper[r] = "bitnot" end
+		else
+			R.fail("bitcdata")
+		end
+		if not r then R.fail("bit") end
 		R.setslot(J, a, r)
 	end
 
@@ -232,15 +404,22 @@ return function(R)
 		end
 	end
 
-	-- Bitwise ops are not recorded yet: keep the abort reason equal to the
-	-- opcode name, as the old generic fallback did.
-	for _, name in ipairs({
-		"BNOT", "BANDVV", "BANDVK", "BORVV", "BORVK", "BXORVV", "BXORVK",
-		"SHLVV", "SHLVK", "SHRVV", "SHRVK", "SARVV", "SARVK",
-	}) do
-		local nm = name
-		R.op[nm] = function(J) R.fail(nm) end
+	-- Every bitwise op shape: the ISA table drives registration, as for the
+	-- arithmetic ops above.
+	for _, spec in ipairs(R.ops) do
+		local name = spec.name
+		local suffix = name:sub(-2)
+		if suffix == "VV" or suffix == "VK" then
+			local bse = name:sub(1, -3)
+			if BIT_OP[bse] then
+				local bse2, shp = bse, suffix
+				R.op[name] = function(J, ins, a, b, c)
+					return recordBit(J, ins, bse2, shp, a, b, c)
+				end
+			end
+		end
 	end
+	R.op.BNOT = function(J, ins, a, b, c, d) return recordBnot(J, a, d) end
 
 	R.op.UNM = function(J, ins, a, b, c, d) return recordUnm(J, a, d) end
 

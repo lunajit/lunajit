@@ -211,3 +211,214 @@ for i = 1, 200 do
 end
 print(s)
 ]], true)
+
+-- -------------------------------------------------- bitwise, MOD and floor div
+
+case("bitwise operators on the narrowed loop index", [[
+local s = 0
+for i = 1, 500 do
+  s = s + (i & 15) + (i | 1) + ((i << 2) ~ i) + (i >> 1) + (~i & 7)
+  s = s + (i << (i % 3)) + (-i >> 2) + (i >> 3)
+  s = s % 1000000007
+end
+print(s)
+]], true)
+
+case("bitwise operators on 64-bit edge values", [[
+local xs = {0, 1, -1, 15, 2147483647, -2147483648, 2147483648, -2147483649,
+  4294967296, 4398046511104, 9007199254740992, 1.5, -1.5, 1e18, -1e18}
+local s = 0
+for i = 1, 400 do
+  local v = xs[i % 15 + 1]
+  s = s + (v & 255) + (v | 1) + (v ~ 3) + (~v & 255)
+  s = s + (v << 2) + (v >> 2) + (v >> 33) + (v << 70) + (v >> -1)
+  s = s % 1000000007
+end
+print(s)
+]], true)
+
+case("modulo and floor division match the interpreter", [[
+local s = 0
+for i = 1, 400 do
+  s = s + i % 7 + (i * 3) % 7 + i // 3 + (-i) % 5 + (-i) // 4
+  s = s % 1000000007
+end
+print(s)
+local ys = {7, -7, 3, 0.5, -0.5, 1e9, 1}
+local t = 0
+for i = 1, 400 do
+  local a = (i * 1.25 - i) * 3
+  local b = ys[i % 7 + 1]
+  t = t + a % b + a // b
+  t = t % 1000000007
+end
+print(t)
+]], true)
+
+-- --------------------------------------------------------- math fast functions
+
+case("math floor/ceil/sqrt/sin/cos/tan/exp/log/fmod", [[
+local s = 0
+for i = 1, 400 do
+  s = s + math.floor(i / 3.5) + math.ceil(-i / 3.5) + math.sqrt(i * 2.5)
+  s = s + math.sin(i / 100) + math.cos(i / 100) + math.tan(i / 1000)
+  s = s + math.exp(i / 10000) + math.log(i + 1) + math.fmod(i, 7)
+  s = s % 1000000007
+end
+print(s)
+]], true)
+
+-- ------------------------------------------------------ type / tostring / tonumber
+
+case("type, tostring and tonumber fast functions", [[
+local ffi = require("ffi")
+local cd = ffi.cast(ffi.ptr(ffi.u8), 0)
+local tb, fn, str = {}, print, "s"
+local s = 0
+for i = 1, 200 do
+  s = s + #type(i) + #type(str) + #type(true) + #type(nil) + #type(tb)
+  s = s + #type(fn) + #type(cd)
+end
+print(s)
+local t = 0
+for i = 1, 200 do
+  t = t + #tostring(i) + #tostring(-i) + #tostring(i / 3)
+  t = t + #tostring(1 / 0) + #tostring(0 / 0) + #tostring(-0.0)
+  t = t + #tostring(1e14) + #tostring(-1e-7)
+end
+print(t)
+local u = 0
+for i = 1, 200 do u = u + tonumber(i) + tonumber(i / 2) end
+print(u)
+]], true)
+
+-- --------------------------------------------------------- raw table functions
+
+case("rawget, rawset, rawlen and rawequal fast functions", [[
+local t = {1, 2, 3, x = 5, y = "s"}
+local s = 0
+for i = 1, 400 do
+  local k = i % 3 + 1
+  s = s + rawget(t, k) + rawget(t, "x") + rawlen(t) + rawlen("abc")
+  s = s + (rawequal(t, t) and 1 or 0) + (rawequal(2, 2.0) and 10 or 0)
+  s = s + (rawequal(t, k) and 100 or 0)
+end
+print(s)
+local t2 = {a = 1, 2, 3, 4}
+for i = 1, 400 do rawset(t2, "a", i) end
+print(t2.a)
+for i = 1, 400 do rawset(t2, i % 3 + 1, i) end
+print(t2[1], t2[2], t2[3])
+]], true)
+
+case("select with a count and with an index", [[
+local s = 0
+for i = 1, 300 do
+  s = s + select("#", i, i + 1, "x")
+  local a, b = select(2, i, "a", i + 2)
+  s = s + #a + b + select(-2, i, i + 1, i + 2)
+end
+print(s)
+]], true)
+
+-- ---------------------------------------------------------------- metatables
+
+case("setmetatable and getmetatable fast functions", [[
+local sm, gm = setmetatable, getmetatable
+local mt = {}
+local t = {}
+local n, z = 0, 0
+for i = 1, 300 do
+  sm(t, i % 2 == 0 and nil or mt)
+  n = n + (gm(t) == mt and 1 or 0)
+  z = z + (gm(t) == nil and 1 or 0)
+end
+print(n, z, gm(t) == nil)
+]], true)
+
+-- loop copy snapshot regression: a side-effecting call earlier in the body
+-- stops load forwarding, so the hash guard after it is a fresh instruction.
+case("a side-effecting call followed by a field read", [[
+local t = { tag = 7 }
+local s = 0
+for i = 1, 300 do
+  setmetatable(t, nil)
+  local v = t.tag
+  s = s + v
+end
+print(s)
+]], true)
+
+-- ------------------------------------------------------------ string library
+
+case("string.byte and string.char fast functions", [[
+local subject = "The quick brown fox jumps!"
+local s = 0
+for i = 1, 300 do
+  s = s + string.byte(subject, i % 26 + 1)
+  local a, b, c, d = string.byte(subject, 1, 4)
+  s = s + a + b + c + d
+end
+print(s)
+local t = 0
+for i = 1, 300 do
+  local str = string.char(65 + (i % 26), 97 + (i % 26))
+  local a, b = string.byte(str, 1, 2)
+  t = t + a + b + string.byte(string.char(0, 255, 128, 1), 4)
+end
+print(t)
+]], true)
+
+case("string.byte out-of-range and negative indices match", [[
+local subject = "abcdef"
+local s = 0
+for i = 1, 200 do
+  local b = string.byte(subject, i % 10 + 1)
+  s = s + (b or 100)
+  s = s + (string.byte(subject, -1 - (i % 3)) or 0)
+  s = s + string.byte(subject, 1, i % 2 + 2)
+end
+print(s)
+]], false)
+
+case("string._find_plain hit and miss", [[
+local subj = "abc 123 def 456 ghi"
+local s = 0
+for i = 1, 300 do
+  local a, b = string._find_plain(subj, "456", 1)
+  local c = string._find_plain(subj, "zzz", 1)
+  s = s + a + b + (c or 0)
+end
+print(s)
+]], true)
+
+-- ------------------------------------------------------------------- concat
+
+case("string concatenation of two, four, eight and number operands", [[
+local p1, p2 = "a", "b"
+local s = 0
+local last
+for i = 1, 300 do
+  local a = p1 .. p2
+  local b = p1 .. p2 .. p1 .. p2
+  local c = "x" .. i
+  local d = p1 .. p2 .. i .. p1 .. p2 .. "z" .. (i % 5) .. p1
+  last = d
+  s = s + #a + #b + #c + #d
+end
+print(s, last)
+]], true)
+
+-- Regression: the shift encoder reserves rcx and must find its owner by class,
+-- not by register number (XMM1 shares rcx's number).  Several live numbers plus
+-- two shifts in one body used to put a number value in a GPR.
+case("shifts mixed with number accumulators", [[
+local s = 0
+for i = 1, 300 do
+  local k = i % 32
+  s = s + (i << (k % 3)) + (i >> k) + (i ~>> k)
+  s = s + ((-i >> (k % 4)) & 255) + (i * 1.5) / 3
+  s = s % 1000000007
+end
+print(s)
+]], true)
