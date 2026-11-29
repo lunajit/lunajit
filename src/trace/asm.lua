@@ -56,11 +56,11 @@ local rawmath = package and package.loaded and package.loaded["lj.rawmath"]
 local floor = rawmath.floor
 local asm = {}
 asm.FIELD = { ARR = 1, ASIZE = 2, NODE = 3, HMASK = 4, META = 5, UV = 6,
-	LEN = 7, HASH = 8, CLOUV = 9 }
+	LEN = 7, HASH = 8, CLOUV = 9, ACAP = 10 }
 local FIELD_KEY = {
 	[1] = "tab_arr", [2] = "tab_asize", [3] = "tab_node", [4] = "tab_hmask",
 	[5] = "tab_meta", [6] = "up_val", [7] = "str_len", [8] = "str_hash",
-	[9] = "clo_uv",
+	[9] = "clo_uv", [10] = "tab_acap",
 }
 -- ExitState layout, kept in sync with the struct in the C side.
 local ES_GPR, ES_XMM, ES_SPILL, ES_EXITNO = 0, 128, 256, 264
@@ -1452,6 +1452,11 @@ end
 handlers[OP.CALLN] = emitCall
 handlers[OP.CALLL] = emitCall
 handlers[OP.CALLS] = emitCall
+-- HREF/NEWREF are C helper calls whose arguments are the direct a/b operands:
+-- the recorder names the helper in J.helper.  HREF returns a Node* (HLOAD
+-- reads its val); NEWREF inserts the key and returns the node to store into.
+handlers[OP.HREF] = emitCall
+handlers[OP.NEWREF] = emitCall
 handlers[OP.CARG] = function(S, i) S.body[i] = {} end
 
 -- Allocation helpers: TNEW/TDUP/SNEW call the VM's constructors.  The result
@@ -1691,7 +1696,7 @@ end
 local CALLISH = {
 	[OP.CALLN] = true, [OP.CALLL] = true, [OP.CALLS] = true, [OP.CALLXS] = true,
 	[OP.TNEW] = true, [OP.TDUP] = true, [OP.SNEW] = true, [OP.CNEW] = true,
-	[OP.CNEWI] = true,
+	[OP.CNEWI] = true, [OP.HREF] = true, [OP.NEWREF] = true,
 }
 
 -- A guard that writes its result before testing it (ADDOV/SUBOV/MULOV and a
@@ -1720,6 +1725,27 @@ local function classifyPhis(S, endPos)
 			phiAsRight[b] = true
 		end
 	end
+	--- A PHI may share its right operand's register/slot only while the body
+	--- still needs the PHI's own (entry) value: the right operand's definition
+	--- overwrites that location, so any later use of the PHI -- an instruction
+	--- operand or a snapshot entry of a later guard -- would read the next
+	--- iteration's value.  LuaJIT's backward allocator avoids this by keeping
+	--- the PHI register live; here the scan is explicit.
+	local function usedAfter(phi, after)
+		local J = S.J
+		for r = after + 1, J.nins - 1 do
+			if J.op[r] ~= OP.PHI and J.op[r] ~= OP.NOP then
+				if J.a[r] == phi or J.b[r] == phi then return true end
+			end
+			local sn = J.snap and J.snap[r] or J.snapno and J.snapno[r]
+			if sn then
+				for _, e in ipairs(J.snaps[sn].entries) do
+					if e[2] == phi then return true end
+				end
+			end
+		end
+		return false
+	end
 	for _, phi in ipairs(S.phi) do
 		local cls = classOf(S.J.t[phi])
 		local b = S.J.b[phi]
@@ -1728,6 +1754,7 @@ local function classifyPhis(S, endPos)
 		local isCallB = noAdopt(S.J, b)
 		local validB = type(b) == "number"
 			and (b >= REF_BIAS or S.J.kref[b] == true)
+		local late = validB and b >= REF_BIAS and usedAfter(phi, b)
 		local rb, bs
 		if validB and not isPhiB and not isCallB then
 			if classOf(S.J.t[b]) ~= cls then nyi("PHI class mismatch") end
@@ -1751,14 +1778,14 @@ local function classifyPhis(S, endPos)
 		if phiAsRight[phi] then
 			own()
 			if validB and b ~= phi then S.phiCopy[phi] = true end
-		elseif rb and not S.phiAdopt[regKey(rb)] then
+		elseif rb and not late and not S.phiAdopt[regKey(rb)] then
 			S.reg[phi] = rb
 			S.phiAdopt[regKey(rb)] = phi
 		elseif rb then
 			own()
 			S.phiCopy[phi] = true
 		elseif bs then
-			if not slotOwn[bs] then
+			if not late and not slotOwn[bs] then
 				S.slot[phi] = bs
 				slotOwn[bs] = phi
 			else
@@ -1977,6 +2004,7 @@ local function realAssemble(J, ctx)
 	-- use and released at the definition.
 	local ALWAYS = {
 		[OP.ASTORE] = true, [OP.HSTORE] = true, [OP.ADDOV] = true,
+		[OP.NEWREF] = true,
 		[OP.SUBOV] = true, [OP.CALLN] = true, [OP.CALLL] = true,
 		[OP.CALLS] = true, [OP.TNEW] = true, [OP.TDUP] = true,
 		[OP.SNEW] = true, [OP.TBAR] = true, [OP.NOP] = true,

@@ -31,14 +31,18 @@ local function isinst(J, x) return type(x) == "number" and x >= REF_BIAS end
 
 -- Opcodes that can write memory or change a table's shape/layout.  A load
 -- must not be moved across them.
-local CALL_STOP = { [OP.CALLS] = true, [OP.CALLXS] = true }
+-- NEWREF reallocates a table's node array, so a pointer taken before it (an
+-- HREF/HREFK node) is stale: no load may be forwarded across it.
+local CALL_STOP = { [OP.CALLS] = true, [OP.CALLXS] = true,
+	[OP.NEWREF] = true }
 local SHAPE_STOP = {
 	[OP.CALLS] = true, [OP.CALLXS] = true, [OP.TNEW] = true,
 	[OP.TDUP] = true, [OP.NEWREF] = true,
 }
 -- FLOAD field ids (must match asm.FIELD): arr/asize/node/hmask are the table
 -- shape fields; the rest (meta, uv, len, hash, clouv) never change by stores.
-local SHAPE_FIELD = { [1] = true, [2] = true, [3] = true, [4] = true }
+local SHAPE_FIELD = { [1] = true, [2] = true, [3] = true, [4] = true,
+	[10] = true }
 
 --- Are address refs `x` and `y` provably different memory?
 local function differ(J, x, y)

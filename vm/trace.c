@@ -13,6 +13,7 @@
 
 #include "lj.h"
 #include "trace_str.h"
+#include "trace_tab.h"
 
 // --- ExitState (normative ABI layout) --------------------------------------
 
@@ -237,7 +238,8 @@ NAT(nativeTraceTinfo) {
     RET(1, num((double)t->hmask));
     RET(2, boo(t->meta != NULL));
     RET(3, num((double)t->tflags));
-    return 4;
+    RET(4, t->meta ? obj(t->meta) : NIL);
+    return 5;
 }
 
 // The node index holding key (only a live slot: a nil value would consult
@@ -335,6 +337,7 @@ NAT(nativeTraceLayout) {
 #define LN(name, val) tabSet(t, str(name), num((double)(val)))
     LN("tab_arr", offsetof(Table, arr));
     LN("tab_asize", offsetof(Table, asize));
+    LN("tab_acap", offsetof(Table, acap));
     LN("tab_node", offsetof(Table, node));
     LN("tab_hmask", offsetof(Table, hmask));
     LN("tab_meta", offsetof(Table, meta));
@@ -363,11 +366,25 @@ static Value addrPair(uint64_t a) {
 NAT(nativeTraceCtx) {
     (void)args; (void)nargs;
     Table *t = newTablePrealloc(0, 8);
-    Table *h = newTablePrealloc(0, 4);
+    Table *h = newTablePrealloc(0, 24);
     tabSet(h, str("pow"), addrPair((uint64_t)(uintptr_t)&pow));
     tabSet(h, str("fmod"), addrPair((uint64_t)(uintptr_t)&traceMod));
     tabSet(h, str("tabLen"), addrPair((uint64_t)(uintptr_t)&tabLen));
     tabSet(h, str("tbar"), addrPair((uint64_t)(uintptr_t)&traceTbar));
+    tabSet(h, str("tabNew"), addrPair((uint64_t)(uintptr_t)&traceTabNew));
+    tabSet(h, str("tabDup"), addrPair((uint64_t)(uintptr_t)&traceTabDup));
+    tabSet(h, str("tabGetRef"), addrPair((uint64_t)(uintptr_t)&traceTabGetRef));
+    tabSet(h, str("tabGetRefObj"), addrPair((uint64_t)(uintptr_t)&traceTabGetRefObj));
+    tabSet(h, str("tabGetRefVal"), addrPair((uint64_t)(uintptr_t)&traceTabGetRefVal));
+    tabSet(h, str("tabNewKey"), addrPair((uint64_t)(uintptr_t)&traceTabNewKey));
+    tabSet(h, str("tabNewKeyObj"), addrPair((uint64_t)(uintptr_t)&traceTabNewKeyObj));
+    tabSet(h, str("tabNewKeyVal"), addrPair((uint64_t)(uintptr_t)&traceTabNewKeyVal));
+    tabSet(h, str("tabSetNum"), addrPair((uint64_t)(uintptr_t)&traceTabSetNum));
+    tabSet(h, str("tabSetObj"), addrPair((uint64_t)(uintptr_t)&traceTabSetObj));
+    tabSet(h, str("tabSetVal"), addrPair((uint64_t)(uintptr_t)&traceTabSetVal));
+    tabSet(h, str("tabCaches"), addrPair((uint64_t)(uintptr_t)&traceTabCaches));
+    tabSet(h, str("setListDone"), addrPair((uint64_t)(uintptr_t)&traceTabSetListDone));
+    tabSet(h, str("iterNext"), addrPair((uint64_t)(uintptr_t)&traceIterNext));
     tabSet(h, str("uvtype"), addrPair((uint64_t)(uintptr_t)&uvType));
     tabSet(h, str("uvnum"), addrPair((uint64_t)(uintptr_t)&uvNum));
     tabSet(h, str("uvobj"), addrPair((uint64_t)(uintptr_t)&uvObj));
@@ -1038,9 +1055,13 @@ Value traceVmTable(void) {
     NATIVE("install", nativeTraceInstall);
     NATIVE("traceinfo", nativeTraceInfo);
     NATIVE("exitsnap", nativeTraceExitSnap);
+    NATIVE("iterprobe", traceIterProbeNative);
 #undef NATIVE
     tabSet(t, str("globals"), G.globals);
+    tabSet(t, str("nextFn"), G.nextFn);
+    tabSet(t, str("ipairsAux"), G.ipairsAux);
     tabSet(t, str("jitlog"), num((double)G.jitlog));
+    tabSet(t, str("hotloop"), num((double)G.hotloop));
     return v;
 }
 

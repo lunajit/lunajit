@@ -201,6 +201,30 @@ for i = 1, 20 do acc = acc + math.floor(i / 2) end
 print(acc)
 ]], false)
 
+case("table constructors, hash growth, __index chains and generic-for", [[
+local base = { z = 7 }
+local mid = setmetatable({}, { __index = base })
+local obj = setmetatable({ a = 1 }, { __index = mid })
+local arr = { 10, 20, 30, 40 }
+local hash = {}
+for i = 1, 8 do hash["k" .. i] = i end
+local s = 0
+for i = 1, 200 do
+  local t = { i, i + 1, i + 2 }
+  t.extra = i
+  t[i + 10] = i
+  s = s + #t + t[1] + t.extra + t[i + 10]
+  s = s + obj.a + obj.z
+end
+for i = 1, 200 do
+  for _, v in ipairs(arr) do s = s + v end
+end
+for i = 1, 200 do
+  for _, v in pairs(hash) do s = s + v end
+end
+print(s)
+]], true)
+
 -- -------------------------------------------------- bitwise, MOD and floor div
 
 case("bitwise operators on the narrowed loop index", [[
@@ -499,3 +523,19 @@ local function f(n)
 end
 print(f(100000))
 ]], true)
+case("loop-carried counter incremented before a guard (PHI late use)", [[
+local t = { 1, 2, 3, 4 }
+local n, k = 0, 0
+while k < 100 do
+  k = k + 1
+  local v = t[k]
+  if v ~= nil then n = n + 1 end
+end
+print(n, k)
+]], true)
+
+case("the in-VM compiler builds a constructor with hash fields", [[
+local f = assert(load(
+  "local t = {1, 2, 3, x = 'a', [10] = 'ten'} return #t, t.x, t[10], t[2]", "=c"))
+print(f())
+]], false)

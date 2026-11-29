@@ -67,6 +67,8 @@
 --   R.ffLookup(v)                          fast-function registry (rec_ff.lua)
 --   R.FF                                   the registry table itself
 --   R.close                                loop-closing handler table
+--   R.iterOps                              iteration ops rec_tab owns; re-
+--                                          registered after all modules load
 --
 -- Session fields handlers may use: J.J (the IR trace), J.fn, J.loopPc,
 -- J.entryPc, J.lo, J.hi, J.pci, J.slots, J.written, J.helper, J.keep,
@@ -106,6 +108,18 @@ local aborts = setmetatable({}, { __mode = "k" }) -- fn -> { [loopPc] = count }
 local sideAborts = setmetatable({}, { __mode = "k" })
 local MAX_ABORTS = 4
 local BIG_BACKOFF = 0xFFFF
+
+--- A retry period for aborts that depend on the iteration phase: a loop with
+--- a power-of-two body length would otherwise re-enter recording at the exact
+--- same iteration forever and blacklist without ever trying another one.
+local ITER_PHASE = { iterville = true, iteri = true, iterctrl = true }
+local function iterBackoff(reason)
+	if ITER_PHASE[reason] and vm and vm.hotloop then
+		local b = vm.hotloop + 1
+		if b >= 1 and b <= 65535 then return b end
+	end
+	return nil
+end
 
 -- Value class codes shared with vm/trace.c's typeCode().
 local C_NIL, C_FALSE, C_TRUE, C_STR, C_TAB, C_FUNC, C_CDATA, C_NUM =
@@ -406,6 +420,9 @@ for _, mod in ipairs({ "rec_arith", "rec_tab", "rec_ff", "rec_call",
 	"rec_str" }) do
 	require("lj.trace." .. mod)(R)
 end
+-- The generic-for iteration ops belong to rec_tab; re-apply them so a module
+-- loaded after it cannot shadow them with a coarser abort.
+for name, h in pairs(R.iterOps or {}) do R.op[name] = h end
 
 -- ------------------------------------------------------------ core handlers
 
@@ -782,7 +799,7 @@ function M.start(fn, loopPc)
 		if counts[loopPc] >= MAX_ABORTS then
 			return false, BIG_BACKOFF, res.traceAbort
 		end
-		return false, nil, res.traceAbort
+		return false, iterBackoff(res.traceAbort), res.traceAbort
 	end
 	error(res, 0)
 end
