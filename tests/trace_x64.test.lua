@@ -1,10 +1,10 @@
--- The x86-64 assembler (src/jit/x64.lua): golden encodings, the addressing and
+-- The x86-64 assembler (src/trace/x64.lua): golden encodings, the addressing and
 -- REX edge cases, label patching, and a disassembly cross-check of a generated
 -- blob (objdump or llvm-mc; skipped when neither exists).  The last case loads
 -- the module inside the lj VM itself, so the assembler is exercised on both
 -- hosts the JIT runs on.
 local test = require("lde-test")
-local x64 = require("lj.jit.x64")
+local x64 = require("lj.trace.x64")
 local vm = require("tests.support.vm")
 
 local rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi =
@@ -404,7 +404,7 @@ test.it("the assembler runs inside the lj VM and matches the host encoding", fun
 	file:write(BODY)
 	file:close()
 	local driver = string.format([[
-local x64 = assert(load(io.readfile("src/jit/x64.lua"), "x64"))()
+local x64 = assert(load(io.readfile("src/trace/x64.lua"), "x64"))()
 local body = assert(load(io.readfile(%q), "body"))
 print(body(x64))
 ]], path)
