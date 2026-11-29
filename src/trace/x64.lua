@@ -11,10 +11,15 @@
 -- 32-bit halves, because a double cannot represent every 64-bit integer.
 --
 -- Labels are objects from newLabel(); bind(label) marks the offset and
--- labelPos returns it (the JIT records OSR entry offsets).  jmp/call/jcc take
--- labels and patch forward references in bytes(); an optional `short` selects
--- rel8.  The keyword-named bitwise ops are `band` and `bor` (as in the old
--- assembler), beside bxor/add/sub/cmp/test.
+-- labelPos returns it (the trace backend records the LOOP offset).  jmp/call/
+-- jcc take labels and patch forward references in bytes().  The keyword-named
+-- bitwise ops are `band` and `bor` (as in the old assembler), beside
+-- bxor/add/sub/cmp/test.  A `32` suffix selects the 32-bit form (add32,
+-- band32, cmp32, shl32, inc32, ...); passing "imm8" as the last argument of an
+-- ALU method selects the 83 /ext short encoding when the immediate fits a
+-- signed byte.  setcc/cmovcc, pushImm, movsxd, mov32, the SSE min/max/cmpsd/
+-- andpd forms and the 32-bit cvtsi2sd/cvttsd2si forms are the additions the
+-- trace backend needs.
 local M = {}
 local mt = { __index = M }
 local GPR = {
@@ -234,7 +239,9 @@ function M.movabs(a, dst, imm)
 end
 -- One emitter for r,r / r,[m] / [m],r / r,imm32 / [m],imm32: rr is the opcode
 -- with the register in ModRM.reg and the destination in r/m, rm the reverse.
-local function gprOp(a, spec, dst, src)
+-- `style` is "imm8" to use the 83 /ext short form when the immediate fits a
+-- signed byte (the ALU operations only; test has no short form).
+local function gprOp(a, spec, dst, src, style)
 	if not isGpr(dst) and not isMem(dst) then
 		fail("expected a register or memory destination, got " .. describe(dst))
 	end
@@ -249,6 +256,20 @@ local function gprOp(a, spec, dst, src)
 		u8(a, spec.rm)
 		memModrm(a, d, src)
 	else
+		local imm = imm32(src)
+		if style == "imm8" and spec.imm8 and imm >= -128 and imm <= 127 then
+			if isGpr(dst) then
+				rex(a, spec.w, nil, dst.n)
+				u8(a, 0x83)
+				modrmExt(a, spec.ext, dst.n)
+			else
+				rexMem(a, spec.w, nil, dst)
+				u8(a, 0x83)
+				memModrm(a, spec.ext, dst)
+			end
+			un(a, imm, 1)
+			return
+		end
 		if isGpr(dst) then
 			rex(a, spec.w, nil, dst.n)
 			u8(a, spec.imm)
@@ -260,7 +281,7 @@ local function gprOp(a, spec, dst, src)
 		else
 			fail("expected a register or memory destination, got " .. describe(dst))
 		end
-		un(a, imm32(src), 4)
+		un(a, imm, 4)
 	end
 end
 local MOV = { w = true, rr = 0x89, rm = 0x8B, ext = 0, imm = 0xC7 }
@@ -272,6 +293,24 @@ function M.mov(a, dst, src)
 	end
 	gprOp(a, MOV, dst, src)
 end
+--- mov32: the same with 32-bit operands (a 32-bit destination zero-extends).
+local MOV32 = { w = false, rr = 0x89, rm = 0x8B, ext = 0, imm = 0xC7 }
+function M.mov32(a, dst, src)
+	if isGpr(dst) and isInteger(src) and (src < MIN32 or src > MAX32) then
+		-- B8+rd with a 32-bit immediate: exact modulo 2^32.
+		local n = gprNum(dst)
+		local v = src % TWO32
+		rex(a, false, nil, n)
+		u8(a, 0xB8 + n % 8)
+		un(a, v, 4)
+		return
+	end
+	gprOp(a, MOV32, dst, src)
+end
+--- movsxd r64, r/m32: sign-extend a 32-bit source.
+function M.movsxd(a, dst, src)
+	rmOp(a, true, gprNum(dst), src, 0x63)
+end
 --- movzx r64, r/m8 (no REX.W: a 32-bit destination already zero-extends).
 function M.movzxb(a, dst, src) rmOp(a, false, gprNum(dst), src, 0x0F, 0xB6, nil, true) end
 --- lea r64, [m].
@@ -280,17 +319,24 @@ function M.lea(a, dst, m)
 	rmOp(a, true, gprNum(dst), m, 0x8D)
 end
 local BIN = {
-	add = { rr = 0x01, rm = 0x03, ext = 0, imm = 0x81 },
-	sub = { rr = 0x29, rm = 0x2B, ext = 5, imm = 0x81 },
-	band = { rr = 0x21, rm = 0x23, ext = 4, imm = 0x81 },
-	bor = { rr = 0x09, rm = 0x0B, ext = 1, imm = 0x81 },
-	bxor = { rr = 0x31, rm = 0x33, ext = 6, imm = 0x81 },
-	cmp = { rr = 0x39, rm = 0x3B, ext = 7, imm = 0x81 },
+	add = { rr = 0x01, rm = 0x03, ext = 0, imm = 0x81, imm8 = true },
+	sub = { rr = 0x29, rm = 0x2B, ext = 5, imm = 0x81, imm8 = true },
+	band = { rr = 0x21, rm = 0x23, ext = 4, imm = 0x81, imm8 = true },
+	bor = { rr = 0x09, rm = 0x0B, ext = 1, imm = 0x81, imm8 = true },
+	bxor = { rr = 0x31, rm = 0x33, ext = 6, imm = 0x81, imm8 = true },
+	cmp = { rr = 0x39, rm = 0x3B, ext = 7, imm = 0x81, imm8 = true },
 	test = { rr = 0x85, rm = 0x85, ext = 0, imm = 0xF7 },
 }
 for name, spec in pairs(BIN) do
 	spec.w = true
-	M[name] = function(a, dst, src) gprOp(a, spec, dst, src) end
+	M[name] = function(a, dst, src, style) gprOp(a, spec, dst, src, style) end
+	local spec32 = {
+		rr = spec.rr, rm = spec.rm, ext = spec.ext, imm = spec.imm,
+		imm8 = spec.imm8,
+	}
+	M[name .. "32"] = function(a, dst, src, style)
+		gprOp(a, spec32, dst, src, style)
+	end
 end
 --- div r/m64: unsigned rdx:rax / src, quotient rax, remainder rdx.
 function M.div(a, src) extOp(a, true, 6, src, 0xF7) end
@@ -302,20 +348,35 @@ function M.imul(a, dst, src, imm)
 	if imm == nil then rmOp(a, true, d, src, 0x0F, 0xAF) return end
 	rmOp(a, true, d, src, 0x69); un(a, imm32(imm), 4)
 end
+--- imul r32, r/m32 [, imm32].
+function M.imul32(a, dst, src, imm)
+	local d = gprNum(dst)
+	if imm == nil then rmOp(a, false, d, src, 0x0F, 0xAF) return end
+	rmOp(a, false, d, src, 0x69); un(a, imm32(imm), 4)
+end
 for name, ext in pairs({ inc = 0, dec = 1 }) do
 	M[name] = function(a, dst) extOp(a, true, ext, dst, 0xFF) end
+	M[name .. "32"] = function(a, dst) extOp(a, false, ext, dst, 0xFF) end
+end
+-- Group 3, F7: /2 not, /3 neg, in 64- and 32-bit forms.
+for name, ext in pairs({ ["not"] = 2, neg = 3 }) do
+	M[name] = function(a, dst) extOp(a, true, ext, dst, 0xF7) end
+	M[name .. "32"] = function(a, dst) extOp(a, false, ext, dst, 0xF7) end
 end
 for name, ext in pairs({ shl = 4, shr = 5, sar = 7 }) do
-	M[name] = function(a, dst, count)
-		if count == "cl" or (isGpr(count) and count.n == 1) then
-			extOp(a, true, ext, dst, 0xD3)
-			return
+	for _, w in ipairs({ true, false }) do
+		local method = name .. (w and "" or "32")
+		M[method] = function(a, dst, count)
+			if count == "cl" or (isGpr(count) and count.n == 1) then
+				extOp(a, w, ext, dst, 0xD3)
+				return
+			end
+			if not isInteger(count) or count < 0 or count > 63 then
+				fail("shift count must be 0..63 or \"cl\", got " .. describe(count))
+			end
+			extOp(a, w, ext, dst, 0xC1)
+			u8(a, count)
 		end
-		if not isInteger(count) or count < 0 or count > 63 then
-			fail("shift count must be 0..63 or \"cl\", got " .. describe(count))
-		end
-		extOp(a, true, ext, dst, 0xC1)
-		u8(a, count)
 	end
 end
 for name, opcode in pairs({ push = 0x50, pop = 0x58 }) do
@@ -329,7 +390,10 @@ function M.ret(a) u8(a, 0xC3) end
 function M.nop(a) u8(a, 0x90) end
 -- Condition codes used by the templates (raw codes are accepted too).
 local CC = {
-	b = 2, ae = 3, e = 4, z = 4, ne = 5, nz = 5, a = 7, s = 8, p = 10, le = 14,
+	o = 0, no = 1, b = 2, c = 2, nae = 2, ae = 3, nb = 3, nc = 3,
+	e = 4, z = 4, ne = 5, nz = 5, be = 6, na = 6, a = 7, nbe = 7,
+	s = 8, ns = 9, p = 10, pe = 10, np = 11, po = 11,
+	l = 12, nge = 12, ge = 13, nl = 13, le = 14, ng = 14, g = 15, nle = 15,
 }
 local function ccCode(cond)
 	local code = CC[cond]
@@ -350,6 +414,25 @@ for name, code in pairs(CC) do
 	M["j" .. name] = function(a, label) jcc(a, code, label) end
 end
 M.jcc = jcc
+--- setcc r/m8: only the low byte of the GPR is written.
+function M.setcc(a, cond, dst)
+	local code = ccCode(cond)
+	local n = gprNum(dst)
+	rex(a, false, nil, n, nil, n >= 4 and n <= 7)
+	u8(a, 0x0F)
+	u8(a, 0x90 + code)
+	modrmExt(a, 0, n)
+end
+--- cmovcc r64, r/m64.
+function M.cmovcc(a, cond, dst, src)
+	local code = ccCode(cond)
+	rmOp(a, true, gprNum(dst), src, 0x0F, 0x40 + code)
+end
+--- push imm32 (sign-extended to 64 bits).
+function M.pushImm(a, imm)
+	u8(a, 0x68)
+	un(a, imm32(imm), 4)
+end
 --- call label (rel32), call r64/[m], or an absolute address through rax.
 function M.call(a, target)
 	if isLabel(target) then
@@ -404,11 +487,21 @@ function M.movq(a, dst, src)
 end
 local SSE = {
 	addsd = { 0xF2, 0x58 }, subsd = { 0xF2, 0x5C }, mulsd = { 0xF2, 0x59 },
-	divsd = { 0xF2, 0x5E }, sqrtsd = { 0xF2, 0x51 }, ucomisd = { 0x66, 0x2E },
-	xorpd = { 0x66, 0x57 },
+	divsd = { 0xF2, 0x5E }, minsd = { 0xF2, 0x5D }, maxsd = { 0xF2, 0x5F },
+	sqrtsd = { 0xF2, 0x51 }, ucomisd = { 0x66, 0x2E },
+	xorpd = { 0x66, 0x57 }, andpd = { 0x66, 0x54 },
 }
 for name, spec in pairs(SSE) do
 	M[name] = function(a, dst, src) sseOp(a, spec[1], spec[2], dst, src) end
+end
+--- cmpsd xmm, xmm/[m], imm8: the compare predicate is the raw low 3 bits.
+function M.cmpsd(a, dst, src, imm)
+	if not isInteger(imm) or imm < 0 or imm > 7 then
+		fail("cmpsd predicate must be 0..7")
+	end
+	u8(a, 0xF2)
+	rmOp(a, false, xmmNum(dst), src, 0x0F, 0xC2)
+	u8(a, imm)
 end
 --- cvtsi2sd xmm, r64/[m]: signed integer to double.
 function M.cvtsi2sd(a, dst, src)
@@ -418,6 +511,14 @@ function M.cvtsi2sd(a, dst, src)
 	u8(a, 0xF2)
 	rmOp(a, true, xmmNum(dst), src, 0x0F, 0x2A)
 end
+--- cvtsi2sd xmm, r32/[m]: signed 32-bit integer to double.
+function M.cvtsi2sd32(a, dst, src)
+	if not isGpr(src) and not isMem(src) then
+		fail("cvtsi2sd32 source must be a GPR or memory, got " .. describe(src))
+	end
+	u8(a, 0xF2)
+	rmOp(a, false, xmmNum(dst), src, 0x0F, 0x2A)
+end
 --- cvttsd2si r64, xmm/[m]: double to signed integer, truncating toward zero.
 function M.cvttsd2si(a, dst, src)
 	if not isXmm(src) and not isMem(src) then
@@ -425,6 +526,14 @@ function M.cvttsd2si(a, dst, src)
 	end
 	u8(a, 0xF2)
 	rmOp(a, true, gprNum(dst), src, 0x0F, 0x2C)
+end
+--- cvttsd2si r32, xmm/[m]: the same, producing a 32-bit result.
+function M.cvttsd2si32(a, dst, src)
+	if not isXmm(src) and not isMem(src) then
+		fail("cvttsd2si32 source must be an XMM register or memory, got " .. describe(src))
+	end
+	u8(a, 0xF2)
+	rmOp(a, false, gprNum(dst), src, 0x0F, 0x2C)
 end
 local ROUND = { nearest = 0, floor = 1, ceil = 2, trunc = 3 }
 --- roundsd xmm, xmm/[m], mode (SSE4.1): nearest/floor/ceil/trunc or a raw
