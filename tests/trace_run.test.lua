@@ -422,3 +422,20 @@ for i = 1, 300 do
 end
 print(s)
 ]], true)
+
+case("loop-carried counter incremented before a guard (PHI late use)", [[
+local t = { 1, 2, 3, 4 }
+local n, k = 0, 0
+while k < 100 do
+  k = k + 1
+  local v = t[k]
+  if v ~= nil then n = n + 1 end
+end
+print(n, k)
+]], true)
+
+case("the in-VM compiler builds a constructor with hash fields", [[
+local f = assert(load(
+  "local t = {1, 2, 3, x = 'a', [10] = 'ten'} return #t, t.x, t[10], t[2]", "=c"))
+print(f())
+]], false)

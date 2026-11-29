@@ -1680,6 +1680,27 @@ local function classifyPhis(S, endPos)
 			phiAsRight[b] = true
 		end
 	end
+	--- A PHI may share its right operand's register/slot only while the body
+	--- still needs the PHI's own (entry) value: the right operand's definition
+	--- overwrites that location, so any later use of the PHI -- an instruction
+	--- operand or a snapshot entry of a later guard -- would read the next
+	--- iteration's value.  LuaJIT's backward allocator avoids this by keeping
+	--- the PHI register live; here the scan is explicit.
+	local function usedAfter(phi, after)
+		local J = S.J
+		for r = after + 1, J.nins - 1 do
+			if J.op[r] ~= OP.PHI and J.op[r] ~= OP.NOP then
+				if J.a[r] == phi or J.b[r] == phi then return true end
+			end
+			local sn = J.snap and J.snap[r] or J.snapno and J.snapno[r]
+			if sn then
+				for _, e in ipairs(J.snaps[sn].entries) do
+					if e[2] == phi then return true end
+				end
+			end
+		end
+		return false
+	end
 	for _, phi in ipairs(S.phi) do
 		local cls = classOf(S.J.t[phi])
 		local b = S.J.b[phi]
@@ -1688,6 +1709,7 @@ local function classifyPhis(S, endPos)
 		local isCallB = noAdopt(S.J, b)
 		local validB = type(b) == "number"
 			and (b >= REF_BIAS or S.J.kref[b] == true)
+		local late = validB and b >= REF_BIAS and usedAfter(phi, b)
 		local rb, bs
 		if validB and not isPhiB and not isCallB then
 			if classOf(S.J.t[b]) ~= cls then nyi("PHI class mismatch") end
@@ -1711,14 +1733,14 @@ local function classifyPhis(S, endPos)
 		if phiAsRight[phi] then
 			own()
 			if validB and b ~= phi then S.phiCopy[phi] = true end
-		elseif rb and not S.phiAdopt[regKey(rb)] then
+		elseif rb and not late and not S.phiAdopt[regKey(rb)] then
 			S.reg[phi] = rb
 			S.phiAdopt[regKey(rb)] = phi
 		elseif rb then
 			own()
 			S.phiCopy[phi] = true
 		elseif bs then
-			if not slotOwn[bs] then
+			if not late and not slotOwn[bs] then
 				S.slot[phi] = bs
 				slotOwn[bs] = phi
 			else
