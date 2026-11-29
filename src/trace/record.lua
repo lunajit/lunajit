@@ -21,6 +21,56 @@
 --
 -- Anything outside this subset aborts with a named reason; the runtime counts
 -- aborts and TRACE.start backs a loop off after MAX_ABORTS of them.
+--
+-- This file is the *core*: session state, the slot cache, type/guard/snapshot
+-- helpers, the abort path, start/ins/stop, and the opcode dispatch table.  The
+-- opcode handlers live in extension modules, each `return function(R) ...
+-- end`, loaded here in a fixed order: rec_arith, rec_tab, rec_ff, rec_call,
+-- rec_str.
+--
+-- ---------------------------------------------------------------- API (R)
+--
+-- Handlers: R.op[OPNAME] = function(J, ins, a, b, c, d) -> nil | 1
+--   J is the recorder session, ins the raw instruction word and a, b, c, d
+--   its decoded operands.  Returning 1 closes the trace.  Loop-closing
+--   handlers live in R.close[LOOPNAME] = function(J, pci, ins) -> 1.
+--
+-- Constants and operand helpers:
+--   R.IR, R.T, R.OP, R.GUARD, R.REF_BIAS   the IR module and its constants
+--   R.O, R.ops, R.opName(op)              ISA table (name -> id, specs, name)
+--   R.valueClass(v), R.typeOf(v)           Lua value -> class code, IR type
+--   R.C_NIL..R.C_NUM                       value class codes (vm/trace.c)
+--   R.basetype(t), R.isObjType(t), R.isPriType(t)
+--   R.opOf/aOf/bOf/cOf/dOf(ins)            raw operand decoders
+--   R.floor, R.rawget                      captured base functions
+--   R.vm                                   the private native vm table
+--
+-- Emission and abort:
+--   R.emit(J, op, t, a, b)                 FOLD/CSE; DROP -> nil, FAIL -> abort
+--   R.guard(J, pc, op, t, a, b)            emit + attach the pc's snapshot
+--   R.fail(reason)                         abort the trace ('nyi:' + reason)
+--
+-- Slot cache:
+--   R.getslot(J, key)                      current ref of slot `key` (SLOAD on
+--                                          first use, with its type guard)
+--   R.setslot(J, key, ref)                 record a write to slot `key`
+--   R.numSlot/numRef/tabSlot(J, key)       typed slot reads (NUM / any number / TAB)
+--   R.toNum(J, ref)                        exact INT -> NUM conversion
+--
+-- Snapshots and constants:
+--   R.snapFor(J, pc), R.entrySnap(J)       snapshot numbers
+--   R.kgc(J, value, t), R.constRef(J, k)   interned KGC / pool constants
+--
+-- Other:
+--   R.readUpvalue(J, uvIdx)                guarded, cached upvalue read
+--   R.narrow                               src/trace/opt/narrow.lua
+--   R.ffLookup(v)                          fast-function registry (rec_ff.lua)
+--   R.FF                                   the registry table itself
+--   R.close                                loop-closing handler table
+--
+-- Session fields handlers may use: J.J (the IR trace), J.fn, J.loopPc,
+-- J.entryPc, J.lo, J.hi, J.pci, J.slots, J.written, J.helper, J.keep,
+-- J.uvrefs, J.forInt, J.forStepPos.
 
 local IR = require("lj.trace.ir")
 local fold = require("lj.trace.opt.fold")
@@ -315,463 +365,94 @@ local function constRef(s, i)
 	fail("kconst")
 end
 
--- ------------------------------------------------------------- table access
-
---- Guard that the table has no metatable: its fast store path and its
---- nil-value load path both require that, and the trace bypasses index/newindex.
-local function guardNoMeta(s, pc, tab)
-	local m = emit(s, "FLOAD", T.PTR, tab, 5) -- Table.meta
-	if not m then fail("arith") end
-	guard(s, pc, "EQ", T.PTR + GUARD, m, s.J:knull())
-end
-
---- asize >= key (unsigned): the array part owns the key at run time.
-local function guardArray(s, pc, tab, keyInt)
-	local asize = emit(s, "FLOAD", T.INT, tab, 2) -- Table.asize
-	if not asize then fail("arith") end
-	guard(s, pc, "UGE", T.INT + GUARD, asize, keyInt)
-end
-
---- A pointer to node `slot`: guard that the table still has that hash slot
---- (hmask >= slot) and still holds the key there, then HREFK.
-local function hashNode(s, pc, tab, keyRef, slot)
-	local J = s.J
-	local hmask = emit(s, "FLOAD", T.INT, tab, 4) -- Table.hmask
-	if not hmask then fail("arith") end
-	guard(s, pc, "UGE", T.INT + GUARD, hmask, J:kint(slot))
-	local node = emit(s, "FLOAD", T.PTR, tab, 3) -- Table.node
-	if not node then fail("arith") end
-	local kslot = J:kslot(keyRef, slot)
-	local r = guard(s, pc, "HREFK", T.PTR, node, kslot)
-	if not r then fail("hrefk") end
-	return r
-end
-
 local function typeOf(v)
 	local code, t = valueClass(v)
 	if not code then fail("slottype") end
 	return t
 end
 
---- Load a Value from an array element or a hash node, guarded by its type.
---- A priority value (nil/false/true) becomes a constant after the guard: the
---- backend keeps no register for it, and a snapshot can only restore priority
---- values as constants.
-local function loadValue(s, pc, addr, v)
-	local t = typeOf(v)
-	local r = guard(s, pc, "ALOAD", t + GUARD, addr, 0)
-	if r and isPriType(t) then return s.J:kpri(t) end
-	return r
+-- ------------------------------------------------------------------- API
+
+--- The extension API table handed to each rec_*.lua module.  See the header
+--- comment for the full contract.
+local R = {
+	IR = IR, T = T, OP = OP, GUARD = GUARD, REF_BIAS = REF_BIAS,
+	O = O, ops = ops, opName = opName,
+	C_NIL = C_NIL, C_FALSE = C_FALSE, C_TRUE = C_TRUE, C_STR = C_STR,
+	C_TAB = C_TAB, C_FUNC = C_FUNC, C_CDATA = C_CDATA, C_NUM = C_NUM,
+	floor = floor, rawget = rawget,
+	valueClass = valueClass, typeOf = typeOf,
+	basetype = basetype, isObjType = isObjType, isPriType = isPriType,
+	opOf = opOf, aOf = aOf, bOf = bOf, cOf = cOf, dOf = dOf,
+	fail = fail,
+	emit = emit, guard = guard,
+	getslot = readSlot, setslot = writeSlot,
+	numSlot = numSlot, numRef = numRef, tabSlot = tabSlot, toNum = toNum,
+	snapFor = snapFor, entrySnap = entrySnap,
+	kgc = kgc, constRef = constRef,
+	readUpvalue = readUpvalue,
+	narrow = narrow,
+	op = {},
+	close = {},
+}
+
+-- Opcode handlers live in the extension modules; load them in a fixed order so
+-- duplicate registrations (there are none today) are deterministic.  rec_ff
+-- precedes rec_call because the latter looks up fast functions.
+for _, mod in ipairs({ "rec_arith", "rec_tab", "rec_ff", "rec_call",
+	"rec_str" }) do
+	require("lj.trace." .. mod)(R)
 end
 
-local function loadNode(s, pc, node, v)
-	local t = typeOf(v)
-	local r = guard(s, pc, "HLOAD", t + GUARD, node, 0)
-	if r and isPriType(t) then return s.J:kpri(t) end
-	return r
-end
+-- ------------------------------------------------------------ core handlers
 
---- The write barrier for an object value: the store itself is an ASTORE or
---- HSTORE, so the parent table must join the remembered set.  j.keep defeats
---- DCE for the call (it has no IR result).
-local function barrier(s, tab, vref)
-	local J = s.J
-	if not isObjType(J.t[vref]) then return end
-	local call = emit(s, "CALLN", T.NIL, tab, vref)
-	J.helper[call] = "tbar"
-	J.keep[call] = true
-end
-
---- A store-time safety check shared by TSETV/TSETI/TSETS: the interpreter's
---- fast store path needs a table with no metatable and no seal flags.
-local function checkStore(s, pc, tab, tabValue)
-	local _, _, _, flags = vm.tinfo(tabValue)
-	if flags ~= 0 then fail("tabflags") end
-	guardNoMeta(s, pc, tab)
-end
-
---- Convert a number key ref to a 0-based array index, guarding that it is an
---- exact int32 in 1..asize.  An already-INT key (the narrowed FOR index)
---- skips the CONV; the narrowed index of a positive-step loop replaces the
---- per-iteration bounds check with the loop-invariant range proof.
-local function arrayIndex(s, pc, tabSlotNo, tab, keyRef)
-	local J = s.J
-	local idx = narrow.index(s, pc, keyRef)
-	if not narrow.arrayInBounds(s, pc, tabSlotNo, idx, tab) then
-		guardArray(s, pc, tab, idx)
-	end
-	local idx0 = emit(s, "SUB", T.INT, idx, J:kint(1))
-	if not idx0 then fail("arith") end
-	return idx0
-end
-
---- Is the recorded run-time key in the array part of `tabValue`?
-local function inArray(tabValue, key)
-	if type(key) ~= "number" then return false end
-	local d = key
-	if d ~= floor(d) or d < 1 then return false end
-	return d <= vm.tinfo(tabValue)
-end
-
---- The array or hash read used by TGETV/TGETI.
-local function recordIndex(s, pc, tabSlotNo, tab, tabValue, keyRef, keyValue)
-	if inArray(tabValue, keyValue) then
-		local idx0 = arrayIndex(s, pc, tabSlotNo, tab, keyRef)
-		local arr = emit(s, "FLOAD", T.PTR, tab, 1) -- Table.arr
-		if not arr then fail("arith") end
-		local aref = emit(s, "AREF", T.PTR, arr, idx0)
-		if not aref then fail("arith") end
-		return loadValue(s, pc, aref, rawget(tabValue, keyValue))
-	end
-	-- Hash part: only a key the trace knows as a constant can use HREFK.
-	if not s.J:isconst(keyRef) then fail("hashkey") end
-	local slot = vm.hslot(tabValue, keyValue)
-	if slot < 0 then fail("absentkey") end
-	local v = rawget(tabValue, keyValue)
-	if v == nil then guardNoMeta(s, pc, tab) end
-	local node = hashNode(s, pc, tab, keyRef, slot)
-	return loadNode(s, pc, node, v)
-end
-
--- ------------------------------------------------------------------- ops
-
-local record -- forward
-
-local function recordMove(s, ins)
-	local a, d = aOf(ins), dOf(ins)
+local function recordMove(s, a, d)
 	if a ~= d then writeSlot(s, a, readSlot(s, d)) end
 end
 
-local function recordK(s, ins, op)
-	local a = aOf(ins)
+local function recordK(s, ins, op, a, d)
 	local J = s.J
 	if op == O.KGET then
-		writeSlot(s, a, constRef(s, dOf(ins)))
+		writeSlot(s, a, constRef(s, d))
 	elseif op == O.KSHORT then
-		local d = dOf(ins)
 		writeSlot(s, a, J:knum(d >= 0x8000 and d - 0x10000 or d))
 	elseif op == O.KPRI then
-		local d = dOf(ins)
 		writeSlot(s, a, J:kpri(d == 0 and T.NIL or d == 1 and T.FALSE or T.TRUE))
 	else -- KNIL
-		for i = a, dOf(ins) do writeSlot(s, i, J:kpri(T.NIL)) end
+		for i = a, d do writeSlot(s, i, J:kpri(T.NIL)) end
 	end
-end
-
-local ARITH = {
-	ADD = true, SUB = true, MUL = true, DIV = true, MOD = true, POW = true,
-	IDIV = true,
-}
-local ARITH_OP = { ADD = "ADD", SUB = "SUB", MUL = "MUL", DIV = "DIV" }
-local HELPER = { MOD = "fmod", POW = "pow" }
-
-local function recordArith(s, pci, ins, name, shape)
-	local a = aOf(ins)
-	local x, y
-	if shape == "VV" then
-		x, y = numRef(s, bOf(ins)), numRef(s, cOf(ins))
-	elseif shape == "VK" then
-		x = numRef(s, bOf(ins))
-		local kv = vm.k(s.fn, cOf(ins))
-		if type(kv) ~= "number" then fail("arith") end
-		y = narrow.numConst(s, kv, x)
-	else -- KV
-		local kv = vm.k(s.fn, bOf(ins))
-		if type(kv) ~= "number" then fail("arith") end
-		y = numRef(s, cOf(ins))
-		x = narrow.numConst(s, kv, y)
-	end
-	local J = s.J
-	local r = narrow.arith(s, pci, name, x, y)
-	if r == nil then
-		x, y = toNum(s, x), toNum(s, y)
-		if name == "IDIV" then
-			r = emit(s, "FPMATH", T.NUM, emit(s, "DIV", T.NUM, x, y),
-				IR.FPM.FLOOR)
-		elseif HELPER[name] then
-			if J:isconst(x) and J:isconst(y) then
-				r = emit(s, name, T.NUM, x, y)
-			else
-				r = emit(s, "CALLN", T.NUM, x, y)
-				J.helper[r] = HELPER[name]
-			end
-		else
-			r = emit(s, ARITH_OP[name], T.NUM, x, y)
-		end
-	end
-	if not r then fail("arith") end
-	writeSlot(s, a, r)
-end
-
-local function recordUnm(s, ins)
-	local a, d = aOf(ins), dOf(ins)
-	local r = emit(s, "NEG", T.NUM, numSlot(s, d))
-	if not r then fail("arith") end
-	writeSlot(s, a, r)
 end
 
 --- `not x` is decided by the value's class, which the trace's guards fix.
-local function recordNot(s, ins)
-	local a, d = aOf(ins), dOf(ins)
+local function recordNot(s, a, d)
 	local J = s.J
 	local x = readSlot(s, d)
 	local truthy = not (basetype(J.t[x]) == T.NIL or basetype(J.t[x]) == T.FALSE)
 	writeSlot(s, a, J:kpri(truthy and T.FALSE or T.TRUE))
 end
 
-local function recordLen(s, ins)
-	local a, d = aOf(ins), dOf(ins)
-	local r = readSlot(s, d)
-	if basetype(s.J.t[r]) ~= T.STR then fail("len") end
-	local len = emit(s, "FLOAD", T.INT, r, 7) -- Str.len
-	if not len then fail("arith") end
-	local num = emit(s, "CONV", T.NUM, len, IR.convmode(T.INT, T.NUM))
-	if not num then fail("arith") end
-	writeSlot(s, a, num)
+R.op.MOV = function(J, ins, a, b, c, d) return recordMove(J, a, d) end
+R.op.KGET = function(J, ins, a, b, c, d)
+	return recordK(J, ins, O.KGET, a, d)
 end
-
--- ---------------------------------------------------------- comparisons
-
---- Emit the guard asserting the comparison's recorded direction.  `pos` is the
---- IR op for the bytecode's own condition; its negation is used when the JMP
---- was not taken.  Guards resume at the compare instruction itself, so the
---- interpreter re-evaluates it and takes its own branch -- exact for NaN,
---- since ISGE/ISGT are the NaN-correct negations.
-local function cmpGuard(s, pc, pos, neg, x, y, taken)
-	local J = s.J
-	local tx, ty = basetype(J.t[x]), basetype(J.t[y])
-	if tx == T.CDATA or ty == T.CDATA then fail("cdataeq") end
-	local numeric = (tx == T.NUM or tx == T.INT) and (ty == T.NUM or ty == T.INT)
-	if numeric then
-		local op = taken and pos or neg
-		if tx == T.INT and ty == T.INT then
-			guard(s, pc, op, T.INT + GUARD, x, y)
-		else
-			guard(s, pc, op, T.NUM + GUARD, toNum(s, x), toNum(s, y))
-		end
-		return
-	end
-	-- Object identity: meaningful only as equality, with equal classes.
-	if pos ~= "EQ" and pos ~= "NE" then fail("cmp") end
-	local op = taken and pos or neg
-	if isPriType(J.t[x]) and isPriType(J.t[y]) then
-		local r = guard(s, pc, op, T.NIL + GUARD, x, y)
-		if not r then fail("cmp") end
-		return
-	end
-	if tx ~= ty then
-		-- Different classes are never equal.
-		if op == "EQ" then fail("cmp") end
-		return
-	end
-	guard(s, pc, op, tx + GUARD, x, y)
+R.op.KSHORT = function(J, ins, a, b, c, d)
+	return recordK(J, ins, O.KSHORT, a, d)
 end
-
-local POS = {
-	ISLT = "LT", ISGE = "GE", ISLE = "LE", ISGT = "GT",
-	ISEQV = "EQ", ISNEV = "NE", ISEQK = "EQ", ISNEK = "NE",
-	ISLTK = "LT", ISGEK = "GE", ISLEK = "LE", ISGTK = "GT",
-}
-local NEG = {
-	LT = "GE", GE = "LT", LE = "GT", GT = "LE", EQ = "NE", NE = "EQ",
-}
-
---- Record a compare + JMP pair.  The interpreter folds a plain JMP (a == 0)
---- into the compare, so the JMP is never dispatched; when it closes upvalues
---- the compare falls into it, which this rejects.
-local function recordCmp(s, pci, ins, op)
-	local jins = vm.ins(s.fn, pci + 1)
-	if opOf(jins) ~= O.JMP then fail("cmp") end
-	if aOf(jins) ~= 0 then fail("uclo") end
-
-	local name = opName(op)
-	-- A truthiness or primitive-equality test is decided by the value's class,
-	-- which the trace's guards already fix: whichever way the interpreter
-	-- branched is the only possible one, so no guard is needed and the two
-	-- directions are equally consistent.
-	if name == "IST" or name == "ISF" or name == "ISTC" or name == "ISFC" then
-		local r = readSlot(s, dOf(ins))
-		if name == "ISTC" or name == "ISFC" then writeSlot(s, aOf(ins), r) end
-		return
-	end
-
-	if name == "ISEQP" or name == "ISNEP" then
-		readSlot(s, aOf(ins))
-		return
-	end
-
-	local x, y, xv, yv
-	local ai = aOf(ins)
-	if name == "ISEQK" or name == "ISNEK" or name == "ISLTK"
-		or name == "ISGEK" or name == "ISLEK" or name == "ISGTK" then
-		x = readSlot(s, ai)
-		y = constRef(s, dOf(ins))
-		xv = vm.slot(ai)
-		yv = vm.k(s.fn, dOf(ins))
-	else
-		x = readSlot(s, ai)
-		y = readSlot(s, dOf(ins))
-		xv = vm.slot(ai)
-		yv = vm.slot(dOf(ins))
-	end
-	local taken
-	if name == "ISLT" or name == "ISLTK" then taken = xv < yv
-	elseif name == "ISGE" or name == "ISGEK" then taken = not (xv < yv)
-	elseif name == "ISLE" or name == "ISLEK" then taken = xv <= yv
-	elseif name == "ISGT" or name == "ISGTK" then taken = not (xv <= yv)
-	elseif name == "ISEQV" or name == "ISEQK" then taken = xv == yv
-	elseif name == "ISNEV" or name == "ISNEK" then taken = xv ~= yv
-	else fail("cmp") end
-	local pos = POS[name]
-	cmpGuard(s, pci, pos, NEG[pos], x, y, taken)
+R.op.KPRI = function(J, ins, a, b, c, d)
+	return recordK(J, ins, O.KPRI, a, d)
 end
-
--- ------------------------------------------------------------- table ops
-
-local function tgetv(s, pci, ins)
-	local a, b, c = aOf(ins), bOf(ins), cOf(ins)
-	local tab = tabSlot(s, b)
-	writeSlot(s, a, recordIndex(s, pci, b, tab, vm.slot(b), readSlot(s, c),
-		vm.slot(c)))
+R.op.KNIL = function(J, ins, a, b, c, d)
+	return recordK(J, ins, O.KNIL, a, d)
 end
-
-local function tgeti(s, pci, ins)
-	local a, b, idx = aOf(ins), bOf(ins), cOf(ins)
-	local tab = tabSlot(s, b)
-	writeSlot(s, a, recordIndex(s, pci, b, tab, vm.slot(b), s.J:knum(idx), idx))
-end
-
-local HASH_LOAD = function(s, pci, tab, tabValue, keyValue)
-	local keyRef = kgc(s, keyValue, T.STR)
-	local slot = vm.hslot(tabValue, keyValue)
-	if slot < 0 then fail("absentkey") end
-	local v = rawget(tabValue, keyValue)
-	if v == nil then guardNoMeta(s, pci, tab) end
-	return loadNode(s, pci, hashNode(s, pci, tab, keyRef, slot), v)
-end
-
-local function tgets(s, pci, ins)
-	local a, b, c = aOf(ins), bOf(ins), cOf(ins)
-	local key = vm.k(s.fn, c)
-	if type(key) ~= "string" then fail("tgets") end
-	writeSlot(s, a, HASH_LOAD(s, pci, tabSlot(s, b), vm.slot(b), key))
-end
-
-local function gget(s, pci, ins)
-	local a, d = aOf(ins), dOf(ins)
-	local key = vm.k(s.fn, d)
-	if type(key) ~= "string" then fail("gget") end
-	local globals = vm.globals
-	local tab = kgc(s, globals, T.TAB)
-	writeSlot(s, a, HASH_LOAD(s, pci, tab, globals, key))
-end
-
---- The shared array-or-hash store body.
-local function recordStore(s, pci, tabSlotNo, tab, tabValue, keyRef, keyValue, vref)
-	if inArray(tabValue, keyValue) then
-		checkStore(s, pci, tab, tabValue)
-		local idx0 = arrayIndex(s, pci, tabSlotNo, tab, keyRef)
-		local arr = emit(s, "FLOAD", T.PTR, tab, 1)
-		if not arr then fail("arith") end
-		local aref = emit(s, "AREF", T.PTR, arr, idx0)
-		if not aref then fail("arith") end
-		emit(s, "ASTORE", T.NIL, aref, vref)
-		barrier(s, tab, vref)
-		return
-	end
-	if not s.J:isconst(keyRef) then fail("hashkey") end
-	local slot = vm.hslot(tabValue, keyValue)
-	if slot < 0 then fail("newkey") end
-	checkStore(s, pci, tab, tabValue)
-	local node = hashNode(s, pci, tab, keyRef, slot)
-	emit(s, "HSTORE", T.NIL, node, vref)
-	barrier(s, tab, vref)
-end
-
-local function tsetv(s, pci, ins)
-	local a, b, c = aOf(ins), bOf(ins), cOf(ins)
-	local vref = readSlot(s, a)
-	local tab = tabSlot(s, b)
-	recordStore(s, pci, b, tab, vm.slot(b), readSlot(s, c), vm.slot(c), vref)
-end
-
-local function tseti(s, pci, ins)
-	local a, b, idx = aOf(ins), bOf(ins), cOf(ins)
-	local vref = readSlot(s, a)
-	local tab = tabSlot(s, b)
-	recordStore(s, pci, b, tab, vm.slot(b), s.J:knum(idx), idx, vref)
-end
-
-local function tsets(s, pci, ins)
-	local a, b, c = aOf(ins), bOf(ins), cOf(ins)
-	local vref = readSlot(s, a)
-	local tab = tabSlot(s, b)
-	local key = vm.k(s.fn, c)
-	if type(key) ~= "string" then fail("tsets") end
-	recordStore(s, pci, b, tab, vm.slot(b), kgc(s, key, T.STR), key, vref)
-end
-
--- ------------------------------------------------------------ loop close
-
---- Record FORL's semantics: idx = idx + step, then guard the range check.
---- With narrowed INT slots the add is ADDOV (overflow exits at the FORL with
---- the pre-add index, so the interpreter redoes it in doubles) and the
---- compare is an INT compare.  The snapshot for the loop guard is taken with
---- R[a] already holding the new index and R[a+3] still the last visible one,
---- matching the interpreter's fall-through state.
-local function closeForl(s, pci, ins)
-	local a = aOf(ins)
-	local idx, limit, step, isInt = narrow.forVals(s, a)
-	local newIdx
-	if isInt then
-		newIdx = guard(s, pci, "ADDOV", T.INT + GUARD, idx, step)
-		if not newIdx then fail("arith") end
-		writeSlot(s, a, newIdx)
-		if not guard(s, pci + 1, s.forStepPos and "LE" or "GE",
-			T.INT + GUARD, newIdx, limit) then
-			fail("forleave")
-		end
-	else
-		local stepv = vm.slot(a + 2)
-		if type(stepv) ~= "number" or stepv == 0 or stepv ~= stepv then
-			fail("forstep")
-		end
-		newIdx = emit(s, "ADD", T.NUM, idx, step)
-		if not newIdx then fail("arith") end
-		writeSlot(s, a, newIdx)
-		if not guard(s, pci + 1, stepv > 0 and "LE" or "GE",
-			T.NUM + GUARD, newIdx, limit) then
-			fail("forleave")
-		end
-	end
-	writeSlot(s, a + 3, newIdx)
-	return 1
-end
-
-local function closeIterl(s, pci, ins)
-	local a = aOf(ins)
-	local v = readSlot(s, a)
-	local t = basetype(s.J.t[v])
-	if t == T.NIL then fail("iterleave") end
-	if not isPriType(s.J.t[v]) then writeSlot(s, a - 1, v) end
-	return 1
-end
-
---- A while/repeat loop's back edge has no semantics of its own: the exit test
---- is recorded as a guard at the top of the body.
-local function closeLoop(s, pci, ins)
-	return 1
-end
-
-local LOOP_CLOSE = { FORL = closeForl, ITERL = closeIterl, LOOP = closeLoop }
+R.op.NOT = function(J, ins, a, b, c, d) return recordNot(J, a, d) end
 
 -- ---------------------------------------------------------------- driver
 
 --- Record one instruction.  Returns 0 to continue or 1 when the trace closed.
-record = function(s, pci)
+local function record(s, pci)
 	s.pci = pci
 	if pci == s.loopPc then
-		local close = LOOP_CLOSE[s.loopName]
+		local close = R.close[s.loopName]
 		if not close then fail("notloop") end
 		return close(s, pci, vm.ins(s.fn, pci))
 	end
@@ -781,47 +462,14 @@ record = function(s, pci)
 	local op = opOf(ins)
 	local name = opName(op)
 
-	if op == O.MOV then return recordMove(s, ins) end
-	if op == O.KGET or op == O.KSHORT or op == O.KPRI or op == O.KNIL then
-		return recordK(s, ins, op)
-	end
-	local suffix = name:sub(-2)
-	if (suffix == "VV" or suffix == "VK" or suffix == "KV") then
-		local base = name:sub(1, -3)
-		if ARITH[base] then return recordArith(s, pci, ins, base, suffix) end
-	end
-	if op == O.UNM then return recordUnm(s, ins) end
-	if op == O.NOT then return recordNot(s, ins) end
-	if op == O.LEN then return recordLen(s, ins) end
-	if op == O.UGET then
-		writeSlot(s, aOf(ins), readUpvalue(s, dOf(ins)))
-		return
-	end
-	if op == O.GGET then return gget(s, pci, ins) end
-	if op == O.TGETV then return tgetv(s, pci, ins) end
-	if op == O.TGETI then return tgeti(s, pci, ins) end
-	if op == O.TGETS then return tgets(s, pci, ins) end
-	if op == O.TSETV then return tsetv(s, pci, ins) end
-	if op == O.TSETI then return tseti(s, pci, ins) end
-	if op == O.TSETS then return tsets(s, pci, ins) end
-
-	if op == O.JMP then
-		if aOf(ins) ~= 0 then fail("uclo") end
-		local target = pci + 1 + dOf(ins) - 0x8000
-		if target ~= s.loopPc and (target < s.lo or target > s.hi) then
-			fail("loop-left")
-		end
-		return
-	end
-	if POS[name] or name == "IST" or name == "ISF" or name == "ISTC"
-		or name == "ISFC" or name == "ISEQP" or name == "ISNEP" then
-		return recordCmp(s, pci, ins, op)
+	local h = R.op[name]
+	if h then
+		return h(s, ins, aOf(ins), bOf(ins), cOf(ins), dOf(ins))
 	end
 	if name == "FORI" or name == "FORL" or name == "LOOP" or name == "ITERL"
 		or name == "ISNEXT" then
 		fail("innerloop")
 	end
-	if name == "ITERC" or name == "ITERN" or name == "ITERI" then fail("call") end
 	if op >= O.JFORL then fail("innerloop") end
 	fail(name)
 end
@@ -998,6 +646,7 @@ end
 --- Called once by lj.trace.init with the private vm table and the backend.
 function M.init(nativeTable, finishFn)
 	vm = nativeTable
+	R.vm = nativeTable
 	finish = finishFn
 end
 

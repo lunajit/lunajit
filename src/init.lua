@@ -250,7 +250,7 @@ local function traceBundle()
 	local hasBackend = backendFile ~= nil
 	if backendFile then backendFile:close() end
 	local modules = { "ir", "opt/fold", "opt/mem", "opt/narrow", "opt/loop",
-		"opt/dce" }
+		"opt/dce", "rec_arith", "rec_tab", "rec_call", "rec_ff", "rec_str" }
 	if hasBackend then
 		modules[#modules + 1] = "x64"
 		modules[#modules + 1] = "asm"
