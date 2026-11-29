@@ -28,6 +28,10 @@ static const int MM_OF_ARITH[] = {
     MM_ADD, MM_SUB, MM_MUL, MM_DIV, MM_IDIV, MM_MOD, MM_POW
 };
 
+// KPRI's and ISEQP/ISNEP's d operand selects one of the three primitives; the
+// table load is one instruction where the nested conditional was five.
+static const Value kpVal[3] = { NIL, FALSE, TRUE };
+
 static inline double modDouble(double x, double y) {
     if (x >= 0.0 && y > 0.0 && x < 9223372036854775808.0 && y < 9223372036854775808.0) {
         int64_t ix = (int64_t)x, iy = (int64_t)y;
@@ -242,28 +246,6 @@ static inline bool getByteCdata(Value t, Value k, Value *out) {
     return true;
 }
 
-// The raw table fast path: an array hit, or (with no __index metamethod) the
-// hash probe, which is out of line so a handler does not carry the loop.
-static LJ_SLOW Value tabGetHash(Table *t, Value k) {
-    if (!t->node || isNil(k)) return NIL;
-    return findNode(t->node, t->hmask, normKey(k))->val;
-}
-
-static LJ_INLINE bool tabGetFast(Value t, Value key, Value *out) {
-    if (!isKind(t, O_TAB)) return false;
-    Table *tab = (Table *)asObj(t);
-    uint32_t ai;
-    if (arrayKey(key, &ai) && ai <= tab->asize) {
-        *out = tab->arr[ai - 1];
-        return true;
-    }
-    if (!tab->meta) {
-        *out = tabGetHash(tab, key);
-        return true;
-    }
-    return false;
-}
-
 static LJ_SLOW Value getIndex(Value t, Value k) {
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
@@ -379,8 +361,8 @@ static LJ_INLINE int iterI(Value *base, uint32_t a) {
     return 1;
 }
 
-static LJ_SLOW Value getStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value key) {
-    uint32_t h = hint[i];
+static LJ_SLOW Value getStrHintSlow(uint32_t *hp, Value t, Value key) {
+    uint32_t h = *hp;
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         Value v = tabGetRaw(tab, key);
@@ -388,7 +370,7 @@ static LJ_SLOW Value getStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value k
             if (!isNil(v) && tab->node) {
                 Node *n = findNode(tab->node, tab->hmask, key);
                 if (n->key == key && !isNil(n->val))
-                    hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
+                    *hp = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
             }
             return v;
         }
@@ -411,15 +393,14 @@ static LJ_SLOW Value getStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value k
         if (tab->node) {
             Node *n = findNode(tab->node, tab->hmask, key);
             if (n->key == key && !isNil(n->val))
-                hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
+                *hp = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
         }
     }
     return v;
 }
 
 // The per-pc slot cache fast path: a revalidated hash-node hit.
-static LJ_INLINE bool getStrHintFast(uint32_t *hint, uint32_t i, Value t, Value key, Value *out) {
-    uint32_t h = hint[i];
+static LJ_INLINE bool getStrHintFast(uint32_t h, Value t, Value key, Value *out) {
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         uint32_t slot = h & 0xFFFFFFu;
@@ -431,8 +412,8 @@ static LJ_INLINE bool getStrHintFast(uint32_t *hint, uint32_t i, Value t, Value 
     return false;
 }
 
-static LJ_SLOW void setStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
-    uint32_t h = hint[i];
+static LJ_SLOW void setStrHintSlow(uint32_t *hp, Value t, Value key, Value v) {
+    uint32_t h = *hp;
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         uint32_t slot = h & 0xFFFFFFu;
@@ -450,7 +431,7 @@ static LJ_SLOW void setStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value ke
                 if (tab->node) {
                     Node *n = findNode(tab->node, tab->hmask, key);
                     if (n->key == key && !isNil(n->val))
-                        hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
+                        *hp = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
                 }
                 return;
             }
@@ -460,8 +441,7 @@ static LJ_SLOW void setStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value ke
 }
 
 // The string-key store fast path: a revalidated hash-node hit, no barrier miss.
-static LJ_INLINE bool setStrHintFast(uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
-    uint32_t h = hint[i];
+static LJ_INLINE bool setStrHintFast(uint32_t h, Value t, Value key, Value v) {
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         if ((tab->tflags & (TB_SEALED | TB_FROZEN)) == 0) {

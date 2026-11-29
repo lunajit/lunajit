@@ -499,7 +499,9 @@ uint32_t traceExit(ExitState *st) {
     }
     fr->base = base;
     fr->pc = (uint32_t *)fr->cl->p->code + pcIndex;
-    G.top = base + fr->cl->p->framesize;
+    fr->end = base + fr->cl->p->framesize;
+    fr->hb = (uintptr_t)fr->cl->p->hint - (uintptr_t)fr->cl->p->code - 4;
+    G.top = fr->end;
     t->exits[exitno]++;
     if (G.jitlog)
         fprintf(stderr, "trace %u exit %u\n", no, exitno);

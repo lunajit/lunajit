@@ -150,6 +150,39 @@ static int callMeta(Value fn, Value *args, int nargs, Value *ret, int nres, int 
     return n;
 }
 
+// The libm-binding shape `double f(double, ...)`: every argument is a Lua
+// number and every parameter is a double, so the call needs no conversion, no
+// temporary and no per-class register assignment -- SysV passes doubles in
+// xmm0-7 and returns the result in xmm0.  ffiCallCode's general marshalling
+// costs an order of magnitude more than the callee itself.
+static inline bool ffiFastDouble(FFun *f, Value *args, int nargs, int nres, Value *ret) {
+    if (nres == 0 || !ret || f->ret != F_DOUBLE || nargs != (int)f->nargs || nargs > 4)
+        return false;
+    double a[8];
+    for (int i = 0; i < nargs; i++) {
+        if (f->args[i] != F_DOUBLE || !isNum(args[i])) return false;
+        a[i] = asNum(args[i]);
+    }
+    // A double argument cannot carry a Lua callback, so no reentry can need
+    // G.top, but keep the frame's registers above it anyway: cheap and it
+    // keeps the invariant for anything the callee reaches indirectly.
+    Value *savedTop = G.top;
+    Frame *fr = G.frame;
+    if (fr && fr->end > G.top) G.top = fr->end;
+    double r;
+    switch (nargs) {
+    case 0: r = ((double (*)(void))f->fn)(); break;
+    case 1: r = ((double (*)(double))f->fn)(a[0]); break;
+    case 2: r = ((double (*)(double, double))f->fn)(a[0], a[1]); break;
+    case 3: r = ((double (*)(double, double, double))f->fn)(a[0], a[1], a[2]); break;
+    case 4: r = ((double (*)(double, double, double, double))f->fn)(a[0], a[1], a[2], a[3]); break;
+    default: return false;
+    }
+    G.top = savedTop;
+    ret[0] = numCanonical(r);
+    return true;
+}
+
 static int callRec(Value fn, Value *args, int nargs, Value *ret, int nres, int cap, int hops) {
     if (isKind(fn, O_CLO)) {
         Closure *cl = (Closure *)asObj(fn);
@@ -174,7 +207,9 @@ static int callRec(Value fn, Value *args, int nargs, Value *ret, int nres, int c
         return nat->fn(args, nargs, ret);
     }
     if (isKind(fn, O_FFN)) {
-        int r = ffiCall((FFun *)asObj(fn), args, nargs, nres == 0 ? NULL : ret);
+        FFun *ff = (FFun *)asObj(fn);
+        if (ffiFastDouble(ff, args, nargs, nres, ret)) return 1;
+        int r = ffiCall(ff, args, nargs, nres == 0 ? NULL : ret);
         return nres == 0 ? 0 : r;
     }
     // A callback is a function-pointer cdata; calling it is an FFI call.
