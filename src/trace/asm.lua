@@ -7,7 +7,8 @@
 --   helpers = { name = address }, addr = optional fn(obj) -> raw address }
 -- out = { code = bytes, loop = offset or nil, consts = { lua values },
 --   consts64 = { 8-byte little-endian Values }, snap = { uint32 words },
---   nexit = number of exit stubs }
+--   nexit = number of exit stubs, slotops = spill accesses,
+--   evictions = registers reclaimed by farthest-next-use eviction }
 -- ABI: uint32_t trace(Value *base).  The prologue saves the callee saves,
 -- reserves the 16-byte-aligned spill area and pins r14 = base.  Guards push
 -- their snapshot number and jump to one common exit that saves all 16 GPRs and
@@ -16,16 +17,28 @@
 -- Representation: NUM in XMM as the raw double, INT in a GPR (32-bit ops),
 -- TAB/STR/FUNC/CDATA/PTR as raw unboxed pointers, NIL/FALSE/TRUE as constants.
 -- Allocation: backwards single pass; a register is allocated at the last
--- (backward-first) use and kept until the definition, and when none is free
--- the value gets an 8-byte spill slot (constants rematerialize).  Live values
--- are saved to their slots around a call, as the GC stack scan requires.
+-- (backward-first) use and kept until the definition.  When none is free the
+-- live value with the farthest next use is evicted: its slot is written at
+-- its (earlier) definition and a restore load follows the current
+-- instruction; if no eviction is safe the new value gets an 8-byte spill
+-- slot.  Constants rematerialize.  Live values are saved to their slots
+-- around a call, as the GC stack scan requires.
+-- PHIs: a PHI shares its right operand's register when possible, so the body
+-- definition writes the loop-carried value in place.  Other back edges get a
+-- parallel copy before the jmp, with cycles parked in a temporary slot;
+-- entry moves run before the loop label and PHI registers stay reserved until
+-- then.
 -- FLOAD field ids (asm.FIELD): 1 ARR, 2 ASIZE (32-bit), 3 NODE,
 -- 4 HMASK (32-bit), 5 META, 6 UV (up_val), 7 LEN (32-bit), 8 HASH (32-bit),
 -- 9 CLOUV.  SLOAD.a is the 0-based stack slot at [r14+8*a].  HREFK.b is a
 -- KSLOT whose a/b are the key ref and node slot index.  AREF.a is a raw array
 -- pointer and AREF.b a 0-based index; ALOAD/ASTORE use that address directly,
--- HLOAD/HSTORE add node_val and ULOAD adds up_val.  CALLN takes its helper
--- name from J.helper[ref] and its arguments from a/b.  Guarding
+-- HLOAD/HSTORE add node_val and ULOAD adds up_val.  CALLN/CALLL/CALLS take
+-- their helper name from J.helper[ref] and their arguments from a right-nested
+-- CARG chain (outermost CARG = last argument; 6 integer + 8 float max).
+-- TNEW/TDUP/SNEW call ctx.helpers tabNew/tabDup/strNew.  TBAR calls
+-- gcBarrierTab when the table's GCHead.mark (layout.gc_mark) equals the epoch
+-- byte at layout.gc_epoch_addr, or the constant layout.gc_epoch.  Guarding
 -- instructions find their snapshot in J.snap[ref] (1-based; the emitted exit
 -- number is snap-1).  A KNUM/KINT/KGC/KPTR/KPRI reference is a constant and is
 -- never allocated; KGC loads as a raw pointer, and is boxed only on stores
@@ -135,38 +148,64 @@ local function itemJcc(ib, cond, label)
 end
 local function itemJmp(ib, label) ib[#ib + 1] = { t = "j", n = label } end
 local function itemLabel(ib, name) ib[#ib + 1] = { t = "l", n = name } end
+local function regKey(r) return (r.kind == "xmm" and 16 or 0) + r.n end
+local function freeSet(S, cls) return cls == "xmm" and S.freeX or S.freeG end
 local function newState(J, ctx)
 	local S = {
 		J = J, ctx = ctx, layout = ctx.layout,
 		reg = {}, slot = {}, next = {},
-		body = {}, phi = {}, phiSlot = {}, phiTmp = {}, phiEntry = {},
-		loopRef = nil, nslots = 0,
-		constVals = {}, const64 = {}, constIndex = {},
-		snapOut = {}, snapDone = {},
-		lbl = 0,
+		body = {}, phi = {}, phiTmp = {}, phiEntry = {},
+		phiAdopt = {}, phiCopy = {}, phiSlotOwn = {}, lateSlot = {},
+		loopRef = nil, lastPhi = 0, nslots = 0,
+		restores = {}, evictions = 0, slotOps = 0, evictOk = false,
+		constVals = {}, const64 = {}, constIndex = {}, snapOut = {},
+		snapDone = {}, lbl = 0,
 	}
-	S.free = {}
-	for _, r in ipairs(GPRS) do S.free[r.n] = true end
-	for _, r in ipairs(XMMS) do S.free[r.n] = true end
+	S.freeG, S.freeX = {}, {}
+	for _, r in ipairs(GPRS) do S.freeG[r.n] = true end
+	for _, r in ipairs(XMMS) do S.freeX[r.n] = true end
 	return S
 end
-local function newSlot(S)
-	S.nslots = S.nslots + 1
-	return S.nslots - 1
-end
+local function newSlot(S) S.nslots = S.nslots + 1; return S.nslots - 1 end
 local function slotMem(S, slot) return x64.mem(x64.rsp, slot * 8) end
-local function alloc(S, cls)
+-- Allocate a register for a value used at `pos`.  With no free register the
+-- live value with the farthest next use is evicted: its slot is written at its
+-- (earlier) definition and a restore load is queued for after the current
+-- instruction, exactly like lj_asm.c's ra_restore/ra_spill backwards.
+local function alloc(S, cls, pos)
 	local list = cls == "xmm" and XMMS or GPRS
+	local fs = freeSet(S, cls)
 	for _, r in ipairs(list) do
-		if S.free[r.n] then
-			S.free[r.n] = nil
+		if fs[r.n] then
+			fs[r.n] = nil
+			return r
+		end
+	end
+	if S.evictOk and pos then
+		local victim, far
+		for ref, r in pairs(S.reg) do
+			local n = S.next[ref]
+			if ref < pos and n and n > pos and not S.phiAdopt[regKey(r)]
+				and not S.lateSlot[ref] and classOf(S.J.t[ref]) == cls
+				and (not far or n > far) then
+				victim, far = ref, n
+			end
+		end
+		if victim then
+			local r = S.reg[victim]
+			if not S.slot[victim] then S.slot[victim] = newSlot(S) end
+			S.reg[victim] = nil
+			S.restores[#S.restores + 1] = {
+				reg = r, slot = S.slot[victim], cls = classOf(S.J.t[victim]),
+			}
+			S.evictions = S.evictions + 1
 			return r
 		end
 	end
 	return nil
 end
 local function freeReg(S, r)
-	if r then S.free[r.n] = true end
+	if r then freeSet(S, r.kind)[r.n] = true end
 end
 local function touch(S, ref, cls, pos)
 	if type(ref) ~= "number" then return nil end
@@ -174,7 +213,7 @@ local function touch(S, ref, cls, pos)
 	S.next[ref] = pos
 	if S.reg[ref] then return S.reg[ref] end
 	if S.slot[ref] then return nil end
-	local r = alloc(S, cls)
+	local r = alloc(S, cls, pos)
 	if r then
 		S.reg[ref] = r
 	else
@@ -191,8 +230,9 @@ local function scratch(S, cls, used)
 		end
 	end
 	local pool = cls == "xmm" and XMMS or GPRS
+	local fs = freeSet(S, cls)
 	for _, r in ipairs(pool) do
-		if S.free[r.n] and not used[r.n] then
+		if fs[r.n] and not used[r.n] then
 			used[r.n] = true
 			return r
 		end
@@ -223,6 +263,7 @@ local function loadConstGPR(S, b, dst, ref)
 	end
 end
 local function storeSlot(S, ib, cls, r, slot)
+	S.slotOps = S.slotOps + 1
 	local m = slotMem(S, slot)
 	if cls == "xmm" then
 		itemBytes(ib, function(b) x64.movsd(b, m, r) end)
@@ -231,11 +272,38 @@ local function storeSlot(S, ib, cls, r, slot)
 	end
 end
 local function loadSlot(S, ib, cls, r, slot)
+	S.slotOps = S.slotOps + 1
 	local m = slotMem(S, slot)
 	if cls == "xmm" then
 		itemBytes(ib, function(b) x64.movsd(b, r, m) end)
 	else
 		itemBytes(ib, function(b) x64.mov(b, r, m) end)
+	end
+end
+-- fetchInto returns a temporary (not the owner's register) for constants and
+-- spilled values; such a temporary may be reused as the operation's target.
+local function scratchRef(S, ref)
+	return not (type(ref) == "number" and ref >= REF_BIAS and S.reg[ref])
+end
+-- Spill every live register value (except `exclude`) to its slot and return
+-- the saved refs.  Caller-saved registers do not survive a C call, and the
+-- GC's conservative stack scan must see every GC reference in memory.
+local function saveLive(S, ib, exclude)
+	local saved = {}
+	for ref = REF_BIAS, S.J.nins - 1 do
+		local r = S.reg[ref]
+		if r and ref ~= exclude then
+			if not S.slot[ref] then S.slot[ref] = newSlot(S) end
+			S.lateSlot[ref] = true
+			storeSlot(S, ib, classOf(S.J.t[ref]), r, S.slot[ref])
+			saved[#saved + 1] = ref
+		end
+	end
+	return saved
+end
+local function reloadLive(S, ib, saved)
+	for _, ref in ipairs(saved) do
+		loadSlot(S, ib, classOf(S.J.t[ref]), S.reg[ref], S.slot[ref])
 	end
 end
 -- The real fetch: writes into the current instruction's item list.
@@ -448,8 +516,9 @@ local function typedLoad(S, ib, addr, off, ref)
 		or tt == T.PTR then
 		local raw = d or sc()
 		itemBytes(ib, function(b) x64.mov(b, raw, m) end)
+		local tmp
 		if g then
-			local tmp = sc()
+			tmp = sc()
 			itemBytes(ib, function(b)
 				x64.mov(b, tmp, raw); x64.shr(b, tmp, 48)
 				x64.band32(b, tmp, 0xFFFC); x64.cmp32(b, tmp, 0xFFFC)
@@ -458,7 +527,7 @@ local function typedLoad(S, ib, addr, off, ref)
 		end
 		itemBytes(ib, function(b) x64.shl(b, raw, 16); x64.shr(b, raw, 16) end)
 		if g and tt ~= T.PTR then
-			local tmp, k = sc(), kindField(S, tt)
+			local k = kindField(S, tt)
 			itemBytes(ib, function(b)
 				x64.movzxb(b, tmp, x64.mem(raw, 0)); x64.cmp32(b, tmp, k, "imm8")
 			end)
@@ -525,14 +594,16 @@ local function binaryGPR(S, ib, ref, opcode, immOk, force)
 	local live = S.reg[ref] or S.slot[ref]
 	local d = S.reg[ref]
 	local used = {}
-	if d then used[d.n] = true end
 	if not live and not force then return end
 	-- Immediate form when b is a constant and a is not.
 	if immOk ~= false and isConst(S, b) and J.op[b] == IR.OP.KINT then
 		local imm = J.kvals[b]
 		local ar = fetchInto(S, ib, a, "gpr", used)
 		local target = d
-		if not target then target = scratch(S, "gpr", used); used[target.n] = true end
+		if not target then
+			if scratchRef(S, a) then target = ar
+			else target = scratch(S, "gpr", used); used[target.n] = true end
+		end
 		itemBytes(ib, function(buf)
 			if target.n ~= ar.n then x64.mov(buf, target, ar) end
 			opcode(buf, target, imm, "imm8")
@@ -543,7 +614,10 @@ local function binaryGPR(S, ib, ref, opcode, immOk, force)
 	local ar = fetchInto(S, ib, a, "gpr", used)
 	local br = fetchInto(S, ib, b, "gpr", used)
 	local target = d
-	if not target then target = scratch(S, "gpr", used); used[target.n] = true end
+	if not target then
+		if scratchRef(S, a) then target = ar
+		else target = scratch(S, "gpr", used); used[target.n] = true end
+	end
 	itemBytes(ib, function(buf)
 		if target.n ~= ar.n then x64.mov(buf, target, ar) end
 		opcode(buf, target, br)
@@ -558,9 +632,12 @@ local function unaryGPR(S, ib, ref, opcode)
 	if not live then return end
 	local d = S.reg[ref]
 	local used = {}
-	if d then used[d.n] = true end
 	local ar = fetchInto(S, ib, a, "gpr", used)
-	local target = d or scratch(S, "gpr", used)
+	local target = d
+	if not target then
+		if scratchRef(S, a) then target = ar
+		else target = scratch(S, "gpr", used) end
+	end
 	itemBytes(ib, function(buf)
 		if target.n ~= ar.n then x64.mov(buf, target, ar) end
 		opcode(buf, target)
@@ -577,11 +654,14 @@ local function binaryXMM(S, ib, ref, opcode)
 	if not live then return end
 	local d = S.reg[ref]
 	local used = {}
-	if d then used[d.n] = true end
 	local ar = fetchInto(S, ib, a, "xmm", used)
+	if d then used[d.n] = true end
 	local br = fetchInto(S, ib, b, "xmm", used)
 	local target = d
-	if not target then target = scratch(S, "xmm", used); used[target.n] = true end
+	if not target then
+		if scratchRef(S, a) then target = ar
+		else target = scratch(S, "xmm", used); used[target.n] = true end
+	end
 	itemBytes(ib, function(buf)
 		if target.n ~= ar.n then x64.movsd(buf, target, ar) end
 		opcode(buf, target, br)
@@ -596,9 +676,12 @@ local function unaryXMM(S, ib, ref, opcode)
 	if not live then return end
 	local d = S.reg[ref]
 	local used = {}
-	if d then used[d.n] = true end
 	local ar = fetchInto(S, ib, a, "xmm", used)
-	local target = d or scratch(S, "xmm", used)
+	local target = d
+	if not target then
+		if scratchRef(S, a) then target = ar
+		else target = scratch(S, "xmm", used) end
+	end
 	itemBytes(ib, function(buf)
 		if target.n ~= ar.n then x64.movsd(buf, target, ar) end
 		opcode(buf, target)
@@ -1094,12 +1177,12 @@ for name, method in pairs(SHIFT) do
 		if owner == b then
 			-- The count already lives in rcx; nothing to preserve.
 		elseif owner == i then
-			S.free[rcx.n] = true
+			S.freeG[rcx.n] = true
 		elseif owner then
 			saved = owner
 			if not S.slot[saved] then S.slot[saved] = newSlot(S) end
 			storeSlot(S, ib, "gpr", rcx, S.slot[saved])
-			S.free[rcx.n] = true
+			S.freeG[rcx.n] = true
 			S.reg[saved] = nil
 		end
 		local br = fetchInto(S, ib, b, "gpr", used)
@@ -1112,10 +1195,10 @@ for name, method in pairs(SHIFT) do
 				x64.mov(buf, rcx, slotMem(S, S.slot[saved]))
 			end)
 			S.reg[saved] = rcx
-			S.free[rcx.n] = nil
+			S.freeG[rcx.n] = nil
 			S.slot[saved] = nil
 		elseif owner == i then
-			S.free[rcx.n] = nil
+			S.freeG[rcx.n] = nil
 		end
 		putResult(S, ib, i, "gpr", target)
 	end
@@ -1156,64 +1239,92 @@ handlers[OP.CONV] = function(S, i)
 	end
 end
 -- Calls --------------------------------------------------------------------
-local GARG = { x64.rdi, x64.rsi }
-local XARG = { x64.xmm0, x64.xmm1 }
-local GARG_TMP = { x64.r10, x64.r11 }
-local XARG_TMP = { x64.xmm14, x64.xmm15 }
-handlers[OP.CALLN] = function(S, i)
+local GARG = { x64.rdi, x64.rsi, x64.rdx, x64.rcx, x64.r8, x64.r9 }
+local XARG = { x64.xmm0, x64.xmm1, x64.xmm2, x64.xmm3, x64.xmm4, x64.xmm5,
+	x64.xmm6, x64.xmm7 }
+
+-- Arguments are a right-nested CARG chain rooted at the function ref; the
+-- outermost CARG holds the last argument.  Without a chain the legacy direct
+-- a/b operands are the arguments.
+local function callArgs(S, ref)
 	local J = S.J
-	local ib = {}; S.body[i] = ib
-	local helper = J.helper and J.helper[i]
-	local name = type(helper) == "string" and helper
-		or (type(J.a[i]) == "string" and J.a[i])
-		or (type(J.b[i]) == "string" and J.b[i])
-	if not name then nyi("CALLN name") end
-	local args = helper and { J.a[i], J.b[i] } or { J.a[i], J.b[i] }
-	local list = {}
-	for _, r in ipairs(args) do
-		if type(r) == "number" and r ~= 0 then list[#list + 1] = r end
+	local got, node = {}, J.a[ref]
+	while type(node) == "number" and node >= REF_BIAS and J.op[node] == OP.CARG do
+		got[#got + 1] = J.b[node]
+		node = J.a[node]
 	end
-	if #list > 2 then nyi("CALLN arity") end
-	for _, r in ipairs(list) do touch(S, r, classOf(J.t[r]), i) end
-	local addr = S.ctx.helpers and S.ctx.helpers[name]
-	if addr == nil then nyi("helper " .. tostring(name)) end
-	-- Every live register value goes to its slot: caller-saved registers do
-	-- not survive the call and the GC scans the C stack conservatively.
-	local saved = {}
-	for ref = REF_BIAS, J.nins - 1 do
-		local r = S.reg[ref]
-		if r and ref ~= i then
-			if not S.slot[ref] then S.slot[ref] = newSlot(S) end
-			storeSlot(S, ib, classOf(J.t[ref]), r, S.slot[ref])
-			saved[#saved + 1] = ref
+	local list = {}
+	if #got > 0 then
+		for k = #got, 1, -1 do
+			local r = got[k]
+			if type(r) == "number" and r ~= 0 then list[#list + 1] = r end
+		end
+	else
+		local direct = { J.a[ref], J.b[ref] }
+		for _, r in ipairs(direct) do
+			if type(r) == "number" and r ~= 0
+				and (r >= REF_BIAS or S.J.kref[r]) then
+				list[#list + 1] = r
+			end
 		end
 	end
-	-- Copy arguments into reserved temporaries first, so a move into one ABI
-	-- register cannot clobber an argument not fetched yet.
-	local copies = {}
+	return list
+end
+local function helperAddr(S, ref)
+	local J = S.J
+	local name = J.helper and J.helper[ref]
+	if type(name) ~= "string" then
+		name = type(J.a[ref]) == "string" and J.a[ref]
+			or (type(J.b[ref]) == "string" and J.b[ref])
+	end
+	local addr = name and S.ctx.helpers and S.ctx.helpers[name]
+	if addr == nil then nyi("helper " .. tostring(name)) end
+	return addr
+end
+local function emitCall(S, i)
+	local J = S.J
+	local ib = {}
+	S.body[i] = ib
+	local list = callArgs(S, i)
 	local ng, nx = 0, 0
 	for _, r in ipairs(list) do
 		local cls = classOf(J.t[r])
 		if cls == "xmm" then nx = nx + 1 else ng = ng + 1 end
-		local ti = cls == "xmm" and XARG_TMP[nx] or GARG_TMP[ng]
-		local used = {}
-		for k = 1, #copies do used[copies[k].reg.n] = true end
-		local src = fetchInto(S, ib, r, cls, used)
-		if src.n ~= ti.n then
-			itemBytes(ib, function(b)
-				if cls == "xmm" then x64.movsd(b, ti, src) else x64.mov(b, ti, src) end
-			end)
-		end
-		copies[#copies + 1] = { reg = ti, cls = cls }
+		touch(S, r, cls, i)
 	end
-	local g2, x2 = 0, 0
-	for _, c in ipairs(copies) do
-		if c.cls == "xmm" then
-			x2 = x2 + 1
-			itemBytes(ib, function(b) x64.movsd(b, XARG[x2], c.reg) end)
+	if ng > 6 or nx > 8 then nyi("call arity") end
+	local addr = helperAddr(S, i)
+	-- Every live register value goes to its slot before the call; the
+	-- arguments are then loaded out of those slots into the ABI registers, so
+	-- loading one cannot clobber another.
+	local saved = saveLive(S, ib, i)
+	local g, x = 0, 0
+	for _, r in ipairs(list) do
+		local cls = classOf(J.t[r])
+		if cls == "xmm" then
+			x = x + 1
+			local target = XARG[x]
+			if isConst(S, r) then
+				local hi, lo = IR.numbits(J.kvals[r])
+				itemBytes(ib, function(b)
+					x64.movabs(b, x64.r11, x64.imm64(hi, lo))
+					x64.movq(b, target, x64.r11)
+				end)
+			else
+				itemBytes(ib, function(b)
+					x64.movsd(b, target, slotMem(S, S.slot[r]))
+				end)
+			end
 		else
-			g2 = g2 + 1
-			itemBytes(ib, function(b) x64.mov(b, GARG[g2], c.reg) end)
+			g = g + 1
+			local target = GARG[g]
+			if isConst(S, r) then
+				itemBytes(ib, function(b) loadConstGPR(S, b, target, r) end)
+			else
+				itemBytes(ib, function(b)
+					x64.mov(b, target, slotMem(S, S.slot[r]))
+				end)
+			end
 		end
 	end
 	local hi, lo = splitAddress(addr)
@@ -1235,33 +1346,148 @@ handlers[OP.CALLN] = function(S, i)
 			storeSlot(S, ib, "gpr", x64.rax, S.slot[i])
 		end
 	end
-	for _, ref in ipairs(saved) do
-		loadSlot(S, ib, classOf(J.t[ref]), S.reg[ref], S.slot[ref])
+	reloadLive(S, ib, saved)
+end
+handlers[OP.CALLN] = emitCall
+handlers[OP.CALLL] = emitCall
+handlers[OP.CALLS] = emitCall
+handlers[OP.CARG] = function(S, i) S.body[i] = {} end
+
+-- Allocation helpers: TNEW/TDUP/SNEW call the VM's constructors.  The result
+-- is a raw GC reference in rax; the usual call spilling rules apply.
+local function emitAlloc(S, i, name, specs)
+	local J = S.J
+	local ib = {}
+	S.body[i] = ib
+	for _, sp in ipairs(specs) do
+		if sp.ref then touch(S, sp.ref, classOf(J.t[sp.ref]), i) end
 	end
+	local addr = S.ctx.helpers and S.ctx.helpers[name]
+	if addr == nil then nyi("helper " .. name) end
+	local saved = saveLive(S, ib, i)
+	for k, sp in ipairs(specs) do
+		local target = GARG[k]
+		if sp.imm ~= nil then
+			itemBytes(ib, function(b) x64.mov(b, target, sp.imm) end)
+		elseif isConst(S, sp.ref) then
+			itemBytes(ib, function(b) loadConstGPR(S, b, target, sp.ref) end)
+		else
+			itemBytes(ib, function(b)
+				x64.mov(b, target, slotMem(S, S.slot[sp.ref]))
+			end)
+		end
+	end
+	local hi, lo = splitAddress(addr)
+	itemBytes(ib, function(b)
+		x64.movabs(b, x64.rax, x64.imm64(hi, lo)); x64.call(b, x64.rax)
+	end)
+	local d = S.reg[i]
+	if d then
+		if d.n ~= x64.rax.n then
+			itemBytes(ib, function(b) x64.mov(b, d, x64.rax) end)
+		end
+	elseif S.slot[i] then
+		storeSlot(S, ib, "gpr", x64.rax, S.slot[i])
+	end
+	reloadLive(S, ib, saved)
+end
+handlers[OP.TNEW] = function(S, i)
+	emitAlloc(S, i, "tabNew", { { imm = S.J.a[i] }, { imm = S.J.b[i] } })
+end
+handlers[OP.TDUP] = function(S, i)
+	emitAlloc(S, i, "tabDup", { { ref = S.J.a[i] } })
+end
+handlers[OP.SNEW] = function(S, i)
+	emitAlloc(S, i, "strNew", { { ref = S.J.a[i] }, { ref = S.J.b[i] } })
+end
+
+-- Record-store barrier.  The parent is old when its GCHead.mark equals the
+-- VM's current epoch byte (vm/lj.h gcSet/gcBarrier); only then is the C
+-- barrier helper called.  Layout keys: gc_mark (offset), gc_epoch_addr
+-- (absolute address of uint8_t gcEpoch) or gc_epoch (a constant), and the
+-- helper gcBarrierTab(Table *).
+handlers[OP.TBAR] = function(S, i)
+	local J = S.J
+	local ib = {}
+	S.body[i] = ib
+	local a = J.a[i]
+	touch(S, a, "gpr", i)
+	local used = {}
+	local t = fetchInto(S, ib, a, "gpr", used)
+	local markOff = S.layout.gc_mark
+	local epochAddr = S.layout.gc_epoch_addr
+	local epochConst = S.layout.gc_epoch
+	if markOff == nil or (epochAddr == nil and epochConst == nil) then
+		nyi("TBAR layout")
+	end
+	used[t.n] = true
+	local m = scratch(S, "gpr", used)
+	itemBytes(ib, function(b) x64.movzxb(b, m, x64.mem(t, markOff)) end)
+	if epochAddr ~= nil then
+		local e = scratch(S, "gpr", used)
+		local hi, lo = splitAddress(epochAddr)
+		itemBytes(ib, function(b)
+			x64.movabs(b, e, x64.imm64(hi, lo))
+			x64.movzxb(b, e, x64.mem(e, 0))
+			x64.cmp32(b, m, e)
+		end)
+	else
+		itemBytes(ib, function(b) x64.cmp32(b, m, epochConst, "imm8") end)
+	end
+	local skip = "tbar" .. (S.lbl + 1)
+	S.lbl = S.lbl + 1
+	itemJcc(ib, "ne", skip)
+	local addr = S.ctx.helpers and S.ctx.helpers.gcBarrierTab
+	if addr == nil then nyi("helper gcBarrierTab") end
+	local saved = saveLive(S, ib, i)
+	itemBytes(ib, function(b) x64.mov(b, x64.rdi, t) end)
+	local hi, lo = splitAddress(addr)
+	itemBytes(ib, function(b)
+		x64.movabs(b, x64.rax, x64.imm64(hi, lo)); x64.call(b, x64.rax)
+	end)
+	reloadLive(S, ib, saved)
+	itemLabel(ib, skip)
 end
 handlers[OP.LOOP] = function(S, i)
 	local ib = {}
-	-- All PHI entry stores happen once, before the loop label; the back edge
-	-- jumps past them to the label.
+	-- All PHI entry moves happen once, before the loop label; the back edge
+	-- jumps past them to the label.  The PHI registers stay reserved until
+	-- here so an entry value can never be allocated onto one of them.
 	for _, phi in ipairs(S.phi) do
 		local e = S.phiEntry[phi]
 		if e then for _, it in ipairs(e) do ib[#ib + 1] = it end end
 	end
 	itemLabel(ib, "loop")
 	S.body[i] = ib
+	for _, phi in ipairs(S.phi) do
+		local r = S.reg[phi]
+		if r then
+			S.phiAdopt[regKey(r)] = nil
+			freeReg(S, r)
+			S.reg[phi] = nil
+		end
+	end
 end
 handlers[OP.PHI] = function(S, i)
-	-- PHI destinations are forced into their spill slot, so nothing is emitted
-	-- here; the entry store was prepared below and emitted at LOOP.
 	local J = S.J
+	local cls = classOf(J.t[i])
 	local a = J.a[i]
-	touch(S, a, classOf(J.t[i]), i)
+	S.body[i] = {}
+	touch(S, a, cls, i)
 	local ib = {}
 	local used = {}
-	local ar = fetchInto(S, ib, a, classOf(J.t[i]), used)
-	storeSlot(S, ib, classOf(J.t[i]), ar, S.phiSlot[i])
+	local ar = fetchInto(S, ib, a, cls, used)
+	local d = S.reg[i]
+	if d then
+		if d.n ~= ar.n then
+			itemBytes(ib, function(b)
+				if cls == "xmm" then x64.movsd(b, d, ar) else x64.mov(b, d, ar) end
+			end)
+		end
+	else
+		storeSlot(S, ib, cls, ar, S.slot[i])
+	end
 	S.phiEntry[i] = ib
-	S.body[i] = {}
 end
 -- Pure ops with no code -----------------------------------------------------
 handlers[OP.NOP] = function(S, i) S.body[i] = {} end
@@ -1313,6 +1539,192 @@ local function assembleCode(list)
 	end
 	return table.concat(out), labels
 end
+-- Give every PHI the register of its right operand when possible: one
+-- register then carries the value across the loop and the body definition
+-- writes it directly.  PHIs whose back edge is another PHI (or whose right
+-- operand's register is already claimed) get their own register and a copy at
+-- the back edge; under pressure they share the right operand's spill slot or
+-- get a slot of their own.
+local function classifyPhis(S, endPos)
+	local slotOwn = {}
+	for _, phi in ipairs(S.phi) do
+		local cls = classOf(S.J.t[phi])
+		local b = S.J.b[phi]
+		local isPhiB = type(b) == "number" and b >= REF_BIAS
+			and S.J.op[b] == OP.PHI
+		local validB = type(b) == "number"
+			and (b >= REF_BIAS or S.J.kref[b] == true)
+		local rb, bs
+		if validB and not isPhiB then
+			if classOf(S.J.t[b]) ~= cls then nyi("PHI class mismatch") end
+			touch(S, b, cls, endPos)
+			rb, bs = S.reg[b], S.slot[b]
+		end
+		local function own()
+			local rp = alloc(S, cls, nil)
+			if rp then
+				S.reg[phi] = rp
+				S.phiAdopt[regKey(rp)] = phi
+			else
+				S.slot[phi] = newSlot(S)
+			end
+		end
+		if rb and not S.phiAdopt[regKey(rb)] then
+			S.reg[phi] = rb
+			S.phiAdopt[regKey(rb)] = phi
+		elseif rb then
+			own()
+			S.phiCopy[phi] = true
+		elseif bs then
+			if not slotOwn[bs] then
+				S.slot[phi] = bs
+				slotOwn[bs] = phi
+			else
+				own()
+				S.phiCopy[phi] = true
+			end
+		else
+			own()
+			if validB and b ~= phi then S.phiCopy[phi] = true end
+		end
+	end
+	for _, phi in ipairs(S.phi) do
+		if S.phiCopy[phi] then S.phiTmp[phi] = newSlot(S) end
+	end
+end
+-- Parallel register copy for the loop back edge (asm_phi_shuffle's job).
+-- A register destination must not be a source of a pending move; a cycle is
+-- broken by parking one destination in a temporary slot (a scratch location).
+local function parallelCopy(S, ib, moves)
+	local function conflict(k)
+		local d = moves[k].dst.n
+		for j, o in ipairs(moves) do
+			if j ~= k and o.srcReg and o.srcReg.n == d then return true end
+		end
+		return false
+	end
+	for k = #moves, 1, -1 do
+		local m = moves[k]
+		if m.srcReg and m.srcReg.n == m.dst.n then table.remove(moves, k) end
+	end
+	while #moves > 0 do
+		local progress = false
+		for k = #moves, 1, -1 do
+			local m = moves[k]
+			if not conflict(k) then
+				if m.srcReg then
+					itemBytes(ib, function(b)
+						if m.cls == "xmm" then x64.movsd(b, m.dst, m.srcReg)
+						else x64.mov(b, m.dst, m.srcReg) end
+					end)
+				elseif m.srcSlot then
+					loadSlot(S, ib, m.cls, m.dst, m.srcSlot)
+				elseif isConst(S, m.b) then
+					itemBytes(ib, function(b)
+						if m.cls == "xmm" then
+							local hi, lo = IR.numbits(S.J.kvals[m.b])
+							x64.movabs(b, x64.r11, x64.imm64(hi, lo))
+							x64.movq(b, m.dst, x64.r11)
+						else
+							loadConstGPR(S, b, m.dst, m.b)
+						end
+					end)
+				else
+					loadSlot(S, ib, m.cls, m.dst, S.slot[m.b])
+				end
+				table.remove(moves, k)
+				progress = true
+			end
+		end
+		if not progress then
+			local m = moves[1]
+			local slot = newSlot(S)
+			storeSlot(S, ib, m.cls, m.dst, slot)
+			for _, o in ipairs(moves) do
+				if o.srcReg and o.srcReg.n == m.dst.n then
+					o.srcReg = nil
+					o.b = nil
+					o.srcSlot = slot
+				end
+			end
+		end
+	end
+end
+local function emitPhiTail(S, tail)
+	local copies = {}
+	for _, phi in ipairs(S.phi) do
+		if S.phiCopy[phi] then
+			copies[#copies + 1] = {
+				phi = phi, b = S.J.b[phi], cls = classOf(S.J.t[phi]),
+				dstReg = S.reg[phi], dstSlot = S.slot[phi],
+			}
+		end
+	end
+	if #copies == 0 then return end
+	local slotDst = {}
+	for _, c in ipairs(copies) do
+		if c.dstSlot then slotDst[c.dstSlot] = true end
+	end
+	local needMem = false
+	for _, c in ipairs(copies) do
+		local b = c.b
+		if type(b) == "number" and b >= REF_BIAS and not S.reg[b]
+			and S.slot[b] and slotDst[S.slot[b]] then needMem = true end
+	end
+	if needMem then
+		-- Two-phase copy through the per-PHI temp slot: no ordering hazards.
+		for _, c in ipairs(copies) do
+			local used = {}
+			local src = fetchInto(S, tail, c.b, c.cls, used)
+			storeSlot(S, tail, c.cls, src, S.phiTmp[c.phi])
+		end
+		for _, c in ipairs(copies) do
+			local used = {}
+			local tmp = scratch(S, c.cls, used)
+			loadSlot(S, tail, c.cls, tmp, S.phiTmp[c.phi])
+			if c.dstReg then
+				itemBytes(tail, function(b)
+					if c.cls == "xmm" then x64.movsd(b, c.dstReg, tmp)
+					else x64.mov(b, c.dstReg, tmp) end
+				end)
+			else
+				storeSlot(S, tail, c.cls, tmp, c.dstSlot)
+			end
+		end
+		return
+	end
+	-- Slot destinations first: they read values the parallel move overwrites.
+	for _, c in ipairs(copies) do
+		if c.dstSlot then
+			local used = {}
+			local src = fetchInto(S, tail, c.b, c.cls, used)
+			storeSlot(S, tail, c.cls, src, c.dstSlot)
+		end
+	end
+	local moves = {}
+	for _, c in ipairs(copies) do
+		if c.dstReg then
+			local sr
+			if type(c.b) == "number" and c.b >= REF_BIAS then sr = S.reg[c.b] end
+			moves[#moves + 1] = {
+				dst = c.dstReg, cls = c.cls, srcReg = sr, b = c.b,
+			}
+		end
+	end
+	parallelCopy(S, tail, moves)
+end
+local function flushRestores(S, i)
+	if #S.restores == 0 then return end
+	local ib = S.body[i]
+	if not ib then
+		ib = {}
+		S.body[i] = ib
+	end
+	for _, rs in ipairs(S.restores) do
+		loadSlot(S, ib, rs.cls, rs.reg, rs.slot)
+	end
+	S.restores = {}
+end
 local function realAssemble(J, ctx)
 	check(type(J) == "table" and J.nins, "asm: bad trace")
 	check(type(ctx) == "table" and type(ctx.layout) == "table", "asm: missing layout")
@@ -1330,39 +1742,23 @@ local function realAssemble(J, ctx)
 	end
 	if #S.phi > 0 and not S.loopRef then nyi("PHI without LOOP") end
 	if S.loopRef and S.phi[1] and S.phi[1] < S.loopRef then nyi("PHI before LOOP") end
-	for _, phi in ipairs(S.phi) do
-		S.phiSlot[phi] = newSlot(S)
-		S.phiTmp[phi] = newSlot(S)
-		S.slot[phi] = S.phiSlot[phi]
-	end
-	-- The loop back edge copies each PHI operand into its destination slot.
+	S.lastPhi = S.phi[#S.phi] or 0
+	classifyPhis(S, J.nins)
+	-- The loop back edge copies only the PHIs that could not share a register
+	-- with their right operand; then it jumps back to the loop label.
 	local tail
 	if S.loopRef then
-		local endPos = J.nins
-		for _, phi in ipairs(S.phi) do
-			touch(S, J.b[phi], classOf(J.t[phi]), endPos)
-		end
 		tail = {}
-		for _, phi in ipairs(S.phi) do
-			local cls = classOf(J.t[phi])
-			local used = {}
-			local br = fetchInto(S, tail, J.b[phi], cls, used)
-			storeSlot(S, tail, cls, br, S.phiTmp[phi])
-		end
-		for _, phi in ipairs(S.phi) do
-			local cls = classOf(J.t[phi])
-			local used = {}
-			local tmp = scratch(S, cls, used)
-			loadSlot(S, tail, cls, tmp, S.phiTmp[phi])
-			storeSlot(S, tail, cls, tmp, S.phiSlot[phi])
-		end
+		emitPhiTail(S, tail)
 		itemJmp(tail, "loop")
 	end
 	-- Backwards single pass.  Registers are allocated on the first (backward)
 	-- use and released at the definition.
 	local ALWAYS = {
 		[OP.ASTORE] = true, [OP.HSTORE] = true, [OP.ADDOV] = true,
-		[OP.SUBOV] = true, [OP.CALLN] = true, [OP.NOP] = true,
+		[OP.SUBOV] = true, [OP.CALLN] = true, [OP.CALLL] = true,
+		[OP.CALLS] = true, [OP.TNEW] = true, [OP.TDUP] = true,
+		[OP.SNEW] = true, [OP.TBAR] = true, [OP.NOP] = true,
 		[OP.BASE] = true, [OP.HREFK] = true,
 	}
 	local COMPARE = {
@@ -1372,6 +1768,7 @@ local function realAssemble(J, ctx)
 	}
 	for i = J.nins - 1, REF_BIAS, -1 do
 		local op = J.op[i]
+		S.evictOk = i > (S.lastPhi > 0 and S.lastPhi or (S.loopRef or 0))
 		if COMPARE[op] then
 			emitCompare(S, i)
 		elseif op == OP.PHI or op == OP.LOOP or op == OP.KSLOT then
@@ -1386,10 +1783,19 @@ local function realAssemble(J, ctx)
 				S.body[i] = {}
 			end
 		end
+		flushRestores(S, i)
 		local r = S.reg[i]
 		if r then
-			freeReg(S, r)
-			S.reg[i] = nil
+			local owner = S.phiAdopt[regKey(r)]
+			if owner == i then
+				-- A PHI register stays reserved until LOOP releases it.
+			elseif owner then
+				-- The right operand of a PHI: still owned by the PHI.
+				S.reg[i] = nil
+			else
+				freeReg(S, r)
+				S.reg[i] = nil
+			end
 		end
 	end
 	-- Snapshot blob (before sizing: snapEntry can still hand out spill slots
@@ -1473,6 +1879,8 @@ local function realAssemble(J, ctx)
 		consts64 = S.const64,
 		snap = snap,
 		nexit = #J.snaps,
+		slotops = S.slotOps,
+		evictions = S.evictions,
 	}
 end
 --- Assemble a trace.  Returns the output table, or nil and a reason.

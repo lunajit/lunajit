@@ -53,6 +53,8 @@ local OPNAMES = {
 	-- misc
 	"LOOP", "PHI", "NOP", "BASE", "KGC", "KNUM", "KINT", "KPTR", "KNULL",
 	"KPRI", "KSLOT",
+	-- appended after the PLAN order: a right-nested call argument chain node
+	"CARG",
 }
 IR.OP = {}
 IR.NAME = {}
@@ -180,6 +182,9 @@ mode("KPTR", "lit", "none")
 mode("KNULL", "none", "none")
 mode("KPRI", "lit", "none")
 mode("KSLOT", "ref", "lit", { "cse" })
+-- CARG.a is the previous chain node (or the call's function ref) and CARG.b
+-- the argument value; CALL* walks the chain from its a operand.
+mode("CARG", "ref", "ref")
 
 -- ---------------------------------------------------------------- constants
 
@@ -371,6 +376,26 @@ end
 --- Intern the null pointer constant.
 function JMT:knull()
 	return intern(self, "null", IR.OP.KNULL, T.PTR, nil)
+end
+
+--- Intern a hash-node slot constant: `keyref` is the constant key and `slot`
+--- the node index the recorder found it in.  Only HREFK consumes it; the
+--- backend reads J.a[kref] and J.b[kref] (the KSLOT instructions are never a
+--- value and never appear in a snapshot).
+function JMT:kslot(keyref, slot)
+	local key = "k" .. tostring(keyref) .. ":" .. tostring(slot)
+	local ref = self.kkey[key]
+	if ref then return ref end
+	ref = self.nk
+	self.nk = ref - 1
+	self.op[ref] = IR.OP.KSLOT
+	self.t[ref] = T.PTR
+	self.a[ref] = keyref
+	self.b[ref] = slot
+	self.prev[ref] = 0
+	self.kref[ref] = true
+	self.kkey[key] = ref
+	return ref
 end
 
 --- True for a ref below REF_BIAS: a constant or a literal operand.

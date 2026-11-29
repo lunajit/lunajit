@@ -23,7 +23,7 @@ local function cfold(J, op, t, a, b) return fold(J, op, t, a, b) end
 test.it("ops keep PLAN order and expose name/id maps", function()
 	test.equal(IR.OP.LT, 0)
 	test.equal(IR.OP.ADD, 12)
-	test.equal(IR.OP.KSLOT, IR.OPN - 1)
+	test.equal(IR.OP.CARG, IR.OPN - 1)
 	for id = 0, IR.OPN - 1 do
 		test.equal(IR.OP[IR.NAME[id]], id)
 	end

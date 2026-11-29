@@ -57,11 +57,56 @@ static size_t nconsts;
 
 /* The fake objects the memory-operation tests use. */
 static Table fakeTab;
+static Table fakeTabOld;
 static Value fakeArr[8];
 static Node fakeNode[16];
 static Upval fakeUpval;
+static uint8_t mcr_gcEpoch = 1;
+static uint64_t mcr_barrierCount, mcr_bumpCount;
+static Table mcr_newTab, mcr_dupTab;
+static Str mcr_str;
 
 static double mcr_pow(double x, double y) { return pow(x, y); }
+
+/* Allocation helper fakes: just enough of the real layout for FLOAD. */
+static void *mcr_tabNew(uint64_t asize, uint64_t hbits) {
+    memset(&mcr_newTab, 0, sizeof(mcr_newTab));
+    mcr_newTab.kind = O_TAB;
+    mcr_newTab.asize = (uint32_t)asize;
+    mcr_newTab.acap = (uint32_t)asize;
+    mcr_newTab.hmask = hbits < 32 ? (uint32_t)((1u << hbits) - 1) : 0;
+    mcr_newTab.mmindex = NIL;
+    return &mcr_newTab;
+}
+static void *mcr_tabDup(Table *t) {
+    memset(&mcr_dupTab, 0, sizeof(mcr_dupTab));
+    mcr_dupTab.kind = O_TAB;
+    if (t) {
+        mcr_dupTab.asize = t->asize;
+        mcr_dupTab.acap = t->acap;
+        mcr_dupTab.hmask = t->hmask;
+        mcr_dupTab.arr = t->arr;
+        mcr_dupTab.node = t->node;
+    }
+    mcr_dupTab.mmindex = NIL;
+    return &mcr_dupTab;
+}
+static void *mcr_strNew(void *ptr, uint64_t len) {
+    (void)ptr;
+    memset(&mcr_str, 0, sizeof(mcr_str));
+    mcr_str.kind = O_STR;
+    mcr_str.len = (uint32_t)len;
+    return &mcr_str;
+}
+static void mcr_barrierTab(Table *t) { (void)t; mcr_barrierCount++; }
+static void mcr_bump(uint64_t n) { mcr_bumpCount += n; }
+static double mcr_mixed6i8f(uint64_t i0, uint64_t i1, uint64_t i2, uint64_t i3,
+                            uint64_t i4, uint64_t i5, double f0, double f1,
+                            double f2, double f3, double f4, double f5,
+                            double f6, double f7) {
+    return (double)(i0 + i1 + i2 + i3 + i4 + i5)
+        + f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7;
+}
 
 static void initScene(void) {
     for (int i = 0; i < 8; i++) fakeArr[i] = num(10.0 * (i + 1));
@@ -79,6 +124,8 @@ static void initScene(void) {
     fakeTab.node = fakeNode;
     fakeTab.meta = NULL;
     fakeTab.mmindex = NIL;
+    fakeTabOld = fakeTab;
+    fakeTabOld.mark = 1; /* mark == gcEpoch: old, so stores need the barrier */
     memset(&fakeUpval, 0, sizeof(fakeUpval));
     fakeUpval.kind = O_UPV;
     fakeUpval.v = &fakeUpval.closed;
@@ -217,21 +264,35 @@ static void printLayout(void) {
            " tab_meta=%zu, node_size=%zu, node_key=%zu, node_val=%zu,"
            " kind_TAB=%d, kind_STR=%d, kind_CLO=%d,"
            " up_v=%zu, up_val=%zu, clo_uv=%zu, str_len=%zu, str_hash=%zu,"
-           " exitState=%llu, exitHandler=%llu, helpers={pow=%llu},"
-           " fake_arr=%llu, fake_tab=%llu, fake_node=%llu, fake_upval=%llu }\n",
+           " gc_mark=%zu, exitState=%llu, exitHandler=%llu, gc_epoch_addr=%llu,"
+           " gc_epoch=%u,"
+           " helpers={pow=%llu,tabNew=%llu,tabDup=%llu,strNew=%llu,"
+           " gcBarrierTab=%llu,mixed=%llu,bump=%llu},"
+           " fake_arr=%llu, fake_tab=%llu, fake_node=%llu, fake_upval=%llu,"
+           " fake_tab_old=%llu }\n",
            offsetof(Table, arr), offsetof(Table, asize), offsetof(Table, node),
            offsetof(Table, hmask), offsetof(Table, meta),
            sizeof(Node), offsetof(Node, key), offsetof(Node, val),
            (int)O_TAB, (int)O_STR, (int)O_CLO,
            offsetof(Upval, v), offsetof(Upval, closed),
            offsetof(Closure, uv), offsetof(Str, len), offsetof(Str, hash),
+           offsetof(GCHead, mark),
            (unsigned long long)(uintptr_t)&exitState,
            (unsigned long long)(uintptr_t)&exitHandler,
+           (unsigned long long)(uintptr_t)&mcr_gcEpoch,
+           (unsigned)mcr_gcEpoch,
            (unsigned long long)(uintptr_t)&mcr_pow,
+           (unsigned long long)(uintptr_t)&mcr_tabNew,
+           (unsigned long long)(uintptr_t)&mcr_tabDup,
+           (unsigned long long)(uintptr_t)&mcr_strNew,
+           (unsigned long long)(uintptr_t)&mcr_barrierTab,
+           (unsigned long long)(uintptr_t)&mcr_mixed6i8f,
+           (unsigned long long)(uintptr_t)&mcr_bump,
            (unsigned long long)(uintptr_t)fakeArr,
            (unsigned long long)(uintptr_t)&fakeTab,
            (unsigned long long)(uintptr_t)fakeNode,
-           (unsigned long long)(uintptr_t)&fakeUpval);
+           (unsigned long long)(uintptr_t)&fakeUpval,
+           (unsigned long long)(uintptr_t)&fakeTabOld);
 }
 
 int main(int argc, char **argv) {
@@ -272,5 +333,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 8; i++)
         printf("arr %d 0x%016llx\n", i, (unsigned long long)fakeArr[i]);
     printf("upval 0x%016llx\n", (unsigned long long)fakeUpval.closed);
+    printf("barriers %llu\n", (unsigned long long)mcr_barrierCount);
+    printf("bumps %llu\n", (unsigned long long)mcr_bumpCount);
     return 0;
 }

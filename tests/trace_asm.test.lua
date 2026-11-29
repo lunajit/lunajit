@@ -109,7 +109,7 @@ local function ctx()
 		layout = LAYOUT,
 		exitState = LAYOUT.exitState,
 		exitHandler = LAYOUT.exitHandler,
-		helpers = { pow = LAYOUT.helpers.pow },
+		helpers = LAYOUT.helpers,
 	}
 end
 
@@ -165,6 +165,8 @@ local function execute(out, input)
 			result.ret = line:match("^ret (%d+)$") and tonumber(line:match("^ret (%d+)$"))
 				or result.ret
 			if line:match("^upval ") then result.upval = line:match("0x%x+") end
+			result.barriers = tonumber(line:match("^barriers (%d+)$")) or result.barriers
+			result.bumps = tonumber(line:match("^bumps (%d+)$")) or result.bumps
 		end
 	end
 	return result, text
@@ -324,7 +326,7 @@ mcReady("HREFK hits a node and misses on a different key", function()
 	local J = newTrace()
 	local tab = J:kgc(LAYOUT.fake_tab, T.TAB)
 	local node = J:emit("FLOAD", T.PTR, tab, asm.FIELD.NODE)
-	local kslot = J:emit("KSLOT", T.PTR, J:knum(77), 2)
+	local kslot = J:kslot(J:knum(77), 2)
 	local h = J:emit("HREFK", T.PTR, node, kslot)
 	local s1 = snap(J, 0, {})
 	guard(J, h, s1)
@@ -341,7 +343,7 @@ mcReady("HREFK hits a node and misses on a different key", function()
 	local J2 = newTrace()
 	local tab2 = J2:kgc(LAYOUT.fake_tab, T.TAB)
 	local node2 = J2:emit("FLOAD", T.PTR, tab2, asm.FIELD.NODE)
-	local kslot2 = J2:emit("KSLOT", T.PTR, J2:knum(77), 3)
+	local kslot2 = J2:kslot(J2:knum(77), 3)
 	local h2 = J2:emit("HREFK", T.PTR, node2, kslot2)
 	local m1 = snap(J2, 0, {})
 	guard(J2, h2, m1)
@@ -543,7 +545,7 @@ mcReady("FLOAD, ULOAD and HSTORE/HLOAD", function()
 	local asize = J:emit("FLOAD", T.INT, tab, asm.FIELD.ASIZE)
 	local node = J:emit("FLOAD", T.PTR, tab, asm.FIELD.NODE)
 	local up = J:emit("ULOAD", T.NUM, J:kgc(LAYOUT.fake_upval, T.CDATA), 0)
-	local kslot = J:emit("KSLOT", T.PTR, J:knum(0), 4)
+	local kslot = J:kslot(J:knum(0), 4)
 	local h = J:emit("HREFK", T.PTR, node, kslot)
 	guard(J, h, snap(J, 0))
 	J:emit("HSTORE", T.NIL, h, J:knum(123))
@@ -561,10 +563,10 @@ end)
 
 mcReady("unsupported IR returns a nyi reason", function()
 	local J = newTrace()
-	J:emit("TNEW", T.TAB, 0, 0)
+	J:emit("MOD", T.NUM, J:knum(5), J:knum(2))
 	local out, why = asm.assemble(J, ctx())
 	test.equal(out, nil)
-	test.equal(why, "nyi:TNEW")
+	test.equal(why, "nyi:MOD")
 end)
 
 mcReady("snapshot frames carry their closure constant, pc and base", function()
@@ -840,4 +842,231 @@ mcReady("DIV, TRUNC, NEG/ABS of zero and MIN/MAX", function()
 	test.equal(r.snap[3], vnum(2))
 	test.equal(r.snap[4], "0x8000000000000000")
 	test.equal(r.snap[5], "0x0000000000000000")
+end)
+
+-- Find the rel32 jmp back to the loop label; scan the bytes between the label
+-- and that jmp for an [rsp]-relative memory operand (a spill access).
+local function loopJump(code, loop)
+	for i = 1, #code - 4 do
+		if code:byte(i) == 0xE9 then
+			local a, b, c, d = code:byte(i + 1, i + 4)
+			local rel = a + b * 256 + c * 65536 + d * 16777216
+			if rel >= 2147483648 then rel = rel - 4294967296 end
+			if (i - 1) + 5 + rel == loop then return i - 1 end
+		end
+	end
+end
+
+local function rspAccess(code, from, to)
+	for i = from + 1, to do
+		local m = code:byte(i)
+		if m and m % 8 == 4 and math.floor(m / 64) ~= 3 then
+			if code:byte(i + 1) == 0x24 then
+				local prev, prev2 = code:byte(i - 1), code:byte(i - 2)
+				if prev == 0x8B or prev == 0x89 or prev == 0x8D
+					or ((prev == 0x10 or prev == 0x11) and prev2 == 0x0F) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+mcReady("ten loop-carried values stay in registers with no spills", function()
+	local J = newTrace()
+	local numIn, intIn = {}, {}
+	for i = 0, 5 do
+		local r = J:emit("SLOAD", T.NUM + IR.GUARD, i, 0)
+		guard(J, r, snap(J, i))
+		numIn[i] = r
+	end
+	for i = 0, 3 do
+		local r = J:emit("SLOAD", T.INT + IR.GUARD, 6 + i, 0)
+		guard(J, r, snap(J, 10 + i))
+		intIn[i] = r
+	end
+	J:emit("LOOP")
+	local numPhi, intPhi = {}, {}
+	for i = 0, 5 do numPhi[i] = J:emit("PHI", T.NUM, numIn[i], 0) end
+	for i = 0, 3 do intPhi[i] = J:emit("PHI", T.INT, intIn[i], 0) end
+	local numNew, intNew = {}, {}
+	for i = 0, 5 do
+		numNew[i] = fold(J, "ADD", T.NUM, numPhi[i], J:knum(2))
+		J.b[numPhi[i]] = numNew[i]
+	end
+	for i = 0, 2 do
+		intNew[i] = fold(J, "ADD", T.INT, intPhi[i], J:kint(3))
+		J.b[intPhi[i]] = intNew[i]
+	end
+	local cnt = fold(J, "ADD", T.INT, intPhi[3], J:kint(1))
+	J.b[intPhi[3]] = cnt
+	local g = J:emit("LT", T.INT + IR.GUARD, cnt, J:kint(4))
+	local entries = {}
+	for i = 0, 5 do entries[#entries + 1] = { i, numNew[i] } end
+	for i = 0, 2 do entries[#entries + 1] = { 6 + i, intNew[i] } end
+	entries[#entries + 1] = { 9, cnt }
+	local sn = snap(J, 100, entries)
+	guard(J, g, sn)
+	local out = assemble(J)
+	test.truthy(out.loop, "loop offset")
+	test.equal(out.slotops, 0, "no spill access anywhere in the trace")
+	test.equal(out.evictions, 0)
+	local stop = loopJump(out.code, out.loop)
+	test.truthy(stop, "back edge found")
+	test.falsy(rspAccess(out.code, out.loop, stop), "no [rsp] access in the loop")
+	local r = execute(out, {
+		vnum(1), vnum(2), vnum(3), vnum(4), vnum(5), vnum(6),
+		vnum(10), vnum(20), vnum(30), vnum(0),
+	})
+	test.equal(r.exit, sn - 1)
+	for i = 0, 5 do test.equal(r.snap[i], vnum(i + 1 + 8)) end
+	test.equal(r.snap[6], vnum(22))
+	test.equal(r.snap[7], vnum(32))
+	test.equal(r.snap[8], vnum(42))
+	test.equal(r.snap[9], vnum(4))
+end)
+
+mcReady("the farthest-next-use value is evicted and restored", function()
+	local J = newTrace()
+	local refs = {}
+	for i = 0, 13 do
+		local r = J:emit("SLOAD", T.NUM + IR.GUARD, i, 0)
+		guard(J, r, snap(J, i))
+		refs[i] = r
+	end
+	local tab = J:kgc(LAYOUT.fake_tab, T.TAB)
+	local arr = J:emit("FLOAD", T.PTR, tab, asm.FIELD.ARR)
+	local addr = fold(J, "AREF", T.PTR, arr, J:kint(0))
+	local t = fold(J, "DIV", T.NUM, refs[0], refs[1])
+	local t2 = fold(J, "ADD", T.NUM, t, J:knum(1))
+	J:emit("ASTORE", T.NIL, addr, t2)
+	local g = J:emit("EQ", T.INT + IR.GUARD, refs[0], J:knum(0))
+	local entries = {}
+	for i = 0, 13 do entries[#entries + 1] = { i, refs[i] } end
+	local sn = snap(J, 20, entries)
+	guard(J, g, sn)
+	local out = assemble(J)
+	test.truthy(out.evictions > 0, "eviction happened")
+	test.truthy(out.slotops > 0, "restores emitted")
+	local input = {}
+	for i = 0, 13 do input[i + 1] = vnum(i + 1) end
+	local r = execute(out, input)
+	test.equal(r.exit, sn - 1)
+	for i = 0, 13 do test.equal(r.snap[i], vnum(i + 1)) end
+	test.equal(r.arr[0], vnum(1.5))
+end)
+
+mcReady("CARG chains pass six integers and eight floats", function()
+	local J = newTrace()
+	local tr = 0
+	for i = 1, 6 do tr = J:emit("CARG", T.NIL, tr, J:kint(i)) end
+	for i = 0, 7 do tr = J:emit("CARG", T.NIL, tr, J:knum(i + 0.5)) end
+	local call = J:emit("CALLN", T.NUM, tr, 0)
+	J.helper = { [call] = "mixed" }
+	local g = J:emit("LT", T.INT + IR.GUARD, call, J:knum(0))
+	local sn = snap(J, 0, { { 0, call } })
+	guard(J, g, sn)
+	local r = execute(assemble(J), {})
+	test.equal(r.exit, sn - 1)
+	test.equal(r.snap[0], vnum(21 + 32))
+end)
+
+mcReady("CALLL and CALLS run helpers for their side effects", function()
+	local J = newTrace()
+	local tr1 = J:emit("CARG", T.NIL, 0, J:kint(3))
+	local c1 = J:emit("CALLL", T.NIL, tr1, 0)
+	local tr2 = J:emit("CARG", T.NIL, 0, J:kint(4))
+	local c2 = J:emit("CALLS", T.NIL, tr2, 0)
+	J.helper = { [c1] = "bump", [c2] = "bump" }
+	local r = execute(assemble(J), {})
+	test.equal(r.bumps, 7)
+end)
+
+mcReady("TNEW, TDUP and SNEW call their constructors", function()
+	local J = newTrace()
+	local tab = J:emit("TNEW", T.TAB, 3, 4)
+	local asize = J:emit("FLOAD", T.INT, tab, asm.FIELD.ASIZE)
+	local hmask = J:emit("FLOAD", T.INT, tab, asm.FIELD.HMASK)
+	local dup = J:emit("TDUP", T.TAB, J:kgc(LAYOUT.fake_tab, T.TAB), 0)
+	local dasize = J:emit("FLOAD", T.INT, dup, asm.FIELD.ASIZE)
+	local str = J:emit("SNEW", T.STR, J:kptr(LAYOUT.fake_arr), J:kint(5))
+	local slen = J:emit("FLOAD", T.INT, str, asm.FIELD.LEN)
+	local g = J:emit("EQ", T.INT + IR.GUARD, J:kint(0), J:kint(1))
+	local sn = snap(J, 0, { { 0, asize }, { 1, hmask }, { 2, dasize },
+		{ 3, slen } })
+	guard(J, g, sn)
+	local r = execute(assemble(J), {})
+	test.equal(r.exit, sn - 1)
+	test.equal(r.snap[0], vnum(3))
+	test.equal(r.snap[1], vnum(15))
+	test.equal(r.snap[2], vnum(8))
+	test.equal(r.snap[3], vnum(5))
+end)
+
+mcReady("TBAR calls the barrier only for an old table", function()
+	local function run(addr)
+		local J = newTrace()
+		J:emit("TBAR", T.NIL, J:kgc(addr, T.TAB), 0)
+		return execute(assemble(J), {})
+	end
+	local old = run(LAYOUT.fake_tab_old)
+	test.equal(old.barriers, 1)
+	local young = run(LAYOUT.fake_tab)
+	test.equal(young.barriers, 0)
+end)
+
+mcReady("CALLN loads register and slot arguments into the ABI", function()
+	local J = newTrace()
+	local args = {}
+	for i = 0, 5 do
+		local r = J:emit("SLOAD", T.INT + IR.GUARD, i, 0)
+		guard(J, r, snap(J, i))
+		args[#args + 1] = r
+	end
+	for i = 0, 7 do
+		local r = J:emit("SLOAD", T.NUM + IR.GUARD, 6 + i, 0)
+		guard(J, r, snap(J, 10 + i))
+		args[#args + 1] = r
+	end
+	local tr = 0
+	for _, r in ipairs(args) do tr = J:emit("CARG", T.NIL, tr, r) end
+	local call = J:emit("CALLN", T.NUM, tr, 0)
+	J.helper = { [call] = "mixed" }
+	local g = J:emit("LT", T.INT + IR.GUARD, call, J:knum(0))
+	local sn = snap(J, 50, { { 0, call } })
+	guard(J, g, sn)
+	local input = {}
+	for i = 1, 6 do input[#input + 1] = vnum(i) end
+	for i = 0, 7 do input[#input + 1] = vnum(i + 0.5) end
+	local r = execute(assemble(J), input)
+	test.equal(r.exit, sn - 1)
+	test.equal(r.snap[0], vnum(53))
+end)
+
+mcReady("more loop-carried numbers than registers spill correctly", function()
+	local J = newTrace()
+	J:emit("LOOP")
+	local ps = {}
+	for i = 0, 15 do ps[i] = J:emit("PHI", T.NUM, J:knum(i), 0) end
+	local cnt = J:emit("PHI", T.INT, J:kint(0), 0)
+	local news = {}
+	for i = 0, 15 do
+		news[i] = fold(J, "ADD", T.NUM, ps[i], J:knum(1))
+		J.b[ps[i]] = news[i]
+	end
+	local ncnt = fold(J, "ADD", T.INT, cnt, J:kint(1))
+	J.b[cnt] = ncnt
+	local g = J:emit("LT", T.INT + IR.GUARD, ncnt, J:kint(3))
+	local entries = {}
+	for i = 0, 15 do entries[#entries + 1] = { i, news[i] } end
+	entries[#entries + 1] = { 16, ncnt }
+	local sn = snap(J, 0, entries)
+	guard(J, g, sn)
+	local out = assemble(J)
+	test.truthy(out.slotops > 0, "pressure spills")
+	local r = execute(out, {})
+	test.equal(r.exit, sn - 1)
+	for i = 0, 15 do test.equal(r.snap[i], vnum(i + 3)) end
+	test.equal(r.snap[16], vnum(3))
 end)
