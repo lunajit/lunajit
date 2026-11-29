@@ -742,3 +742,16 @@ local f = assert(load(
   "local t = {1, 2, 3, x = 'a', [10] = 'ten'} return #t, t.x, t[10], t[2]", "=c"))
 print(f())
 ]], false)
+
+-- A multret call's results are live above the frame's register window until
+-- the instruction that consumes them runs.  The recorder hook must not push
+-- its own frame over them: build a table from a call that returns all its
+-- results and check every element in the same recorded iteration.
+case("a table constructor keeps all results of a multret call", [[
+local bad = 0
+for i = 1, 3000 do
+  local t = { string.byte("abcdef", 1, 6) }
+  if #t ~= 6 or t[1] ~= 97 or t[3] ~= 99 or t[6] ~= 102 then bad = bad + 1 end
+end
+print(bad)
+]], false)

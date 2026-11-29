@@ -162,6 +162,16 @@ static int uvType(Upval **p) { return typeCode(*(*p)->v); }
 static double uvNum(Upval **p) { return asNum(*(*p)->v); }
 static void *uvObj(Upval **p) { return asObj(*(*p)->v); }
 
+// A C-initiated recorder entry (a hook, the bundle loader) pushes a Lua frame
+// at G.top.  G.top is normally the recorded frame's end, but a multret call
+// leaves it above that (base + a + n): its results are live registers of the
+// frame, and the recorder's own frame must start above them, or it overwrites
+// results the next instruction (SETLIST, a nested call) is about to consume.
+static Value *raiseTop(Frame *fr) {
+    Value *min = fr->base + fr->cl->p->framesize;
+    return G.top > min ? G.top : min;
+}
+
 // Table write barrier for a traced store of an object: the store itself is an
 // ASTORE/HSTORE, so the parent must be remembered for the next minor GC.
 static void traceTbar(Table *t, void *child) {
@@ -835,7 +845,7 @@ static void traceStartSide(uint32_t parent, uint32_t exitno) {
     Value sidefn = tabGetRaw((Table *)asObj(G.traceFn), str("side"));
     if (isNil(sidefn)) return;
     Value *savedTop = G.top;
-    G.top = fr->base + p->framesize;
+    G.top = raiseTop(fr);
     recFrame = fr;
     Value args[4] = { obj(fr->cl), num((double)parent), num((double)exitno),
                       num((double)pci) };
@@ -965,7 +975,7 @@ bool traceHotloop(const uint32_t *pc) {
     // TRACE bundle loader included -- would push its own frame over this
     // frame's registers.  Raise the top over the whole window for the duration.
     Value *savedTop = G.top;
-    G.top = fr->base + p->framesize;
+    G.top = raiseTop(fr);
     loadTraceBundle();
     if (isNil(G.traceStart)) {
         G.top = savedTop;
@@ -998,7 +1008,7 @@ int traceRecordIns(uint32_t pcIndex) {
     recFrame = fr;
     Value arg = num((double)pcIndex), res[4];
     Value *savedTop = G.top;
-    G.top = fr->base + fr->cl->p->framesize;
+    G.top = raiseTop(fr);
     G.inRecorder = 1;
     int n = recorderCall(G.traceIns, &arg, 1, res, 4);
     G.inRecorder = 0;
