@@ -24,12 +24,30 @@ return function(R)
 	R.op.CALLT = function(J) R.fail("CALLT") end
 
 	--- CALL: hand it to the fast-function registry when the callee is a known
-	--- native; recorderFn(J, base, nargs, nres) records it inline.  Otherwise
-	--- the trace aborts, exactly as before.
+	--- native.  The FF recorder has the contract
+	---   recorderFn(J, funcSlot, nargs, nres) -> array of result refs
+	--- and this block places them into the call's result slots (a missing
+	--- result is nil), so a recorder never writes result slots itself.
+	---
+	--- TEMPORARY native-only call side: the full CALL recording (Lua calls,
+	--- returns, frames) lands from the call-recording branch.  Keep this block
+	--- self-contained so that merge is a straight replacement.
 	R.op.CALL = function(J, ins, a, b, c)
-		local ff = R.ffLookup(R.vm.slot(a))
-		if ff then return ff(J, a, b - 1, c - 1) end
-		R.fail("CALL")
+		local calleeValue = R.vm.slot(a)
+		local ff = R.ffLookup(calleeValue)
+		if not ff then R.fail("CALL") end
+		if b == 0 or c == 0 then R.fail("CALL") end
+		-- The trace runs the recorded callee's semantics, so a different
+		-- function value at the same slot must exit to the interpreter.
+		local callee = R.getslot(J, a)
+		if R.basetype(J.J.t[callee]) ~= R.T.FUNC then R.fail("CALL") end
+		R.guard(J, J.pci, "EQ", R.T.FUNC + R.GUARD, callee,
+			R.kgc(J, calleeValue, R.T.FUNC))
+		local nres = c - 1
+		local res = ff(J, a, b - 1, nres)
+		for i = 1, nres do
+			R.setslot(J, a + i - 1, res[i] or J.J:kpri(R.T.NIL))
+		end
 	end
 
 	-- Generic-for iteration ops are call-like and abort with the historical
