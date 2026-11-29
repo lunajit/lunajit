@@ -10,7 +10,7 @@
 #define LJ_NRET 256
 
 Value ljTypeStrs[7];
-Value ljObjTypeName[O_CDV + 1];
+Value ljObjTypeName[O_VSTRUCT + 1];
 
 static int nativeStringSub(Value *args, int nargs, Value *ret);
 static int nativeStringByte(Value *args, int nargs, Value *ret);
@@ -636,9 +636,13 @@ static const struct { const char *lib, *name; NativeFn fn; } NATIVES[] = {
     { "ffi", "copy", nativeFfiCopy },
     { "ffi", "fill", nativeFfiFill },
     { "ffi", "fn", nativeFfiFn },
-    { "ffi", "struct", nativeFfiStruct },
+    { "ffi", "cstruct", nativeFfiCStruct },
+    { "ffi", "struct", nativeFfiVStruct },
     { "ffi", "union", nativeFfiUnion },
     { "ffi", "array", nativeFfiArray },
+    { "ffi", "cast", nativeFfiCast },
+    { "ffi", "callback", nativeFfiCallback },
+    { "ffi", "freecallback", nativeFfiFreeCallback },
     { "ffi", "gc", nativeFfiGc },
     { "ffi", "sizeof", nativeFfiSizeof },
     { "ffi", "alignof", nativeFfiAlignof },
@@ -659,12 +663,13 @@ Value openLibs(void) {
         ljTypeStrs[i] = str(typeNames[i]);
         gcRoot(&ljTypeStrs[i]);
     }
-    for (int k = 0; k <= O_CDV; k++) ljObjTypeName[k] = ljTypeStrs[6];
+    for (int k = 0; k <= O_VSTRUCT; k++) ljObjTypeName[k] = ljTypeStrs[6];
     ljObjTypeName[O_STR] = ljTypeStrs[3];
     ljObjTypeName[O_TAB] = ljTypeStrs[4];
     ljObjTypeName[O_CD] = ljTypeStrs[5];
     ljObjTypeName[O_CDV] = ljTypeStrs[5];
     ljObjTypeName[O_CT] = ljTypeStrs[5];
+    ljObjTypeName[O_VSTRUCT] = ljTypeStrs[5];
 
     Table *ctypeMeta = newTable();
     Native *constructor = newNative(nativeNewCdata);

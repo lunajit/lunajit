@@ -294,6 +294,7 @@ Value getmeta(Value v, int mm) {
         return tabGet((Table *)asObj(G.globals), mmName[NMM]);
     if (isKind(v, O_CT) && mm == MM_CALL && !isNil(ctypeMetaTab))
         return tabGet((Table *)asObj(ctypeMetaTab), mmName[MM_CALL]);
+    if (isKind(v, O_VSTRUCT)) return vstructMeta(mm);
     return NIL;
 }
 
@@ -305,6 +306,10 @@ Value tableIndex(Value t, Value k) {
         } else if (isKind(t, O_CD) || isKind(t, O_CDV)) {
             Value v;
             if (!cdataGet((CData *)asObj(t), k, &v)) fail("cdata has no such field");
+            return v;
+        } else if (isKind(t, O_VSTRUCT)) {
+            Value v;
+            if (!vstructGet((VStruct *)asObj(t), k, &v)) fail("value struct has no such field");
             return v;
         } else if (!isKind(t, O_STR)) {
             fail("attempt to index a non-table value");
@@ -323,6 +328,10 @@ void newindex(Value t, Value k, Value v) {
         if (!isKind(t, O_TAB)) {
             if (isKind(t, O_CD) || isKind(t, O_CDV)) {
                 if (!cdataSet((CData *)asObj(t), k, v)) fail("cdata has no such field");
+                return;
+            }
+            if (isKind(t, O_VSTRUCT)) {
+                if (!vstructSet((VStruct *)asObj(t), k, v)) fail("value struct has no such field");
                 return;
             }
             fail("attempt to index a non-table value");

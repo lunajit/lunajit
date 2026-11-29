@@ -291,7 +291,8 @@ void gcMarkObj(void *p) {
 void gcMarkValue(Value v) { if (isObj(v)) gcMarkObj(asObj(v)); }
 static void markChildren(GCHead *o) {
     switch (o->kind) {
-    case O_STR: case O_NAT: case O_FFN: break;
+    case O_STR: case O_NAT: break;
+    case O_FFN: if (((FFun *)o)->fnct) gcMarkObj((void *)((FFun *)o)->fnct); break;
     case O_TAB: {
         Table *t = (Table *)o;
         if (t->meta) gcMarkObj(t->meta);
@@ -331,6 +332,10 @@ static void markChildren(GCHead *o) {
     }
     case O_CD: gcMarkObj((void *)((CData *)o)->ct); gcMarkValue(((CData *)o)->fin); break;
     case O_CDV: gcMarkObj((void *)((CDataRef *)o)->ct); gcMarkValue(((CDataRef *)o)->owner); break;
+    case O_VSTRUCT:
+        gcMarkObj((void *)((VStruct *)o)->ct);
+        gcMarkValue(((VStruct *)o)->owner);
+        break;
     default: break;
     }
 }

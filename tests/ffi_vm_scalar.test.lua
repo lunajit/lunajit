@@ -74,7 +74,7 @@ end)
 test.it("struct fields store and load i64/u64 exactly", function()
 	test.equal(out([[
 		local ffi = require('ffi')
-		local S = ffi.struct({ { 'v', ffi.u64 }, { 'w', ffi.i64 } })
+		local S = ffi.cstruct({ { 'v', ffi.u64 }, { 'w', ffi.i64 } })
 		local s = S()
 		s.v = (ffi.u64(1) << 63) + 1
 		s.w = (ffi.i64(1) << 63) + 1

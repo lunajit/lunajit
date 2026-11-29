@@ -13,8 +13,10 @@ enum { F_VOID, F_BOOL, F_INT, F_I64, F_U64, F_F32, F_DOUBLE, F_STR, F_PTR };
 
 #define FFI_MAX_FIELDS 64
 
-// Call a bound function; `ret` NULL discards the result.  Returns 0 or 1.
+// Call a bound function or a function-pointer cdata; `ret` NULL discards the
+// result.  Returns 0 or 1.
 int ffiCall(FFun *f, Value *args, int n, Value *ret);
+int ffiCallCode(const CType *fnct, void *code, Value *args, int n, Value *ret);
 
 // Shared metatable providing __call (construction) for every ctype.
 extern Value ctypeMetaTab;
@@ -37,6 +39,11 @@ uint8_t *cdataPtr(Value v);                  // storage start, or NULL
 void *valueToPtr(Value v);                   // nil/strings/pointers/aggregates
 bool cdataGet(CData *c, Value k, Value *out); // false: not a field/index
 bool cdataSet(CData *c, Value k, Value v);
+
+// Value structs: private packed layout, identity, no C address (PLAN.md §FFI).
+bool vstructGet(VStruct *v, Value k, Value *out);   // false: not a field
+bool vstructSet(VStruct *v, Value k, Value val);
+Value vstructMeta(int mm);                          // __tostring, else NIL
 
 // Arithmetic/bitwise results: plain numbers, or cdata when an operand was.
 #define ARITH_ADD 0
@@ -77,9 +84,13 @@ int nativeFfiLib(Value *args, int nargs, Value *ret);
 int nativeFfiCopy(Value *args, int nargs, Value *ret);
 int nativeFfiFill(Value *args, int nargs, Value *ret);
 int nativeFfiFn(Value *args, int nargs, Value *ret);
-int nativeFfiStruct(Value *args, int nargs, Value *ret);
+int nativeFfiCStruct(Value *args, int nargs, Value *ret);
+int nativeFfiVStruct(Value *args, int nargs, Value *ret);
 int nativeFfiUnion(Value *args, int nargs, Value *ret);
 int nativeFfiArray(Value *args, int nargs, Value *ret);
+int nativeFfiCast(Value *args, int nargs, Value *ret);
+int nativeFfiCallback(Value *args, int nargs, Value *ret);
+int nativeFfiFreeCallback(Value *args, int nargs, Value *ret);
 int nativeFfiGc(Value *args, int nargs, Value *ret);
 int nativeFfiSizeof(Value *args, int nargs, Value *ret);
 int nativeFfiAlignof(Value *args, int nargs, Value *ret);

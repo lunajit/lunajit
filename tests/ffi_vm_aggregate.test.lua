@@ -48,7 +48,7 @@ test.it("array alignment is the base alignment (a u8 before it pads to offset 4)
 	both([[
 		local ffi = require('ffi')
 		local A = ffi.array(ffi.i32, 3)
-		local S = ffi.struct({ { 'tag', ffi.u8 }, { 'a', A } })
+		local S = ffi.cstruct({ { 'tag', ffi.u8 }, { 'a', A } })
 		print(ffi.sizeof(S), ffi.sizeof(A))
 	]], "16\t12")
 end)
@@ -161,7 +161,7 @@ end)
 test.it("an array-of-struct element is a write-through reference", function()
 	both([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 		local A = ffi.array(P, 2)
 		local a = A()
 		a[0].x = 7
@@ -180,7 +180,7 @@ test.it("an array field in a struct reads as a reference and writes through", fu
 	both([[
 		local ffi = require('ffi')
 		local A = ffi.array(ffi.i32, 3)
-		local S = ffi.struct({ { 'tag', ffi.u8 }, { 'a', A } })
+		local S = ffi.cstruct({ { 'tag', ffi.u8 }, { 'a', A } })
 		local s = S()
 		s.a[0] = 5
 		s.a[1] = 6
@@ -211,7 +211,7 @@ end)
 test.it("union fields share offset 0 and the size is the largest member", function()
 	both([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 		local U = ffi.union({ { 'i', ffi.i32 }, { 'd', ffi.f64 }, { 'p', P } })
 		print(ffi.sizeof(U))
 		local u = U()
@@ -226,7 +226,7 @@ end)
 test.it("a union aggregate field reads and writes through, and copies as a whole", function()
 	both([[
 		local ffi = require('ffi')
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 		local U = ffi.union({ { 'p', P }, { 'd', ffi.f64 } })
 		local u = U()
 		u.p.x = 1
@@ -301,7 +301,7 @@ test.it("array indexing and field access agree in a hot compiled loop", function
 	both([[
 		local ffi = require('ffi')
 		local A = ffi.array(ffi.i32, 8)({ 1, 2, 3, 4, 5, 6, 7, 8 })
-		local P = ffi.struct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
+		local P = ffi.cstruct({ { 'x', ffi.i32 }, { 'y', ffi.i32 } })
 		local B = ffi.array(P, 4)
 		local b = B()
 		local function sum(a, n)

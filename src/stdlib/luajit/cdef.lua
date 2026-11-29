@@ -1,5 +1,5 @@
 -- lj — the C declaration parser behind require("ffi.luajit") (LuaJIT's ffi.cdef).  It builds ctypes ONLY through the
--- native constructors (ffi.ptr, ffi.array, ffi.struct, ffi.union, ffi.fn): the VM is the single layout engine, so no
+-- native constructors (ffi.ptr, ffi.array, ffi.cstruct, ffi.union, ffi.fn): the VM is the single layout engine, so no
 -- size/offset arithmetic lives here.  Supported: typedefs, struct/union definitions, references and forward declarations,
 -- enums, function and variable declarations, function-pointer typedefs, pointers, fixed arrays T[n], parenthesized and
 -- multiple declarators, const/volatile/restrict, storage classes, the basic specifiers, intN_t/uintN_t/size_t/ssize_t,
@@ -271,7 +271,7 @@ function Registry:ctypeOf(d, tok)
 			for i = 1, #d.fields do
 				spec[i] = { d.fields[i].name, self:ctypeOf(d.fields[i].type, d.fields[i].where or tok) }
 			end
-			return (kind == "union" and self.ffi.union or self.ffi.struct)(spec)
+			return (kind == "union" and self.ffi.union or self.ffi.cstruct)(spec)
 		end)
 		d.materializing = false
 		if not ok then error(res, 0) end

@@ -127,7 +127,7 @@ test.it("ffi construction and struct fields canonicalise NaN", function()
 		local d, f = ffi.f64(n), ffi.f32(n)
 		local back = tonumber(d)
 		print(type(d), type(f), type(back), back ~= back, tostring(back))
-		local S = ffi.struct({ { "d", ffi.f64 }, { "x", ffi.f32 } })
+		local S = ffi.cstruct({ { "d", ffi.f64 }, { "x", ffi.f32 } })
 		local s = S({ d = n, x = n })
 		print(type(s.d), s.d ~= s.d, type(s.x), s.x ~= s.x, tostring(s.d))
 	]], "cdata\tcdata\tnumber\ttrue\tnan\n"

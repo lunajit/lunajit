@@ -27,8 +27,8 @@ return {
           bf_pair_dot_ptr = ffi.fn({ ffi.ptr, ffi.ptr }, ffi.f64),
         })
 
-        local Pair = ffi.struct({ { "x", ffi.f64 }, { "y", ffi.f64 } })
-        local Nest = ffi.struct({ { "p", Pair }, { "tag", ffi.u8 } })
+        local Pair = ffi.cstruct({ { "x", ffi.f64 }, { "y", ffi.f64 } })
+        local Nest = ffi.cstruct({ { "p", Pair }, { "tag", ffi.u8 } })
         local function new_pair(x, y) return Pair({ x = x, y = y }) end
 
         local pair = new_pair(1.5, 2.25)
