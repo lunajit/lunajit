@@ -295,6 +295,12 @@ function JMT:emit(op, t, a, b)
 	self.b[ref] = b or 0
 	self.prev[ref] = self.chain[op]
 	self.chain[op] = ref
+	-- A new key inserts into a table's node array, and a side-effecting call
+	-- may grow it: an HREFK taken before either can point at a moved node, so
+	-- later HREFKs must not common against earlier ones.
+	if op == IR.OP.NEWREF or op == IR.OP.CALLS then
+		self.chain[IR.OP.HREFK] = 0
+	end
 	return ref
 end
 

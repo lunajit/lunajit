@@ -187,3 +187,27 @@ local acc = 0
 for i = 1, 20 do acc = acc + math.floor(i / 2) end
 print(acc)
 ]], false)
+
+case("table constructors, hash growth, __index chains and generic-for", [[
+local base = { z = 7 }
+local mid = setmetatable({}, { __index = base })
+local obj = setmetatable({ a = 1 }, { __index = mid })
+local arr = { 10, 20, 30, 40 }
+local hash = {}
+for i = 1, 8 do hash["k" .. i] = i end
+local s = 0
+for i = 1, 200 do
+  local t = { i, i + 1, i + 2 }
+  t.extra = i
+  t[i + 10] = i
+  s = s + #t + t[1] + t.extra + t[i + 10]
+  s = s + obj.a + obj.z
+end
+for i = 1, 200 do
+  for _, v in ipairs(arr) do s = s + v end
+end
+for i = 1, 200 do
+  for _, v in pairs(hash) do s = s + v end
+end
+print(s)
+]], true)

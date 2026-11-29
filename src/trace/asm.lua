@@ -56,11 +56,11 @@ local rawmath = package and package.loaded and package.loaded["lj.rawmath"]
 local floor = rawmath.floor
 local asm = {}
 asm.FIELD = { ARR = 1, ASIZE = 2, NODE = 3, HMASK = 4, META = 5, UV = 6,
-	LEN = 7, HASH = 8, CLOUV = 9 }
+	LEN = 7, HASH = 8, CLOUV = 9, ACAP = 10 }
 local FIELD_KEY = {
 	[1] = "tab_arr", [2] = "tab_asize", [3] = "tab_node", [4] = "tab_hmask",
 	[5] = "tab_meta", [6] = "up_val", [7] = "str_len", [8] = "str_hash",
-	[9] = "clo_uv",
+	[9] = "clo_uv", [10] = "tab_acap",
 }
 -- ExitState layout, kept in sync with the struct in the C side.
 local ES_GPR, ES_XMM, ES_SPILL, ES_EXITNO = 0, 128, 256, 264
@@ -1374,6 +1374,11 @@ end
 handlers[OP.CALLN] = emitCall
 handlers[OP.CALLL] = emitCall
 handlers[OP.CALLS] = emitCall
+-- HREF/NEWREF are C helper calls whose arguments are the direct a/b operands:
+-- the recorder names the helper in J.helper.  HREF returns a Node* (HLOAD
+-- reads its val); NEWREF inserts the key and returns the node to store into.
+handlers[OP.HREF] = emitCall
+handlers[OP.NEWREF] = emitCall
 handlers[OP.CARG] = function(S, i) S.body[i] = {} end
 
 -- Allocation helpers: TNEW/TDUP/SNEW call the VM's constructors.  The result
@@ -1574,7 +1579,7 @@ end
 local CALLISH = {
 	[OP.CALLN] = true, [OP.CALLL] = true, [OP.CALLS] = true, [OP.CALLXS] = true,
 	[OP.TNEW] = true, [OP.TDUP] = true, [OP.SNEW] = true, [OP.CNEW] = true,
-	[OP.CNEWI] = true,
+	[OP.CNEWI] = true, [OP.HREF] = true, [OP.NEWREF] = true,
 }
 
 -- A guard that writes its result before testing it (ADDOV/SUBOV/MULOV and a
@@ -1860,6 +1865,7 @@ local function realAssemble(J, ctx)
 	-- use and released at the definition.
 	local ALWAYS = {
 		[OP.ASTORE] = true, [OP.HSTORE] = true, [OP.ADDOV] = true,
+		[OP.NEWREF] = true,
 		[OP.SUBOV] = true, [OP.CALLN] = true, [OP.CALLL] = true,
 		[OP.CALLS] = true, [OP.TNEW] = true, [OP.TDUP] = true,
 		[OP.SNEW] = true, [OP.TBAR] = true, [OP.NOP] = true,
