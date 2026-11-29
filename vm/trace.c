@@ -12,9 +12,14 @@
 #include <sys/mman.h>
 
 #include "lj.h"
+#include "ffi.h"
 #include "trace_call.h"
 #include "trace_str.h"
 #include "trace_tab.h"
+
+// vm/trace_ffi.c: the FFI recorder's private natives and helper addresses.
+void traceFfiVmInit(Table *vm);
+void traceFfiCtxInit(Table *ctx);
 
 // --- ExitState (normative ABI layout) --------------------------------------
 
@@ -361,6 +366,10 @@ NAT(nativeTraceLayout) {
     LN("kind_TAB", O_TAB); LN("kind_STR", O_STR); LN("kind_CLO", O_CLO);
     LN("kind_CD", O_CD);
     LN("kind_NAT", O_NAT); LN("kind_FFN", O_FFN);
+    LN("kind_CDV", O_CDV); LN("kind_VSTRUCT", O_VSTRUCT);
+    LN("kind_CT", O_CT);
+    LN("cdata_ct", offsetof(CData, ct));
+    LN("cdata_data", offsetof(CData, data));
     LN("up_v", offsetof(Upval, v)); LN("up_val", offsetof(Upval, closed));
     LN("clo_uv", offsetof(Closure, uv));
     LN("clo_p", offsetof(Closure, p));
@@ -378,9 +387,17 @@ static Value addrPair(uint64_t a) {
     return obj(t);
 }
 
+// The ctx table is built once and kept alive by a GC root: its construction
+// allocates (interned key strings, helper address pairs) and the conservative
+// C-stack scan does not always see a table pointer held only in a register.
+static Value ctxTableRoot = NIL;
+
 NAT(nativeTraceCtx) {
     (void)args; (void)nargs;
+    if (!isNil(ctxTableRoot)) { RET(0, ctxTableRoot); return 1; }
     Table *t = newTablePrealloc(0, 8);
+    gcRoot(&ctxTableRoot);
+    ctxTableRoot = obj(t);
     Table *h = newTablePrealloc(0, 24);
     tabSet(h, str("pow"), addrPair((uint64_t)(uintptr_t)&pow));
     tabSet(h, str("fmod"), addrPair((uint64_t)(uintptr_t)&traceMod));
@@ -435,6 +452,7 @@ NAT(nativeTraceCtx) {
     // A LINK tail-jump must make the target the current trace for its exits.
     tabSet(t, str("curTrace"), addrPair((uint64_t)(uintptr_t)&G.curTrace));
     tabSet(t, str("helpers"), obj(h));
+    traceFfiCtxInit(t);
     RET(0, obj(t));
     return 1;
 }
@@ -907,6 +925,10 @@ uint32_t traceExit(ExitState *st) {
     uint32_t exitno = restoreExit(no, t, st);
     t->exits[exitno]++;
     pendingParent = pendingExit = 0;
+    // A Lua error raised inside a callback invoked by a traced CALLXS was
+    // caught by the trampoline; with the foreign frames gone, rethrow it here
+    // exactly as ffiCallCode would (PLAN.md §FFI re-entrancy).
+    if (ffiCbHasError()) throwValue(ffiCbTakeError());
     // First time this exit is hot: the interpreter records a side trace from
     // the restored pc once the trace has returned (see traceEnter).
     // Only a one-frame exit can start a side trace: its restored frame is
@@ -1221,6 +1243,7 @@ Value traceVmTable(void) {
     NATIVE("iterprobe", traceIterProbeNative);
 #undef NATIVE
     traceCallNatives(t);
+    traceFfiVmInit(t);
     tabSet(t, str("globals"), G.globals);
     tabSet(t, str("nextFn"), G.nextFn);
     tabSet(t, str("ipairsAux"), G.ipairsAux);

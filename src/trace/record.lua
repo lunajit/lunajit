@@ -241,7 +241,12 @@ function snapFor(s, pc)
 	end
 	table.sort(keys)
 	local entries = {}
-	for i = 1, #keys do entries[i] = { keys[i], s.slots[keys[i]] } end
+	local box = s.J.boxmap
+	for i = 1, #keys do
+		local ref = s.slots[keys[i]]
+		if box and box[ref] then ref = box[ref] end
+		entries[i] = { keys[i], ref }
+	end
 	local J = s.J
 	s.snap = J:snapshot(pc, entries, frameList(s, pc))
 	s.snapPc = pc
@@ -305,6 +310,7 @@ end
 
 --- Emit a guard for `pc` and attach its exit snapshot.
 local function guard(s, pc, op, t, a, b)
+	if s.prepSnap then s.prepSnap(s) end
 	local r = fold(s.J, op, t, a, b)
 	if r == fold.DROP then return nil end
 	if r == fold.FAIL then fail("guard-fail") end
@@ -314,6 +320,7 @@ end
 
 --- Emit a guard whose exit resumes at the trace entry (setup-time checks).
 local function guardEntry(s, op, t, a, b)
+	if s.prepSnap then s.prepSnap(s) end
 	local r = fold(s.J, op, t, a, b)
 	if r == fold.DROP then return nil end
 	if r == fold.FAIL then fail("guard-fail") end
@@ -511,7 +518,7 @@ local R = {
 	basetype = basetype, isObjType = isObjType, isPriType = isPriType,
 	opOf = opOf, aOf = aOf, bOf = bOf, cOf = cOf, dOf = dOf,
 	fail = fail,
-	emit = emit, guard = guard,
+	emit = emit, guard = guard, guardEntry = guardEntry,
 	getslot = readSlot, setslot = writeSlot,
 	numSlot = numSlot, numRef = numRef, tabSlot = tabSlot, toNum = toNum,
 	snapFor = snapFor, entrySnap = entrySnap,
@@ -544,7 +551,7 @@ local R = {
 -- duplicate registrations (there are none today) are deterministic.  rec_ff
 -- precedes rec_call because the latter looks up fast functions.
 for _, mod in ipairs({ "rec_arith", "rec_tab", "rec_ff", "rec_call",
-	"rec_str" }) do
+	"rec_str", "rec_ffi" }) do
 	require("lj.trace." .. mod)(R)
 end
 -- The generic-for iteration ops belong to rec_tab; re-apply them so a module
@@ -917,6 +924,7 @@ local function setup(fn, loopPc)
 		end
 	end
 
+	if R.startSessionHook then R.startSessionHook(s) end
 	aborts[fn] = s.aborts
 	S = s
 	return true
@@ -1039,6 +1047,7 @@ local function setupSide(fn, parent, exitno, startPc, psize, psnap)
 		sloadInt = function(ss, key) return sloadAt(ss, key, T.INT, true) end,
 	}
 	inheritParent(s, psnap)
+	if R.startSessionHook then R.startSessionHook(s) end
 	S = s
 	return true
 end

@@ -76,6 +76,13 @@ return function(R)
 	--- aborts through R.fail.  nres < 0 means "all results", so the returned
 	--- array's length is the result count.
 	local function recordNative(s, fnv, a, nargs, nres)
+		-- FFI calls, ctype constructors and the ffi.* natives (rec_ffi.lua).
+		-- Its hook takes the CALL operand shape: nargs+1/nres+1, and returns
+		-- nil to fall through to the fast-function registry.
+		if nres >= 0 and R.callHook then
+			local done = R.callHook(s, nil, a, nargs + 1, nres + 1)
+			if done ~= nil then return done end
+		end
 		local ff = R.ffLookup(fnv)
 		if not ff then
 			if type(fnv) == "function" or type(fnv) == "cdata" then

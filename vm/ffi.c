@@ -35,6 +35,8 @@ static Value ctRegistry = NIL;
 // A Lua error raised inside a callback: caught before any foreign frame unwinds
 // and rethrown by the enclosing ffiCall (both are rooted at init).
 static Value cbError = NIL;
+// Set when cbError is set: a traced CALLXS polls it (PLAN.md §FFI re-entrancy).
+static uint8_t cbErrorFlag;
 static Value cbToString = NIL;
 static Value newCallback(const CType *fnct, Value luaFn);
 void ctInitBuiltins(void) {
@@ -1482,6 +1484,7 @@ int ffiCallCode(const CType *fnct, void *code, Value *args, int n, Value *ret) {
     if (!isNil(cbError)) {
         Value e = cbError;
         cbError = NIL;
+        cbErrorFlag = 0;
         throwValue(e);
     }
     if (fnct->sig[0] == F_VOID || !ret) return 0;
@@ -1501,6 +1504,21 @@ int ffiCallCode(const CType *fnct, void *code, Value *args, int n, Value *ret) {
 int ffiCall(FFun *f, Value *args, int n, Value *ret) {
     return ffiCallCode(f->fnct, f->fn, args, n, ret);
 }
+
+// Trace-side accessors (vm/trace_ffi.c polls the flag and rethrows the value).
+uint8_t *ffiCbFlagRef(void) { return &cbErrorFlag; }
+int ffiCbHasError(void) { return !isNil(cbError); }
+Value ffiCbTakeError(void) {
+    Value e = cbError;
+    cbError = NIL;
+    cbErrorFlag = 0;
+    return e;
+}
+// The C-layout temp conversion for value-struct pointer parameters, shared
+// with the traced CALLXS marshalling.
+uint32_t ffiVsCSize(const CType *t) { return vsCSize(t); }
+void ffiVsToC(const CType *vs, const uint8_t *packed, uint8_t *c) { vsToC(vs, packed, c); }
+void ffiVsFromC(const CType *vs, const uint8_t *c, uint8_t *packed) { vsFromC(vs, c, packed); }
 
 // --- callbacks -------------------------------------------------------------
 // 128 trampolines per return class (integer/pointer/void and double), each with
@@ -1643,6 +1661,7 @@ static int cbRun(int cls, int slot, const uint64_t *ia, const double *da,
         ljScratchRestore(savedScratch);
         cbError = G.errValue;
         G.errValue = NIL;
+        cbErrorFlag = 1;
         return 0;
     }
     // Argument conversion allocates (cdata/strings) and can raise: keep it

@@ -316,6 +316,21 @@ function M.movsxd(a, dst, src)
 end
 --- movzx r64, r/m8 (no REX.W: a 32-bit destination already zero-extends).
 function M.movzxb(a, dst, src) rmOp(a, false, gprNum(dst), src, 0x0F, 0xB6, nil, true) end
+--- movzx r32/r64, r/m16 (no REX.W: a 32-bit destination already
+--- zero-extends, which is exact for the unsigned 16-bit classes).
+function M.movzxw(a, dst, src) rmOp(a, false, gprNum(dst), src, 0x0F, 0xB7) end
+--- movsx r32, r/m8 and the 64-bit form (REX.W extends into the full GPR).
+function M.movsxb(a, dst, src) rmOp(a, false, gprNum(dst), src, 0x0F, 0xBE, nil, true) end
+function M.movsxb64(a, dst, src) rmOp(a, true, gprNum(dst), src, 0x0F, 0xBE, nil, true) end
+--- movsx r32/r64, r/m16.
+function M.movsxw(a, dst, src) rmOp(a, false, gprNum(dst), src, 0x0F, 0xBF) end
+function M.movsxw64(a, dst, src) rmOp(a, true, gprNum(dst), src, 0x0F, 0xBF) end
+--- 8/16-bit stores of a GPR: only the low byte/word is written.
+function M.mov8(a, dst, src) rmOp(a, false, gprNum(src), dst, 0x88, nil, nil, true) end
+function M.mov16(a, dst, src)
+	u8(a, 0x66)
+	rmOp(a, false, gprNum(src), dst, 0x89)
+end
 --- lea r64, [m].
 function M.lea(a, dst, m)
 	if not isMem(m) then fail("lea needs a memory operand, got " .. describe(m)) end
@@ -539,6 +554,27 @@ function M.cvttsd2si32(a, dst, src)
 	end
 	u8(a, 0xF2)
 	rmOp(a, false, gprNum(dst), src, 0x0F, 0x2C)
+end
+--- movss: xmm,xmm / xmm,[m] (load) / [m],xmm (store), scalar single.
+function M.movss(a, dst, src)
+	if isXmm(dst) and (isXmm(src) or isMem(src)) then
+		u8(a, 0xF3)
+		rmOp(a, false, dst.n, src, 0x0F, 0x10)
+	elseif isMem(dst) and isXmm(src) then
+		u8(a, 0xF3)
+		rmOp(a, false, src.n, dst, 0x0F, 0x11)
+	else
+		fail("movss needs an XMM register or memory pair, got " .. describe(dst))
+	end
+end
+--- cvtsd2ss xmm, xmm/[m] and cvtss2sd xmm, xmm/[m].
+function M.cvtsd2ss(a, dst, src)
+	u8(a, 0xF2)
+	rmOp(a, false, xmmNum(dst), src, 0x0F, 0x5A)
+end
+function M.cvtss2sd(a, dst, src)
+	u8(a, 0xF3)
+	rmOp(a, false, xmmNum(dst), src, 0x0F, 0x5A)
 end
 local ROUND = { nearest = 0, floor = 1, ceil = 2, trunc = 3 }
 --- roundsd xmm, xmm/[m], mode (SSE4.1): nearest/floor/ceil/trunc or a raw
