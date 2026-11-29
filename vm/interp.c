@@ -26,6 +26,11 @@ typedef Handler *HandlerP;
 
 struct Dispatch_ { HandlerP fn[256]; };
 
+// The recording table: every entry is h_REC.  Installed for one run when a hot
+// loop starts recording (see h_REC and the loop handlers).
+static Dispatch recDisp;
+static Dispatch normalDisp;
+
 // One instruction word: ABC = op a b c, AD = op a d (16-bit).
 #define OP_A(i) ((uint32_t)(i) >> 8 & 0xFFu)
 #define OP_B(i) ((uint32_t)(i) >> 16 & 0xFFu)
@@ -103,6 +108,9 @@ void interpMarkRoots(void) {
     gcMarkValue(G.ipairsAux);
     gcMarkValue(G.compilerFn);
     gcMarkValue(G.errValue);
+    gcMarkValue(G.traceFn);
+    gcMarkValue(G.traceStart);
+    gcMarkValue(G.traceIns);
     for (Upval *u = G.openupval; u; u = u->next) gcMarkObj(u);
 }
 
@@ -723,12 +731,64 @@ HANDLER(JMP) {
     NEXT();
 }
 
-HANDLER(LOOP) {
-    // Loop-header marker; d is the loop extent, never taken.
-    (void)k;
-    (void)ins;
-    NEXT();
+// The three loop ops exist twice: the counting handlers of normalDisp, and a
+// counter-free copy in intDisp, which a run uses when LJ_JIT=0.  Hot counting
+// must cost a pure interpreter run nothing, so the non-counting copies are
+// separate functions with the counting block folded away, not a flag test per
+// iteration.
+//
+// Entry at HOT() only happens on the loop-back path, so the counter period is
+// exactly the iteration count.
+#define HOTCOUNT(lp_) do { \
+        if (UNLIKELY(--G.hotcount[((uintptr_t)(lp_) >> 2) & 63] == 0)) { \
+            if (traceHotloop(lp_)) disp = &recDisp; \
+        } \
+    } while (0)
+
+#define DEFINE_LOOPS(suffix, HOT) \
+HANDLER(LOOP##suffix) { \
+    /* Loop-header marker; d is the extent, never taken.  Re-executed by the */ \
+    /* latch JMP, so the counter fires once per iteration. */ \
+    (void)k; \
+    (void)ins; \
+    if (HOT) { const uint32_t *lp_ = pc; HOTCOUNT(lp_); } \
+    NEXT(); \
+} \
+HANDLER(FORL##suffix) { \
+    (void)k; \
+    uint32_t a = OP_A(ins); \
+    const uint32_t *lp_ = pc;   /* the loop op is lp_ - 1 */ \
+    double step = asNum(base[a + 2]); \
+    double idx = asNum(base[a]) + step; \
+    double limit = asNum(base[a + 1]); \
+    base[a] = num(idx); \
+    if (step > 0) { \
+        if (UNLIKELY(idx > limit)) NEXT(); \
+    } else { \
+        if (UNLIKELY(idx < limit)) NEXT(); \
+    } \
+    base[a + 3] = num(idx); \
+    pc += (int32_t)(ins >> 16) - 0x8000; \
+    if (HOT) HOTCOUNT(lp_); else (void)lp_; \
+    NEXT(); \
+} \
+HANDLER(ITERL##suffix) { \
+    (void)k; \
+    uint32_t a = OP_A(ins); \
+    const uint32_t *lp_ = pc; \
+    if (!isNil(base[a])) { \
+        /* ITERN/ITERI keep their own control slot; only generic ITERC copies */ \
+        /* the first result back as the next control. */ \
+        uint32_t prevop = pc[-2] & 0xFF; \
+        if (prevop != OP_ITERN && prevop != OP_ITERI) base[a - 1] = base[a]; \
+        pc += (int32_t)(ins >> 16) - 0x8000; \
+        if (HOT) HOTCOUNT(lp_); else (void)lp_; \
+    } \
+    NEXT(); \
 }
+
+DEFINE_LOOPS(, 1)
+DEFINE_LOOPS(_NC, 0)
 
 HANDLER(FORI) {
     (void)k;
@@ -745,23 +805,6 @@ HANDLER(FORI) {
     double init = asNum(base[a]), limit = asNum(base[a + 1]);
     if (step > 0 ? init <= limit : init >= limit) base[a + 3] = num(init);
     else pc += (int32_t)(ins >> 16) - 0x8000;
-    NEXT();
-}
-
-HANDLER(FORL) {
-    (void)k;
-    uint32_t a = OP_A(ins);
-    double step = asNum(base[a + 2]);
-    double idx = asNum(base[a]) + step;
-    double limit = asNum(base[a + 1]);
-    base[a] = num(idx);
-    if (step > 0) {
-        if (UNLIKELY(idx > limit)) NEXT();
-    } else {
-        if (UNLIKELY(idx < limit)) NEXT();
-    }
-    base[a + 3] = num(idx);
-    pc += (int32_t)(ins >> 16) - 0x8000;
     NEXT();
 }
 
@@ -787,19 +830,6 @@ HANDLER(ITERC) {
     }
     SAVEPC();
     callSlow(base, a, 2, want);
-    NEXT();
-}
-
-HANDLER(ITERL) {
-    (void)k;
-    uint32_t a = OP_A(ins);
-    if (!isNil(base[a])) {
-        // ITERN/ITERI keep their own control slot; only generic ITERC copies
-        // the first result back as the next control.
-        uint32_t prevop = pc[-2] & 0xFF;
-        if (prevop != OP_ITERN && prevop != OP_ITERI) base[a - 1] = base[a];
-        pc += (int32_t)(ins >> 16) - 0x8000;
-    }
     NEXT();
 }
 
@@ -1088,6 +1118,75 @@ HANDLER(ITERI) {
     NEXT();
 }
 
+// --- traces ----------------------------------------------------------------
+// A J* op runs the original loop semantics and, when the loop jumps back,
+// enters the compiled trace.  traceExit restores the frame's slots and pc, so
+// the handler reloads base/pc/k and continues in the normal table.
+
+#define TRACE_RESUME(no_) do { \
+        Frame *fr_ = G.frame; \
+        fr_->pc = pc;                 /* the pc the trace entry expects */ \
+        traceEnter(no_, base); \
+        base = fr_->base; \
+        pc = fr_->pc;                 /* NEXT() reads *pc */ \
+        k = fr_->cl->p->k; \
+        disp = &normalDisp; \
+        NEXT(); \
+    } while (0)
+
+#define TRACE_CHECK(no_) \
+    if (UNLIKELY((no_) == 0 || (no_) >= LJ_MAXTRACE || !G.traces[no_].used)) \
+        fail("bad trace opcode")
+
+HANDLER(JFORL) {
+    uint32_t a = OP_A(ins), no = OP_D(ins);
+    TRACE_CHECK(no);
+    double step = asNum(base[a + 2]);
+    double idx = asNum(base[a]) + step;
+    double limit = asNum(base[a + 1]);
+    base[a] = num(idx);
+    if (step > 0 ? idx > limit : idx < limit) NEXT();
+    base[a + 3] = num(idx);
+    pc += (int32_t)(G.traces[no].origIns >> 16) - 0x8000;
+    TRACE_RESUME(no);
+}
+
+HANDLER(JLOOP) {
+    uint32_t no = OP_D(ins);
+    TRACE_CHECK(no);
+    TRACE_RESUME(no);
+}
+
+HANDLER(JITERL) {
+    uint32_t a = OP_A(ins), no = OP_D(ins);
+    TRACE_CHECK(no);
+    if (!isNil(base[a])) {
+        uint32_t prevop = pc[-2] & 0xFF;
+        if (prevop != OP_ITERN && prevop != OP_ITERI) base[a - 1] = base[a];
+        pc += (int32_t)(G.traces[no].origIns >> 16) - 0x8000;
+        TRACE_RESUME(no);
+    }
+    NEXT();
+}
+
+// --- recording dispatch ----------------------------------------------------
+// Every entry of recDisp is this handler: save the pc so an error in the
+// recorder names the right instruction, record it through the Lua hook, then
+// run the instruction itself with the table the hook asked for.  The hook runs
+// in its own interpreter run with normalDisp, so the recorder is never
+// recorded.
+HANDLER(REC) {
+    (void)disp;
+    Frame *fr = G.frame;
+    SAVEPC();
+    uint32_t pci = (uint32_t)((pc - 1) - fr->cl->p->code);
+    uint32_t op = ins & 0xFF;
+    int r = traceRecordIns(pci);
+    Dispatch *nd = r == 0 ? &recDisp : &normalDisp;
+    // Always execute the real handler; `nd` is the table its NEXT() must use.
+    __attribute__((musttail)) return normalDisp.fn[op](base, pc, k, nd, ins);
+}
+
 HANDLER(BAD) {
     (void)base;
     (void)pc;
@@ -1108,13 +1207,41 @@ static Dispatch normalDisp = {
     },
 };
 
+static Dispatch recDisp = {
+    .fn = {
+        [0 ... 255] = h_REC,
+    },
+};
+
+// The run table for LJ_JIT=0: normalDisp with the three loop ops replaced by
+// their counter-free copies.
+static Dispatch intDisp;
+
+static void initIntDisp(void) {
+    intDisp = normalDisp;
+    intDisp.fn[OP_FORL] = h_FORL_NC;
+    intDisp.fn[OP_LOOP] = h_LOOP_NC;
+    intDisp.fn[OP_ITERL] = h_ITERL_NC;
+}
+
+// The table a fresh run starts with.  G.jitOn never changes after main().
+static Dispatch *runDisp(void) {
+    static Dispatch *pick;
+    if (UNLIKELY(!pick)) {
+        initIntDisp();
+        pick = G.jitOn ? &normalDisp : &intDisp;
+    }
+    return pick;
+}
+
 static void interpRun(int baseFrames) {
     int savedBase = runBaseFrames;
     runBaseFrames = baseFrames;
     Frame *f = G.frame;
+    Dispatch *d = runDisp();
     const uint32_t *pc = f->pc;
     uint32_t ins = *pc;
-    normalDisp.fn[ins & 0xFF](f->base, pc + 1, f->cl->p->k, &normalDisp, ins);
+    d->fn[ins & 0xFF](f->base, pc + 1, f->cl->p->k, d, ins);
     runBaseFrames = savedBase;
 }
 

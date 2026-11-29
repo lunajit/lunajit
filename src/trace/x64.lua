@@ -44,7 +44,10 @@ local function isGpr(x) return type(x) == "table" and x.kind == "gpr" end
 local function isXmm(x) return type(x) == "table" and x.kind == "xmm" end
 local function isMem(x) return type(x) == "table" and x.kind == "mem" end
 local function isLabel(x) return type(x) == "table" and x.kind == "label" end
-local function isInteger(x) return type(x) == "number" and x == math.floor(x) end
+local rawmath = package and package.loaded and package.loaded["lj.rawmath"]
+	or math
+local floor = rawmath.floor
+local function isInteger(x) return type(x) == "number" and x == floor(x) end
 local function gprNum(x)
 	if isGpr(x) then return x.n end
 	fail("expected a GPR, got " .. describe(x))

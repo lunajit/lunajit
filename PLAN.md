@@ -220,14 +220,43 @@ Order and reference:
 - Machine code area: `mmap` 1 MiB chunks, write as RW, flip to RX per trace
   (`mprotect`); trace jumps/patches use rel32, so the area is one contiguous
   reservation of 64 MiB (`MAP_NORESERVE`).
-- `GCtrace` object (`O_TRACE`): mcode ptr/size, snapshot blob, exit counters,
-  GC constants (marked by the GC), parent/exit for side traces, link type.
-- Snapshot blob (written by Lua through `vm.install`): `uint32_t` words:
-  per snapshot `{pcIndex, nframes, nentries}`, frames `{closureConstIdx, pc,
-  baseOffset}`, entries `{slot:16 | kind:4 | loc:12}` with kind ∈ const, GPR,
-  XMM, spill, int-in-GPR (convert), sunk (Phase 4: rematerialize from the
-  sunk-alloc table). `traceRestore` writes the slots to `base[]`, rebuilds
-  `G.frames`, sets `G.top`, returns `{pc, base}` to the interpreter.
+- Traces live in a C array `G.traces[LJ_MAXTRACE=4096]` of malloc'd `Trace`
+  structs (not GC objects): mcode ptr/size, snapshot blob + per-snapshot
+  offsets, exit counters, `Value consts[]` (marked through a GC mark hook),
+  start proto/pc, original loop opcode, parent trace/exit for side traces.
+
+#### Trace ABI (normative; `asm.lua` and `vm/trace.c` are written against it)
+- Entry: C calls `uint32_t trace(Value *base)` (SysV). Prologue `push rbx, rbp,
+  r12, r13, r14, r15; sub rsp, S; mov r14, rdi` (S keeps rsp 16-aligned at
+  calls). `r14` = BASE for the whole trace.
+- In registers: NUM in XMM, INT in GPR (int32), TAB/STR/FUNC/PTR/CDATA as raw
+  unboxed pointers in GPR; NIL/FALSE/TRUE have no register.
+- Guards jump to exit stub n → common exit: save 16 GPRs and 16 XMMs into
+  `struct ExitState { uint64_t gpr[16]; uint64_t xmm[16]; uint64_t spill;
+  uint32_t exitno; }` (absolute address; gpr index = x86 register number),
+  `spill` = rsp at body level, `exitno` = n; call the C exit handler
+  `uint32_t traceExit(ExitState*)` with an aligned stack **while the trace
+  frame is still live** (spill slots readable, GC sees them), then epilogue
+  and `ret` with the handler's return value.
+- Snapshot blob: `uint32_t` words; per snapshot `pcIndex, nframes, nentries`,
+  then frames `closureConst, pc, baseOffset`, then entries
+  `slot << 16 | kind << 12 | loc`. kinds: 0 CONST (loc = consts index),
+  1 PRI (loc 0 nil / 1 false / 2 true), 2 GPR_PTR (box as object), 3 GPR_INT
+  (int32 → double), 4 XMM_NUM, 5 SPILL_PTR, 6 SPILL_INT, 7 SPILL_NUM
+  (loc = spill index, address `spill + 8*loc`), 8 SUNK (Phase 4). GPR/XMM loc
+  = register number. `pcIndex` is the instruction the interpreter executes
+  next. `traceExit` writes the slots to `base[]` (base = saved r14), rebuilds
+  `G.frames` from the frame list, sets `G.top`, stores the pc into the frame.
+- `asm.assemble(J, ctx) -> {code=string, loop=offset|nil, consts={…},
+  snap={uint32…}, nexit=n}` or `nil, reason`; ctx = `{layout=, exitState=,
+  exitHandler=, helpers={name→address}}`; code is position independent
+  (external addresses via `movabs`). Addresses travel as `{hi, lo}` 32-bit
+  halves.
+- Loop entry: the trace starts at the loop body (the target the loop op jumps
+  to). The loop op is patched to its `J*` form (`JFORL`, `JLOOP`, `JITERL`)
+  with `d = traceno`; the J-handler runs the original loop semantics and, when
+  it would jump back, calls `traceEnter(traceno, base)` which runs the trace
+  and resumes the interpreter at the restored frame/pc.
 - Side traces: each exit has a counter; at `LJ_HOTEXIT=10` the recorder starts
   a side trace from that snapshot (the side trace begins with `SLOAD`s of the
   restored slots). When installed, the exit's jump is patched to a stub that

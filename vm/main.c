@@ -10,8 +10,18 @@ extern const unsigned char LJ_IMG_STDLIB[];
 extern const uint32_t LJ_IMG_STDLIB_LEN;
 extern const unsigned char LJ_IMG_COMPILER[];
 extern const uint32_t LJ_IMG_COMPILER_LEN;
+extern const unsigned char LJ_IMG_TRACE[];
+extern const uint32_t LJ_IMG_TRACE_LEN;
 
 static int loadingBundle;
+static int loadingTrace;
+
+// Library images (stdlib, compiler, trace pipeline) run with recording
+// paused: their own loops are not what the JIT is for, and the trace bundle
+// must not be re-entered by its own loader.
+static void jitPause(int on) {
+    G.jitPaused = (uint8_t)(G.jitPaused + (on ? 1 : -1));
+}
 
 static uint8_t *readAll(FILE *f, size_t *outLen) {
     size_t cap = 1 << 16, len = 0;
@@ -38,8 +48,12 @@ static int runImage(const uint8_t *data, size_t size, const char *name,
     Value bc = NIL;
     Value err = NIL;
     if (size < 4 || memcmp(data, "ljb4", 4) != 0) {
+        // Compiling runs the embedded compiler: a library image like any
+        // other, so its loops are not recorded.
         Value src = newStr((const char *)data, (uint32_t)size);
+        jitPause(1);
         bc = toBytecode(src, str(name), &err);
+        jitPause(0);
         if (isNil(bc)) throwValue(err);
         Str *s = (Str *)asObj(bc);
         data = (const uint8_t *)s->data;
@@ -58,10 +72,38 @@ static int runImage(const uint8_t *data, size_t size, const char *name,
 void loadCompilerBundle(void) {
     if (!isNil(G.compilerFn) || loadingBundle) return;
     loadingBundle = 1;
+    jitPause(1);
     Value ret = NIL;
     runImage(LJ_IMG_COMPILER, (size_t)LJ_IMG_COMPILER_LEN, "<compiler>", NULL, 0, &ret);
     if (!isNil(ret)) G.compilerFn = ret;
+    jitPause(0);
     loadingBundle = 0;
+}
+
+// The trace pipeline (recorder, IR, optimizer, backend) is one more embedded
+// bundle.  It is loaded on the first hot loop, only when LJ_JIT is on, and is
+// handed a private `vm` table: the recorder never sees a global hook.
+void loadTraceBundle(void) {
+    if (!isNil(G.traceFn) || loadingTrace) return;
+    loadingTrace = 1;
+    Value vmt = traceVmTable();
+    Value ret = NIL;
+    jitPause(1);
+    runImage(LJ_IMG_TRACE, (size_t)LJ_IMG_TRACE_LEN, "<trace>", &vmt, 1, &ret);
+    jitPause(0);
+    if (isKind(ret, O_TAB)) {
+        Table *t = (Table *)asObj(ret);
+        G.traceFn = ret;
+        G.traceStart = tabGetRaw(t, str("start"));
+        G.traceIns = tabGetRaw(t, str("ins"));
+    }
+    loadingTrace = 0;
+}
+
+static int envInt(const char *name, int def) {
+    const char *s = getenv(name);
+    if (!s || !*s) return def;
+    return atoi(s);
 }
 
 int main(int argc, char **argv) {
@@ -78,6 +120,11 @@ int main(int argc, char **argv) {
     }
 
     gcInit(&argc);
+    G.hotloop = (uint16_t)envInt("LJ_HOTLOOP", 56);
+    if (!G.hotloop) G.hotloop = 1;
+    G.jitOn = envInt("LJ_JIT", 1) != 0;
+    G.jitlog = (uint8_t)envInt("LJ_JITLOG", 0);
+    traceInit();
     G.top = G.stack;
     G.globals = obj(newTable());
     G.nextFn = NIL;
@@ -100,8 +147,10 @@ int main(int argc, char **argv) {
     Value stdlibArgs[2] = { prims, boo(compat && !strcmp(compat, "luajit")) };
 
     Value ret = NIL;
+    jitPause(1);
     runImage(LJ_IMG_STDLIB, (size_t)LJ_IMG_STDLIB_LEN, "src/stdlib/init.lua",
             stdlibArgs, 2, &ret);
+    jitPause(0);
     if (runImage(data, size, path, NULL, 0, &ret) > 0) {
         writeValue(stdout, ret);
         putchar('\n');

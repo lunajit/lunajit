@@ -49,6 +49,9 @@ local T, OP, NAME = IR.T, IR.OP, IR.NAME
 local REF_BIAS, GUARD = IR.REF_BIAS, IR.GUARD
 local TWO32 = 4294967296
 local QNAN_HI, SIGNQNAN_HI = 0x7FFC0000, 0xFFFC0000
+local rawmath = package and package.loaded and package.loaded["lj.rawmath"]
+	or math
+local floor = rawmath.floor
 local asm = {}
 asm.FIELD = { ARR = 1, ASIZE = 2, NODE = 3, HMASK = 4, META = 5, UV = 6,
 	LEN = 7, HASH = 8, CLOUV = 9 }
@@ -402,7 +405,7 @@ local function snapEntry(S, slot, ref)
 		local op, v = J.op[ref], J.kvals[ref]
 		if op == IR.OP.KPRI then
 			local n = v == nil and 0 or (v == false and 1 or 2)
-			return slot * 65536 + n * 4096 + 1
+			return slot * 65536 + 4096 + n
 		end
 		return slot * 65536 + constIndex(S, ref)
 	end
@@ -1207,7 +1210,7 @@ handlers[OP.CONV] = function(S, i)
 	local J = S.J
 	local ib = {}; S.body[i] = ib
 	local a, mode = J.a[i], J.b[i]
-	local src, dst = mode % 32, math.floor(mode / 32) % 32
+	local src, dst = mode % 32, floor(mode / 32) % 32
 	local g = isguard(J.t[i])
 	touch(S, a, src == T.NUM and "xmm" or "gpr", i)
 	if not (S.reg[i] or S.slot[i]) and not g then return end
@@ -1545,6 +1548,15 @@ end
 -- operand's register is already claimed) get their own register and a copy at
 -- the back edge; under pressure they share the right operand's spill slot or
 -- get a slot of their own.
+-- Ops that call into C and therefore save/reload every live register (see
+-- saveLive).  A PHI must not adopt the register of such an instruction's
+-- result: the reload after the call would put the pre-call value back over it.
+local CALLISH = {
+	[OP.CALLN] = true, [OP.CALLL] = true, [OP.CALLS] = true, [OP.CALLXS] = true,
+	[OP.TNEW] = true, [OP.TDUP] = true, [OP.SNEW] = true, [OP.CNEW] = true,
+	[OP.CNEWI] = true,
+}
+
 local function classifyPhis(S, endPos)
 	local slotOwn = {}
 	for _, phi in ipairs(S.phi) do
@@ -1552,13 +1564,20 @@ local function classifyPhis(S, endPos)
 		local b = S.J.b[phi]
 		local isPhiB = type(b) == "number" and b >= REF_BIAS
 			and S.J.op[b] == OP.PHI
+		local isCallB = type(b) == "number" and b >= REF_BIAS
+			and CALLISH[S.J.op[b]]
 		local validB = type(b) == "number"
 			and (b >= REF_BIAS or S.J.kref[b] == true)
 		local rb, bs
-		if validB and not isPhiB then
+		if validB and not isPhiB and not isCallB then
 			if classOf(S.J.t[b]) ~= cls then nyi("PHI class mismatch") end
 			touch(S, b, cls, endPos)
 			rb, bs = S.reg[b], S.slot[b]
+		elseif validB and isCallB then
+			-- No adoption for a call result, but the back-edge copy still reads
+			-- it, so it needs a location.
+			if classOf(S.J.t[b]) ~= cls then nyi("PHI class mismatch") end
+			touch(S, b, cls, endPos)
 		end
 		local function own()
 			local rp = alloc(S, cls, nil)

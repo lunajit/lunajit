@@ -235,6 +235,27 @@ mcReady("guarded loads exit on the failing snapshot", function()
 	test.equal(r.snap[0], vnum(1.5))
 end)
 
+mcReady("PRI snapshot entries round-trip nil, false and true", function()
+	local J = newTrace()
+	local a = J:emit("SLOAD", T.INT + IR.GUARD, 0, 0)
+	guard(J, a, snap(J, 0))
+	-- The entry word is slot << 16 | kind << 12 | loc, with kind 1 (PRI) and
+	-- loc 0 nil / 1 false / 2 true.
+	local sn = snap(J, 1, {
+		{ 1, J:kpri(T.NIL) },
+		{ 2, J:kpri(T.FALSE) },
+		{ 3, J:kpri(T.TRUE) },
+	})
+	local g = J:emit("LT", T.INT + IR.GUARD, a, J:kint(0))
+	guard(J, g, sn)
+	local out = assemble(J)
+	local r = execute(out, { vnum(1) })
+	test.equal(r.exit, sn - 1)
+	test.equal(r.snap[1], hex(0x7FFC0000, 1))
+	test.equal(r.snap[2], hex(0x7FFC0000, 2))
+	test.equal(r.snap[3], hex(0x7FFC0000, 3))
+end)
+
 mcReady("an ordered comparison with a NaN exits", function()
 	local J = newTrace()
 	local a = J:emit("SLOAD", T.NUM + IR.GUARD, 0, 0)

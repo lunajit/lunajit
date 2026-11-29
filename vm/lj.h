@@ -213,6 +213,27 @@ typedef struct Frame {
     int32_t nres;      // requested results; -1 = all
 } Frame;
 
+// A compiled trace (PLAN.md "Trace runtime").  Not a GC object: the collector
+// marks the constants and the patched prototype through traceMarkGC.
+#define LJ_MAXTRACE 4096
+
+typedef struct Trace {
+    uint8_t *mcode;         // executable code, page aligned
+    uint32_t mcsize;
+    Proto *proto;           // prototype whose loop op is patched (marked)
+    uint32_t pc;            // patched instruction index
+    uint32_t origIns;       // the original loop op word
+    uint32_t *snap;         // snapshot blob, ABI words
+    uint32_t *snapOff;      // per-exit offset into snap
+    uint32_t nsnap, nexit;
+    uint32_t *exits;        // per-exit counters
+    uint32_t entries;       // times the trace was entered
+    uint32_t exitsTotal;    // times it exited (any exit)
+    uint32_t nconst;
+    Value *consts;
+    uint8_t used;
+} Trace;
+
 typedef struct GState {
     Value stack[LJ_STACK];
     Value *top;                  // first live slot above the current frame
@@ -229,6 +250,20 @@ typedef struct GState {
 
     int callDepth;
     int nativeRetCap;                // result capacity at the current native call
+
+    // --- tracing (vm/trace.c) ---
+    uint16_t hotcount[64];      // loop hot counters, indexed by (pc >> 2) & 63
+    uint16_t hotloop;           // LJ_HOTLOOP: iterations between hot events
+    uint8_t jitOn;              // LJ_JIT: 0 = never record
+    uint8_t jitPaused;          // nonzero while an embedded image is loading
+    uint8_t jitlog;             // LJ_JITLOG: 1 events, 2 also IR dumps
+    uint8_t recording;          // a recorder session is active
+    uint8_t inRecorder;         // inside a recorder hook (never record it)
+    int traceDepth;             // traces live on the C stack
+    uint32_t curTrace;          // trace being executed (for traceExit)
+    Value traceFn;              // TRACE bundle table (rooted)
+    Value traceStart, traceIns; // its start/ins hooks (rooted)
+    Trace traces[LJ_MAXTRACE];
 } GState;
 
 extern GState G;
@@ -416,6 +451,17 @@ static inline Value ljTypeName(Value v) {
 
 // main.c: runs the embedded compiler bundle on demand and installs G.compilerFn.
 void loadCompilerBundle(void);
+// main.c: loads the embedded TRACE bundle on the first hot loop.
+void loadTraceBundle(void);
+
+// --- trace runtime (vm/trace.c) -------------------------------------------
+
+void traceInit(void);                    // env-dependent state, GC mark hook
+bool traceHotloop(const uint32_t *pc);   // loop hot counter fired; pc = op + 1
+int traceRecordIns(uint32_t pcIndex);    // call TRACE.ins: 0 continue, 1 stop, 2 abort
+uint32_t traceEnter(uint32_t traceno, Value *base);
+void traceFlushAll(void);
+Value traceVmTable(void);                // the private `vm` table for the bundle
 
 // func.c: the pooled scratch depth pcall checkpoints across a longjmp.
 size_t ljScratchDepth(void);

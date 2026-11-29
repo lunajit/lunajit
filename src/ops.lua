@@ -63,6 +63,10 @@
 --              done; falls through to ITERL.  ITERI a b c: ipairs; i = ctrl+1, store i at R[a] and
 --              R[a-2][i] at R[a+1] (normal indexing), nil at R[a] when the value is nil.  Both
 --              fall back to ITERC semantics for that execution when the state is not a table.
+--   JFORL/JLOOP/JITERL a d  runtime-only: FORL/LOOP/ITERL patched by a compiled trace; d is the
+--              trace number and the original jump target is kept in the Trace record.  Run the
+--              original loop semantics and, when the loop would jump back, enter the trace and
+--              resume the interpreter at the frame pc the trace exit restored.
 --   TNEW a b c  R[a] = {}; b = array hint 0..255 (0 none), c = log2 hash slot hint 0..30
 --   GGET/GSET a d  R[a] = G[K[d]] / G[K[d]] = R[a]; K[d] is a string
 --   TGETV a b c  R[a] = R[b][R[c]]; TGETS: [K[c]] string; TGETI: [c] int
@@ -210,6 +214,13 @@ local ops = {
 	-- runtime-only (created by ISNEXT; the image loader rejects them)
 	{ name = "ITERN", a = "base", b = "cnt", c = "cnt", flags = RT },
 	{ name = "ITERI", a = "base", b = "cnt", c = "cnt", flags = RT },
+	-- runtime-only traces: a loop op patched by vm.install to jump into a
+	-- compiled trace.  a is the original base register, d the trace number;
+	-- the original jump target lives in the Trace record (see
+	-- src/trace/asm.lua / vm/trace.c), so d is a literal, not a jump.
+	{ name = "JFORL", a = "base", d = "lit", flags = RT },
+	{ name = "JLOOP", a = "base", d = "lit", flags = RT },
+	{ name = "JITERL", a = "base", d = "lit", flags = RT },
 }
 
 return ops

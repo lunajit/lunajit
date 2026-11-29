@@ -13,6 +13,12 @@
 
 local IR = {}
 
+-- Captured before user code can shadow math.floor.
+local rawmath = package and package.loaded and package.loaded["lj.rawmath"]
+	or math
+local floor = rawmath.floor
+local huge = 1/0
+
 IR.REF_BIAS = 0x8000
 IR.GUARD = 0x80
 
@@ -227,17 +233,17 @@ function IR.numbits(x)
 		x = -x
 	end
 	if x == 0 then return sign, 0 end
-	if x == math.huge then return sign + 0x7ff00000, 0 end
+	if x == huge then return sign + 0x7ff00000, 0 end
 	local m, e = frexp(x) -- x = m * 2^e, 0.5 <= m < 1
 	if e + 1022 > 0 then
 		-- Normal: biased exponent e+1022, mantissa (2m-1) * 2^52.
 		local mant = (2 * m - 1) * TWO52
-		return sign + (e + 1022) * TWO20 + math.floor(mant / TWO32),
+		return sign + (e + 1022) * TWO20 + floor(mant / TWO32),
 			mant % TWO32
 	else
 		-- Subnormal: mantissa m * 2^(e+1074), which is exact and < 2^52.
 		local mant = m * 2 ^ (e + 1074)
-		return sign + math.floor(mant / TWO32), mant % TWO32
+		return sign + floor(mant / TWO32), mant % TWO32
 	end
 end
 
@@ -316,7 +322,7 @@ end
 
 --- Intern a 32-bit signed integer constant.
 function JMT:kint(i)
-	if type(i) ~= "number" or i ~= math.floor(i) then
+	if type(i) ~= "number" or i ~= floor(i) then
 		error("ir: kint expects an integer, got " .. tostring(i), 2)
 	end
 	local n = toint32(i)

@@ -237,6 +237,37 @@ end
 	return table.concat(parts)
 end
 
+--- Bundles the trace pipeline into a single chunk that, when run on the lj VM,
+--- receives the private `vm` native table and returns the TRACE driver table
+--- ({ start = ..., ins = ... }).  The backend (x64 + asm) is bundled only when
+--- it is present in the tree; the driver then reports 'nyi:backend' instead of
+--- recording.
+---@return string source of the bundle
+local function traceBundle()
+	local parts = { "-- The lj trace pipeline, bundled into one chunk; generated, do not edit.\n" }
+	parts[#parts + 1] = "package.preload['lj.ops'] = function()\n" .. readFile("src/ops.lua") .. "\nend\n"
+	local backendFile = io.open("src/trace/asm.lua", "rb")
+	local hasBackend = backendFile ~= nil
+	if backendFile then backendFile:close() end
+	local modules = { "ir", "opt/fold", "opt/dce" }
+	if hasBackend then
+		modules[#modules + 1] = "x64"
+		modules[#modules + 1] = "asm"
+	end
+	modules[#modules + 1] = "record"
+	modules[#modules + 1] = "init"
+	for _, mod in ipairs(modules) do
+		local name = "lj.trace." .. (mod:gsub("/", "."))
+		parts[#parts + 1] = "package.preload['" .. name .. "'] = function()\n"
+		parts[#parts + 1] = readFile("src/trace/" .. mod .. ".lua")
+		parts[#parts + 1] = "\nend\n"
+	end
+	parts[#parts + 1] = "package.preload['lj.trace.backend'] = function() return "
+		.. tostring(hasBackend) .. " end\n"
+	parts[#parts + 1] = "return require('lj.trace.init')(...)\n"
+	return table.concat(parts)
+end
+
 --- Compiles the standard library bundle (run before the user's chunk) and the
 --- compiler bundle (loaded on demand for load()/loadstring()) into the images
 --- the VM embeds.
@@ -245,6 +276,7 @@ local function embed(out)
 	writeImages({
 		{ name = "STDLIB", bytes = compileSource(stdlibBundle(), "<stdlib>"):bytecode({ debug = false }) },
 		{ name = "COMPILER", bytes = compileSource(compilerBundle(), "<compiler>"):bytecode({ debug = false }) },
+		{ name = "TRACE", bytes = compileSource(traceBundle(), "<trace>"):bytecode({ debug = false }) },
 	}, out)
 end
 

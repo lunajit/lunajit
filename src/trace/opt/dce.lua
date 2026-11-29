@@ -19,6 +19,7 @@ local function root(J, ref)
 	local m = MODE[op]
 	if op == LOOP or op == PHI then return true end
 	if m and (m.guard or m.store) then return true end
+	if J.keep and J.keep[ref] then return true end
 	return J.t[ref] % 0x100 >= IR.GUARD
 end
 
@@ -35,6 +36,15 @@ local function dce(J)
 		local snap = J.snaps[i]
 		for k = 1, #snap.entries do need(snap.entries[k][2]) end
 		for k = 1, #snap.frames do need(snap.frames[k][1]) end
+	end
+	-- A PHI's back-edge operand is defined *after* it (that is what makes it a
+	-- loop), so the backwards sweep cannot discover it from the PHI itself:
+	-- mark both operands up front, before anything is swept.
+	for ref = REF_BIAS, J.nins - 1 do
+		if J.op[ref] == PHI then
+			need(J.a[ref])
+			need(J.b[ref])
+		end
 	end
 	for ref = REF_BIAS, J.nins - 1 do
 		if root(J, ref) then need(ref) end

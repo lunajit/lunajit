@@ -33,7 +33,10 @@ setmetatable(fold, {
 local T, OP, NAME, MODE = IR.T, IR.OP, IR.NAME, IR.MODE
 local REF_BIAS, GUARD = IR.REF_BIAS, IR.GUARD
 local TWO32, TWO31 = 4294967296, 2147483648
-local floor, ceil, huge = math.floor, math.ceil, math.huge
+local rawmath = package and package.loaded and package.loaded["lj.rawmath"]
+	or math
+local floor, ceil = rawmath.floor, rawmath.ceil
+local huge = 1/0
 local numbits = IR.numbits
 
 local function isconst(J, ref) return J.kref[ref] == true end
