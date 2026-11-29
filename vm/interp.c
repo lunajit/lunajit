@@ -1405,7 +1405,8 @@ HANDLER(ITERI) {
         k = fr_->cl->p->k; \
         hb = fr_->hb; \
         fp = fr_; \
-        disp = &normalDisp; \
+        /* A hot exit may have started a side trace at the restored pc. */ \
+        disp = G.recording ? &recDisp : &normalDisp; \
         NEXT(); \
     } while (0)
 
