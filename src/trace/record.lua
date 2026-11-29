@@ -112,10 +112,18 @@ local BIG_BACKOFF = 0xFFFF
 --- A retry period for aborts that depend on the iteration phase: a loop with
 --- a power-of-two body length would otherwise re-enter recording at the exact
 --- same iteration forever and blacklist without ever trying another one.
-local ITER_PHASE = { iterville = true, iteri = true, iterctrl = true }
-local function iterBackoff(reason)
+--- 'loop-left' belongs here: the recorded iteration took the loop's exit
+--- branch (a break or an exit test), so retrying one iteration later samples
+--- the loop body instead.
+local ITER_PHASE = {
+	iterville = true, iteri = true, iterctrl = true, ["loop-left"] = true,
+}
+local function iterBackoff(reason, count)
 	if ITER_PHASE[reason] and vm and vm.hotloop then
-		local b = vm.hotloop + 1
+		-- Shift the retry by the attempt number.  A constant period that is a
+		-- multiple of the loop body length would sample the same (exiting)
+		-- iteration phase on every attempt; consecutive periods walk past it.
+		local b = vm.hotloop + (count or 1)
 		if b >= 1 and b <= 65535 then return b end
 	end
 	return nil
@@ -799,7 +807,7 @@ function M.start(fn, loopPc)
 		if counts[loopPc] >= MAX_ABORTS then
 			return false, BIG_BACKOFF, res.traceAbort
 		end
-		return false, iterBackoff(res.traceAbort), res.traceAbort
+		return false, iterBackoff(res.traceAbort, counts[loopPc]), res.traceAbort
 	end
 	error(res, 0)
 end
@@ -846,6 +854,19 @@ local function install(s, withLoopOpt)
 	return 1
 end
 
+--- Count an abort and, for a phase-dependent one, tell the runtime to reset
+--- the loop's hot counter past the phase that just failed.  The extra values
+--- are consumed by vm/trace.c's traceRecordIns; a side trace keeps the plain
+--- two-result form (its retry is driven by the parent exit's hotcount).
+local function rootAbort(s, why)
+	local code, msg = sessionAbort(s, why)
+	if not s.side then
+		local b = iterBackoff(why, s.aborts[s.loopPc])
+		if b then return code, msg, b, s.loopPc end
+	end
+	return code, msg
+end
+
 --- TRACE.ins(pcIndex) -> 0 continue | 1 stop | 2, reason abort
 function M.ins(pci)
 	local s = S
@@ -858,7 +879,7 @@ function M.ins(pci)
 	if not ok then
 		S = nil
 		if type(res) == "table" and res.traceAbort then
-			return sessionAbort(s, res.traceAbort)
+			return rootAbort(s, res.traceAbort)
 		end
 		error(res, 0)
 	end

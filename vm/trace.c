@@ -990,15 +990,27 @@ int traceRecordIns(uint32_t pcIndex) {
     if (isNil(G.traceIns)) return 2;
     Frame *fr = G.frame;
     recFrame = fr;
-    Value arg = num((double)pcIndex), res[2];
+    Value arg = num((double)pcIndex), res[4];
     Value *savedTop = G.top;
     G.top = fr->base + fr->cl->p->framesize;
     G.inRecorder = 1;
-    int n = recorderCall(G.traceIns, &arg, 1, res, 2);
+    int n = recorderCall(G.traceIns, &arg, 1, res, 4);
     G.inRecorder = 0;
     G.top = savedTop;
     int code = (n >= 1 && isNum(res[0])) ? (int)asNum(res[0]) : 2;
     if (code != 0) {
+        // A phase-dependent recording abort names a new hot-counter period
+        // and the loop op it belongs to: reset that slot so the next attempt
+        // starts at a later iteration instead of the same exiting one.
+        if (code == 2 && n >= 4 && isNum(res[2]) && isNum(res[3])) {
+            double bd = asNum(res[2]);
+            double ld = asNum(res[3]);
+            Proto *p = fr->cl->p;
+            if (bd >= 1 && bd <= 65535 && ld >= 0 && ld < p->ncode) {
+                const uint32_t *lp = p->code + (uint32_t)ld + 1;
+                G.hotcount[((uintptr_t)lp >> 2) & 63] = (uint16_t)bd;
+            }
+        }
         G.recording = 0;
         recFrame = NULL;
         if (G.jitlog) {

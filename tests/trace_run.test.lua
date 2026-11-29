@@ -70,6 +70,30 @@ for i = 1, 20 do sum = sum + i end
 print(sum)
 ]], true)
 
+case("a recording start on a loop's exiting iteration retries later", [[
+local t = 0
+for k = 1, 20000 do
+  local n = k < 3 and 0 or 5
+  local i = 0
+  while i < n do
+    i = i + 1
+    t = t + i
+  end
+end
+print(t)
+]], true, function(log, src)
+  if not log:find("nyi:loop-left", 1, true) then
+    error("expected the zero-trip start to hit loop-left:\n" .. src
+      .. "\nlog:\n" .. log)
+  end
+  local stops = 0
+  for _ in log:gmatch("trace stop %d+ %-:") do stops = stops + 1 end
+  if stops < 2 then
+    error("expected the outer and inner loops to trace after the retry, got "
+      .. stops .. ":\n" .. log)
+  end
+end)
+
 case("while loop", [[
 local i, sum = 1, 0
 while i <= 30 do sum = sum + i; i = i + 1 end
