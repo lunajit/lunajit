@@ -39,7 +39,7 @@
 -- then.
 -- FLOAD field ids (asm.FIELD): 1 ARR, 2 ASIZE (32-bit), 3 NODE,
 -- 4 HMASK (32-bit), 5 META, 6 UV (up_val), 7 LEN (32-bit), 8 HASH (32-bit),
--- 9 CLOUV.  SLOAD.a is the 0-based stack slot at [r14+8*a].  HREFK.b is a
+-- 9 CLOUV.  SLOAD.a / SSTORE.a name the 0-based stack slot [r14+8*a].  HREFK.b is a
 -- KSLOT whose a/b are the key ref and node slot index.  AREF.a is a raw array
 -- pointer and AREF.b a 0-based index; ALOAD/ASTORE use that address directly,
 -- FREF is the address of a field (object + layout offset; used for the
@@ -65,11 +65,11 @@ local rawmath = package and package.loaded and package.loaded["lj.rawmath"]
 local floor = rawmath.floor
 local asm = {}
 asm.FIELD = { ARR = 1, ASIZE = 2, NODE = 3, HMASK = 4, META = 5, UV = 6,
-	LEN = 7, HASH = 8, CLOUV = 9, ACAP = 10 }
+	LEN = 7, HASH = 8, CLOUV = 9, ACAP = 10, CLO_P = 11 }
 local FIELD_KEY = {
 	[1] = "tab_arr", [2] = "tab_asize", [3] = "tab_node", [4] = "tab_hmask",
 	[5] = "tab_meta", [6] = "up_val", [7] = "str_len", [8] = "str_hash",
-	[9] = "clo_uv", [10] = "tab_acap",
+	[9] = "clo_uv", [10] = "tab_acap", [11] = "clo_p",
 }
 -- ExitState layout, kept in sync with the struct in the C side.
 local ES_GPR, ES_XMM, ES_SPILL, ES_EXITNO = 0, 128, 256, 264
@@ -498,7 +498,16 @@ local function encodeSnap(S, ref, sn)
 	local snap = S.snapSrc[sn] or J.snaps[sn]
 	local words = { snap.pc, #snap.frames, #snap.entries }
 	for _, f in ipairs(snap.frames) do
-		words[#words + 1] = constIndex(S, f[1])
+		local cw = f[1]
+		if type(cw) == "number" and cw < 0 then
+			-- A frame the recorder entered virtually: its closure is the call
+			-- slot's value, restored from that slot's snapshot entry before
+			-- the frame is rebuilt (bit 31 marks the slot form, as
+			-- vm/trace.c's frameClosure reads it).
+			words[#words + 1] = 0x80000000 + (-cw - 1)
+		else
+			words[#words + 1] = constIndex(S, cw)
+		end
 		words[#words + 1] = f[2]
 		words[#words + 1] = f[3]
 	end
@@ -1066,6 +1075,16 @@ handlers[OP.ALOAD] = function(S, i)
 	local ar = fetchInto(S, ib, a, "gpr", used)
 	typedLoad(S, ib, ar, 0, i)
 	if isguard(J.t[i]) then encodeSnap(S, i, snapNo(S, i)) end
+end
+-- SSTORE: write a boxed Value to the Lua stack slot at [BASE + 8*a].  It is
+-- emitted before a helper that reads live registers through the stack (the
+-- closure-capture helper), which the backend's register form does not mirror.
+handlers[OP.SSTORE] = function(S, i)
+	local J = S.J
+	local ib = {}; S.body[i] = ib
+	local b = J.b[i]
+	touch(S, b, classOf(J.t[b]), i)
+	typedStore(S, ib, x64.r14, J.a[i] * 8, b)
 end
 handlers[OP.ASTORE] = function(S, i)
 	local J = S.J
@@ -1738,7 +1757,15 @@ end
 handlers[OP.EXIT] = function(S, i)
 	local ib = {}
 	S.body[i] = ib
-	local sn = snapFor(S, i, S.J.a[i])
+	local sn = S.J.a[i]
+	-- A function-entry root trace ends at its start frame's RET with no side
+	-- snapshot number: it tags the instruction's snapshot instead.  Either
+	-- way the guard/EXIT gets its own exit entry (per-guard locations).
+	if type(sn) ~= "number" or sn < 1 or sn > #S.J.snaps then
+		sn = snapNo(S, i)
+	else
+		sn = snapFor(S, i, sn)
+	end
 	touchSnap(S, i, sn)
 	encodeSnap(S, i, sn)
 	itemJmp(ib, exitLabel(sn))
@@ -1904,7 +1931,12 @@ local function classifyPhis(S, endPos)
 				S.slot[phi] = newSlot(S)
 			end
 		end
-		if phiAsRight[phi] then
+		local ownIt = phiAsRight[phi]
+		if not ownIt and type(b) == "number" and b >= REF_BIAS
+			and usedAfter(phi, b) then
+			ownIt = true
+		end
+		if ownIt then
 			own()
 			if validB and b ~= phi then S.phiCopy[phi] = true end
 		elseif rb and not late and not S.phiAdopt[regKey(rb)] then
@@ -2243,7 +2275,7 @@ local function realAssemble(J, ctx)
 		[OP.CALLS] = true, [OP.TNEW] = true, [OP.TDUP] = true,
 		[OP.SNEW] = true, [OP.TBAR] = true, [OP.NOP] = true,
 		[OP.BASE] = true, [OP.HREFK] = true, [OP.LINK] = true,
-		[OP.EXIT] = true,
+		[OP.EXIT] = true, [OP.SSTORE] = true,
 	}
 	local COMPARE = {
 		[OP.LT] = true, [OP.GE] = true, [OP.LE] = true, [OP.GT] = true,

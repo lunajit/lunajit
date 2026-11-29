@@ -19,6 +19,8 @@
 -- Semantics follow the interpreter's own natives exactly; anything the
 -- recorder cannot pin down (a non-number argument, a fractional string index,
 -- a metamethod-shaped value) aborts and the interpreter keeps running.
+-- For nres < 0 ("all results") the array length is the result
+-- count; aborting uses R.fail(reason) ("nyi:<reason>").
 
 local FF = {}
 local built = false

@@ -23,7 +23,12 @@ local function cfold(J, op, t, a, b) return fold(J, op, t, a, b) end
 test.it("ops keep PLAN order and expose name/id maps", function()
 	test.equal(IR.OP.LT, 0)
 	test.equal(IR.OP.ADD, 12)
-	test.equal(IR.OP.CARG, IR.OPN - 1)
+	-- Ops appended after the PLAN set: side-trace link/exit, the call
+	-- argument chain node and the frame-slot store.
+	test.equal(IR.OP.LINK, IR.OPN - 4)
+	test.equal(IR.OP.EXIT, IR.OPN - 3)
+	test.equal(IR.OP.CARG, IR.OPN - 2)
+	test.equal(IR.OP.SSTORE, IR.OPN - 1)
 	for id = 0, IR.OPN - 1 do
 		test.equal(IR.OP[IR.NAME[id]], id)
 	end
@@ -41,6 +46,8 @@ test.it("modes describe operands, purity and side effects", function()
 
 	test.truthy(IR.MODE[IR.OP.LT].guard)
 	test.truthy(IR.MODE[IR.OP.ASTORE].store)
+	test.truthy(IR.MODE[IR.OP.SSTORE].store)
+	test.equal(IR.MODE[IR.OP.SSTORE].a, "lit")
 	test.truthy(IR.MODE[IR.OP.TNEW].alloc)
 	test.truthy(IR.MODE[IR.OP.CALLS].call)
 	test.truthy(IR.MODE[IR.OP.CALLS].store)

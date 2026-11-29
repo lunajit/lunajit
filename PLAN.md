@@ -162,8 +162,11 @@ dispatch.
   - arith: `ADD SUB MUL DIV MOD POW NEG ABS FPMATH(floor/ceil/sqrt/…) MIN MAX
     ADDOV SUBOV MULOV CONV TOBIT TOSTR STRTO`
   - bit: `BNOT BAND BOR BXOR BSHL BSHR BSAR BROL BROR BSWAP`
-  - memory: `SLOAD ULOAD FLOAD ALOAD HLOAD XLOAD AREF HREFK HREF NEWREF UREFO
-    UREFC FREF STRREF ASTORE HSTORE USTORE FSTORE XSTORE TBAR OBAR`
+  - memory: `SLOAD SSTORE ULOAD FLOAD ALOAD HLOAD XLOAD AREF HREFK HREF
+    NEWREF UREFO UREFC FREF STRREF ASTORE HSTORE USTORE FSTORE XSTORE TBAR
+    OBAR` (`SSTORE` writes a value to a frame stack slot: before a helper that
+    reads live registers through the Lua stack, such as closure capture or
+    upvalue close)`
   - alloc: `TNEW TDUP CNEW CNEWI SNEW`
   - calls: `CALLN CALLL CALLS CALLXS` (pure / loads / side effects / FFI)
   - misc: `LOOP PHI NOP BASE KGC KNUM KINT KPTR KNULL KPRI KSLOT`
@@ -418,6 +421,15 @@ and §4.
 | 3 opt + coverage | loop/narrow/mem done; calls, tables, side traces, fast functions in progress | full `lj/luajit` 1.85 (1.60 excl. ffi) before coverage work |
 | 4 sinking + FFI | FFI value structs, callbacks, re-entrancy done (interpreter side); JIT side pending | |
 | 5 tuning | pattern matcher: strings `lj-int/luajit-int` 1.04 → 0.96 | |
+
+Call recording: loop and side traces inline Lua calls (frames, returns, vararg
+layouts, multi-frame exits) and record upvalues and closures.  Function-entry
+root traces are opt-in (`LJ_HOTCALL=1`): a root trace that calls another Lua
+function can still leave the restored frame list inconsistent, so they stay
+disabled by default until that is fixed.  Closure creation and `UCLO` are
+recorded only in the trace's start frame (an inlined callee has no interpreter
+frame slots to bind or close); a captured local written after `FNEW` and before
+`UCLO` in the same iteration is not mirrored into the open cell.
 
 ## Agent rules
 - One phase slice per agent; the slice names its files. Do not edit files

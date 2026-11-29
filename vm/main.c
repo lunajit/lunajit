@@ -122,6 +122,9 @@ int main(int argc, char **argv) {
     gcInit(&argc);
     G.hotloop = (uint16_t)envInt("LJ_HOTLOOP", 56);
     if (!G.hotloop) G.hotloop = 1;
+    // Function-entry root traces are off by default: their entry is keyed by
+    // closure and arity only, and the remaining bugs are documented in PLAN.
+    G.hotcall = (uint16_t)envInt("LJ_HOTCALL", 0);
     G.jitOn = envInt("LJ_JIT", 1) != 0;
     G.jitlog = (uint8_t)envInt("LJ_JITLOG", 0);
     traceInit();

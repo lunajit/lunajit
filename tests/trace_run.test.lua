@@ -743,6 +743,65 @@ local f = assert(load(
 print(f())
 ]], false)
 
+case("a loop trace inlines a call that exits on its guard", [[
+local function less(a, b) return a < b end
+local function run(n)
+  local root, acc = 1, 0
+  while root <= n do
+    local child = root + root
+    if child > n then break end
+    if less(child % 7, root % 5) then acc = acc + child end
+    root = child
+  end
+  return acc
+end
+local sum = 0
+for k = 1, 100 do sum = sum + run(80) end
+print(sum)
+]], true)
+
+-- ------------------------------------------------- function-entry traces
+
+--- Like `case`, but with LJ_HOTCALL=1 so the first call to a function starts
+--- a function-entry root trace (the counter-free path keeps loops on
+--- LJ_HOTLOOP).
+local function caseRoot(name, src)
+	test.it(name, function()
+		local code, stdout, stderr = vm.run(src, {
+			LJ_JIT = "1", LJ_HOTLOOP = "1", LJ_HOTCALL = "1", LJ_JITLOG = "1",
+		})
+		if code ~= 0 then error("traced run failed:\n" .. stderr) end
+		test.equal(stdout, runOff(src))
+		assertTraced(stderr, src)
+	end)
+end
+
+caseRoot("function-entry root trace", [[
+local function add(a, b) return a + b end
+local s = 0
+for i = 1, 20 do s = s + add(i, 2) end
+print(s)
+]], true)
+
+caseRoot("upvalue read and write in a function-entry trace", [[
+local acc = 0
+local function bump(x)
+  acc = acc + x
+  return acc
+end
+print(bump(1), bump(2), bump(3))
+]], true)
+
+caseRoot("closure created and captured in a function-entry trace", [[
+local k = 2
+local function make(x)
+  return function() return x + k end
+end
+local f = make(3)
+local g = make(4)
+print(f(), g(), f(), g())
+]], true)
+
 -- A multret call's results are live above the frame's register window until
 -- the instruction that consumes them runs.  The recorder hook must not push
 -- its own frame over them: build a table from a call that returns all its

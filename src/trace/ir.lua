@@ -61,10 +61,14 @@ local OPNAMES = {
 	"KPRI", "KSLOT",
 	-- appended for side traces: LINK jumps to another trace's entry after
 	-- storing the snapshot slots (a = trace number, b = snapshot number);
-	-- EXIT is an unconditional exit to the interpreter (a = snapshot number).
+	-- EXIT is an unconditional exit to the interpreter (a = snapshot number,
+	-- or 0 with J.snap[ref] set by a function-entry root trace's close).
 	"LINK", "EXIT",
 	-- appended after the PLAN order: a right-nested call argument chain node
 	"CARG",
+	-- store a value to a frame stack slot (SLOAD's counterpart), used before a
+	-- helper that reads live registers through the Lua stack (closure capture)
+	"SSTORE",
 }
 IR.OP = {}
 IR.NAME = {}
@@ -149,6 +153,8 @@ for _, name in ipairs({ "BSHL", "BSHR", "BSAR", "BROL", "BROR" }) do
 end
 
 mode("SLOAD", "lit", "lit")
+-- a=stack slot, b=value; a store, so DCE keeps it and loads cannot pass it
+mode("SSTORE", "lit", "ref", { "store" })
 mode("ULOAD", "ref", "none", { "load" })
 mode("FLOAD", "ref", "lit", { "load" })
 mode("ALOAD", "ref", "none", { "load" })
@@ -196,7 +202,8 @@ mode("KSLOT", "ref", "lit", { "cse" })
 -- the argument value; CALL* walks the chain from its a operand.
 mode("CARG", "ref", "ref")
 -- LINK is terminal: it stores the snapshot's slots and tail-jumps into another
--- trace.  EXIT is terminal too: it always exits to the interpreter.
+-- trace.  EXIT is terminal too: it always exits to the interpreter (a side
+-- trace uses operand a; a function-entry root trace tags J.snap[ref] instead).
 mode("LINK", "lit", "lit", { "store" })
 mode("EXIT", "lit", "none", { "store" })
 

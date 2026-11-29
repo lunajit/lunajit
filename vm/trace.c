@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 
 #include "lj.h"
+#include "trace_call.h"
 #include "trace_str.h"
 #include "trace_tab.h"
 
@@ -111,6 +112,9 @@ static void logReason(const char *what, Proto *p, uint32_t pci, Value why) {
 // The frame being recorded: vm.slot/fn/... read it, not their caller's frame.
 static Frame *recFrame;
 static int lastInstalled;
+
+// The frame the recorder is reading slots through (NULL outside recording).
+Frame *traceRecordedFrame(void) { return recFrame; }
 
 static Table *checkTraceTab(Value v, const char *what) {
     if (!isKind(v, O_TAB)) fail(what);
@@ -359,6 +363,7 @@ NAT(nativeTraceLayout) {
     LN("kind_NAT", O_NAT); LN("kind_FFN", O_FFN);
     LN("up_v", offsetof(Upval, v)); LN("up_val", offsetof(Upval, closed));
     LN("clo_uv", offsetof(Closure, uv));
+    LN("clo_p", offsetof(Closure, p));
     LN("str_len", offsetof(Str, len)); LN("str_hash", offsetof(Str, hash));
     LN("str_data", offsetof(Str, data));
 #undef LN
@@ -398,6 +403,7 @@ NAT(nativeTraceCtx) {
     tabSet(h, str("uvtype"), addrPair((uint64_t)(uintptr_t)&uvType));
     tabSet(h, str("uvnum"), addrPair((uint64_t)(uintptr_t)&uvNum));
     tabSet(h, str("uvobj"), addrPair((uint64_t)(uintptr_t)&uvObj));
+    traceCallHelpers(h);
     tabSet(h, str("sin"), addrPair((uint64_t)(uintptr_t)&sin));
     tabSet(h, str("cos"), addrPair((uint64_t)(uintptr_t)&cos));
     tabSet(h, str("tan"), addrPair((uint64_t)(uintptr_t)&tan));
@@ -444,8 +450,18 @@ NAT(nativeTraceInstall) {
     Proto *p = cl->p;
     if (!isNum(ARG(1))) fail("trace: vm.install wants a pc");
     int64_t pci = (int64_t)asNum(ARG(1));
-    if (pci < 0 || pci >= (int64_t)p->ncode) fail("trace: vm.install pc");
     Table *out = checkTraceTab(ARG(2), "trace: vm.install wants a table");
+    // A function-entry root trace is not patched into bytecode: the CALL
+    // handler enters it by proto->jtrace, so there is no loop op at all.
+    bool root = !isFalsy(tabGet(out, str("root")));
+    uint32_t rootNargs = 0;
+    if (root) {
+        Value rn = tabGet(out, str("rootNargs"));
+        if (isNum(rn) && asNum(rn) >= 0 && asNum(rn) <= 65535)
+            rootNargs = (uint32_t)asNum(rn);
+    } else if (pci < 0 || pci >= (int64_t)p->ncode) {
+        fail("trace: vm.install pc");
+    }
     Value codeV = tabGet(out, str("code"));
     if (!isKind(codeV, O_STR)) fail("trace: install: no code");
     Str *code = (Str *)asObj(codeV);
@@ -519,7 +535,21 @@ NAT(nativeTraceInstall) {
     if (!t) return 0;
 
     int jop = 0;
-    if (!isSide) {
+    if (root) {
+        // One function-entry trace per prototype: if a live one exists for
+        // this closure, reuse it; a different closure of the same proto means
+        // recording is pointless (the entry check would never match).
+        if (p->jtrace && p->jtrace < LJ_MAXTRACE) {
+            Trace *old = &G.traces[p->jtrace];
+            if (old->used) {
+                if (old->pc == LJ_TRACE_ROOT && old->rootClo == obj(cl)) {
+                    RET(0, num((double)p->jtrace));
+                    return 1;
+                }
+                return 0;
+            }
+        }
+    } else if (!isSide) {
         switch (p->code[pci] & 0xFF) {
         case OP_FORL: jop = OP_JFORL; break;
         case OP_LOOP: jop = OP_JLOOP; break;
@@ -636,8 +666,10 @@ NAT(nativeTraceInstall) {
     t->mcode = mem;
     t->mcsize = code->len;
     t->proto = p;
-    t->pc = (uint32_t)pci;
-    t->origIns = p->code[pci];
+    t->pc = root ? LJ_TRACE_ROOT : (uint32_t)pci;
+    t->origIns = root ? 0 : p->code[pci];
+    t->rootClo = root ? obj(cl) : NIL;
+    t->rootNargs = (uint16_t)rootNargs;
     t->snap = snap;
     t->snapOff = off;
     t->nsnap = nexit;
@@ -675,6 +707,8 @@ NAT(nativeTraceInstall) {
         pt->sides[sideExit] = no;
         if (G.jitlog)
             fprintf(stderr, "side link %u/%u -> %u\n", sideParent, sideExit, no);
+    } else if (root) {
+        p->jtrace = no;
     } else {
         p->code[pci] = (uint32_t)jop | (t->origIns & 0x0000FF00u) | (no << 16);
     }
@@ -706,8 +740,13 @@ static bool traceWantsSides(Trace *t) {
 static void traceUninstall(uint32_t no) {
     Trace *t = &G.traces[no];
     if (!t->used || t->nlinkers) return;
-    t->proto->code[t->pc] = t->origIns;
-    G.hotcount[((uintptr_t)(t->proto->code + t->pc + 1) >> 2) & 63] = 0xFFFFu;
+    if (t->pc == LJ_TRACE_ROOT) {
+        if (t->proto->jtrace == no) t->proto->jtrace = 0;
+        G.hotcallCount[((uintptr_t)t->proto->code >> 2) & 63] = 0xFFFFu;
+    } else {
+        t->proto->code[t->pc] = t->origIns;
+        G.hotcount[((uintptr_t)(t->proto->code + t->pc + 1) >> 2) & 63] = 0xFFFFu;
+    }
     free(t->snap);
     free(t->snapOff);
     free(t->exits);
@@ -749,22 +788,67 @@ static Value decodeEntry(const Trace *t, const ExitState *st, uint32_t word) {
     }
 }
 
-// Restore the Lua stack and frame from the snapshot of the exit in `st`.
+// A snapshot frame names its closure either as a constant index, or (when the
+// frame is a closure a trace created itself with FNEW) as the stack slot that
+// holds it: bit 31 set, the low bits the slot.  The recorder puts the closure
+// ref in that slot's snapshot entry, so it is restored before this runs.
+static Closure *frameClosure(const Trace *t, Value *base, uint32_t word) {
+    Value v;
+    if (word & 0x80000000u) {
+        v = base[word & 0x7FFFFFFFu];
+    } else {
+        if (word >= t->nconst) fail("trace: frame closure constant");
+        v = t->consts[word];
+    }
+    if (!isKind(v, O_CLO)) fail("trace: frame closure is not a closure");
+    return (Closure *)asObj(v);
+}
+
+// The call that created the child frame: its instruction is the one before
+// the parent's saved resume pc.  Its c operand is the result count the child
+// must return; its b operand (only needed for a vararg child layout) is the
+// argument count.
+static void frameCallInfo(const Frame *parent, int *nargs, int32_t *nres) {
+    uint32_t ins = parent->pc ? *parent->pc : 0;
+    uint32_t b = (ins >> 16) & 0xFF, c = ins >> 24;
+    *nargs = b ? (int)b - 1 : 0;
+    *nres = c ? (int32_t)c - 1 : -1;
+}
+
+// Restore the Lua stack and frames from the snapshot of the exit in `st`.
 // Called with the trace frame still live (its spill slots are readable), from
-// the common exit stub or from the exit-to-side stub.
+// the common exit stub or from the exit-to-side stub.  Rebuilds every frame
+// the snapshot names: the interpreter may exit deep inside inlined calls, and
+// each pending RETURN must land its results in the right place.
 static uint32_t restoreExit(uint32_t no, Trace *t, ExitState *st) {
     uint32_t exitno = st->exitno;
     if (!t->used || exitno >= t->nsnap) fail("trace: bad exit");
     const uint32_t *snap = t->snap + t->snapOff[exitno];
     uint32_t pcIndex = snap[0], nframes = snap[1], nent = snap[2];
-    if (nframes > 1) fail("trace: multi-frame exit");
+    if (!nframes) fail("trace: empty frame list");
     Value *base = (Value *)(uintptr_t)st->gpr[14];
     const uint32_t *words = snap + 3 + 3 * nframes;
     for (uint32_t i = 0; i < nent; i++) {
         uint32_t word = words[i];
-        base[word >> 16] = decodeEntry(t, st, word);
+        uint32_t slot = word >> 16;
+        if (base + slot < G.stack || base + slot >= G.stack + LJ_STACK)
+            fail("trace: exit slot out of range");
+        base[slot] = decodeEntry(t, st, word);
     }
-    Frame *fr = G.frame;
+    if (nframes == 1) {  // TEST: master-style single-frame restore
+        Frame *fr = G.frame;
+        if (!fr || !fr->cl) fail("trace: no frame");
+        fr->base = base;
+        fr->pc = (uint32_t *)fr->cl->p->code + snap[4];
+        fr->end = base + fr->cl->p->framesize;
+        fr->hb = (uintptr_t)fr->cl->p->hint - (uintptr_t)fr->cl->p->code - 4;
+        G.top = fr->end;
+        return exitno;
+    }
+    int start = G.traceBaseFrame;
+    if (start < 0 || (uint64_t)start + nframes > LJ_MAXFRAMES)
+        fail("trace: bad frame base");
+    Frame tmpl = G.frames[start];  // the entry frame: keep func and nres
     if (G.jitlog >= 3) {
         fprintf(stderr, "trace %u exit %u: off %u pc %u nf %u ne %u\n", no,
                 exitno, t->snapOff[exitno], pcIndex, nframes, nent);
@@ -774,13 +858,44 @@ static uint32_t restoreExit(uint32_t no, Trace *t, ExitState *st) {
                     (unsigned long long)base[word >> 16], asNum(base[word >> 16]));
         }
     }
-    // One frame: the snapshot's frame entry names the instruction the
-    // interpreter executes next (same index as the snapshot pc).
-    if (nframes == 1) pcIndex = snap[3 + 1];
-    fr->base = base;
-    fr->pc = (uint32_t *)fr->cl->p->code + pcIndex;
-    fr->end = base + fr->cl->p->framesize;
-    fr->hb = (uintptr_t)fr->cl->p->hint - (uintptr_t)fr->cl->p->code - 4;
+    for (uint32_t k = 0; k < nframes; k++) {
+        uint32_t cw = snap[3 + 3 * k], fpc = snap[4 + 3 * k];
+        uint32_t baseOff = snap[5 + 3 * k];
+        Frame *fr = &G.frames[start + k];
+        // The entry frame keeps the closure the interpreter is actually
+        // running (a loop trace's proto can be shared by several closures);
+        // only frames the trace entered virtually take the snapshot's
+        // closure (a constant, or the call slot of an FNEW closure).
+        Closure *cl = (k == 0) ? tmpl.cl : frameClosure(t, base, cw);
+        Value *fbase = base + baseOff;
+        fr->cl = cl;
+        fr->base = fbase;
+        fr->end = fbase + cl->p->framesize;
+        fr->hb = (uintptr_t)cl->p->hint - (uintptr_t)cl->p->code - 4;
+        if (k == 0) {
+            fr->func = tmpl.func;
+            fr->nres = tmpl.nres;
+        } else {
+            int nargs;
+            int32_t nres;
+            frameCallInfo(&G.frames[start + k - 1], &nargs, &nres);
+            int extra = 0;
+            if (cl->p->isvararg) {
+                int np = cl->p->numparams;
+                extra = nargs > np ? nargs : np;
+            }
+            fr->func = fbase - 1 - extra;
+            fr->nres = nres;
+        }
+        // The innermost frame resumes at its snapshot instruction and is
+        // dispatched directly; a suspended caller resumes at pc + 1 when a
+        // RETURN hands control back to it.
+        uint32_t at = (k + 1 == nframes) ? fpc : (fpc ? fpc - 1 : 0);
+        fr->pc = cl->p->code + at;
+    }
+    G.nframes = start + (int)nframes;
+    Frame *fr = &G.frames[G.nframes - 1];
+    G.frame = fr;
     G.top = fr->end;
     return exitno;
 }
@@ -794,7 +909,11 @@ uint32_t traceExit(ExitState *st) {
     pendingParent = pendingExit = 0;
     // First time this exit is hot: the interpreter records a side trace from
     // the restored pc once the trace has returned (see traceEnter).
+    // Only a one-frame exit can start a side trace: its restored frame is
+    // the parent's start frame (a multi-frame exit lands in an inlined
+    // callee, whose frame the side session does not model as the start).
     if (!t->isSide && t->sides && exitno < t->nexit && t->sides[exitno] == 0
+        && exitno < t->nsnap && t->snap[t->snapOff[exitno] + 1] == 1
         && t->exits[exitno] == hotexit) {
         pendingParent = no;
         pendingExit = exitno;
@@ -891,10 +1010,18 @@ uint32_t traceEnter(uint32_t traceno, Value *base) {
     if (traceno == 0 || traceno >= LJ_MAXTRACE || !G.traces[traceno].used)
         fail("trace: bad trace number");
     uint32_t prev = G.curTrace;
+    int prevBase = G.traceBaseFrame;
     Trace *t = &G.traces[traceno];
     uint32_t (*fn)(Value *) =
         (uint32_t (*)(Value *))(void *)(t->mcode + t->entryOff);
     G.curTrace = traceno;
+    if (G.jitlog >= 2) { // ENTERDBG
+        fprintf(stderr, "ENTER %u base %td slots:", traceno, base - G.stack);
+        for (int z = 0; z < 14; z++)
+            fprintf(stderr, " %016llx", (unsigned long long)base[z]);
+        fprintf(stderr, "\n");
+    }
+    G.traceBaseFrame = G.nframes - 1;  // frame the snapshot list starts at
     G.traceDepth++;
     t->entries++;
     uint32_t exitno = fn(base);
@@ -902,13 +1029,15 @@ uint32_t traceEnter(uint32_t traceno, Value *base) {
     uint32_t fin = G.curTrace;
     if (fin < LJ_MAXTRACE && G.traces[fin].used) G.traces[fin].exitsTotal++;
     G.traceDepth--;
+    G.traceBaseFrame = prevBase;
     G.curTrace = prev;
     uint32_t pp = pendingParent, pe = pendingExit;
     pendingParent = pendingExit = 0;
     if (pp) traceStartSide(pp, pe);
     // A trace that exits on (nearly) every entry is a net loss.  Do not drop
     // one a side trace is about to be recorded for.
-    if (!G.recording && G.traceDepth == 0 && !t->isSide && t->entries >= 16
+    if (!G.recording && G.traceDepth == 0 && !t->isSide && t->pc != LJ_TRACE_ROOT
+        && t->entries >= 16
         && !traceWantsSides(t)
         && (uint64_t)t->exitsTotal * 4 >= (uint64_t)t->entries * 3)
         traceUninstall(traceno);
@@ -922,7 +1051,11 @@ void traceFlushAll(void) {
     for (uint32_t i = 1; i < LJ_MAXTRACE; i++) {
         Trace *t = &G.traces[i];
         if (!t->used) continue;
-        t->proto->code[t->pc] = t->origIns;
+        if (t->pc == LJ_TRACE_ROOT) {
+            if (t->proto->jtrace == i) t->proto->jtrace = 0;
+        } else if (!t->isSide) {
+            t->proto->code[t->pc] = t->origIns;
+        }
         free(t->snap); free(t->snapOff); free(t->exits);
         free(t->exitOff); free(t->sides); free(t->consts);
         memset(t, 0, sizeof *t);
@@ -937,6 +1070,7 @@ void traceMarkGC(void) {
         Trace *t = &G.traces[i];
         if (!t->used) continue;
         gcMarkObj(t->proto);
+        if (isObj(t->rootClo)) gcMarkValue(t->rootClo);
         for (uint32_t k = 0; k < t->nconst; k++)
             if (isObj(t->consts[k])) gcMarkValue(t->consts[k]);
     }
@@ -1086,6 +1220,7 @@ Value traceVmTable(void) {
     NATIVE("exitsnap", nativeTraceExitSnap);
     NATIVE("iterprobe", traceIterProbeNative);
 #undef NATIVE
+    traceCallNatives(t);
     tabSet(t, str("globals"), G.globals);
     tabSet(t, str("nextFn"), G.nextFn);
     tabSet(t, str("ipairsAux"), G.ipairsAux);
@@ -1104,6 +1239,13 @@ void traceInit(void) {
     pendingParent = pendingExit = 0;
     for (i = 0; i < sizeof G.hotcount / sizeof G.hotcount[0]; i++)
         G.hotcount[i] = G.jitOn ? G.hotloop : 0xFFFFu;
+    // Function-entry root traces are opt-in (LJ_HOTCALL=1): their remaining
+    // defects are documented in PLAN.  A zero period disables them.
+    const char *hc = getenv("LJ_HOTCALL");
+    G.hotcall = (hc && atoi(hc) > 0) ? (uint16_t)atoi(hc) : 0;
+    for (i = 0; i < sizeof G.hotcallCount / sizeof G.hotcallCount[0]; i++)
+        G.hotcallCount[i] = (G.jitOn && G.hotcall) ? G.hotcall : 0xFFFFu;
+    G.traceBaseFrame = 0;
     G.traceFn = NIL;
     G.traceStart = NIL;
     G.traceIns = NIL;
