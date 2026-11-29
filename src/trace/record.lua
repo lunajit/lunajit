@@ -1,30 +1,31 @@
--- The Phase-2 trace recorder: mirrors lj_record.c for the ops in the plan's
--- atom list.  The interpreter drives it one instruction at a time through
+-- The trace recorder: mirrors lj_record.c for the ops in the plan's atom
+-- list.  The interpreter drives it one instruction at a time through
 -- TRACE.ins (vm/interp.c's h_REC): every instruction is recorded *before* it
 -- executes, so vm.slot(i) still returns the values the trace will see.
 --
--- Layout of a trace (see asm.lua's IR contract):
+-- One iteration is recorded linearly, from the loop body start to the closing
+-- loop op, exactly as lj_record.c does.  The first read of a slot emits an
+-- SLOAD with a type guard at that point; no PHIs and no LOOP are emitted by
+-- the recorder.  At the closing loop op the loop's own semantics are recorded
+-- (FORL: idx + step and the limit guard), the final slot state is captured,
+-- and src/trace/opt/loop.lua copy-substitutes the body: it emits the LOOP
+-- marker, re-emits the iteration through FOLD with the final slot refs
+-- substituted for the SLOADs (so invariant work CSEs into the pre-roll and
+-- drops out of the body), copies the guard snapshots, and emits the PHIs for
+-- the loop-carried values.  The backend contract (LOOP, then PHIs sharing
+-- their right operand's register, then the body) is unchanged.
 --
---   [entry SLOAD placeholders]   one per frame slot, patched on first read
---   [upvalue chains]             one 6-ins block per upvalue, patched on UGET
---   [PHI placeholders]           one per slot + one per upvalue
---   [loop guard]                 FORL's step-direction guard
---   LOOP                         the back-edge label
---   [body instructions]          recorded with fold() at every emission
---
--- Slots that the body reads before writing are loop-carried: their entry SLOAD
--- lives in the prefix and a PHI carries the value across the back edge.  Slots
--- written before being read need no PHI: the write is re-executed every
--- iteration.  Every guard gets a snapshot of the slots the trace has assigned
--- so far, so an exit leaves the interpreter's stack exactly as the trace had
--- it (traceExit writes the slots back; the interpreter's stack itself is never
--- written by the trace).
+-- Everything before LOOP is the pre-roll: it performs one iteration when the
+-- trace is entered, so every guard in it can exit to the interpreter with the
+-- stack state captured by its snapshot.
 --
 -- Anything outside this subset aborts with a named reason; the runtime counts
 -- aborts and TRACE.start backs a loop off after MAX_ABORTS of them.
 
 local IR = require("lj.trace.ir")
 local fold = require("lj.trace.opt.fold")
+local loopopt = require("lj.trace.opt.loop")
+local narrow = require("lj.trace.opt.narrow")
 local ops = require("lj.ops")
 
 local T, OP = IR.T, IR.OP
@@ -138,6 +139,7 @@ end
 
 function writeSlot(s, key, ref)
 	s.slots[key] = ref
+	s.written[key] = true
 	s.dirty = true
 end
 
@@ -152,67 +154,101 @@ local function emit(s, op, t, a, b)
 	return r
 end
 
---- Emit a guard for `pc` and attach its snapshot.  A guard CSE'd to an earlier
---- ref keeps that ref's (earlier) snapshot: either one re-executes correctly.
-local function guard(s, pc, op, t, a, b)
+--- Attach a snapshot to a newly emitted guard.  A guard that folded away, or
+--- CSE'd to an earlier guard (whose snapshot already covers the exit), keeps
+--- that earlier result and needs nothing here.  A load forwarded by mem.lua
+--- is not the guard op any more, so it gets no snapshot either.
+local function attach(s, r, op, pc)
 	local J = s.J
-	local r = fold(J, op, t, a, b)
+	if type(r) ~= "number" or r < REF_BIAS then return end
+	if J.op[r] ~= op or J.snap[r] then return end
+	if pc == s.entryPc then
+		J.snap[r] = entrySnap(s)
+	else
+		J.snap[r] = snapFor(s, pc)
+	end
+end
+
+--- Emit a guard for `pc` and attach its exit snapshot.
+local function guard(s, pc, op, t, a, b)
+	local r = fold(s.J, op, t, a, b)
 	if r == fold.DROP then return nil end
 	if r == fold.FAIL then fail("guard-fail") end
-	if r >= REF_BIAS and not J.snap[r] then J.snap[r] = snapFor(s, pc) end
+	attach(s, r, type(op) == "number" and op or OP[op], pc)
 	return r
 end
 
---- Write an instruction into a pre-allocated prefix slot.
-local function patch(s, ref, op, t, a, b, snap)
-	local J = s.J
-	J.op[ref] = op
-	J.t[ref] = t
-	J.a[ref] = a
-	J.b[ref] = b
-	if snap then J.snap[ref] = snap end
+--- Emit a guard whose exit resumes at the trace entry (setup-time checks).
+local function guardEntry(s, op, t, a, b)
+	local r = fold(s.J, op, t, a, b)
+	if r == fold.DROP then return nil end
+	if r == fold.FAIL then fail("guard-fail") end
+	attach(s, r, type(op) == "number" and op or OP[op], s.entryPc)
+	return r
 end
 
 -- ------------------------------------------------------------- slot reads
 
---- Patch the prefix SLOAD placeholder for `key` and return its ref.  Guarded:
---- the slot must still hold a value of the recorded type or the trace exits at
---- the entry pc (semantically the body start).
-local function patchEntry(s, key, t)
-	local er = s.entryRef[key]
-	if not er then fail("slottype") end
-	patch(s, er, OP.SLOAD, t + GUARD, key, 0, entrySnap(s))
-	return er
+--- Load slot `key` as an SLOAD of type `t`, guarded.  An entry load (used by
+--- FOR narrowing) exits to the trace entry; a body load exits at its own pc.
+local function sloadAt(s, key, t, entry)
+	local ref = s.slots[key]
+	if ref then return ref end
+	local J = s.J
+	local r
+	if entry then
+		r = guardEntry(s, "SLOAD", t + GUARD, key, 0)
+	else
+		r = guard(s, s.pci, "SLOAD", t + GUARD, key, 0)
+	end
+	if not r then fail("slottype") end
+	s.slots[key] = r
+	return r
 end
 
---- The value of slot `key` as a ref.  The first read of a slot is a
---- loop-carried load: an entry SLOAD in the prefix plus a PHI.  Priority values
---- (nil/false/true) are constants; only the SLOAD guard is needed for those.
+--- The value of slot `key` as a ref.  The first read emits a guarded SLOAD at
+--- the current pc; later reads reuse that ref (the value the slot holds now).
+--- Priority values (nil/false/true) become constants after the type guard, as
+--- the backend keeps no register for them.
 function readSlot(s, key)
 	local ref = s.slots[key]
 	if ref then return ref end
 	local v = vm.slot(key)
 	local code, t = valueClass(v)
 	if not code then fail("slottype") end
-	local J = s.J
+	if s.intSlots[key] and t == T.NUM then t = T.INT end
+	local r = guard(s, s.pci, "SLOAD", t + GUARD, key, 0)
+	if not r then fail("slottype") end
 	if code <= C_TRUE then
-		patchEntry(s, key, t)
-		ref = J:kpri(t)
+		ref = s.J:kpri(t)
 	else
-		local er = patchEntry(s, key, t)
-		local phi = s.phiRef[key]
-		if not phi then fail("slottype") end
-		patch(s, phi, OP.PHI, t, er, 0)
-		s.phiUsed[key] = phi
-		ref = phi
+		ref = r
 	end
 	s.slots[key] = ref
 	return ref
 end
 
+--- A numeric slot ref, INT or NUM (recordArith picks the arithmetic).
+function numRef(s, key)
+	local r = readSlot(s, key)
+	local b = basetype(s.J.t[r])
+	if b ~= T.NUM and b ~= T.INT then fail("arith") end
+	return r
+end
+
+--- An INT ref as a NUM ref (INT -> NUM is exact, never guarded).
+local function toNum(s, r)
+	if basetype(s.J.t[r]) == T.INT then
+		return emit(s, "CONV", T.NUM, r, IR.convmode(T.INT, T.NUM))
+	end
+	return r
+end
+
 function numSlot(s, key)
 	local r = readSlot(s, key)
-	if basetype(s.J.t[r]) ~= T.NUM then fail("arith") end
+	local b = basetype(s.J.t[r])
+	if b == T.INT then return toNum(s, r) end
+	if b ~= T.NUM then fail("arith") end
 	return r
 end
 
@@ -222,41 +258,38 @@ function tabSlot(s, key)
 	return r
 end
 
---- One upvalue read, as a loop-invariant value: guard the class at the entry,
---- read the value through a C helper and carry it in a PHI.  The chain starts
---- from the closure in slot -1, so a trace entered from another closure reads
---- *its* upvalue and exits when the class differs.
+--- One upvalue read, as a loop-invariant value: guard the class, read the
+--- value through a C helper.  The chain starts from the closure in slot -1,
+--- so a trace entered from another closure reads *its* upvalue and exits when
+--- the class differs.  The chain is loop-invariant (no USET is recorded), so
+--- the loop copy hoists it.
 function readUpvalue(s, uvIdx)
 	local ref = s.uvrefs[uvIdx]
 	if ref then return ref end
 	local v = vm.uv(s.fn, uvIdx)
 	local code, t = valueClass(v)
 	if not code then fail("slottype") end
-	local b0 = s.uvChain[uvIdx]
-	if not b0 then fail("uvrange") end
 	local J = s.J
-	local es = entrySnap(s)
-	local clo = b0
-	patch(s, clo, OP.SLOAD, T.FUNC + GUARD, -1, 0, es)
-	local arr = b0 + 1
-	patch(s, arr, OP.FLOAD, T.PTR, clo, 9) -- Closure.uv
-	local uref = b0 + 2
-	patch(s, uref, OP.AREF, T.PTR, arr, J:kint(uvIdx))
-	local tcode = b0 + 3
-	patch(s, tcode, OP.CALLN, T.INT, uref, 0)
+	local pc = s.pci
+	local clo = guard(s, pc, "SLOAD", T.FUNC + GUARD, -1, 0)
+	if not clo then fail("slottype") end
+	s.slots[-1] = clo
+	local arr = emit(s, "FLOAD", T.PTR, clo, 9) -- Closure.uv
+	if not arr then fail("arith") end
+	local uref = emit(s, "AREF", T.PTR, arr, J:kint(uvIdx))
+	if not uref then fail("arith") end
+	local tcode = emit(s, "CALLN", T.INT, uref, 0)
+	if not tcode then fail("arith") end
 	J.helper[tcode] = "uvtype"
-	local chk = b0 + 4
-	patch(s, chk, OP.EQ, T.INT + GUARD, tcode, J:kint(code), es)
+	guard(s, pc, "EQ", T.INT + GUARD, tcode, J:kint(code))
 	if code <= C_TRUE then
 		ref = J:kpri(t)
 	else
-		local val = b0 + 5
 		local name = code == C_NUM and "uvnum" or "uvobj"
-		patch(s, val, OP.CALLN, code == C_NUM and T.NUM or t, uref, 0)
+		local val = emit(s, "CALLN", code == C_NUM and T.NUM or t, uref, 0)
+		if not val then fail("arith") end
 		J.helper[val] = name
-		local phi = s.uvPhiRef[uvIdx]
-		patch(s, phi, OP.PHI, t, val, val)
-		ref = phi
+		ref = val
 	end
 	s.uvrefs[uvIdx] = ref
 	return ref
@@ -344,13 +377,15 @@ local function checkStore(s, pc, tab, tabValue)
 end
 
 --- Convert a number key ref to a 0-based array index, guarding that it is an
---- exact int32 in 1..asize.
-local function arrayIndex(s, pc, tab, keyRef)
+--- exact int32 in 1..asize.  An already-INT key (the narrowed FOR index)
+--- skips the CONV; the narrowed index of a positive-step loop replaces the
+--- per-iteration bounds check with the loop-invariant range proof.
+local function arrayIndex(s, pc, tabSlotNo, tab, keyRef)
 	local J = s.J
-	local idx = guard(s, pc, "CONV", T.INT + GUARD, keyRef,
-		IR.convmode(T.NUM, T.INT))
-	if not idx then fail("conv") end
-	guardArray(s, pc, tab, idx)
+	local idx = narrow.index(s, pc, keyRef)
+	if not narrow.arrayInBounds(s, pc, tabSlotNo, idx, tab) then
+		guardArray(s, pc, tab, idx)
+	end
 	local idx0 = emit(s, "SUB", T.INT, idx, J:kint(1))
 	if not idx0 then fail("arith") end
 	return idx0
@@ -365,9 +400,9 @@ local function inArray(tabValue, key)
 end
 
 --- The array or hash read used by TGETV/TGETI.
-local function recordIndex(s, pc, tab, tabValue, keyRef, keyValue)
+local function recordIndex(s, pc, tabSlotNo, tab, tabValue, keyRef, keyValue)
 	if inArray(tabValue, keyValue) then
-		local idx0 = arrayIndex(s, pc, tab, keyRef)
+		local idx0 = arrayIndex(s, pc, tabSlotNo, tab, keyRef)
 		local arr = emit(s, "FLOAD", T.PTR, tab, 1) -- Table.arr
 		if not arr then fail("arith") end
 		local aref = emit(s, "AREF", T.PTR, arr, idx0)
@@ -416,36 +451,39 @@ local ARITH = {
 local ARITH_OP = { ADD = "ADD", SUB = "SUB", MUL = "MUL", DIV = "DIV" }
 local HELPER = { MOD = "fmod", POW = "pow" }
 
-local function recordArith(s, ins, name, shape)
+local function recordArith(s, pci, ins, name, shape)
 	local a = aOf(ins)
 	local x, y
 	if shape == "VV" then
-		x, y = numSlot(s, bOf(ins)), numSlot(s, cOf(ins))
+		x, y = numRef(s, bOf(ins)), numRef(s, cOf(ins))
 	elseif shape == "VK" then
-		x = numSlot(s, bOf(ins))
+		x = numRef(s, bOf(ins))
 		local kv = vm.k(s.fn, cOf(ins))
 		if type(kv) ~= "number" then fail("arith") end
-		y = s.J:knum(kv)
+		y = narrow.numConst(s, kv, x)
 	else -- KV
 		local kv = vm.k(s.fn, bOf(ins))
 		if type(kv) ~= "number" then fail("arith") end
-		x = s.J:knum(kv)
-		y = numSlot(s, cOf(ins))
+		y = numRef(s, cOf(ins))
+		x = narrow.numConst(s, kv, y)
 	end
 	local J = s.J
-	local r
-	if name == "IDIV" then
-		r = emit(s, "FPMATH", T.NUM, emit(s, "DIV", T.NUM, x, y),
-			IR.FPM.FLOOR)
-	elseif HELPER[name] then
-		if J:isconst(x) and J:isconst(y) then
-			r = emit(s, name, T.NUM, x, y)
+	local r = narrow.arith(s, pci, name, x, y)
+	if r == nil then
+		x, y = toNum(s, x), toNum(s, y)
+		if name == "IDIV" then
+			r = emit(s, "FPMATH", T.NUM, emit(s, "DIV", T.NUM, x, y),
+				IR.FPM.FLOOR)
+		elseif HELPER[name] then
+			if J:isconst(x) and J:isconst(y) then
+				r = emit(s, name, T.NUM, x, y)
+			else
+				r = emit(s, "CALLN", T.NUM, x, y)
+				J.helper[r] = HELPER[name]
+			end
 		else
-			r = emit(s, "CALLN", T.NUM, x, y)
-			J.helper[r] = HELPER[name]
+			r = emit(s, ARITH_OP[name], T.NUM, x, y)
 		end
-	else
-		r = emit(s, ARITH_OP[name], T.NUM, x, y)
 	end
 	if not r then fail("arith") end
 	writeSlot(s, a, r)
@@ -491,7 +529,12 @@ local function cmpGuard(s, pc, pos, neg, x, y, taken)
 	if tx == T.CDATA or ty == T.CDATA then fail("cdataeq") end
 	local numeric = (tx == T.NUM or tx == T.INT) and (ty == T.NUM or ty == T.INT)
 	if numeric then
-		guard(s, pc, taken and pos or neg, T.NUM + GUARD, x, y)
+		local op = taken and pos or neg
+		if tx == T.INT and ty == T.INT then
+			guard(s, pc, op, T.INT + GUARD, x, y)
+		else
+			guard(s, pc, op, T.NUM + GUARD, toNum(s, x), toNum(s, y))
+		end
 		return
 	end
 	-- Object identity: meaningful only as equality, with equal classes.
@@ -574,14 +617,14 @@ end
 local function tgetv(s, pci, ins)
 	local a, b, c = aOf(ins), bOf(ins), cOf(ins)
 	local tab = tabSlot(s, b)
-	writeSlot(s, a, recordIndex(s, pci, tab, vm.slot(b), readSlot(s, c),
+	writeSlot(s, a, recordIndex(s, pci, b, tab, vm.slot(b), readSlot(s, c),
 		vm.slot(c)))
 end
 
 local function tgeti(s, pci, ins)
 	local a, b, idx = aOf(ins), bOf(ins), cOf(ins)
 	local tab = tabSlot(s, b)
-	writeSlot(s, a, recordIndex(s, pci, tab, vm.slot(b), s.J:knum(idx), idx))
+	writeSlot(s, a, recordIndex(s, pci, b, tab, vm.slot(b), s.J:knum(idx), idx))
 end
 
 local HASH_LOAD = function(s, pci, tab, tabValue, keyValue)
@@ -610,10 +653,10 @@ local function gget(s, pci, ins)
 end
 
 --- The shared array-or-hash store body.
-local function recordStore(s, pci, tab, tabValue, keyRef, keyValue, vref)
+local function recordStore(s, pci, tabSlotNo, tab, tabValue, keyRef, keyValue, vref)
 	if inArray(tabValue, keyValue) then
 		checkStore(s, pci, tab, tabValue)
-		local idx0 = arrayIndex(s, pci, tab, keyRef)
+		local idx0 = arrayIndex(s, pci, tabSlotNo, tab, keyRef)
 		local arr = emit(s, "FLOAD", T.PTR, tab, 1)
 		if not arr then fail("arith") end
 		local aref = emit(s, "AREF", T.PTR, arr, idx0)
@@ -635,14 +678,14 @@ local function tsetv(s, pci, ins)
 	local a, b, c = aOf(ins), bOf(ins), cOf(ins)
 	local vref = readSlot(s, a)
 	local tab = tabSlot(s, b)
-	recordStore(s, pci, tab, vm.slot(b), readSlot(s, c), vm.slot(c), vref)
+	recordStore(s, pci, b, tab, vm.slot(b), readSlot(s, c), vm.slot(c), vref)
 end
 
 local function tseti(s, pci, ins)
 	local a, b, idx = aOf(ins), bOf(ins), cOf(ins)
 	local vref = readSlot(s, a)
 	local tab = tabSlot(s, b)
-	recordStore(s, pci, tab, vm.slot(b), s.J:knum(idx), idx, vref)
+	recordStore(s, pci, b, tab, vm.slot(b), s.J:knum(idx), idx, vref)
 end
 
 local function tsets(s, pci, ins)
@@ -651,79 +694,58 @@ local function tsets(s, pci, ins)
 	local tab = tabSlot(s, b)
 	local key = vm.k(s.fn, c)
 	if type(key) ~= "string" then fail("tsets") end
-	recordStore(s, pci, tab, vm.slot(b), kgc(s, key, T.STR), key, vref)
+	recordStore(s, pci, b, tab, vm.slot(b), kgc(s, key, T.STR), key, vref)
 end
 
 -- ------------------------------------------------------------ loop close
 
---- Finish the loop-carried values: each PHI's back-edge operand is the slot's
---- final ref, and the class must match the entry SLOAD's guard.
-local function finishPhis(s)
-	local J = s.J
-	for key, phi in pairs(s.phiUsed) do
-		local v = s.slots[key]
-		if not v then fail("phi") end
-		if basetype(J.t[v]) ~= basetype(J.t[phi]) then fail("loopcarry") end
-		J.b[phi] = v
-	end
-	-- A guard only knew the slots read so far, but the interpreter may read any
-	-- loop-carried slot after resuming at that guard.  A PHI is defined for the
-	-- whole loop (its entry move runs before the label), so adding it to every
-	-- snapshot taken in the body is always the value the loop has at that
-	-- point.  The entry snapshot is excluded: its guards run before the PHI
-	-- entry moves, where those slots are still untouched on the stack.
-	for i = 1, #J.snaps do
-		if i ~= s.entrySnapNo then
-			local snap = J.snaps[i]
-			local have = {}
-			for k = 1, #snap.entries do have[snap.entries[k][1]] = true end
-			for key, phi in pairs(s.phiUsed) do
-				if not have[key] then
-					snap.entries[#snap.entries + 1] = { key, phi }
-				end
-			end
-			snap.nslots = #snap.entries
-		end
-	end
-end
-
+--- Record FORL's semantics: idx = idx + step, then guard the range check.
+--- With narrowed INT slots the add is ADDOV (overflow exits at the FORL with
+--- the pre-add index, so the interpreter redoes it in doubles) and the
+--- compare is an INT compare.  The snapshot for the loop guard is taken with
+--- R[a] already holding the new index and R[a+3] still the last visible one,
+--- matching the interpreter's fall-through state.
 local function closeForl(s, pci, ins)
 	local a = aOf(ins)
-	local J = s.J
-	local idx = numSlot(s, a)
-	local step = numSlot(s, a + 2)
-	local limit = numSlot(s, a + 1)
-	local stepv = vm.slot(a + 2)
-	if type(stepv) ~= "number" or stepv == 0 or stepv ~= stepv then
-		fail("forstep")
+	local idx, limit, step, isInt = narrow.forVals(s, a)
+	local newIdx
+	if isInt then
+		newIdx = guard(s, pci, "ADDOV", T.INT + GUARD, idx, step)
+		if not newIdx then fail("arith") end
+		writeSlot(s, a, newIdx)
+		if not guard(s, pci + 1, s.forStepPos and "LE" or "GE",
+			T.INT + GUARD, newIdx, limit) then
+			fail("forleave")
+		end
+	else
+		local stepv = vm.slot(a + 2)
+		if type(stepv) ~= "number" or stepv == 0 or stepv ~= stepv then
+			fail("forstep")
+		end
+		newIdx = emit(s, "ADD", T.NUM, idx, step)
+		if not newIdx then fail("arith") end
+		writeSlot(s, a, newIdx)
+		if not guard(s, pci + 1, stepv > 0 and "LE" or "GE",
+			T.NUM + GUARD, newIdx, limit) then
+			fail("forleave")
+		end
 	end
-	local newIdx = emit(s, "ADD", T.NUM, idx, step)
-	if not newIdx then fail("arith") end
-	-- Update the index *before* the guard: on the exit path the interpreter's
-	-- R[a] is the out-of-range value, while R[a+3] is still the last visible
-	-- one (the interpreter does not write it on the fall-through path).
-	writeSlot(s, a, newIdx)
-	local r = guard(s, pci + 1, stepv > 0 and "LE" or "GE", T.NUM + GUARD,
-		newIdx, limit)
-	if not r then fail("forleave") end
 	writeSlot(s, a + 3, newIdx)
-	finishPhis(s)
 	return 1
 end
 
 local function closeIterl(s, pci, ins)
-	local v = readSlot(s, aOf(ins))
+	local a = aOf(ins)
+	local v = readSlot(s, a)
 	local t = basetype(s.J.t[v])
 	if t == T.NIL then fail("iterleave") end
-	if not isPriType(s.J.t[v]) then writeSlot(s, aOf(ins) - 1, v) end
-	finishPhis(s)
+	if not isPriType(s.J.t[v]) then writeSlot(s, a - 1, v) end
 	return 1
 end
 
---- The closing loop op is the last instruction of the trace.  The LOOP back
---- edge itself was emitted in the prefix; here the PHIs get their final values.
+--- A while/repeat loop's back edge has no semantics of its own: the exit test
+--- is recorded as a guard at the top of the body.
 local function closeLoop(s, pci, ins)
-	finishPhis(s)
 	return 1
 end
 
@@ -733,6 +755,7 @@ local LOOP_CLOSE = { FORL = closeForl, ITERL = closeIterl, LOOP = closeLoop }
 
 --- Record one instruction.  Returns 0 to continue or 1 when the trace closed.
 record = function(s, pci)
+	s.pci = pci
 	if pci == s.loopPc then
 		local close = LOOP_CLOSE[s.loopName]
 		if not close then fail("notloop") end
@@ -751,7 +774,7 @@ record = function(s, pci)
 	local suffix = name:sub(-2)
 	if (suffix == "VV" or suffix == "VK" or suffix == "KV") then
 		local base = name:sub(1, -3)
-		if ARITH[base] then return recordArith(s, ins, base, suffix) end
+		if ARITH[base] then return recordArith(s, pci, ins, base, suffix) end
 	end
 	if op == O.UNM then return recordUnm(s, ins) end
 	if op == O.NOT then return recordNot(s, ins) end
@@ -813,13 +836,39 @@ local function loopShape(fn, loopPc)
 	return nil
 end
 
---- Create the session and the prefix.  For a FORL the step direction is a
---- loop-entry invariant, so its guard goes in the prefix: exiting at the body
---- start rather than after the loop op (which would end the loop early).
+-- Slots a bytecode writes (dst A, KNIL range, FORI's four slots).  Used to
+-- decide whether the FOR index and a table base stay invariant across the
+-- loop body, which the INT range proof and the hoisted bounds check rely on.
+local OP_DST = {}
+for i, spec in ipairs(ops) do
+	if spec.a == "dst" then OP_DST[i - 1] = true end
+end
+
+local function assignedSlots(fn, lo, hi)
+	local set = {}
+	for pci = lo, hi do
+		local ins = vm.ins(fn, pci)
+		local op = opOf(ins)
+		if OP_DST[op] then
+			set[aOf(ins)] = true
+		elseif op == O.KNIL then
+			for i = aOf(ins), dOf(ins) do set[i] = true end
+		elseif op == O.FORI then
+			local a = aOf(ins)
+			for i = a, a + 3 do set[i] = true end
+		end
+	end
+	return set
+end
+
+--- Create the session.  For a FORL the step direction (and, when the values
+--- are integral, the whole INT range proof) is a loop-entry invariant, so its
+--- guards are emitted at the entry pc: exiting there re-runs the iteration
+--- with nothing executed yet.
 local function setup(fn, loopPc)
 	local shape, entryPc, lo, hi, loopSlot = loopShape(fn, loopPc)
 	if not shape then fail("notloop") end
-	local _, framesize, _, ncode, nupvals = vm.pinfo(fn)
+	local _, framesize, _, ncode = vm.pinfo(fn)
 	if not ncode or entryPc < 0 or entryPc >= ncode then fail("badloop") end
 
 	local J = IR.new()
@@ -827,48 +876,34 @@ local function setup(fn, loopPc)
 	J.helper = {}
 	J.keep = {}
 	local s = {
-		J = J, fn = fn, loopPc = loopPc, loopName = shape, entryPc = entryPc,
-		lo = lo, hi = hi, loopSlot = loopSlot, framesize = framesize,
-		entryRef = {}, phiRef = {}, phiUsed = {}, uvChain = {}, uvPhiRef = {},
-		slots = {}, uvrefs = {}, dirty = true, snapPc = -1, snap = nil,
-		aborts = aborts[fn] or {},
+		J = J, vm = vm, fn = fn, loopPc = loopPc, loopName = shape,
+		entryPc = entryPc, lo = lo, hi = hi, loopSlot = loopSlot,
+		framesize = framesize, slots = {}, written = {}, intSlots = {},
+		hoist = {}, uvrefs = {}, dirty = true, snapPc = -1, snap = nil,
+		pci = entryPc, aborts = aborts[fn] or {},
 	}
 	s.cloRef = kgc(s, fn, T.FUNC)
-
-	for i = 0, framesize - 1 do
-		s.entryRef[i] = J:emit(OP.NOP, T.NIL, 0, 0)
-	end
-	for u = 0, nupvals - 1 do
-		s.uvChain[u] = J.nins
-		for _ = 1, 6 do J:emit(OP.NOP, T.NIL, 0, 0) end
-	end
-	-- The backend requires every PHI to follow the LOOP marker: it places the
-	-- loop label at LOOP and emits all PHI entry moves just before it, so the
-	-- back edge jumps past them.
-	s.loopRef = J:emit(OP.LOOP, T.NIL, 0, 0)
-	for i = 0, framesize - 1 do
-		s.phiRef[i] = J:emit(OP.NOP, T.NIL, 0, 0)
-	end
-	for u = 0, nupvals - 1 do
-		s.uvPhiRef[u] = J:emit(OP.NOP, T.NIL, 0, 0)
-	end
-	-- The step-direction guard is the first body instruction: it reads a PHI,
-	-- so it must run after the PHI entry moves, and a failure resumes at the
-	-- entry pc with nothing of the iteration executed yet.
-	s.loopGuard = J:emit(OP.NOP, T.NIL, 0, 0)
+	s.assigned = assignedSlots(fn, lo, hi)
+	s.api = {
+		emit = emit,
+		guard = guard,
+		numSlot = numSlot,
+		fail = fail,
+		sloadInt = function(ss, key) return sloadAt(ss, key, T.INT, true) end,
+	}
 
 	if shape == "FORL" then
-		local stepv = vm.slot(loopSlot + 2)
-		if type(stepv) ~= "number" or stepv == 0 or stepv ~= stepv then
-			fail("forstep")
-		end
-		local step = numSlot(s, loopSlot + 2)
-		-- A constant step needs no run-time guard.
-		if not J:isconst(step) then
-			patch(s, s.loopGuard, OP[stepv > 0 and "GT" or "LT"],
-				T.NUM + GUARD, step, J:knum(0), entrySnap(s))
+		if not narrow.setup(s, loopSlot) then
+			local stepv = vm.slot(loopSlot + 2)
+			if type(stepv) ~= "number" or stepv == 0 or stepv ~= stepv then
+				fail("forstep")
+			end
+			local step = sloadAt(s, loopSlot + 2, T.NUM, true)
+			guard(s, entryPc, stepv > 0 and "GT" or "LT", T.NUM + GUARD,
+				step, J:knum(0))
 		end
 	end
+
 	aborts[fn] = s.aborts
 	S = s
 	return true
@@ -918,8 +953,15 @@ function M.ins(pci)
 		error(res, 0)
 	end
 	if res == nil or res == 0 then return 0 end
-	-- The trace closed: hand the finished IR to the backend.
+	-- The trace closed: loop-optimize it (copy-substitution, PHIs), then hand
+	-- the finished IR to the backend.
 	S = nil
+	local okl, lres, lwhy = pcall(loopopt.run, s.J, s)
+	if not okl then error(lres, 0) end
+	if not lres then
+		s.aborts[s.loopPc] = (s.aborts[s.loopPc] or 0) + 1
+		return 2, "nyi:" .. tostring(lwhy)
+	end
 	if not finish then return 2, "nyi:backend" end
 	local okf, done, why = pcall(finish, s.J, {
 		fn = s.fn, loopPc = s.loopPc, entryPc = s.entryPc,

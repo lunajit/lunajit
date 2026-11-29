@@ -249,7 +249,8 @@ local function traceBundle()
 	local backendFile = io.open("src/trace/asm.lua", "rb")
 	local hasBackend = backendFile ~= nil
 	if backendFile then backendFile:close() end
-	local modules = { "ir", "opt/fold", "opt/dce" }
+	local modules = { "ir", "opt/fold", "opt/mem", "opt/narrow", "opt/loop",
+		"opt/dce" }
 	if hasBackend then
 		modules[#modules + 1] = "x64"
 		modules[#modules + 1] = "asm"

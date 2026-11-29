@@ -100,7 +100,7 @@ local FLAGS = {
 local function mode(name, a, b, flags)
 	local m = {
 		a = a, b = b, guard = false, store = false, alloc = false,
-		call = false, commutative = false, cse = false,
+		call = false, commutative = false, cse = false, load = false,
 	}
 	for _, flag in ipairs(flags or {}) do m[flag] = true end
 	local id = IR.OP[name]
@@ -145,11 +145,11 @@ for _, name in ipairs({ "BSHL", "BSHR", "BSAR", "BROL", "BROR" }) do
 end
 
 mode("SLOAD", "lit", "lit")
-mode("ULOAD", "ref", "none")
-mode("FLOAD", "ref", "lit")
-mode("ALOAD", "ref", "none")
-mode("HLOAD", "ref", "none")
-mode("XLOAD", "ref", "lit")
+mode("ULOAD", "ref", "none", { "load" })
+mode("FLOAD", "ref", "lit", { "load" })
+mode("ALOAD", "ref", "none", { "load" })
+mode("HLOAD", "ref", "none", { "load" })
+mode("XLOAD", "ref", "lit", { "load" })
 mode("AREF", "ref", "ref", { "cse" })
 mode("HREFK", "ref", "ref", { "cse" })
 mode("HREF", "ref", "ref")

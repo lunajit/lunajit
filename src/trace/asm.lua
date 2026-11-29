@@ -159,6 +159,7 @@ local function newState(J, ctx)
 		reg = {}, slot = {}, next = {},
 		body = {}, phi = {}, phiTmp = {}, phiEntry = {},
 		phiAdopt = {}, phiCopy = {}, phiSlotOwn = {}, lateSlot = {},
+		cross = {},
 		loopRef = nil, lastPhi = 0, nslots = 0,
 		restores = {}, evictions = 0, slotOps = 0, evictOk = false,
 		constVals = {}, const64 = {}, constIndex = {}, snapOut = {},
@@ -189,7 +190,8 @@ local function alloc(S, cls, pos)
 		for ref, r in pairs(S.reg) do
 			local n = S.next[ref]
 			if ref < pos and n and n > pos and not S.phiAdopt[regKey(r)]
-				and not S.lateSlot[ref] and classOf(S.J.t[ref]) == cls
+				and not S.cross[ref] and not S.lateSlot[ref]
+				and classOf(S.J.t[ref]) == cls
 				and (not far or n > far) then
 				victim, far = ref, n
 			end
@@ -1557,6 +1559,19 @@ local CALLISH = {
 	[OP.CNEWI] = true,
 }
 
+-- A guard that writes its result before testing it (ADDOV/SUBOV/MULOV and a
+-- guarded CONV) must not share its register with the PHI it feeds: a snapshot
+-- at that guard restores the left PHI, and the trap path would otherwise see
+-- the already-clobbered result (e.g. the wrapped int of a failing ADDOV).
+local function noAdopt(J, b)
+	if type(b) ~= "number" or b < REF_BIAS then return false end
+	local op = J.op[b]
+	if CALLISH[op] then return true end
+	if op == OP.ADDOV or op == OP.SUBOV or op == OP.MULOV then return true end
+	if op == OP.CONV and isguard(J.t[b]) then return true end
+	return false
+end
+
 local function classifyPhis(S, endPos)
 	local slotOwn = {}
 	for _, phi in ipairs(S.phi) do
@@ -1564,8 +1579,7 @@ local function classifyPhis(S, endPos)
 		local b = S.J.b[phi]
 		local isPhiB = type(b) == "number" and b >= REF_BIAS
 			and S.J.op[b] == OP.PHI
-		local isCallB = type(b) == "number" and b >= REF_BIAS
-			and CALLISH[S.J.op[b]]
+		local isCallB = noAdopt(S.J, b)
 		local validB = type(b) == "number"
 			and (b >= REF_BIAS or S.J.kref[b] == true)
 		local rb, bs
@@ -1574,8 +1588,8 @@ local function classifyPhis(S, endPos)
 			touch(S, b, cls, endPos)
 			rb, bs = S.reg[b], S.slot[b]
 		elseif validB and isCallB then
-			-- No adoption for a call result, but the back-edge copy still reads
-			-- it, so it needs a location.
+			-- No adoption for a call or a write-then-guard result, but the
+			-- back-edge copy still reads it, so it needs a location.
 			if classOf(S.J.t[b]) ~= cls then nyi("PHI class mismatch") end
 			touch(S, b, cls, endPos)
 		end
@@ -1763,6 +1777,41 @@ local function realAssemble(J, ctx)
 	if S.loopRef and S.phi[1] and S.phi[1] < S.loopRef then nyi("PHI before LOOP") end
 	S.lastPhi = S.phi[#S.phi] or 0
 	classifyPhis(S, J.nins)
+	-- A pre-roll value used by the loop body (or restored by a body snapshot)
+	-- must stay in its register across the back edge: the backward allocator's
+	-- straight-line liveness would otherwise reuse it for a body instruction
+	-- that runs after the use but before the next iteration's use.  Pin those
+	-- refs up front, exactly like the PHIs.
+	local function markCross(x)
+		if type(x) == "number" and x >= REF_BIAS and x < S.loopRef then
+			S.cross[x] = true
+		end
+	end
+	if S.loopRef then
+		for ref = S.loopRef + 1, J.nins - 1 do
+			-- A PHI's left operand is only read by the entry moves before the
+			-- loop label, and its right one by the back-edge copy (whose
+			-- location classifyPhis already reserved); neither crosses the
+			-- loop body.
+			if J.op[ref] ~= OP.PHI then
+				markCross(J.a[ref])
+				markCross(J.b[ref])
+			end
+			local sn = J.snap and J.snap[ref]
+			if sn then
+				for _, e in ipairs(J.snaps[sn].entries) do markCross(e[2]) end
+			end
+		end
+		local pinned = {}
+		for ref in pairs(S.cross) do pinned[#pinned + 1] = ref end
+		table.sort(pinned)
+		for _, ref in ipairs(pinned) do
+			if not S.reg[ref] and not S.slot[ref] then
+				local r = alloc(S, classOf(J.t[ref]), nil)
+				if r then S.reg[ref] = r else S.slot[ref] = newSlot(S) end
+			end
+		end
+	end
 	-- The loop back edge copies only the PHIs that could not share a register
 	-- with their right operand; then it jumps back to the loop label.
 	local tail
@@ -1811,6 +1860,9 @@ local function realAssemble(J, ctx)
 			elseif owner then
 				-- The right operand of a PHI: still owned by the PHI.
 				S.reg[i] = nil
+			elseif S.cross[i] then
+				-- A loop-invariant value used by the body: pinned across the
+				-- back edge, so it is never handed out again.
 			else
 				freeReg(S, r)
 				S.reg[i] = nil

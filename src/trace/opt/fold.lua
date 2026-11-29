@@ -20,6 +20,7 @@
 -- to 0..31, logical right as i32((a % 2^32) >> n), and a ~>> n on int32 a.
 
 local IR = require("lj.trace.ir")
+local mem = require("lj.trace.opt.mem")
 
 -- The module is callable (fold(J, op, t, a, b)) and carries the rules table
 -- and the two special results.  A plain function cannot carry fields, so the
@@ -468,6 +469,13 @@ foldimpl = function(J, op, t, a, b)
 	result = tryrules(J, op, t, a, b)
 	if result ~= nil then return result end
 	local m = MODE[op]
+	-- Load forwarding/CSE (mem.lua): a load whose value is already known
+	-- folds to that ref, which hoists invariant table-shape loads out of the
+	-- copied loop body.
+	if m.load then
+		result = mem.fwd(J, op, t, a, b)
+		if result ~= nil then return result end
+	end
 	if m.commutative and isconst(J, a) and not isconst(J, b) then
 		return fold(J, op, t, b, a)
 	end
