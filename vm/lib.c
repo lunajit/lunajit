@@ -156,6 +156,7 @@ NAT(nativePcall) {
     Value *savedTop = G.top;
     int savedFrames = G.nframes;
     int savedDepth = G.callDepth;
+    int savedRunBase = ljRunBase();
     size_t savedScratch = ljScratchDepth();
     G.errJmp = &jb;
     if (setjmp(jb)) {
@@ -165,6 +166,7 @@ NAT(nativePcall) {
         G.nframes = savedFrames;
         G.frame = savedFrames ? &G.frames[savedFrames - 1] : NULL;
         G.callDepth = savedDepth;
+        ljSetRunBase(savedRunBase);
         ljScratchRestore(savedScratch);
         RET(0, FALSE);
         RET(1, G.errValue);

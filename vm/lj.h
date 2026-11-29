@@ -202,7 +202,9 @@ static inline bool isCdata(Value v) {
 // One interpreted frame: registers at base[r], results at func+1.  For a
 // vararg callee base sits above the actuals (PUC 5.1 scheme), so
 // base - func - 1 is the live vararg count.  pc is the instruction being
-// executed; a suspended frame resumes at pc + 1.
+// executed; a suspended frame resumes at pc + 1.  The interpreter is a
+// musttail chain of per-op handlers (vm/interp.c), so the frame holds no
+// resume information beyond this.
 typedef struct Frame {
     Closure *cl;
     const uint32_t *pc;
@@ -373,7 +375,12 @@ Closure *newClosure(Proto *proto);
 Upval *findUpval(Value *slot);
 void closeUpvals(Value *level);
 int ljRunFrame(Closure *cl, Value *func, int nargs, int32_t nres);
-int interpLoop(int baseFrames);
+
+// interp.c: the frame count at the active C-level interpreter run's entry.  A
+// longjmp skips interpRun's epilogue, so a setjmp-based error handler that
+// resumes inside an interpreter run saves and restores this around its call.
+int ljRunBase(void);
+void ljSetRunBase(int base);
 
 int call(Value fn, Value *args, int nargs, Value *ret, int nres);
 int callBound(Value fn, Value *args, int nargs, Value *ret, int nres, int cap);

@@ -1,6 +1,7 @@
 // lj — the interpreter's slow paths.  interp.c includes them as file-local
-// inlines that GCC specializes for their one caller; keep them static inline so
-// the handlers stay lean.
+// functions: the tiny fast paths are inline, every fallback that can raise,
+// reenter or allocate is LJ_COLD LJ_NOINLINE so a handler stays a handful of
+// instructions and the cold code lands in .text.unlikely.
 
 #pragma once
 
@@ -14,9 +15,13 @@
 #if defined(__GNUC__)
 #define LJ_INLINE __attribute__((always_inline)) inline
 #define LJ_NOINLINE __attribute__((noinline))
+#define LJ_COLD __attribute__((cold))
+#define LJ_SLOW LJ_COLD LJ_NOINLINE
 #else
 #define LJ_INLINE inline
 #define LJ_NOINLINE
+#define LJ_COLD
+#define LJ_SLOW
 #endif
 
 static const int MM_OF_ARITH[] = {
@@ -50,7 +55,7 @@ static inline double arith(double x, double y, int kind) {
     }
 }
 
-static inline Value arithSlow(int kind, Value x, Value y) {
+static LJ_SLOW Value arithSlow(int kind, Value x, Value y) {
     double a, b;
     if (coerce(x, &a) && coerce(y, &b))
         return arithResult(x, y, kind, arith(a, b, kind));
@@ -58,7 +63,7 @@ static inline Value arithSlow(int kind, Value x, Value y) {
                    "attempt to perform arithmetic on a non-number");
 }
 
-static inline Value bitSlow(int op, Value x, Value y) {
+static LJ_SLOW Value bitSlow(int op, Value x, Value y) {
     int64_t a = cdataToI64(x, "attempt to perform bitwise op on a non-number");
     int64_t b = cdataToI64(y, "attempt to perform bitwise op on a non-number");
     int64_t r;
@@ -75,7 +80,7 @@ static inline Value bitSlow(int op, Value x, Value y) {
 
 // `x == y` with Lua semantics: IEEE numbers, identity, cdata coercion, then
 // __eq.  Cold paths only; the caller keeps pc saved.
-static LJ_NOINLINE bool valueEqSlow(Value x, Value y) {
+static LJ_SLOW bool valueEqSlow(Value x, Value y) {
     if (isCdata(x) || isCdata(y)) {
         int r = cdataCompare(x, y, CDATA_CMP_EQ);
         if (r >= 0) return r != 0;
@@ -95,7 +100,7 @@ static LJ_INLINE bool valueEq(Value x, Value y) {
     return valueEqSlow(x, y);
 }
 
-static inline bool valueLt(Value x, Value y) {
+static LJ_SLOW bool valueLt(Value x, Value y) {
     if (isNum(x) && isNum(y)) return asNum(x) < asNum(y);
     if (isKind(x, O_STR) && isKind(y, O_STR)) {
         Str *a = (Str *)asObj(x), *b = (Str *)asObj(y);
@@ -112,7 +117,7 @@ static inline bool valueLt(Value x, Value y) {
 }
 
 // A native <=, and __le falls back to not (y < x) only when no __le exists.
-static inline bool valueLe(Value x, Value y) {
+static LJ_SLOW bool valueLe(Value x, Value y) {
     if (isNum(x) && isNum(y)) return asNum(x) <= asNum(y);
     if (isKind(x, O_STR) && isKind(y, O_STR)) {
         Str *a = (Str *)asObj(x), *b = (Str *)asObj(y);
@@ -132,7 +137,7 @@ static inline bool valueLe(Value x, Value y) {
     return !isFalsy(call1(h, x, y));
 }
 
-static inline int cmpSlow(int op, Value x, Value y) {
+static LJ_SLOW int cmpSlow(int op, Value x, Value y) {
     switch (op) {
     case 0: return valueLt(x, y);       // <
     case 1: return !valueLt(x, y);      // >= is not <
@@ -143,7 +148,7 @@ static inline int cmpSlow(int op, Value x, Value y) {
     }
 }
 
-static Value concatValues(Value x, Value y) {
+static LJ_SLOW Value concatValues(Value x, Value y) {
     char xbuf[32], ybuf[32];
     uint32_t xlen, ylen;
     if ((!isNum(x) && !isKind(x, O_STR) && !isKind(x, O_CD)) ||
@@ -162,7 +167,7 @@ static Value concatValues(Value x, Value y) {
 
 // R[a] = R[b] .. ... .. R[c]; plain values make one allocation, otherwise the
 // operands fold right-to-left so metamethods see Lua's order.
-static Value concatRange(Value *base, uint32_t b, uint32_t c) {
+static LJ_SLOW Value concatRange(Value *base, uint32_t b, uint32_t c) {
     int n = (int)c - (int)b + 1;
     if (n <= 0) return newStr("", 0);
     if (n == 2 && isKind(base[b], O_STR) && isKind(base[c], O_STR)) {
@@ -212,7 +217,7 @@ static Value concatRange(Value *base, uint32_t b, uint32_t c) {
     return acc;
 }
 
-static Value lenValue(Value x) {
+static LJ_SLOW Value lenValue(Value x) {
     if (isKind(x, O_STR)) return num(((Str *)asObj(x))->len);
     Value h = getmeta(x, MM_LEN);
     if (!isNil(h)) return call1(h, x, x);
@@ -237,7 +242,29 @@ static inline bool getByteCdata(Value t, Value k, Value *out) {
     return true;
 }
 
-static LJ_INLINE Value getIndex(Value t, Value k) {
+// The raw table fast path: an array hit, or (with no __index metamethod) the
+// hash probe, which is out of line so a handler does not carry the loop.
+static LJ_SLOW Value tabGetHash(Table *t, Value k) {
+    if (!t->node || isNil(k)) return NIL;
+    return findNode(t->node, t->hmask, normKey(k))->val;
+}
+
+static LJ_INLINE bool tabGetFast(Value t, Value key, Value *out) {
+    if (!isKind(t, O_TAB)) return false;
+    Table *tab = (Table *)asObj(t);
+    uint32_t ai;
+    if (arrayKey(key, &ai) && ai <= tab->asize) {
+        *out = tab->arr[ai - 1];
+        return true;
+    }
+    if (!tab->meta) {
+        *out = tabGetHash(tab, key);
+        return true;
+    }
+    return false;
+}
+
+static LJ_SLOW Value getIndex(Value t, Value k) {
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         Value v = tabGetRaw(tab, k);
@@ -275,7 +302,7 @@ static LJ_INLINE bool setIndexFast(Value t, Value k, Value v) {
     return false;
 }
 
-static LJ_INLINE void setIndex(Value t, Value k, Value v) {
+static LJ_SLOW void setIndex(Value t, Value k, Value v) {
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         if (!tab->meta && !tab->tflags) {
@@ -352,7 +379,7 @@ static LJ_INLINE int iterI(Value *base, uint32_t a) {
     return 1;
 }
 
-static LJ_NOINLINE Value getStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value key) {
+static LJ_SLOW Value getStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value key) {
     uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
@@ -390,22 +417,21 @@ static LJ_NOINLINE Value getStrHintSlow(uint32_t *hint, uint32_t i, Value t, Val
     return v;
 }
 
-static LJ_INLINE Value getStrHint(uint32_t *hint, uint32_t i, Value t, Value key) {
+// The per-pc slot cache fast path: a revalidated hash-node hit.
+static LJ_INLINE bool getStrHintFast(uint32_t *hint, uint32_t i, Value t, Value key, Value *out) {
     uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
         uint32_t slot = h & 0xFFFFFFu;
         if (slot && tab->node && slot - 1 <= tab->hmask) {
             Node *n = &tab->node[slot - 1];
-            if (n->key == key && !isNil(n->val)) {
-                return n->val;
-            }
+            if (n->key == key && !isNil(n->val)) { *out = n->val; return true; }
         }
     }
-    return getStrHintSlow(hint, i, t, key);
+    return false;
 }
 
-static LJ_NOINLINE void setStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
+static LJ_SLOW void setStrHintSlow(uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
     uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
@@ -433,7 +459,8 @@ static LJ_NOINLINE void setStrHintSlow(uint32_t *hint, uint32_t i, Value t, Valu
     newindex(t, key, v);
 }
 
-static LJ_INLINE void setStrHint(uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
+// The string-key store fast path: a revalidated hash-node hit, no barrier miss.
+static LJ_INLINE bool setStrHintFast(uint32_t *hint, uint32_t i, Value t, Value key, Value v) {
     uint32_t h = hint[i];
     if (isKind(t, O_TAB)) {
         Table *tab = (Table *)asObj(t);
@@ -444,20 +471,11 @@ static LJ_INLINE void setStrHint(uint32_t *hint, uint32_t i, Value t, Value key,
                 if (n->key == key && !isNil(n->val)) {
                     tableStore(tab, &n->val, v);
                     if (key == mmName[MM_INDEX]) tab->mmindex = v;
-                    return;
+                    return true;
                 }
-            }
-            if (!tab->meta) {
-                tabSet(tab, key, v);
-                if (tab->node) {
-                    Node *n = findNode(tab->node, tab->hmask, key);
-                    if (n->key == key && !isNil(n->val))
-                        hint[i] = (h & 0xFF000000u) | (uint32_t)(n - tab->node + 1);
-                }
-                return;
             }
         }
     }
-    setStrHintSlow(hint, i, t, key, v);
+    return false;
 }
 

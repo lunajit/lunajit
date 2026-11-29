@@ -19,6 +19,8 @@
 -- be followed by JMP) | runtime (runtime-only; images reject it) | term (never falls through).
 --
 -- Semantics:
+--   FUNCF d    function prologue, the first instruction of every proto (a is 0 and d is
+--              reserved: 0 today).  Executes as a no-op; the hot-call counter lives here.
 --   MOV a d    R[a] = R[d];  KGET a d: R[a] = K[d] (never a Proto);  KSHORT a d:
 --              R[a] = (double)(int16)d;  KPRI a d: R[a] = nil/false/true for d = 0/1/2;
 --              KNIL a d: R[a..d] = nil (a <= d < framesize)
@@ -108,6 +110,8 @@ local T = { term = true }
 local RT = { runtime = true }
 
 local ops = {
+	-- prologue (pc 0 of every proto; a must be 0, d is reserved)
+	{ name = "FUNCF", d = "lit" },
 	-- move/const
 	{ name = "MOV", a = "dst", d = "reg" },
 	{ name = "KGET", a = "dst", d = "k" },

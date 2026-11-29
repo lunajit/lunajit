@@ -135,6 +135,11 @@ static int checkSpecial(Proto *p, uint32_t i, uint32_t op,
                         uint32_t fs, char *msg, size_t cap) {
 #define BAD(...) do { snprintf(msg, cap, __VA_ARGS__); return 0; } while (0)
     switch (op) {
+    case OP_FUNCF:
+        // The prologue is only valid as instruction 0, and d is reserved.
+        if (i != 0) BAD("FUNCF outside function entry at %u", i);
+        if (d) BAD("FUNCF operand at %u", i);
+        break;
     case OP_KNIL: if (d < a || d >= fs) BAD("KNIL range at %u", i); break;
     case OP_CAT: if (b > c || c >= fs) BAD("CAT range at %u", i); break;
     case OP_CALL: case OP_CALLT:

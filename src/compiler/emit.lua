@@ -42,12 +42,15 @@ local Proto = {}
 Proto.__index = Proto
 
 function Proto.new()
-	return setmetatable({
+	local proto = setmetatable({
 		code = {}, lines = {}, cols = {}, ncode = 0,
 		k = {}, kt = {}, nk = 0, kmap = {},
 		numparams = 0, isvararg = 0, framesize = 0, uvdesc = {},
 		markLine = 0, markCol = 0,
 	}, Proto)
+	-- Instruction 0 of every proto is the function prologue (src/ops.lua).
+	proto:emit("FUNCF", 0, 0, 0)
+	return proto
 end
 
 --- Records the source position of every instruction emitted until the next

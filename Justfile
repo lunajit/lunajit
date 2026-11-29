@@ -30,9 +30,11 @@ stdlib: ops
 # libdl for ffi's dlopen (glibc only; folded into libc elsewhere).
 dl := if os() == "linux" { "-ldl" } else { "" }
 
-cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-crossjumping"
+cflags := "-Wall -Wextra -std=c11 -O2 -fomit-frame-pointer -fno-plt -fno-asynchronous-unwind-tables -fno-unwind-tables"
 
-# -Wno-array-bounds: gcc false-positives on NaN-boxing's bit-masked pointers.
+# clang >= 19 is required: the interpreter's dispatch needs musttail and
+# preserve_none (PLAN.md).
+#
 # -O2, not -O3: for a single-hot-function interpreter, -O3's extra inlining
 # and unrolling bloat the dispatch loop's I-cache and usually lose (the same
 # reason LuaJIT builds at -O2). -fomit-frame-pointer is already the x86-64
@@ -40,8 +42,9 @@ cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fn
 #
 # -O2, not -Os, and this is measured rather than assumed.  -Os saves about
 # 40 KB of .text, and it costs 14-26% where the C helper path dominates --
-# because it stops gcc inlining the helper call chain dispatched operations go
-# through.  Instructions executed, perf stat -e instructions:u, -Os -> -O2:
+# because it stops the compiler inlining the helper call chain dispatched
+# operations go through.  Instructions executed, perf stat -e instructions:u,
+# -Os -> -O2:
 # methods -26.4%, strings -23.3%, fib -15.9%, closures -13.2%, tables -5.2%,
 # type -2.6%, loops -0.9%.  Wall clock agrees: methods -25.8%, strings -21.9%,
 # closures -19.7%, fib -14.4%.
@@ -51,7 +54,7 @@ cflags := "-Wall -Wextra -Wno-array-bounds -std=c11 -O2 -fomit-frame-pointer -fn
 # takes .eh_frame from 8 KB to 140 bytes.  This one costs nothing.
 build: ops stdlib
     mkdir -p vm/target
-    gcc {{cflags}} -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
+    clang {{cflags}} -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
 
 # Bootstrap the Lua images with a plain LuaJIT host, then link the same C
 # interpreter.  This is the fallback path for a clean checkout: it uses the
@@ -73,7 +76,7 @@ bootstrap-ops: bootstrap-prepare
 
 bootstrap: bootstrap-images
     mkdir -p vm/target
-    gcc {{cflags}} -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
+    clang {{cflags}} -o {{vm}} vm/*.c vm/target/images.c -lm {{dl}}
 
 # Collect before every allocation (PLAN §7.4), so a value reachable only from a
 # C local, or an object still under construction, is exercised at every step.
@@ -82,7 +85,7 @@ bootstrap: bootstrap-images
 # Build the collect-on-every-allocation GC-stress VM.
 build-gcstress: ops stdlib
     mkdir -p vm/target
-    gcc {{cflags}} -DLJ_GC_STRESS=1 -o {{vm_gcstress}} vm/*.c vm/target/images.c -lm {{dl}}
+    clang {{cflags}} -DLJ_GC_STRESS=1 -o {{vm_gcstress}} vm/*.c vm/target/images.c -lm {{dl}}
 
 # The stress collector is slow by design (a full collection per allocation: a
 # 100k-node graph becomes O(n^2)), so this corpus is small on purpose.  The
