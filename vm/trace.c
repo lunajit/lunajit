@@ -395,6 +395,7 @@ NAT(nativeTraceCtx) {
     tabSet(h, str("log"), addrPair((uint64_t)(uintptr_t)&log));
     tabSet(h, str("atan"), addrPair((uint64_t)(uintptr_t)&atan));
     tabSet(h, str("numstr"), addrPair((uint64_t)(uintptr_t)&traceNumStr));
+    tabSet(h, str("objstr"), addrPair((uint64_t)(uintptr_t)&traceObjStr));
     tabSet(h, str("concat2"), addrPair((uint64_t)(uintptr_t)&traceConcat2));
     tabSet(h, str("concat3"), addrPair((uint64_t)(uintptr_t)&traceConcat3));
     tabSet(h, str("concat4"), addrPair((uint64_t)(uintptr_t)&traceConcat4));

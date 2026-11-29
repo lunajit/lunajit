@@ -534,6 +534,38 @@ end
 print(n, k)
 ]], true)
 
+case("tostring records strings, primitives and objects without __tostring", [[
+local t = {1, 2}
+local function f() return 1 end
+local acc = 0
+for i = 1, 3000 do
+  tostring(t)
+  tostring(f)
+  acc = acc + #tostring("abc") + #tostring(i) + #tostring(nil)
+end
+print(acc)
+print(tostring(t):match("^table: ") ~= nil, tostring(f):match("^function: ") ~= nil)
+]], true, function(log, src)
+  if log:find("nyi:tostring", 1, true) then
+    error("tostring aborted the trace:\n" .. src .. "\nlog:\n" .. log)
+  end
+end)
+
+case("tostring exits to a __tostring added after the trace was recorded", [[
+local mt = {}
+local obj = setmetatable({}, mt)
+local function f(x)
+  local acc = 0
+  for i = 1, 4000 do
+    acc = acc + #tostring(x)
+  end
+  return acc
+end
+f(obj)
+mt.__tostring = function() return "custom" end
+print(f(obj))
+]], true)
+
 case("the in-VM compiler builds a constructor with hash fields", [[
 local f = assert(load(
   "local t = {1, 2, 3, x = 'a', [10] = 'ten'} return #t, t.x, t[10], t[2]", "=c"))

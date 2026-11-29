@@ -139,12 +139,28 @@ return function(R)
 		return { x }
 	end
 
+	-- Set below, once hashNode exists: it guards that a table has no
+	-- __tostring metamethod before the object form is recorded.
+	local tostringGuard
+
+	--- tostring: strings are their own result, numbers go through numstr,
+	--- nil/true/false are constant strings, and an object with no __tostring
+	--- method is formatted by the VM's toStr helper (the interpreter's own
+	--- "table: 0x..." / "function: 0x..." form).
 	local function recordToString(J, funcSlot, nargs, nres)
 		argsOk(nargs, nres)
 		local x = R.getslot(J, funcSlot + 1)
 		local bt = basetype(J.J.t[x])
-		if bt ~= T.NUM and bt ~= T.INT then R.fail("tostring") end
-		return { numStr(J, x) }
+		if bt == T.STR then return { x } end
+		if bt == T.NUM or bt == T.INT then return { numStr(J, x) } end
+		if bt == T.NIL then return { R.kgc(J, "nil", T.STR) } end
+		if bt == T.FALSE then return { R.kgc(J, "false", T.STR) } end
+		if bt == T.TRUE then return { R.kgc(J, "true", T.STR) } end
+		if bt == T.TAB then tostringGuard(J, funcSlot + 1, x) end
+		if bt == T.TAB or bt == T.FUNC then
+			return { callHelper(J, "CALLS", T.STR, "objstr", { x }) }
+		end
+		R.fail("tostring")
 	end
 
 	-- --------------------------------------------------- raw table access
@@ -161,6 +177,39 @@ return function(R)
 		local r = R.guard(J, pc, "HREFK", T.PTR, node, kslot)
 		if not r then R.fail("hrefk") end
 		return r
+	end
+
+	--- Guard that a table value has no __tostring metamethod.  The trace then
+	--- formats it with the interpreter's toStr; a later metatable or a later
+	--- __tostring on the same metatable exits to the interpreter, which calls
+	--- the method.  (LuaJIT's own recorder cannot inline this and aborts.)
+	tostringGuard = function(J, tabSlot, tab)
+		local pc = J.pci
+		local _, _, _, _, meta = R.vm.tinfo(R.vm.slot(tabSlot))
+		if not meta then
+			local m = R.emit(J, "FLOAD", T.PTR, tab, 5) -- Table.meta
+			if not m then R.fail("tostring") end
+			R.guard(J, pc, "EQ", T.PTR + GUARD, m, J.J:knull())
+			return
+		end
+		local m = R.emit(J, "FLOAD", T.TAB, tab, 5) -- Table.meta
+		if not m then R.fail("tostring") end
+		R.guard(J, pc, "EQ", T.TAB + GUARD, m, R.kgc(J, meta, T.TAB))
+		local key = R.kgc(J, "__tostring", T.STR)
+		local v = R.rawget(meta, "__tostring")
+		local slot = R.vm.hslot(meta, "__tostring")
+		local node
+		if slot >= 0 then
+			node = hashNode(J, pc, m, key, slot)
+		else
+			node = R.emit(J, "HREF", T.PTR, m, key)
+			if not node then R.fail("tostring") end
+			J.J.helper[node] = "tabGetRefObj"
+		end
+		if not R.guard(J, pc, "HLOAD", T.NIL + GUARD, node, 0) then
+			R.fail("tostring")
+		end
+		if v ~= nil then R.fail("tostring") end
 	end
 
 	local function inArray(tabValue, key)

@@ -6,6 +6,8 @@
 
 // number -> interned string, with the interpreter's exact formatting.
 Str *traceNumStr(double x);
+// GC object -> interned string, with toStr's "table: 0x..." formatting.
+Str *traceObjStr(void *obj);
 // String concatenation of already-coerced string pointers.
 Str *traceConcat2(Str *a, Str *b);
 Str *traceConcat3(Str *a, Str *b, Str *c);

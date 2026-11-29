@@ -20,6 +20,15 @@ Str *traceNumStr(double x) {
     return (Str *)asObj(newStr(s, len));
 }
 
+// An object without __tostring: the interpreter's toStr formats every GC kind
+// (table, function, cdata, ctype, value struct) from its header.
+Str *traceObjStr(void *objp) {
+    char buf[32];
+    uint32_t len;
+    const char *s = toStr(obj(objp), buf, &len);
+    return (Str *)asObj(newStr(s, len));
+}
+
 // Concatenate `n` string parts into one interned string.  The interpreter's
 // plain path copies the bytes left to right in one allocation, which this
 // reproduces exactly (for a pairwise fallback the resulting bytes are the
