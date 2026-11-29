@@ -947,12 +947,26 @@ handlers[OP.AREF] = function(S, i)
 	local J = S.J
 	local ib = {}; S.body[i] = ib
 	local a, b = J.a[i], J.b[i]
+	-- Fold `AREF base (SUB idx k)` into the displacement: Lua's 1-based array
+	-- index then costs no separate subtract (the inner-loop hot path).
+	local idx, disp = b, 0
+	if J.op[b] == OP.SUB and basetype(J.t[b]) == T.INT then
+		local sb, k = J.a[b], J.b[b]
+		if isConst(S, k) and J.op[k] == IR.OP.KINT
+			and basetype(J.t[sb]) == T.INT then
+			local d = J.kvals[k]
+			if type(d) == "number" and d == floor(d)
+				and d >= -16777216 and d <= 16777216 then
+				idx, disp = sb, -8 * d
+			end
+		end
+	end
 	touch(S, a, "gpr", i)
-	touch(S, b, "gpr", i)
+	touch(S, idx, "gpr", i)
 	if not (S.reg[i] or S.slot[i]) then return end
 	local used = {}
 	local ar = fetchInto(S, ib, a, "gpr", used)
-	local br = fetchInto(S, ib, b, "gpr", used)
+	local br = fetchInto(S, ib, idx, "gpr", used)
 	if basetype(J.t[b]) == T.NUM then
 		local tmp = scratch(S, "gpr", used)
 		itemBytes(ib, function(buf) x64.cvttsd2si32(buf, tmp, br) end)
@@ -968,7 +982,7 @@ handlers[OP.AREF] = function(S, i)
 	local target = d
 	if not target then target = scratch(S, "gpr", used) end
 	itemBytes(ib, function(buf)
-		x64.lea(buf, target, x64.mem(ar, br, 8, 0))
+		x64.lea(buf, target, x64.mem(ar, br, 8, disp))
 	end)
 	putResult(S, ib, i, "gpr", target)
 end
