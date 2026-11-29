@@ -60,7 +60,7 @@ end
 --- Copy one recorded snapshot: substitute the refs it names and add the
 --- loop-carried slots it does not name yet.  `want` collects PHI candidates.
 --- Returns the new snapshot number, or nil + reason on type instability.
-local function copySnap(J, st, os, loopRef, subst, phis, want)
+local function copySnap(J, st, os, loopRef, subst, phis, want, gpos)
 	local final, written = st.slots, st.written
 	local entries, seen = {}, {}
 	local function add(slot, ref)
@@ -86,7 +86,17 @@ local function copySnap(J, st, os, loopRef, subst, phis, want)
 				nr = f
 			end
 		elseif isinst(r) and r < loopRef then
-			nr = resolve(phis, subst[r] or r)
+			-- Position-derived like lj_opt_loop's loop_subst_snap: a re-emitted
+			-- pre-roll instruction is defined at the same place in the body, so
+			-- its copy is the value this guard sees.  Only a copy that would be
+			-- defined after the guard (reordering) falls back to the carried
+			-- PHI.
+			local s = subst[r]
+			if isinst(s) and gpos and s > gpos then
+				nr = resolve(phis, r)
+			else
+				nr = resolve(phis, s or r)
+			end
 		else
 			nr = r
 		end
@@ -156,7 +166,13 @@ function M.run(J, st)
 				end
 			end
 			subst[ins] = r or ins
-			if isguard(t) and r and r > loopRef and J.snap[ins] then
+			-- Copy the snapshot of every re-emitted instruction that has one,
+			-- not only those whose type carries the GUARD bit: HREFK is emitted
+			-- with a snapshot while its type stays T.PTR, and the backend needs
+			-- that snapshot for the copied guard as well.  J.snap is set only at
+			-- recorder exit points, so this cannot copy a snapshot onto a
+			-- non-guard instruction that has none.
+			if r and r > loopRef and J.snap[ins] then
 				snaps[#snaps + 1] = { orig = J.snap[ins], ref = r }
 			end
 		end
@@ -216,7 +232,8 @@ function M.run(J, st)
 
 	-- 5. Copy the guarded snapshots (after the PHIs exist).
 	for _, p in ipairs(snaps) do
-		local sn, why = copySnap(J, st, J.snaps[p.orig], loopRef, subst, phis, want)
+		local sn, why = copySnap(J, st, J.snaps[p.orig], loopRef, subst,
+			phis, want, p.ref)
 		if not sn then return nil, why end
 		J.snap[p.ref] = sn
 	end

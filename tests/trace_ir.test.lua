@@ -23,10 +23,11 @@ local function cfold(J, op, t, a, b) return fold(J, op, t, a, b) end
 test.it("ops keep PLAN order and expose name/id maps", function()
 	test.equal(IR.OP.LT, 0)
 	test.equal(IR.OP.ADD, 12)
-	-- Ops appended after the PLAN set: the call-argument chain node and the
-	-- function-entry trace's unconditional exit.
-	test.equal(IR.OP.CARG, IR.OPN - 2)
-	test.equal(IR.OP.EXIT, IR.OPN - 1)
+	-- Ops appended after the PLAN set: side-trace link/exit and the call
+	-- argument chain node.
+	test.equal(IR.OP.LINK, IR.OPN - 3)
+	test.equal(IR.OP.EXIT, IR.OPN - 2)
+	test.equal(IR.OP.CARG, IR.OPN - 1)
 	for id = 0, IR.OPN - 1 do
 		test.equal(IR.OP[IR.NAME[id]], id)
 	end

@@ -252,12 +252,19 @@ typedef struct Trace {
     uint32_t *snapOff;      // per-exit offset into snap
     uint32_t nsnap, nexit;
     uint32_t *exits;        // per-exit counters
+    uint32_t *exitOff;      // per-exit stub offsets (patchable jmp sites)
+    uint32_t *sides;        // side trace installed for each exit (0 = none)
     uint32_t entries;       // times the trace was entered
     uint32_t exitsTotal;    // times it exited (any exit)
     uint32_t nconst;
     Value *consts;
     Value rootClo;          // root trace: the closure it was recorded for
     uint16_t rootNargs;     // root trace: the call arity it was recorded with
+    uint32_t entryOff;      // side trace: prologue offset in mcode
+    uint32_t ssize;         // stack bytes the prologue reserves (stub unwind)
+    uint32_t nlinkers;      // traces with a LINK into this one (pin it)
+    uint32_t parent, pexit; // side trace: parent trace and its exit
+    uint8_t isSide;
     uint8_t used;
 } Trace;
 

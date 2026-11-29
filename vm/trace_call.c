@@ -107,10 +107,19 @@ NAT(nativeTraceVargcount) {
     return 1;
 }
 
+NAT(nativeTraceCloProto) {
+    (void)nargs;
+    Value v = ARG(0);
+    if (!isKind(v, O_CLO)) fail("trace: cloproto wants a closure");
+    RET(0, obj(((Closure *)asObj(v))->p));
+    return 1;
+}
+
 #define TV(name, fn) tabSet(t, str(name), obj(newNative(fn)))
 void traceCallNatives(Table *t) {
     TV("isclo", nativeTraceIsClo);
     TV("vargcount", nativeTraceVargcount);
+    TV("cloproto", nativeTraceCloProto);
 }
 #undef TV
 

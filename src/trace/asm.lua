@@ -60,7 +60,7 @@ asm.FIELD = { ARR = 1, ASIZE = 2, NODE = 3, HMASK = 4, META = 5, UV = 6,
 local FIELD_KEY = {
 	[1] = "tab_arr", [2] = "tab_asize", [3] = "tab_node", [4] = "tab_hmask",
 	[5] = "tab_meta", [6] = "up_val", [7] = "str_len", [8] = "str_hash",
-	[9] = "clo_uv",
+	[9] = "clo_uv", [10] = "clo_p",
 }
 -- ExitState layout, kept in sync with the struct in the C side.
 local ES_GPR, ES_XMM, ES_SPILL, ES_EXITNO = 0, 128, 256, 264
@@ -76,6 +76,12 @@ for i = 0, 13 do XMMS[#XMMS + 1] = x64["xmm" .. i] end
 local SAVE_GPR = { x64.rax, x64.rcx, x64.rdx, x64.rbx, x64.rbp, x64.rsi,
 	x64.rdi, x64.r8, x64.r9, x64.r10, x64.r11, x64.r12, x64.r13, x64.r14,
 	x64.r15 }
+local GPR_N = { [0] = x64.rax, [1] = x64.rcx, [2] = x64.rdx, [3] = x64.rbx,
+	[4] = x64.rsp, [5] = x64.rbp, [6] = x64.rsi, [7] = x64.rdi,
+	[8] = x64.r8, [9] = x64.r9, [10] = x64.r10, [11] = x64.r11,
+	[12] = x64.r12, [13] = x64.r13, [14] = x64.r14, [15] = x64.r15 }
+local XMM_N = {}
+for i = 0, 15 do XMM_N[i] = x64["xmm" .. i] end
 local GSCR = { x64.r10, x64.r11 }
 local XSCR = { x64.xmm14, x64.xmm15 }
 local CC = {
@@ -165,7 +171,7 @@ local function newState(J, ctx)
 		loopRef = nil, lastPhi = 0, nslots = 0,
 		restores = {}, evictions = 0, slotOps = 0, evictOk = false,
 		constVals = {}, const64 = {}, constIndex = {}, snapOut = {},
-		snapDone = {}, lbl = 0,
+		snapDone = {}, lbl = 0, link = nil,
 	}
 	S.freeG, S.freeX = {}, {}
 	for _, r in ipairs(GPRS) do S.freeG[r.n] = true end
@@ -533,7 +539,24 @@ local function typedLoad(S, ib, addr, off, ref)
 			itemJcc(ib, "ne", exit)
 		end
 		itemBytes(ib, function(b) x64.shl(b, raw, 16); x64.shr(b, raw, 16) end)
-		if g and tt ~= T.PTR then
+		if g and tt == T.FUNC then
+			-- T.FUNC covers every callable object kind: Lua closures, C
+			-- natives and bound FFI functions (a native function read as a
+			-- value must not exit every iteration).
+			local k = kindField(S, tt)
+			local kn, kf = S.layout.kind_NAT, S.layout.kind_FFN
+			if kn == nil or kf == nil then nyi("function kinds") end
+			local ok = "k" .. (S.lbl + 1); S.lbl = S.lbl + 1
+			itemBytes(ib, function(b)
+				x64.movzxb(b, tmp, x64.mem(raw, 0)); x64.cmp32(b, tmp, k, "imm8")
+			end)
+			itemJcc(ib, "e", ok)
+			itemBytes(ib, function(b) x64.cmp32(b, tmp, kn, "imm8") end)
+			itemJcc(ib, "e", ok)
+			itemBytes(ib, function(b) x64.cmp32(b, tmp, kf, "imm8") end)
+			itemJcc(ib, "ne", exit)
+			itemLabel(ib, ok)
+		elseif g and tt ~= T.PTR then
 			local k = kindField(S, tt)
 			itemBytes(ib, function(b)
 				x64.movzxb(b, tmp, x64.mem(raw, 0)); x64.cmp32(b, tmp, k, "imm8")
@@ -919,6 +942,50 @@ handlers[OP.AREF] = function(S, i)
 	end)
 	putResult(S, ib, i, "gpr", target)
 end
+-- STRREF is the address of a string's bytes at a 0-based index (STRREF.a is a
+-- raw Str pointer, .b an INT index); XLOAD.a is that address and .b a literal
+-- byte offset, and the loaded byte comes back as an INT.
+handlers[OP.STRREF] = function(S, i)
+	local J = S.J
+	local ib = {}; S.body[i] = ib
+	local a, b = J.a[i], J.b[i]
+	touch(S, a, "gpr", i)
+	touch(S, b, "gpr", i)
+	if not (S.reg[i] or S.slot[i]) then return end
+	local off = S.layout.str_data
+	if off == nil then error({ asmerr = "asm: layout missing str_data" }) end
+	local used = {}
+	local ar = fetchInto(S, ib, a, "gpr", used)
+	local br = fetchInto(S, ib, b, "gpr", used)
+	if br.n % 8 == 4 then
+		-- r12 cannot be a SIB index: copy it to a scratch.
+		local tmp = scratch(S, "gpr", used)
+		itemBytes(ib, function(buf) x64.mov(buf, tmp, br) end)
+		br = tmp
+	end
+	local d = S.reg[i]
+	local target = d or scratch(S, "gpr", used)
+	used[target.n] = true
+	-- Str.data is an inline byte array at str_data: the address is base + off
+	-- + index, not a pointer load.
+	itemBytes(ib, function(buf)
+		x64.lea(buf, target, x64.mem(ar, br, 1, off))
+	end)
+	putResult(S, ib, i, "gpr", target)
+end
+handlers[OP.XLOAD] = function(S, i)
+	local J = S.J
+	local ib = {}; S.body[i] = ib
+	local a, off = J.a[i], J.b[i]
+	if basetype(J.t[i]) ~= T.INT then nyi("XLOAD type") end
+	touch(S, a, "gpr", i)
+	if not (S.reg[i] or S.slot[i]) then return end
+	local used = {}
+	local ar = fetchInto(S, ib, a, "gpr", used)
+	local d = S.reg[i] or scratch(S, "gpr", used)
+	itemBytes(ib, function(buf) x64.movzxb(buf, d, x64.mem(ar, off)) end)
+	putResult(S, ib, i, "gpr", d)
+end
 handlers[OP.ALOAD] = function(S, i)
 	local J = S.J
 	local ib = {}; S.body[i] = ib
@@ -1093,6 +1160,14 @@ handlers[OP.SUBOV] = function(S, i)
 	itemJcc(ib, "o", exitLabel(sn))
 	encodeSnap(S, i, sn)
 end
+handlers[OP.MULOV] = function(S, i)
+	local ib = {}; S.body[i] = ib
+	local sn = snapNo(S, i)
+	touchSnap(S, i, sn)
+	binaryGPR(S, ib, i, function(b, dst, src) x64.imul32(b, dst, src) end, nil, true)
+	itemJcc(ib, "o", exitLabel(sn))
+	encodeSnap(S, i, sn)
+end
 handlers[OP.NEG] = function(S, i)
 	local ib = {}; S.body[i] = ib
 	local tt = basetype(S.J.t[i])
@@ -1192,9 +1267,12 @@ for name, method in pairs(SHIFT) do
 		itemBytes(ib, function(buf)
 			if target.n ~= ar.n then x64.mov(buf, target, ar) end
 		end)
+		-- Only a GPR can own rcx: XMM registers share the register *number*
+		-- but not the class, and matching one here would move a number value
+		-- into a GPR and corrupt its representation.
 		local owner
 		for r, rr in pairs(S.reg) do
-			if rr.n == rcx.n then owner = r; break end
+			if rr.n == rcx.n and rr.kind == "gpr" then owner = r; break end
 		end
 		local saved
 		if owner == b then
@@ -1512,19 +1590,42 @@ handlers[OP.PHI] = function(S, i)
 	end
 	S.phiEntry[i] = ib
 end
--- Pure ops with no code -----------------------------------------------------
-handlers[OP.NOP] = function(S, i) S.body[i] = {} end
-handlers[OP.BASE] = function(S, i) S.body[i] = {} end
--- Function-entry root traces end with an unconditional exit at the start
--- frame's RET: hand the interpreter a snapshot and let it run the RET.
+-- Side-trace endings --------------------------------------------------------
+-- LINK: store every slot of the final snapshot (boxed Values) to the Lua
+-- stack, then the fall block unwinds this trace's frame and tail-jumps to the
+-- target trace's entry with rdi = BASE.  The target address is a reloc so a
+-- flush before install cannot leave a stale pointer.
+handlers[OP.LINK] = function(S, i)
+	local J = S.J
+	local ib = {}
+	S.body[i] = ib
+	local sn = J.b[i]
+	local snap = J.snaps[sn]
+	if not snap then error({ asmerr = "asm: LINK without snapshot" }) end
+	touchSnap(S, i, sn)
+	for _, e in ipairs(snap.entries) do
+		local slot = e[1]
+		if slot >= 0 then typedStore(S, ib, x64.r14, slot * 8, e[2]) end
+	end
+	S.link = { target = J.a[i] }
+end
+
+-- EXIT: unconditional exit to the interpreter through snapshot a.
 handlers[OP.EXIT] = function(S, i)
 	local ib = {}
 	S.body[i] = ib
-	local sn = snapNo(S, i)
+	local sn = S.J.a[i]
+	-- A function-entry root trace ends at its start frame's RET with no side
+	-- snapshot number: it tags the instruction's snapshot instead.
+	if type(sn) ~= "number" or sn < 1 or sn > #S.J.snaps then sn = snapNo(S, i) end
 	touchSnap(S, i, sn)
 	encodeSnap(S, i, sn)
 	itemJmp(ib, exitLabel(sn))
 end
+
+-- Pure ops with no code -----------------------------------------------------
+handlers[OP.NOP] = function(S, i) S.body[i] = {} end
+handlers[OP.BASE] = function(S, i) S.body[i] = {} end
 local function flatten(S, prologue, tail)
 	local list = {}
 	for _, it in ipairs(prologue) do list[#list + 1] = it end
@@ -1535,26 +1636,35 @@ local function flatten(S, prologue, tail)
 	if tail then for _, it in ipairs(tail) do list[#list + 1] = it end end
 	return list
 end
-local function epilogue(b, Ssize)
+local function popFrame(b, Ssize)
 	x64.add(b, x64.rsp, Ssize)
 	x64.pop(b, x64.r15); x64.pop(b, x64.r14)
 	x64.pop(b, x64.r13); x64.pop(b, x64.r12)
 	x64.pop(b, x64.rbp); x64.pop(b, x64.rbx)
+end
+local function epilogue(b, Ssize)
+	popFrame(b, Ssize)
 	x64.ret(b)
 end
 local function assembleCode(list)
-	local off, labels = 0, {}
+	local off, labels, relocs = 0, {}, {}
 	for _, it in ipairs(list) do
 		if it.t == "b" then off = off + #it.s
 		elseif it.t == "l" then
 			if labels[it.n] then error({ asmerr = "asm: duplicate label " .. it.n }) end
 			labels[it.n] = off
-		elseif it.t == "j" then off = off + (it.cc and 6 or 5) end
+		elseif it.t == "j" then off = off + (it.cc and 6 or 5)
+		elseif it.t == "rel" then off = off + 10 end
 	end
 	local out = {}
 	off = 0
 	for _, it in ipairs(list) do
-		if it.t == "b" then
+		if it.t == "rel" then
+			-- movabs rax, <8-byte address>; the address is patched at install.
+			out[#out + 1] = string.char(0x48, 0xB8) .. string.rep("\0", 8)
+			relocs[#relocs + 1] = { off = off + 2, no = it.no }
+			off = off + 10
+		elseif it.t == "b" then
 			out[#out + 1] = it.s
 			off = off + #it.s
 		elseif it.t == "j" then
@@ -1570,7 +1680,7 @@ local function assembleCode(list)
 			off = off + size
 		end
 	end
-	return table.concat(out), labels
+	return table.concat(out), labels, relocs
 end
 -- Give every PHI the register of its right operand when possible: one
 -- register then carries the value across the loop and the body definition
@@ -1613,6 +1723,25 @@ local function classifyPhis(S, endPos)
 			phiAsRight[b] = true
 		end
 	end
+	-- A PHI whose value is read after its right operand's body definition
+	-- (a later instruction or a later guard's snapshot) must keep a register of
+	-- its own: adopting b's register would overwrite the loop-carried value
+	-- before that read.
+	local function readAfter(phi, pos)
+		local J = S.J
+		for r = pos + 1, J.nins - 1 do
+			if J.op[r] ~= OP.PHI and (J.a[r] == phi or J.b[r] == phi) then
+				return true
+			end
+			local sn = J.snap and J.snap[r]
+			if sn then
+				for _, e in ipairs(J.snaps[sn].entries) do
+					if e[2] == phi then return true end
+				end
+			end
+		end
+		return false
+	end
 	for _, phi in ipairs(S.phi) do
 		local cls = classOf(S.J.t[phi])
 		local b = S.J.b[phi]
@@ -1641,7 +1770,12 @@ local function classifyPhis(S, endPos)
 				S.slot[phi] = newSlot(S)
 			end
 		end
-		if phiAsRight[phi] then
+		local ownIt = phiAsRight[phi]
+		if not ownIt and type(b) == "number" and b >= REF_BIAS
+			and readAfter(phi, b) then
+			ownIt = true
+		end
+		if ownIt then
 			own()
 			if validB and b ~= phi then S.phiCopy[phi] = true end
 		elseif rb and not S.phiAdopt[regKey(rb)] then
@@ -1873,7 +2007,8 @@ local function realAssemble(J, ctx)
 		[OP.SUBOV] = true, [OP.CALLN] = true, [OP.CALLL] = true,
 		[OP.CALLS] = true, [OP.TNEW] = true, [OP.TDUP] = true,
 		[OP.SNEW] = true, [OP.TBAR] = true, [OP.NOP] = true,
-		[OP.BASE] = true, [OP.HREFK] = true, [OP.EXIT] = true,
+		[OP.BASE] = true, [OP.HREFK] = true, [OP.LINK] = true,
+		[OP.EXIT] = true,
 	}
 	local COMPARE = {
 		[OP.LT] = true, [OP.GE] = true, [OP.LE] = true, [OP.GT] = true,
@@ -1937,6 +2072,138 @@ local function realAssemble(J, ctx)
 	local spillBytes = S.nslots * 8
 	local Ssize = ((spillBytes + 15) - ((spillBytes + 15) % 16)) + 8
 	local prologue = {}
+	-- A side trace starts with a stub placed at offset 0: the parent's patched
+	-- exit jumps here.  The fast form stores the parent snapshot's slots from
+	-- their live locations directly; the fallback (a snapshot the fast form
+	-- cannot express) saves the whole ExitState and calls traceExitToSide,
+	-- which restores the snapshot and returns this trace's entry.  Both then
+	-- discard the parent frame and tail-jump to the entry with rdi = BASE, so
+	-- the entry prologue starts from a clean function frame.
+	if J.sideInfo then
+		local psize = J.sideInfo.psize or 0
+		local psnap = J.sideInfo.psnap
+		itemLabel(prologue, "sideStub")
+		if psnap then
+			local phHi, phLo = splitAddress(ctx.curTrace)
+			-- Fast stub: the guard jumps here with the parent's registers live,
+			-- so store exactly the snapshot's slots from their recorded
+			-- locations, unwind the parent frame and enter this trace.  No
+			-- ExitState save and no C call: the transfer is a handful of
+			-- stores plus the jump.
+			local function boxMask(b, dst)
+				x64.movabs(b, dst, x64.imm64(SIGNQNAN_HI, 0))
+			end
+			for _, e in ipairs(psnap) do
+				local slot, kind, loc = e.slot, e.kind, e.loc
+				local m = x64.mem(x64.r14, slot * 8)
+				if kind == 0 then
+					local hi, lo = e.hi % TWO32, e.lo % TWO32
+					itemBytes(prologue, function(b)
+						x64.movabs(b, x64.r10, x64.imm64(hi, lo))
+						x64.mov(b, m, x64.r10)
+					end)
+				elseif kind == 1 then
+					local n = loc + 1
+					itemBytes(prologue, function(b)
+						x64.movabs(b, x64.r10, x64.imm64(QNAN_HI, n))
+						x64.mov(b, m, x64.r10)
+					end)
+				elseif kind == 2 then
+					local r = GPR_N[loc % 16]
+					if not r or loc == 4 or loc == 10 or loc == 11 then
+						nyi("exitsnap register")
+					end
+					itemBytes(prologue, function(b)
+						x64.mov(b, x64.r10, r)
+						boxMask(b, x64.r11)
+						x64.bor(b, x64.r10, x64.r11)
+						x64.mov(b, m, x64.r10)
+					end)
+				elseif kind == 3 then
+					local r = GPR_N[loc % 16]
+					if not r or loc == 4 then nyi("exitsnap register") end
+					itemBytes(prologue, function(b)
+						x64.cvtsi2sd32(b, x64.xmm14, r)
+						x64.movsd(b, m, x64.xmm14)
+					end)
+				elseif kind == 4 then
+					local x = XMM_N[loc % 16]
+					itemBytes(prologue, function(b) x64.movsd(b, m, x) end)
+				elseif kind == 5 then
+					itemBytes(prologue, function(b)
+						x64.mov(b, x64.r10, x64.mem(x64.rsp, 8 * loc))
+						boxMask(b, x64.r11)
+						x64.bor(b, x64.r10, x64.r11)
+						x64.mov(b, m, x64.r10)
+					end)
+				elseif kind == 6 then
+					itemBytes(prologue, function(b)
+						x64.cvtsi2sd32(b, x64.xmm14, x64.mem(x64.rsp, 8 * loc))
+						x64.movsd(b, m, x64.xmm14)
+					end)
+				elseif kind == 7 then
+					itemBytes(prologue, function(b)
+						x64.movsd(b, x64.xmm14, x64.mem(x64.rsp, 8 * loc))
+						x64.movsd(b, m, x64.xmm14)
+					end)
+				else
+					nyi("exitsnap kind " .. tostring(kind))
+				end
+			end
+			-- Pass BASE, drop the parent's frame, make this trace current and
+			-- jump to its entry (the trace number is patched at install).
+			itemBytes(prologue, function(b)
+				x64.mov(b, x64.rdi, x64.r14)
+				x64.add(b, x64.rsp, psize)
+				x64.pop(b, x64.r15); x64.pop(b, x64.r14)
+				x64.pop(b, x64.r13); x64.pop(b, x64.r12)
+				x64.pop(b, x64.rbp); x64.pop(b, x64.rbx)
+				x64.movabs(b, x64.r11, x64.imm64(phHi, phLo))
+			end)
+			prologue[#prologue + 1] = { t = "rel", no = -1 }
+			itemBytes(prologue, function(b)
+				x64.mov32(b, x64.mem(x64.r11, 0), x64.rax)
+			end)
+			itemJmp(prologue, "entry")
+			itemLabel(prologue, "entry")
+		else
+			local exHi, exLo = splitAddress(ctx.exitState)
+			local fnAddr = ctx.helpers and ctx.helpers.exitToSide
+			if fnAddr == nil then nyi("helper exitToSide") end
+			local fHi, fLo = splitAddress(fnAddr)
+			local exitno = J.sideInfo.exit
+			itemBytes(prologue, function(b)
+				x64.movabs(b, x64.r11, x64.imm64(exHi, exLo))
+				for _, r in ipairs(SAVE_GPR) do
+					x64.mov(b, x64.mem(x64.r11, ES_GPR + 8 * r.n), r)
+				end
+			end)
+			for n = 0, 15 do
+				itemBytes(prologue, function(b)
+					x64.movsd(b, x64.mem(x64.r11, ES_XMM + 8 * n), x64["xmm" .. n])
+				end)
+			end
+			itemBytes(prologue, function(b)
+				x64.mov(b, x64.mem(x64.r11, ES_SPILL), x64.rsp)
+				x64.mov32(b, x64.mem(x64.r11, ES_EXITNO), exitno)
+				x64.mov(b, x64.rdi, x64.r11)
+				x64.movabs(b, x64.rax, x64.imm64(fHi, fLo))
+				x64.call(b, x64.rax)
+				x64.movabs(b, x64.r11, x64.imm64(exHi, exLo))
+				x64.mov(b, x64.rdi, x64.mem(x64.r11, ES_GPR + 8 * 14))
+				x64.mov(b, x64.rsp, x64.mem(x64.r11, ES_SPILL))
+				-- ES_SPILL is the parent's body rsp; discard its spill area
+				-- before popping the callee saves, or the frame leaks per exit.
+				x64.add(b, x64.rsp, J.sideInfo.psize or 0)
+				x64.pop(b, x64.r15); x64.pop(b, x64.r14)
+				x64.pop(b, x64.r13); x64.pop(b, x64.r12)
+				x64.pop(b, x64.rbp); x64.pop(b, x64.rbx)
+				x64.push(b, x64.rax)
+				x64.ret(b)
+			end)
+			itemLabel(prologue, "entry")
+		end
+	end
 	itemBytes(prologue, function(b)
 		for _, r in ipairs({ x64.rbx, x64.rbp, x64.r12, x64.r13, x64.r14,
 			x64.r15 }) do x64.push(b, r) end
@@ -1981,17 +2248,43 @@ local function realAssemble(J, ctx)
 	end)
 	local fall = {}
 	if not S.loopRef then
-		itemBytes(fall, function(b) x64.bxor32(b, x64.rax, x64.rax) end)
-		itemBytes(fall, function(b) epilogue(b, Ssize) end)
+		if S.link then
+			-- LINK tail: rdi = BASE, unwind this trace, make the target the
+			-- current trace (its exit stubs restore against its own snapshots)
+			-- and jump to the relocatable target entry.
+			local linkNo, linkTarget = S.link.target, S.ctx.curTrace
+			if linkTarget == nil then nyi("ctx.curTrace") end
+			local ctHi, ctLo = splitAddress(linkTarget)
+			itemBytes(fall, function(b)
+				x64.mov(b, x64.rdi, x64.r14)
+				popFrame(b, Ssize)
+				x64.movabs(b, x64.rax, x64.imm64(ctHi, ctLo))
+				x64.mov32(b, x64.mem(x64.rax, 0), linkNo)
+			end)
+			fall[#fall + 1] = { t = "rel", no = linkNo }
+			itemBytes(fall, function(b)
+				x64.push(b, x64.rax)
+				x64.ret(b)
+			end)
+		else
+			itemBytes(fall, function(b) x64.bxor32(b, x64.rax, x64.rax) end)
+			itemBytes(fall, function(b) epilogue(b, Ssize) end)
+		end
 	end
 	local all = flatten(S, prologue)
 	for _, it in ipairs(fall) do all[#all + 1] = it end
 	if tail then for _, it in ipairs(tail) do all[#all + 1] = it end end
 	for _, it in ipairs(suffix) do all[#all + 1] = it end
-	local code, labels = assembleCode(all)
+	local code, labels, relocs = assembleCode(all)
+	local exitOff = {}
+	for n = 0, #J.snaps - 1 do exitOff[n + 1] = labels["exit" .. n] end
 	return {
 		code = code,
 		loop = labels["loop"],
+		entry = labels["entry"],
+		exits = exitOff,
+		relocs = relocs,
+		ssize = Ssize,
 		consts = S.constVals,
 		consts64 = S.const64,
 		snap = snap,

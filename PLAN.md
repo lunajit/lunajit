@@ -372,6 +372,17 @@ Profile the worst cases (`perf record`, `LJ_JITLOG=1`), fix in the order:
 aborts → exits → codegen. Images compressed; size gate. Final gates: Goals §1
 and §4.
 
+## Status
+
+| phase | state | measured |
+|---|---|---|
+| 0 demolition | done | 13.0k lines after removal |
+| 1 tail-call interpreter | done (+ tuning) | full set `lj-int/luajit-int` 1.045 before tuning; quick set 1.14 → 1.065 |
+| 2 trace MVP | done | numeric/table loops traced; 0 JIT mismatches over the catalog |
+| 3 opt + coverage | loop/narrow/mem done; calls, tables, side traces, fast functions in progress | full `lj/luajit` 1.85 (1.60 excl. ffi) before coverage work |
+| 4 sinking + FFI | FFI value structs, callbacks, re-entrancy done (interpreter side); JIT side pending | |
+| 5 tuning | pattern matcher: strings `lj-int/luajit-int` 1.04 → 0.96 | |
+
 ## Agent rules
 - One phase slice per agent; the slice names its files. Do not edit files
   outside the slice except to fix a compile error they cause.

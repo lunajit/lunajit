@@ -117,9 +117,16 @@ return function(R)
 		if not R.vm.isclo(fnv) then return nil, fnv end
 		local fnref = R.getslot(s, a)
 		if basetype(J.t[fnref]) ~= T.FUNC then R.fail("calltype") end
+		-- Guard the callee's *prototype*, not its identity: different closure
+		-- instances of the same prototype are equivalent here because every
+		-- upvalue is read from the executing closure (FREF on fnref), and the
+		-- snapshot carries the actual closure in the call slot.  A constant
+		-- ref is already one closure, and an FNEW ref has a known prototype.
 		if not (J:isconst(fnref) or s.fresh[fnref]) then
-			R.guard(s, s.pci, "EQ", T.FUNC + GUARD, fnref,
-				R.kgc(s, fnv, T.FUNC))
+			local pp = R.emit(s, "FLOAD", T.PTR, fnref, 10)
+			if not pp then R.fail("arith") end
+			R.guard(s, s.pci, "EQ", T.PTR + GUARD, pp,
+				R.kgc(s, R.vm.cloproto(fnv), T.PTR))
 		end
 		return fnv, fnref
 	end
@@ -147,12 +154,12 @@ return function(R)
 		-- The call slot holds the callee (the FNEW helper already stores it;
 		-- this keeps the cache and the snapshot carrier in step).
 		physSet(s, funcOff, fnref)
-		local fresh = s.fresh[fnref]
-		local cloRef = fresh and fnref or R.kgc(s, fnv, T.FUNC)
-		-- For a self-created closure the snapshot names the frame closure by
-		-- its call slot (bit 31 in the frame word), since no constant exists;
-		-- the slot entry restores it before traceExit rebuilds the frame.
-		local car = fresh and (-funcOff - 1) or cloRef
+		-- The frame closure is the callee ref itself: upvalue reads see the
+		-- executing closure, and the snapshot names the frame by its call slot
+		-- (bit 31 in the frame word).  The call slot's entry restores the
+		-- actual closure before traceExit rebuilds the frame.
+		local cloRef = fnref
+		local car = -funcOff - 1
 		R.pushFrame(s, {
 			fnv = fnv, cloRef = cloRef, car = car, baseOff = baseOff,
 			funcOff = funcOff, nres = nres, framesize = framesize,
@@ -171,11 +178,6 @@ return function(R)
 		local nres = c > 0 and c - 1 or -1
 		local fnv, fnref = callee(s, a)
 		if not fnv then return recordNative(s, fnref, a, nargs, nres) end
-		-- Inlining a Lua call inside a loop trace needs loop-level snapshots
-		-- to name the *current* body's callee arguments; the loop copy can
-		-- only reconstruct carried values (see the report), so this stays for
-		-- function-entry root traces until that snapshot copy is fixed.
-		if not s.root then R.fail("callloop") end
 		if #s.frames >= MAX_DEPTH then R.fail("depth") end
 		if s.root and fnv == s.startFn then R.fail("recursion") end
 		local cur = R.curFrame(s)
@@ -196,7 +198,6 @@ return function(R)
 		if nargs < 0 then R.fail("multretcall") end
 		local fnv, fnref = callee(s, a)
 		if not fnv then R.fail("tailnative") end
-		if not s.root then R.fail("callloop") end
 		if #s.frames >= MAX_DEPTH then R.fail("depth") end
 		-- A tail call from the trace's bottom frame would return below the
 		-- trace entry: a root trace handles only its own function's entry, and

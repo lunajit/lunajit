@@ -268,7 +268,8 @@ static LJ_INLINE Frame *finishFrame(Frame *f, Value *src, int n) {
         k = fr_->cl->p->k; \
         hb = fr_->hb; \
         fp = fr_; \
-        disp = &normalDisp; \
+        /* A hot exit may have started a side trace at the restored pc. */ \
+        disp = G.recording ? &recDisp : &normalDisp; \
         NEXT(); \
     } while (0)
 
@@ -1455,8 +1456,8 @@ HANDLER(ITERI) {
 }
 
 // --- traces ----------------------------------------------------------------
-// The J* handlers below enter compiled loop traces; TRACE_RESUME and the
-// call-entry macro live with the other dispatch macros above.
+// The J* handlers below enter compiled loop traces; TRACE_RESUME (with the
+// side-trace recording switch) and the call-entry macro live above.
 
 HANDLER(JFORL) {
     uint32_t a = OP_A(ins), no = OP_D(ins);

@@ -36,7 +36,7 @@ return function(vm)
 		-- by patching a loop op; the runtime keys it by closure and arity.
 		out.root = info.root
 		out.rootNargs = info.rootNargs
-		local no = vm.install(info.fn, info.loopPc, out)
+		local no = vm.install(info.fn, info.loopPc, out, info.side)
 		if type(no) ~= "number" or no <= 0 then return nil, "install" end
 		if vm.jitlog >= 2 then
 			io.stderr:write(string.format(
@@ -47,5 +47,8 @@ return function(vm)
 	end
 
 	record.init(vm, finish)
-	return { start = record.start, ins = record.ins, reset = record.reset }
+	return {
+		start = record.start, ins = record.ins, reset = record.reset,
+		side = record.startSide,
+	}
 end
