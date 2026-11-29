@@ -141,8 +141,12 @@ static int typeCode(Value v) {
     switch (kindOf(v)) {
     case O_STR: return 3;
     case O_TAB: return 4;
-    case O_CLO: return 5;
-    case O_CD: case O_CDV: return 6;
+    // Lua's type() classes: every callable object is "function" (bound FFI
+    // functions and C natives included) and every cdata-like object is
+    // "cdata".  readUpvalue's guard compares this against valueClass, so the
+    // two must agree for FFI callees stored in upvalues.
+    case O_CLO: case O_NAT: case O_FFN: return 5;
+    case O_CD: case O_CDV: case O_CT: case O_VSTRUCT: return 6;
     default: return 0;
     }
 }
@@ -855,6 +859,16 @@ static uint32_t restoreExit(uint32_t no, Trace *t, ExitState *st) {
     }
     if (nframes == 1) {  // TEST: master-style single-frame restore
         Frame *fr = G.frame;
+        if (G.jitlog >= 3) {
+            fprintf(stderr, "trace %u exit %u: off %u pc %u nf 1 ne %u\n",
+                    no, exitno, t->snapOff[exitno], pcIndex, nent);
+            for (uint32_t i = 0; i < nent; i++) {
+                uint32_t word = words[i];
+                fprintf(stderr, "  slot %u = %016llx (num %g)\n", word >> 16,
+                        (unsigned long long)base[word >> 16],
+                        asNum(base[word >> 16]));
+            }
+        }
         if (!fr || !fr->cl) fail("trace: no frame");
         fr->base = base;
         fr->pc = (uint32_t *)fr->cl->p->code + snap[4];
@@ -1158,9 +1172,16 @@ bool traceHotloop(const uint32_t *pc) {
     return false;
 }
 
+// A recorded run can enter already-compiled code whose exit starts a side
+// trace (a nested recorder call).  Such a call may finish and clear the
+// bridge state while the outer session is still recording: only the outermost
+// call owns G.recording and the frame.
+static int recInsDepth;
 int traceRecordIns(uint32_t pcIndex) {
     if (isNil(G.traceIns)) return 2;
     Frame *fr = G.frame;
+    Frame *savedRec = recFrame;
+    int outer = (recInsDepth++ == 0);
     recFrame = fr;
     Value arg = num((double)pcIndex), res[4];
     Value *savedTop = G.top;
@@ -1169,6 +1190,7 @@ int traceRecordIns(uint32_t pcIndex) {
     int n = recorderCall(G.traceIns, &arg, 1, res, 4);
     G.inRecorder = 0;
     G.top = savedTop;
+    recInsDepth--;
     int code = (n >= 1 && isNum(res[0])) ? (int)asNum(res[0]) : 2;
     if (code != 0) {
         // A phase-dependent recording abort names a new hot-counter period
@@ -1183,8 +1205,12 @@ int traceRecordIns(uint32_t pcIndex) {
                 G.hotcount[((uintptr_t)lp >> 2) & 63] = (uint16_t)bd;
             }
         }
-        G.recording = 0;
-        recFrame = NULL;
+        if (outer) {
+            G.recording = 0;
+            recFrame = NULL;
+        } else {
+            recFrame = savedRec;
+        }
         if (G.jitlog) {
             Proto *p = fr->cl->p;
             Str *name = p->name;

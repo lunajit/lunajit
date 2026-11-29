@@ -79,8 +79,10 @@ return function(R)
 		-- FFI calls, ctype constructors and the ffi.* natives (rec_ffi.lua).
 		-- Its hook takes the CALL operand shape: nargs+1/nres+1, and returns
 		-- nil to fall through to the fast-function registry.
-		if nres >= 0 and R.callHook then
-			local done = R.callHook(s, nil, a, nargs + 1, nres + 1)
+		if R.callHook then
+			-- nres < 0 is an open-result call; the hook yields one value.
+			local done = R.callHook(s, nil, a, nargs + 1,
+				nres < 0 and 0 or nres + 1)
 			if done ~= nil then return done end
 		end
 		local ff = R.ffLookup(fnv)
@@ -180,7 +182,22 @@ return function(R)
 	--- CALL a b c: fixed argument count, results c-1 (or all when c = 0).
 	R.op.CALL = function(J, ins, a, b, c)
 		local s = J
-		if b == 0 then R.fail("multretcall") end
+		-- A foreign callee can take a multret argument list (b = 0) or leave
+		-- open results (c = 0); both are expressible for a C signature.  Try
+		-- the FFI hook before the Lua-only multret abort.
+		if R.callHook then
+			local done = R.callHook(s, ins, a, b, c)
+			if done ~= nil then return done end
+		end
+		if b == 0 then
+			-- A multret argument list: only native/FFI callees can take it;
+			-- the count is what the feeding call left above the frame window.
+			local cur = R.curFrame(s)
+			local n = s.gtop - (cur.baseOff + a + 1)
+			local fnv2, fnref2 = callee(s, a)
+			if fnv2 or n < 0 then R.fail("multretcall") end
+			return recordNative(s, fnref2, a, n, -1)
+		end
 		local nargs = b - 1
 		local nres = c > 0 and c - 1 or -1
 		local fnv, fnref = callee(s, a)

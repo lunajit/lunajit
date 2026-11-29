@@ -372,7 +372,11 @@ return function(R)
 		if J.ffiOK ~= nil then return J.ffiOK end
 		local root = J.frames and J.frames[1] and J.frames[1].fnv or J.fn
 		local nm = R.vm.proname(root)
-		J.ffiOK = not (type(nm) == "string" and nm:find("^src/"))
+		-- Embedded images are named src/... or <compiler>/<trace>; neither
+		-- may record FFI IR yet.
+		local bad = type(nm) == "string"
+			and (nm:find("^src/") ~= nil or nm:find("^<") ~= nil)
+		J.ffiOK = not bad
 		return J.ffiOK
 	end
 
@@ -985,9 +989,6 @@ return function(R)
 				R.setslot(J, funcSlot + i - 1, J.J:kpri(T.NIL))
 			end
 		end
-		-- The native call returns to the current frame's register window.
-		local cur = R.curFrame and R.curFrame(J)
-		if cur then J.gtop = cur.baseOff + cur.framesize end
 		-- The pending-callback check is compiled inside the CALLXS handler
 		-- (a byte load of ffi.c's error flag); it needs an exit snapshot at
 		-- the instruction after the call, with the results already in place.
@@ -1077,7 +1078,17 @@ return function(R)
 	end
 
 	R.callHook = function(J, ins, a, b, c)
-		if b == 0 or c == 0 then return nil end
+		-- b == 0 is a multret argument list (a call feeding another call);
+		-- its count comes from the recorder's G.top.
+		local nargs
+		if b == 0 then
+			local cur = R.curFrame(J)
+			nargs = J.gtop - (cur.baseOff + a + 1)
+			if nargs < 0 then return nil end
+		end
+		-- c == 0 is an open-result call (a call feeding another call): a C
+		-- function still yields exactly one value, a void one none.
+		local open = (c == 0)
 		if not R.vm.ready() then return nil end
 		-- A foreign call from inside an inlined Lua call would need the
 		-- virtual frames materialized around it (PLAN "Calls from traces");
@@ -1088,16 +1099,23 @@ return function(R)
 		-- contain bookkeeping loops whose foreign calls are not safe to
 		-- replay from a guard snapshot yet; keep those interpreted.
 		if not ffiRootOK(J) then return nil end
-		local nargs, nres = b - 1, c - 1
+		local nres = open and 1 or c - 1
+		nargs = nargs or (b - 1)
 		local fv = slotValue(J, a)
 		if isCtype(fv) then
 			recordCtor(J, a, nargs, nres, fv)
+			J.gtop = open and (J.baseOff + a + 1)
+				or (J.baseOff + (R.curFrame(J) and R.curFrame(J).framesize))
 			return 0
 		end
 		if type(fv) ~= "function" and type(fv) ~= "cdata" then return nil end
 		local info = R.vm.ffinfo(fv)
 		if info then
-			recordCallXS(J, a, nargs, nres, info, fv)
+			local nr = nres
+			if open and info.ret == F.VOID then nr = 0 end
+			recordCallXS(J, a, nargs, nr, info, fv)
+			J.gtop = open and (J.baseOff + a + nr)
+				or (J.baseOff + (R.curFrame(J) and R.curFrame(J).framesize))
 			return 0
 		end
 		local g = R.vm.globals

@@ -1796,6 +1796,20 @@ local function emitCall(S, i)
 	end
 	reloadLive(S, ib, saved)
 end
+local function xsArgs(S, ref)
+	local J = S.J
+	local got = {}
+	local node = ref
+	while type(node) == "number" and node >= REF_BIAS
+		and J.op[node] == OP.CARG do
+		got[#got + 1] = J.b[node]
+		node = J.a[node]
+	end
+	local list = {}
+	for k = #got, 1, -1 do list[#list + 1] = got[k] end
+	return list
+end
+
 handlers[OP.CALLN] = emitCall
 handlers[OP.CALLL] = emitCall
 handlers[OP.CALLS] = emitCall
@@ -1817,7 +1831,7 @@ handlers[OP.CALLXS] = function(S, i)
 	local sig = J.xcall and J.xcall[i]
 	if not sig then nyi("CALLXS signature") end
 	local fnref = J.b[i]
-	local list = callArgs(S, i)
+	local list = xsArgs(S, J.a[i])
 	local args = sig.args or {}
 	if #list ~= #args then nyi("CALLXS arity") end
 	for k = 1, #list do
