@@ -460,6 +460,8 @@ function M.jmp(a, target)
 	u8(a, 0xE9)
 	rel(a, target, 4)
 end
+--- jmp r64 (an absolute target held in a register).
+function M.jmpReg(a, r) indirect(a, 4, r) end
 local function sseOp(a, prefix, opcode, dst, src)
 	u8(a, prefix)
 	rmOp(a, false, xmmNum(dst), src, 0x0F, opcode)

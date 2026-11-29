@@ -9,11 +9,20 @@
 --   consts64 = { 8-byte little-endian Values }, snap = { uint32 words },
 --   nexit = number of exit stubs, slotops = spill accesses,
 --   evictions = registers reclaimed by farthest-next-use eviction }
--- ABI: uint32_t trace(Value *base).  The prologue saves the callee saves,
--- reserves the 16-byte-aligned spill area and pins r14 = base.  Guards push
--- their snapshot number and jump to one common exit that saves all 16 GPRs and
--- 16 XMMs into ExitState, calls the handler and returns its value.  Internal
--- branches are rel32; external addresses use movabs.
+-- ABI: uint32_t trace(Value *base).  Every trace runs in one fixed native
+-- frame (PLAN.md "Trace ABI"): the C entry prologue saves the callee saves,
+-- reserves FRAME_BYTES (SPILL_SLOTS slots + alignment) and pins r14 = base.
+-- Guards push their snapshot number and jump to one common exit that saves
+-- all 16 GPRs and 16 XMMs into ExitState, calls the handler and returns its
+-- value.  Trace-to-trace transfers (a patched exit into a side trace, a LINK
+-- into a loop trace) are plain jmps to the target's body: the frame, r14 and
+-- the spill offsets stay the same, and the last exit unwinds the one frame.
+-- A LINK stores the final snapshot's slots (boxed) to the Lua stack first, so
+-- the target's pre-roll SLOADs reload them.  A side trace inherits the
+-- parent exit snapshot's live values in place: the head moves the parent's
+-- registers/spill slots to the registers/slots the side trace's allocator
+-- chose (asm_head_side's shuffle).  Internal branches are rel32; external
+-- addresses use movabs.
 -- Representation: NUM in XMM as the raw double, INT in a GPR (32-bit ops),
 -- TAB/STR/FUNC/CDATA/PTR as raw unboxed pointers, NIL/FALSE/TRUE as constants.
 -- Allocation: backwards single pass; a register is allocated at the last
@@ -76,6 +85,18 @@ for i = 0, 13 do XMMS[#XMMS + 1] = x64["xmm" .. i] end
 local SAVE_GPR = { x64.rax, x64.rcx, x64.rdx, x64.rbx, x64.rbp, x64.rsi,
 	x64.rdi, x64.r8, x64.r9, x64.r10, x64.r11, x64.r12, x64.r13, x64.r14,
 	x64.r15 }
+-- Every trace runs in the same native frame (PLAN.md "Trace ABI"): the C
+-- entry prologue pushes the callee saves, reserves this fixed spill area and
+-- pins r14 = BASE.  Trace-to-trace transfers are plain jmps into another
+-- trace's body, so spill slots keep their offsets and a side trace reads the
+-- parent's spilled values in place.  A trace that needs more than SPILL_SLOTS
+-- slots aborts "nyi:spill".  The reservation is 8 mod 16: entry rsp is
+-- 8 mod 16, six pushes leave it there, and the body level must be 16-aligned
+-- at the call sites.
+local SPILL_SLOTS = 256
+local SFRAME = SPILL_SLOTS * 8 + 8
+asm.SPILL_SLOTS = SPILL_SLOTS
+asm.FRAME_BYTES = SFRAME
 local GPR_N = { [0] = x64.rax, [1] = x64.rcx, [2] = x64.rdx, [3] = x64.rbx,
 	[4] = x64.rsp, [5] = x64.rbp, [6] = x64.rsi, [7] = x64.rdi,
 	[8] = x64.r8, [9] = x64.r9, [10] = x64.r10, [11] = x64.r11,
@@ -178,7 +199,12 @@ local function newState(J, ctx)
 	for _, r in ipairs(XMMS) do S.freeX[r.n] = true end
 	return S
 end
-local function newSlot(S) S.nslots = S.nslots + 1; return S.nslots - 1 end
+local function newSlot(S)
+	if S.nslots >= SPILL_SLOTS then nyi("spill") end
+	local n = S.nslots
+	S.nslots = n + 1
+	return n
+end
 local function slotMem(S, slot) return x64.mem(x64.rsp, slot * 8) end
 -- Allocate a register for a value used at `pos`.  With no free register the
 -- live value with the farthest next use is evicted: its slot is written at its
@@ -863,6 +889,10 @@ handlers[OP.SLOAD] = function(S, i)
 	local ib = {}
 	S.body[i] = ib
 	local J = S.J
+	-- An inherited SLOAD arrives in the parent's register or spill slot; the
+	-- side-trace head moves it to the location the allocator chose, so there
+	-- is no load and no guard here (PLAN.md "Side traces").
+	if J.inherit and J.inherit[i] then return end
 	typedLoad(S, ib, x64.r14, J.a[i] * 8, i)
 	if isguard(J.t[i]) then encodeSnap(S, i, snapNo(S, i)) end
 end
@@ -1143,6 +1173,58 @@ for _, opname in ipairs({ "ADD", "SUB", "MUL", "DIV", "MIN", "MAX" }) do
 			nyi(nm .. "/" .. IR.typeName(tt))
 		end
 	end
+end
+-- INT % positive constant: floor-mod by the classic multiply-high magic with a
+-- sign correction and one conditional add.  No C helper, no register spills
+-- around a call (the helper cost dominated `if i % 3 == 0` loops).
+handlers[OP.MOD] = function(S, i)
+	local J = S.J
+	local ib = {}; S.body[i] = ib
+	if basetype(J.t[i]) ~= T.INT then nyi("MOD type") end
+	local a, b = J.a[i], J.b[i]
+	local live = S.reg[i] or S.slot[i]
+	touch(S, a, "gpr", i)
+	if not live then return end
+	if not isConst(S, b) or J.op[b] ~= IR.OP.KINT then
+		nyi("MOD non-constant")
+	end
+	local k = J.kvals[b]
+	if type(k) ~= "number" or k < 2 or k > 2147483647 or k ~= floor(k) then
+		nyi("MOD divisor")
+	end
+	local used = {}
+	local ar = fetchInto(S, ib, a, "gpr", used)
+	local target = S.reg[i]
+	if not target then
+		if scratchRef(S, a) then target = ar else
+			target = scratch(S, "gpr", used); used[target.n] = true
+		end
+	end
+	local p = scratch(S, "gpr", used); used[p.n] = true
+	local q = scratch(S, "gpr", used); used[q.n] = true
+	local t = scratch(S, "gpr", used); used[t.n] = true
+	-- M = ceil(2^32/k); q = (x*M >> 32) + (x < 0); r = x - q*k; r < 0 adds k.
+	-- The multiply error is below 0.5, so one correction is always enough.
+	local M = floor((4294967296 + k - 1) / k)
+	local hi, lo = floor(M / 4294967296), M % 4294967296
+	itemBytes(ib, function(buf)
+		x64.movsxd(buf, p, ar)
+		x64.movabs(buf, q, x64.imm64(hi, lo))
+		x64.imul(buf, p, q)
+		x64.sar(buf, p, 32)
+		x64.mov32(buf, t, ar)
+		x64.shr32(buf, t, 31)
+		x64.add32(buf, p, t)
+		x64.imul32(buf, t, p, k)
+		if target.n ~= ar.n then x64.mov32(buf, target, ar) end
+		x64.sub32(buf, target, t)
+		x64.test32(buf, target, target)
+		local ok = x64.newLabel("modp")
+		x64.jns(buf, ok)
+		x64.add32(buf, target, k)
+		x64.bind(buf, ok)
+	end)
+	putResult(S, ib, i, "gpr", target)
 end
 handlers[OP.ADDOV] = function(S, i)
 	local ib = {}; S.body[i] = ib
@@ -1662,8 +1744,10 @@ local function assembleCode(list)
 	off = 0
 	for _, it in ipairs(list) do
 		if it.t == "rel" then
-			-- movabs rax, <8-byte address>; the address is patched at install.
-			out[#out + 1] = string.char(0x48, 0xB8) .. string.rep("\0", 8)
+			-- movabs r10, <8-byte address>; the address is patched at install.
+			-- r10 is neither allocatable nor a parent register location, so a
+			-- side trace's inherited rax survives the curTrace store.
+			out[#out + 1] = string.char(0x49, 0xBA) .. string.rep("\0", 8)
 			relocs[#relocs + 1] = { off = off + 2, no = it.no }
 			off = off + 10
 		elseif it.t == "b" then
@@ -1938,6 +2022,111 @@ local function flushRestores(S, i)
 	end
 	S.restores = {}
 end
+-- Side-trace head: an inherited value arrives in the parent's register or
+-- spill slot (the shared frame keeps spill offsets identical).  Move each one
+-- to the location the side trace's allocator chose.  Destinations and sources
+-- can overlap (a swap), so emit in parallel-copy order: a move whose
+-- destination is no remaining source is safe; a cycle is broken by parking one
+-- source in a scratch register or a fresh spill slot (asm_head_side's shuffle;
+-- r10/r11 and xmm14/xmm15 are never allocatable, so no parent location or
+-- allocated target can be one).
+local function emitInheritHead(S, ib)
+	local J = S.J
+	if not J.inherit then return end
+	local moves = {}
+	for ref = REF_BIAS, J.nins - 1 do
+		local inh = J.inherit[ref]
+		local dreg, dslot = S.reg[ref], S.slot[ref]
+		if inh and (dreg or dslot) then
+			local cls = classOf(J.t[ref])
+			local src
+			local k = inh.kind
+			if k == 2 or k == 3 then
+				src = { kind = "reg", r = GPR_N[inh.loc] }
+			elseif k == 4 then
+				src = { kind = "reg", r = XMM_N[inh.loc] }
+			elseif k == 5 or k == 6 or k == 7 then
+				src = { kind = "slot", s = inh.loc }
+			else
+				nyi("inherit kind " .. tostring(k))
+			end
+			if src.kind == "reg" then
+				if not src.r then nyi("inherit register") end
+				if src.r.kind ~= (cls == "xmm" and "xmm" or "gpr") then
+					nyi("inherit class")
+				end
+			end
+			local dst = dreg and { kind = "reg", r = dreg }
+				or { kind = "slot", s = dslot }
+			local self = (dst.kind == "reg" and src.kind == "reg"
+				and dst.r.n == src.r.n)
+				or (dst.kind == "slot" and src.kind == "slot"
+					and dst.s == src.s)
+			if not self then
+				moves[#moves + 1] = { cls = cls, dst = dst, src = src }
+			end
+		end
+	end
+	if #moves == 0 then return end
+	local function same(a, b)
+		if a.kind ~= b.kind then return false end
+		if a.kind == "reg" then
+			return a.r.kind == b.r.kind and a.r.n == b.r.n
+		end
+		return a.s == b.s
+	end
+	local function move(m)
+		local dst, src, cls = m.dst, m.src, m.cls
+		if src.kind == "reg" and dst.kind == "reg" then
+			itemBytes(ib, function(b)
+				if cls == "xmm" then x64.movsd(b, dst.r, src.r)
+				else x64.mov(b, dst.r, src.r) end
+			end)
+		elseif src.kind == "reg" then
+			storeSlot(S, ib, cls, src.r, dst.s)
+		elseif dst.kind == "reg" then
+			loadSlot(S, ib, cls, dst.r, src.s)
+		else
+			local scr = cls == "xmm" and x64.xmm15 or x64.r10
+			loadSlot(S, ib, cls, scr, src.s)
+			storeSlot(S, ib, cls, scr, dst.s)
+		end
+	end
+	while #moves > 0 do
+		local progressed = false
+		for k = #moves, 1, -1 do
+			local m = moves[k]
+			local blocked = false
+			for j, o in ipairs(moves) do
+				if j ~= k and same(o.src, m.dst) then blocked = true; break end
+			end
+			if not blocked then
+				move(m)
+				table.remove(moves, k)
+				progressed = true
+			end
+		end
+		if not progressed then
+			local m = moves[1]
+			local sc
+			if m.src.kind == "slot" then
+				sc = { kind = "slot", s = newSlot(S) }
+				local scr = m.cls == "xmm" and x64.xmm15 or x64.r10
+				loadSlot(S, ib, m.cls, scr, m.src.s)
+				storeSlot(S, ib, m.cls, scr, sc.s)
+			elseif m.cls == "xmm" then
+				sc = { kind = "reg", r = x64.xmm14 }
+				itemBytes(ib, function(b) x64.movsd(b, x64.xmm14, m.src.r) end)
+			else
+				sc = { kind = "reg", r = x64.r10 }
+				itemBytes(ib, function(b) x64.mov(b, x64.r10, m.src.r) end)
+			end
+			for _, o in ipairs(moves) do
+				if same(o.src, m.src) then o.src = sc end
+			end
+		end
+	end
+end
 local function realAssemble(J, ctx)
 	check(type(J) == "table" and J.nins, "asm: bad trace")
 	check(type(ctx) == "table" and type(ctx.layout) == "table", "asm: missing layout")
@@ -2042,9 +2231,11 @@ local function realAssemble(J, ctx)
 			elseif owner then
 				-- The right operand of a PHI: still owned by the PHI.
 				S.reg[i] = nil
-			elseif S.cross[i] then
-				-- A loop-invariant value used by the body: pinned across the
-				-- back edge, so it is never handed out again.
+			elseif S.cross[i] or (J.inherit and J.inherit[i]) then
+				-- A loop-invariant value used by the body (pinned across the
+				-- back edge) or a side trace's inherited value (the head move
+				-- writes it before any body instruction): never handed out
+				-- again.
 			else
 				freeReg(S, r)
 				S.reg[i] = nil
@@ -2068,149 +2259,79 @@ local function realAssemble(J, ctx)
 		end
 		for _, w in ipairs(words) do snap[#snap + 1] = w % TWO32 end
 	end
-	-- Layout sizing: six callee saves are already on the stack, so the body
-	-- level is 16-byte aligned when S = 8 (mod 16).
-	local spillBytes = S.nslots * 8
-	local Ssize = ((spillBytes + 15) - ((spillBytes + 15) % 16)) + 8
+	-- Layout.  Every trace body runs in the same fixed native frame; only a
+	-- trace entered from C (a root, or a side trace whose parent snapshot the
+	-- inherited path cannot express) carries an entry prologue.  A side trace
+	-- with an inherit list starts at its body: the parent's patched exit jmps
+	-- straight there and the shared frame still holds the parent's registers
+	-- and spill slots, so no epilogue/prologue runs on the transfer.
 	local prologue = {}
-	-- A side trace starts with a stub placed at offset 0: the parent's patched
-	-- exit jumps here.  The fast form stores the parent snapshot's slots from
-	-- their live locations directly; the fallback (a snapshot the fast form
-	-- cannot express) saves the whole ExitState and calls traceExitToSide,
-	-- which restores the snapshot and returns this trace's entry.  Both then
-	-- discard the parent frame and tail-jump to the entry with rdi = BASE, so
-	-- the entry prologue starts from a clean function frame.
-	if J.sideInfo then
-		local psize = J.sideInfo.psize or 0
-		local psnap = J.sideInfo.psnap
+	local inherit = (J.inherit ~= nil) and J.sideInfo and J.sideInfo.psnap
+	if J.sideInfo and not inherit then
+		-- Fallback entry: a parent snapshot the inherited path cannot express
+		-- (more than one frame).  Save ExitState, let C restore the snapshot
+		-- into the Lua stack and return BASE, unwind the parent frame, then
+		-- enter this trace through its normal prologue.
+		local exHi, exLo = splitAddress(ctx.exitState)
+		local fnAddr = ctx.helpers and ctx.helpers.exitToSide
+		if fnAddr == nil then nyi("helper exitToSide") end
+		local fHi, fLo = splitAddress(fnAddr)
+		local exitno = J.sideInfo.exit
 		itemLabel(prologue, "sideStub")
-		if psnap then
-			local phHi, phLo = splitAddress(ctx.curTrace)
-			-- Fast stub: the guard jumps here with the parent's registers live,
-			-- so store exactly the snapshot's slots from their recorded
-			-- locations, unwind the parent frame and enter this trace.  No
-			-- ExitState save and no C call: the transfer is a handful of
-			-- stores plus the jump.
-			local function boxMask(b, dst)
-				x64.movabs(b, dst, x64.imm64(SIGNQNAN_HI, 0))
+		itemBytes(prologue, function(b)
+			x64.movabs(b, x64.r11, x64.imm64(exHi, exLo))
+			for _, r in ipairs(SAVE_GPR) do
+				x64.mov(b, x64.mem(x64.r11, ES_GPR + 8 * r.n), r)
 			end
-			for _, e in ipairs(psnap) do
-				local slot, kind, loc = e.slot, e.kind, e.loc
-				local m = x64.mem(x64.r14, slot * 8)
-				if kind == 0 then
-					local hi, lo = e.hi % TWO32, e.lo % TWO32
-					itemBytes(prologue, function(b)
-						x64.movabs(b, x64.r10, x64.imm64(hi, lo))
-						x64.mov(b, m, x64.r10)
-					end)
-				elseif kind == 1 then
-					local n = loc + 1
-					itemBytes(prologue, function(b)
-						x64.movabs(b, x64.r10, x64.imm64(QNAN_HI, n))
-						x64.mov(b, m, x64.r10)
-					end)
-				elseif kind == 2 then
-					local r = GPR_N[loc % 16]
-					if not r or loc == 4 or loc == 10 or loc == 11 then
-						nyi("exitsnap register")
-					end
-					itemBytes(prologue, function(b)
-						x64.mov(b, x64.r10, r)
-						boxMask(b, x64.r11)
-						x64.bor(b, x64.r10, x64.r11)
-						x64.mov(b, m, x64.r10)
-					end)
-				elseif kind == 3 then
-					local r = GPR_N[loc % 16]
-					if not r or loc == 4 then nyi("exitsnap register") end
-					itemBytes(prologue, function(b)
-						x64.cvtsi2sd32(b, x64.xmm14, r)
-						x64.movsd(b, m, x64.xmm14)
-					end)
-				elseif kind == 4 then
-					local x = XMM_N[loc % 16]
-					itemBytes(prologue, function(b) x64.movsd(b, m, x) end)
-				elseif kind == 5 then
-					itemBytes(prologue, function(b)
-						x64.mov(b, x64.r10, x64.mem(x64.rsp, 8 * loc))
-						boxMask(b, x64.r11)
-						x64.bor(b, x64.r10, x64.r11)
-						x64.mov(b, m, x64.r10)
-					end)
-				elseif kind == 6 then
-					itemBytes(prologue, function(b)
-						x64.cvtsi2sd32(b, x64.xmm14, x64.mem(x64.rsp, 8 * loc))
-						x64.movsd(b, m, x64.xmm14)
-					end)
-				elseif kind == 7 then
-					itemBytes(prologue, function(b)
-						x64.movsd(b, x64.xmm14, x64.mem(x64.rsp, 8 * loc))
-						x64.movsd(b, m, x64.xmm14)
-					end)
-				else
-					nyi("exitsnap kind " .. tostring(kind))
-				end
-			end
-			-- Pass BASE, drop the parent's frame, make this trace current and
-			-- jump to its entry (the trace number is patched at install).
+		end)
+		for n = 0, 15 do
 			itemBytes(prologue, function(b)
-				x64.mov(b, x64.rdi, x64.r14)
-				x64.add(b, x64.rsp, psize)
-				x64.pop(b, x64.r15); x64.pop(b, x64.r14)
-				x64.pop(b, x64.r13); x64.pop(b, x64.r12)
-				x64.pop(b, x64.rbp); x64.pop(b, x64.rbx)
-				x64.movabs(b, x64.r11, x64.imm64(phHi, phLo))
+				x64.movsd(b, x64.mem(x64.r11, ES_XMM + 8 * n), x64["xmm" .. n])
 			end)
-			prologue[#prologue + 1] = { t = "rel", no = -1 }
-			itemBytes(prologue, function(b)
-				x64.mov32(b, x64.mem(x64.r11, 0), x64.rax)
-			end)
-			itemJmp(prologue, "entry")
-			itemLabel(prologue, "entry")
-		else
-			local exHi, exLo = splitAddress(ctx.exitState)
-			local fnAddr = ctx.helpers and ctx.helpers.exitToSide
-			if fnAddr == nil then nyi("helper exitToSide") end
-			local fHi, fLo = splitAddress(fnAddr)
-			local exitno = J.sideInfo.exit
-			itemBytes(prologue, function(b)
-				x64.movabs(b, x64.r11, x64.imm64(exHi, exLo))
-				for _, r in ipairs(SAVE_GPR) do
-					x64.mov(b, x64.mem(x64.r11, ES_GPR + 8 * r.n), r)
-				end
-			end)
-			for n = 0, 15 do
-				itemBytes(prologue, function(b)
-					x64.movsd(b, x64.mem(x64.r11, ES_XMM + 8 * n), x64["xmm" .. n])
-				end)
-			end
-			itemBytes(prologue, function(b)
-				x64.mov(b, x64.mem(x64.r11, ES_SPILL), x64.rsp)
-				x64.mov32(b, x64.mem(x64.r11, ES_EXITNO), exitno)
-				x64.mov(b, x64.rdi, x64.r11)
-				x64.movabs(b, x64.rax, x64.imm64(fHi, fLo))
-				x64.call(b, x64.rax)
-				x64.movabs(b, x64.r11, x64.imm64(exHi, exLo))
-				x64.mov(b, x64.rdi, x64.mem(x64.r11, ES_GPR + 8 * 14))
-				x64.mov(b, x64.rsp, x64.mem(x64.r11, ES_SPILL))
-				-- ES_SPILL is the parent's body rsp; discard its spill area
-				-- before popping the callee saves, or the frame leaks per exit.
-				x64.add(b, x64.rsp, J.sideInfo.psize or 0)
-				x64.pop(b, x64.r15); x64.pop(b, x64.r14)
-				x64.pop(b, x64.r13); x64.pop(b, x64.r12)
-				x64.pop(b, x64.rbp); x64.pop(b, x64.rbx)
-				x64.push(b, x64.rax)
-				x64.ret(b)
-			end)
-			itemLabel(prologue, "entry")
 		end
+		itemBytes(prologue, function(b)
+			x64.mov(b, x64.mem(x64.r11, ES_SPILL), x64.rsp)
+			x64.mov32(b, x64.mem(x64.r11, ES_EXITNO), exitno)
+			x64.mov(b, x64.rdi, x64.r11)
+			x64.movabs(b, x64.rax, x64.imm64(fHi, fLo))
+			x64.call(b, x64.rax)
+			-- The handler restored the snapshot and returns BASE.
+			x64.mov(b, x64.rdi, x64.rax)
+			x64.movabs(b, x64.r11, x64.imm64(exHi, exLo))
+			x64.mov(b, x64.rsp, x64.mem(x64.r11, ES_SPILL))
+			x64.add(b, x64.rsp, SFRAME)
+			x64.pop(b, x64.r15); x64.pop(b, x64.r14)
+			x64.pop(b, x64.r13); x64.pop(b, x64.r12)
+			x64.pop(b, x64.rbp); x64.pop(b, x64.rbx)
+		end)
+		itemJmp(prologue, "entry")
 	end
-	itemBytes(prologue, function(b)
-		for _, r in ipairs({ x64.rbx, x64.rbp, x64.r12, x64.r13, x64.r14,
-			x64.r15 }) do x64.push(b, r) end
-		x64.sub(b, x64.rsp, Ssize)
-		x64.mov(b, x64.r14, x64.rdi)
-	end)
+	if not inherit then
+		itemLabel(prologue, "entry")
+		itemBytes(prologue, function(b)
+			for _, r in ipairs({ x64.rbx, x64.rbp, x64.r12, x64.r13, x64.r14,
+				x64.r15 }) do x64.push(b, r) end
+			x64.sub(b, x64.rsp, SFRAME)
+			x64.mov(b, x64.r14, x64.rdi)
+		end)
+	else
+		itemLabel(prologue, "entry")
+	end
+	itemLabel(prologue, "body")
+	if inherit then
+		-- Make this trace current (its own exits restore against its
+		-- snapshots; the number is patched at install), then move the
+		-- inherited values to the registers/slots the allocator chose.
+		local ctHi, ctLo = splitAddress(ctx.curTrace)
+		itemBytes(prologue, function(b)
+			x64.movabs(b, x64.r11, x64.imm64(ctHi, ctLo))
+		end)
+		prologue[#prologue + 1] = { t = "rel", no = -1 }
+		itemBytes(prologue, function(b)
+			x64.mov32(b, x64.mem(x64.r11, 0), x64.r10)
+		end)
+		emitInheritHead(S, prologue)
+	end
 	local suffix = {}
 	-- Exit stubs: push n and jump to the common exit.
 	for n = 0, #J.snaps - 1 do
@@ -2245,31 +2366,28 @@ local function realAssemble(J, ctx)
 		x64.call(b, x64.rax)
 		x64.add(b, x64.rsp, 8)   -- undo the call alignment
 		x64.add(b, x64.rsp, 8)   -- discard the pushed exit number
-		epilogue(b, Ssize)
+		epilogue(b, SFRAME)
 	end)
 	local fall = {}
 	if not S.loopRef then
 		if S.link then
-			-- LINK tail: rdi = BASE, unwind this trace, make the target the
-			-- current trace (its exit stubs restore against its own snapshots)
-			-- and jump to the relocatable target entry.
+			-- LINK: the snapshot's slots were already stored (boxed) to the
+			-- Lua stack; make the target the current trace (its exits restore
+			-- against its own snapshots) and tail-jump into its body.  The
+			-- shared frame is not unwound: the target's pre-roll SLOADs reload
+			-- the slots and its guards exit normally.
 			local linkNo, linkTarget = S.link.target, S.ctx.curTrace
 			if linkTarget == nil then nyi("ctx.curTrace") end
 			local ctHi, ctLo = splitAddress(linkTarget)
 			itemBytes(fall, function(b)
-				x64.mov(b, x64.rdi, x64.r14)
-				popFrame(b, Ssize)
-				x64.movabs(b, x64.rax, x64.imm64(ctHi, ctLo))
-				x64.mov32(b, x64.mem(x64.rax, 0), linkNo)
+				x64.movabs(b, x64.r11, x64.imm64(ctHi, ctLo))
+				x64.mov32(b, x64.mem(x64.r11, 0), linkNo)
 			end)
 			fall[#fall + 1] = { t = "rel", no = linkNo }
-			itemBytes(fall, function(b)
-				x64.push(b, x64.rax)
-				x64.ret(b)
-			end)
+			itemBytes(fall, function(b) x64.jmpReg(b, x64.r10) end)
 		else
 			itemBytes(fall, function(b) x64.bxor32(b, x64.rax, x64.rax) end)
-			itemBytes(fall, function(b) epilogue(b, Ssize) end)
+			itemBytes(fall, function(b) epilogue(b, SFRAME) end)
 		end
 	end
 	local all = flatten(S, prologue)
@@ -2283,9 +2401,10 @@ local function realAssemble(J, ctx)
 		code = code,
 		loop = labels["loop"],
 		entry = labels["entry"],
+		body = labels["body"],
 		exits = exitOff,
 		relocs = relocs,
-		ssize = Ssize,
+		ssize = SFRAME,
 		consts = S.constVals,
 		consts64 = S.const64,
 		snap = snap,
