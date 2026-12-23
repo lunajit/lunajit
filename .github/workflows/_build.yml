@@ -1,0 +1,134 @@
+name: Build (reusable)
+
+# Shared by nightly.yml and release.yml, which only choose where the files go.
+# tools/release.sh has the build of each platform.
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: "Which release gets the files: nightly, or release for the one that started the run."
+        type: string
+        required: true
+
+env:
+  LLVM_VERSION: 21
+  EMSDK_VERSION: 7.0.5
+  DAWN_VERSION: v20261105.214757
+  FREEBSD_VERSION: "14.5"
+  LLVM_MINGW: llvm-mingw-20260311-ucrt-ubuntu-22.04-x86_64
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # run: the binary runs on the runner, so it is tried out.
+        include:
+          - { target: linux x86-64 gnu, os: ubuntu-22.04, setup: llvm, run: true, test: true }
+          - { target: linux aarch64 gnu, os: ubuntu-22.04-arm, setup: llvm, run: true }
+          - { target: linux x86-64 musl, os: ubuntu-22.04, setup: musl }
+          - { target: linux aarch64 musl, os: ubuntu-22.04-arm, setup: musl }
+          - { target: linux x86-64 android, os: ubuntu-22.04, setup: ndk }
+          - { target: linux aarch64 android, os: ubuntu-22.04, setup: ndk }
+          - { target: windows x86-64 gnu, os: ubuntu-22.04, setup: mingw }
+          - { target: windows aarch64 gnu, os: ubuntu-22.04, setup: mingw }
+          - { target: macos aarch64, os: macos-15, run: true }
+          - { target: macos x86-64, os: macos-15-intel, run: true }
+          - { target: ios aarch64, os: macos-15 }
+          - { target: ios-simulator aarch64, os: macos-15 }
+          - { target: ios-simulator x86-64, os: macos-15-intel }
+          - { target: freebsd x86-64, os: ubuntu-22.04, setup: freebsd, freebsd: amd64 }
+          - { target: freebsd aarch64, os: ubuntu-22.04, setup: freebsd, freebsd: arm64/aarch64 }
+          - { target: web wasm32, os: ubuntu-22.04, setup: emscripten }
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install clang
+        if: matrix.setup == 'llvm' || matrix.setup == 'freebsd'
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s -- "$LLVM_VERSION"
+          echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+
+      - name: Install Android NDK
+        if: matrix.setup == 'ndk'
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r29
+
+      - name: Install llvm-mingw
+        if: matrix.setup == 'mingw'
+        run: |
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/$(echo "$LLVM_MINGW" | cut -d- -f3)/$LLVM_MINGW.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$LLVM_MINGW/bin" >> "$GITHUB_PATH"
+
+      - name: Download the FreeBSD base system
+        if: matrix.setup == 'freebsd'
+        run: |
+          mkdir "$RUNNER_TEMP/freebsd"
+          curl -fsSL "https://download.freebsd.org/releases/${{ matrix.freebsd }}/$FREEBSD_VERSION-RELEASE/base.txz" |
+            tar -xJ -C "$RUNNER_TEMP/freebsd" ./lib ./usr/lib ./usr/include
+          echo "SYSROOT=$RUNNER_TEMP/freebsd" >> "$GITHUB_ENV"
+
+      - name: Install Emscripten
+        if: matrix.setup == 'emscripten'
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk install "$EMSDK_VERSION"
+          ./emsdk activate "$EMSDK_VERSION"
+          curl -fsSL -o dawn.zip "https://github.com/google/dawn/releases/download/$DAWN_VERSION/emdawnwebgpu_pkg-$DAWN_VERSION.zip"
+          unzip -q dawn.zip
+          echo "EM_PORT=$PWD/emdawnwebgpu_pkg/emdawnwebgpu.port.py" >> "$GITHUB_ENV"
+
+      - name: Build
+        if: matrix.setup != 'musl'
+        run: |
+          if [ "${{ matrix.setup }}" = emscripten ]; then . "$RUNNER_TEMP/emsdk/emsdk_env.sh"; fi
+          tools/release.sh ${{ matrix.target }}
+
+      - name: Build in Alpine
+        if: matrix.setup == 'musl'
+        run: |
+          # The version is the time of the commit. Git refuses the repository of another user.
+          docker run --rm -w /workspace -v "$PWD:/workspace" alpine:3.22 sh -c '
+            apk add --no-cache clang gcc musl-dev make git &&
+            git config --global --add safe.directory /workspace &&
+            tools/release.sh ${{ matrix.target }} &&
+            src/luajit -e "print(jit.version, jit.arch)" &&
+            chmod -R a+rw dist'
+
+      - name: Try the binary
+        if: matrix.run
+        run: src/luajit -e 'print(jit.version, jit.os, jit.arch) assert(require("ffi").C.abs(-3) == 3)'
+
+      - name: Test
+        if: matrix.test
+        run: |
+          make -C tests/oracle-nojit/src -j"$(nproc)" XCFLAGS=-DLUAJIT_DISABLE_JIT
+          tests/run.sh src/luajit
+          tests/diverges/run.sh src/luajit
+
+      - name: Upload to the nightly release
+        if: inputs.publish == 'nightly'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: nightly
+          name: Nightly Build
+          prerelease: true
+          body: |
+            Automated nightly build from master.
+            Commit: ${{ github.sha }}
+            Run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          files: dist/*.tar.gz
+          fail_on_unmatched_files: true
+
+      - name: Upload to the release
+        if: inputs.publish == 'release'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*.tar.gz
+          fail_on_unmatched_files: true

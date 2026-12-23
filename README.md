@@ -25,6 +25,12 @@ LuaJIT 2.1. The program is still called `luajit`, and `jit.version` starts with
 
 `tests/diverges` has a test for each of them, and `PLAN.md` the details.
 
+## Download
+
+The [nightly release](https://github.com/lunajit/lunajit/releases/tag/nightly) has the program
+(`luajit-*`) and the static library (`libluajit-*`) for Linux, Windows, macOS, FreeBSD, Android,
+iOS (only the library) and the web. `tools/release.sh` builds these files.
+
 ## Build
 
     make -C src CC=clang
