@@ -1,0 +1,93 @@
+--- main
+1	main thread
+1	false	caught
+1	false	attempt to yield across C-call boundary
+2	main thread
+2	false	caught
+2	false	attempt to yield across C-call boundary
+3	main thread
+3	false	caught
+3	false	attempt to yield across C-call boundary
+PANIC: unprotected error in call to Lua API (async.lua:12: not caught)
+stack traceback:
+	[C]: in function 'error'
+	async.lua:12: in function 'level2'
+	async.lua:13: in function <async.lua:13>
+	[C]: in function 't_call'
+	async.lua:37: in function <async.lua:23>
+exit 1
+--- yielded
+1	other thread
+1	false	caught
+1	false	attempt to yield across C-call boundary
+1	suspended
+1	true	1	2	resumed	arg
+2	other thread
+2	false	caught
+2	false	attempt to yield across C-call boundary
+3	other thread
+3	false	caught
+3	false	attempt to yield across C-call boundary
+PANIC: unprotected error in call to Lua API (async.lua:12: not caught)
+stack traceback:
+	[C]: in function 'error'
+	async.lua:12: in function 'level2'
+	async.lua:13: in function <async.lua:13>
+	[C]: in function 't_call'
+	async.lua:37: in function <async.lua:23>
+exit 1
+--- dead
+1	other thread
+1	false	caught
+1	false	attempt to yield across C-call boundary
+2	other thread
+2	false	caught
+2	false	attempt to yield across C-call boundary
+3	other thread
+3	false	caught
+3	false	attempt to yield across C-call boundary
+PANIC: unprotected error in call to Lua API (async.lua:12: not caught)
+stack traceback:
+	[C]: in function 'error'
+	async.lua:12: in function 'level2'
+	async.lua:13: in function <async.lua:13>
+	[C]: in function 't_call'
+	async.lua:37: in function <async.lua:23>
+exit 1
+--- error
+false	dead
+1	other thread
+1	false	caught
+1	false	attempt to yield across C-call boundary
+2	other thread
+2	false	caught
+2	false	attempt to yield across C-call boundary
+3	other thread
+3	false	caught
+3	false	attempt to yield across C-call boundary
+PANIC: unprotected error in call to Lua API (async.lua:12: not caught)
+stack traceback:
+	[C]: in function 'error'
+	async.lua:12: in function 'level2'
+	async.lua:13: in function <async.lua:13>
+	[C]: in function 't_call'
+	async.lua:37: in function <async.lua:23>
+exit 1
+--- freed
+1	other thread
+1	false	caught
+1	false	attempt to yield across C-call boundary
+2	other thread
+2	false	caught
+2	false	attempt to yield across C-call boundary
+3	other thread
+3	false	caught
+3	false	attempt to yield across C-call boundary
+PANIC: unprotected error in call to Lua API (async.lua:12: not caught)
+stack traceback:
+	[C]: in function 'error'
+	async.lua:12: in function 'level2'
+	async.lua:13: in function <async.lua:13>
+	[C]: in function 't_call'
+	async.lua:37: in function <async.lua:23>
+exit 1

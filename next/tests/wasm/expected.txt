@@ -1,0 +1,15 @@
+# Tests of tests/run.sh which differ for wasm32, with the reason.
+#
+# No popen(). Part 2 of run.sh starts the wasm32 binary from the oracle instead.
+241-standalone.t	popen
+308-io.t	popen
+309-os.t	popen; the C library accepts any locale name; sh called as /bin/sh
+320-stdin.t	popen
+411-luajit.t	popen
+main.lua	popen
+# Other differences of the platform.
+attrib.lua	no dynamic libraries: other message from package.loadlib
+gc.lua	same text, but fflush(stderr) of Emscripten also flushes stdout
+# The plain executable has no symbol table for ffi.C. See ../wasmffi.
+test/lib/ffi/err.lua	ffi.C
+test/lib/ffi/redir.lua	ffi.C

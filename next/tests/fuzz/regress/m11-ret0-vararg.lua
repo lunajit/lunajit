@@ -1,0 +1,2 @@
+print(pcall(function( ...)
+end))

@@ -1,0 +1,32 @@
+--- callback
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	false	error 15
+true	true	6	5
+--- nested
+true	true	arg	11
+--- error
+PANIC: unprotected error in call to Lua API (suspend.lua:98: not caught)
+stack traceback:
+	[C]: in function 'error'
+	suspend.lua:98: in function 'level2'
+	suspend.lua:99: in function 'inner'
+	suspend.lua:37: in function <suspend.lua:25>
+exit 1

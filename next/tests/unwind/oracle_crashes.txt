@@ -1,0 +1,15 @@
+Cases omitted from the suite because the oracle crashes (no Lua error is
+raised):
+
+- depth.lua: gsub callback nesting at depth 1000.
+  The oracle exits with SIGSEGV (exit status 139). Depth 10 and depth 100
+  succeed and remain in depth.lua; depth 1000 and deeper are out of the
+  suite.
+
+- depth.lua: resume-inside-resume increasing-depth until-error search.
+  Depths 10, 100, and 1000 succeed; depth 100000 also succeeds, but depth
+  200000 exits with SIGSEGV (exit status 139) instead of raising a Lua
+  error. The fixed depths 10, 100, and 1000 remain in depth.lua; the
+  increasing-depth until-error portion was omitted.
+
+No other cases in the suite crash the oracle.
