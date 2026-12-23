@@ -1,0 +1,106 @@
+// Tests of the web host: run.mjs <out dir of test/app> [browser ...]
+import { serve, launch, open, sleep, until } from './lib.mjs'; import fs from 'node:fs'; import path from 'node:path'; import zlib from 'node:zlib';
+const [dir, ...kinds] = process.argv.slice(2);
+const orig = zlib.gunzipSync(fs.readFileSync(dir + '/app.bundle'));
+let end = 0; while (orig[end]) end += 512 + (parseInt(orig.subarray(end + 124, end + 136).toString(), 8) + 511 & ~511);
+function bundle(mode) {  // Add the file "mode" to the tar file.
+  const h = Buffer.alloc(1024 + 1024); h.write('mode'); h.write('0000644\0', 100); h.write(mode.length.toString(8).padStart(11, '0'), 124); h.write('0', 156); h.write(mode, 512);
+  return Buffer.concat([orig.subarray(0, end), h]);
+}
+let failed = 0;
+const tail = `[C]: in function 'error'\n\tmain.lua:N: in function 'level3'\n\tmain.lua:N: in function `;
+const err = `main.lua:N: deep error\nstack traceback:\n\t` + tail;
+const polljspi = 'poll() needs a browser with JSPI inside of a coroutine or a C function';
+const jspi = {
+  coroutine: '25\tend\nend', cframes: '1 2 3 4\ttrue\n1 2 3\nA B\nfalse\tcaught\n1 2 3 4\t5\nend',
+  errorsuspended: ['', `${err}'level2'\n\tmain.lua:N: in function <main.lua:N>`],
+};
+const nojspi = {
+  nojspi: `false\tmain.lua:N: ${polljspi}\nfalse\tmain.lua:N: ${polljspi}\nend`,
+};
+const all = {
+  loop: 'frames\t30\ttrue\ntrue\tin pcall\nin iterator\nin metamethod\nend',
+  incallback: 'false\tpoll() cannot wait in a callback from the event loop\nend',
+  files: 'one\ntwo\nlib\tx\nlong path\nwritten\tnil\tnothing.txt: No such file or directory\tN\nfalse\tmodule \'nothing\' not found:',
+  error: ['', `${err}'level2'\n\tmain.lua:N: in function <main.lua:N>\n\tmain.lua:N: in main chunk`],
+  errorobject: ['', `as string\nstack traceback:\n\t[C]: in function 'error'\n\tmain.lua:N: in function <main.lua:N>\n\tmain.lua:N: in main chunk`],
+  errortable: ['', `(error object is a table value)\nstack traceback:\n\t[C]: in function 'error'`],
+  errormodule: ['', `./broken.lua:N: in module\nstack traceback:\n\t[C]: in function 'error'\n\t./broken.lua:N: in function 'f'`],
+  errorsyntax: ['', `error loading module 'syntax' from file './syntax.lua':\n\t./syntax.lua:N: unexpected symbol near '='\nstack traceback:`],
+  errorcallback: ['', `${err}'level2'\n\tmain.lua:N: in function <main.lua:N>`],
+  crash: ['', 'crash: '], crashcallback: ['', 'crash: '], exit: 'exit',
+};
+const norm = (s) => s.replace(/(lua:|directory\t)\d+/g, '$1N');
+function compare(kind, name, got, want) {
+  const ok = norm(got).startsWith(want) && (want || !got);
+  console.log(`${kind}: ${name}: ${ok ? 'ok' : 'FAILED'}`);
+  if (!ok) { failed++; console.log('--- got\n' + norm(got) + '\n--- expected\n' + want + '\n---'); }
+}
+for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'firefox-nojspi']) {
+  const s = await serve(path.resolve(dir)), // A trap crashes the page of the headless shell without this flag.
+    b = await launch(kind, ['--disable-features=WebAssemblyTrapHandler']), has = !kind.endsWith('nojspi');
+  const start = async (mode, opts) => {
+    const ctx = await b.newContext({ viewport: { width: 800, height: 600 }, ...opts }), p = await ctx.newPage(); p.log = [];
+    p.on('console', (m) => p.log.push(m.text())); p.on('pageerror', (e) => p.log.push('PAGEERROR ' + e));
+    await p.route('**/app.bundle', (r) => r.fulfill({ body: bundle(mode), contentType: 'application/octet-stream' }));
+    if (kind == 'nojspi') await p.addInitScript(() => { delete WebAssembly.Suspending; delete WebAssembly.promising; });
+    if (mode == 'audio') await p.addInitScript(() => { const c = AudioNode.prototype.connect; window.peak = 0; AudioNode.prototype.connect = function (d, ...a) {
+      if (d === this.context.destination) { const n = this.context.createAnalyser(), v = new Float32Array(n.fftSize); window.ctx = this.context; c.call(this, n); setInterval(() => { n.getFloatTimeDomainData(v); for (const x of v) window.peak = Math.max(window.peak, Math.abs(x)); }, 10); }
+      return c.call(this, d, ...a); }; });
+    await p.goto(s.url);
+    p.out = () => p.log.filter((l) => !/wasm streaming|falling back|webgpu|GPU|JavaScript warning|MIME/i.test(l)).join('\n');
+    p.err = () => p.evaluate(() => document.getElementById('error')?.textContent || '');
+    return p;
+  };
+  if (!((await (await start('exit')).evaluate(() => 'Suspending' in WebAssembly)) == has)) { console.log(kind + ': JSPI is not as expected'); failed++; }
+  for (const [mode, w] of Object.entries({ ...all, ...(has ? jspi : nojspi) })) {
+    const p = await start(mode), isErr = Array.isArray(w);
+    try { await until(async () => isErr ? await p.err() : w.split('\n').at(-1) == p.log.at(-1)?.split('\n').at(-1) || await p.err(), mode == 'files' ? 1500 : 5000); } catch {}
+    await sleep(100);
+    if (isErr) { const e = await p.err(); compare(kind, mode, e, w[1]); if (p.out().replace(e, '')) compare(kind, mode + ' (console)', p.out().replace(e, ''), ''); if (mode == 'error') await p.screenshot({ path: `shots/error-${kind}.png` }); }
+    else { compare(kind, mode, p.out(), w); if (await p.err()) compare(kind, mode + ' (page)', await p.err(), ''); }
+    await p.context().close();
+  }
+  // Input and resize.
+  {
+    const p = await start('input', { deviceScaleFactor: 2 }); await until(() => p.log.some((l) => l.startsWith('size'))); await sleep(100);
+    await p.evaluate(() => { document.getElementById('canvas').style.width = '400px'; }); await sleep(200);
+    const step = async (name, f, want) => { p.log.length = 0; await f(); try { await until(() => p.log.length >= want.split('\n').length, 2000); } catch {} await sleep(100); compare(kind, 'input: ' + name, p.out(), want); };
+    p.log.length = 0;
+    await step('move', () => p.mouse.move(100, 50), 'pointermove\t0\t200\t100\t-1\t0\t0');
+    await step('press', () => p.mouse.down(), 'focus\npointerdown\t0\t200\t100\t0\t1\t0'.replace(/^focus\n/, ''));
+    await step('drag outside', () => p.mouse.move(610, 50), 'pointermove\t0\t1220\t100\t-1\t1\t0');
+    await step('release', () => p.mouse.up(), 'pointerup\t0\t1220\t100\t0\t0\t0');
+    await p.mouse.move(10, 10); await sleep(50);
+    await step('right button', async () => { await p.mouse.down({ button: 'right' }); await p.mouse.up({ button: 'right' }); }, 'pointerdown\t0\t20\t20\t2\t2\t0\npointerup\t0\t20\t20\t2\t0\t0');
+    await p.evaluate(() => addEventListener('wheel', (e) => { window.raw = [e.deltaX * 2, e.deltaY * 2]; }, true));
+    await step('wheel', () => p.mouse.wheel(5, 120), 'wheel\t20\t20\t');
+    compare(kind, 'input: wheel distance', p.out().split('\t').slice(3).join(), String(await p.evaluate(() => window.raw)));
+    await step('keys', async () => { await p.keyboard.press('a'); await p.keyboard.press('Shift+KeyB'); await p.keyboard.press('ArrowLeft'); }, 'keydown\tKeyA\ta\t0\t0\nkeyup\tKeyA\ta\t0\t0\nkeydown\tShiftLeft\tShift\t1\t0\nkeydown\tKeyB\tB\t1\t0\nkeyup\tKeyB\tB\t1\t0\nkeyup\tShiftLeft\tShift\t0\t0\nkeydown\tArrowLeft\tArrowLeft\t0\t0\nkeyup\tArrowLeft\tArrowLeft\t0\t0');
+    await step('repeat', async () => { await p.keyboard.down('x'); await p.keyboard.down('x'); }, 'keydown\tKeyX\tx\t0\t0\nkeydown\tKeyX\tx\t0\t1');
+    await step('blur releases keys', () => p.evaluate(() => { window.dispatchEvent(new FocusEvent('blur')); }), 'keyup\tKeyX\t\t0\t0\nblur');
+    await step('resize', () => p.setViewportSize({ width: 500, height: 300 }), 'resize\t800\t600');
+    await step('quit', () => p.keyboard.press('Escape'), 'keydown\tEscape\tEscape\t0\t0\nkeyup\tEscape\tEscape\t0\t0\nend');
+    await p.context().close();
+  }
+  {
+    const p = await start('input', { hasTouch: true }); await until(() => p.log.some((l) => l.startsWith('size'))); await sleep(100); p.log.length = 0;
+    await p.touchscreen.tap(40, 30); await sleep(300);
+    compare(kind, 'input: touch', p.out(), 'pointerdown\t1\t40\t30\t0\t1\t0\npointerup\t1\t40\t30\t0\t0\t0');
+    if (!kind.startsWith('firefox')) {  // Two fingers, needs CDP.
+      const c = await p.context().newCDPSession(p), t = (type, ...pts) => c.send('Input.dispatchTouchEvent', { type, touchPoints: pts.map(([x, y, id]) => ({ x, y, id })) });
+      p.log.length = 0; await t('touchStart', [10, 10, 1]); await t('touchStart', [10, 10, 1], [90, 90, 2]); await sleep(50); await t('touchMove', [12, 14, 1], [80, 85, 2]); await sleep(50); await t('touchEnd'); await sleep(100);
+      const l = p.out(); compare(kind, 'input: two fingers', String([(l.match(/down/g) || []).length, (l.match(/up/g) || []).length, /move\t1\t12\t14/.test(l), /move\t1\t80\t85/.test(l)]), '2,2,true,true');
+    }
+    await p.context().close();
+  }
+  {
+    const p = await start('audio'); await sleep(300); await p.mouse.click(50, 50);
+    try { await until(() => p.evaluate(() => window.peak > 0.05), 4000); } catch {}
+    compare(kind, 'audio', String(await p.evaluate(() => [window.ctx?.state, window.peak > 0.05])), 'running,true');
+    if (await p.err()) console.log(await p.err());
+    await p.context().close();
+  }
+  await b.close(); s.close();
+}
+console.log(failed ? failed + ' FAILED' : 'all ok'); process.exit(failed ? 1 : 0);

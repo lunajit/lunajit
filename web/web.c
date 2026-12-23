@@ -1,0 +1,192 @@
+/*
+** Host for web apps. Runs main.lua in a coroutine, one step per frame.
+**
+** poll() in web.lua yields to web_step(). Where it cannot yield, it calls
+** web_wait(), which suspends the C stack with JSPI, if the browser has it.
+*/
+
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <emscripten.h>
+
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+#include "luajit.h"
+#include "web.h"
+
+/* In library_web.js. */
+extern void web_js_start(void);
+extern int web_js_wait(void);
+extern void web_js_error(const char *msg);
+extern double web_js_scale(void);
+extern void web_js_title(const char *title);
+extern void web_js_cursor(const char *name);
+extern void web_js_lock(int on);
+extern void web_js_copy(const char *text);
+extern char *web_js_pasted(void);
+
+/* The program is the only one in this instance of the module. */
+static struct {
+  lua_State *L;		/* Main thread. Never runs Lua code of the app. */
+  lua_State *co;	/* The app. */
+  WebEvent *ev;		/* Queued events. */
+  uint32_t evpos, evtop, evsize;
+  int running;		/* Inside of web_step(). */
+  int suspended;	/* Suspended by web_wait(). */
+  int width, height;
+} web;
+
+/* -- Events --------------------------------------------------------------- */
+
+/* Add an event. Called by JS, which fills in the rest. Successive events of
+** a type which can be merged share one.
+*/
+EMSCRIPTEN_KEEPALIVE WebEvent *web_push(int type, int id, int merge)
+{
+  WebEvent *e;
+  if (merge && web.evtop > web.evpos) {
+    e = &web.ev[web.evtop-1];
+    if (e->type == type && e->id == id) return e;
+  }
+  if (web.evtop == web.evsize) {
+    uint32_t size = web.evsize ? 2*web.evsize : 64;
+    e = (WebEvent *)realloc(web.ev, size * sizeof(WebEvent));
+    if (!e) abort();
+    web.ev = e;
+    web.evsize = size;
+  }
+  e = &web.ev[web.evtop++];
+  memset(e, 0, sizeof(WebEvent));
+  e->type = type;
+  e->id = id;
+  return e;
+}
+
+EMSCRIPTEN_KEEPALIVE void web_setsize(int width, int height)
+{
+  WebEvent *e;
+  if (width == web.width && height == web.height) return;
+  web.width = width;
+  web.height = height;
+  e = web_push(WEB_RESIZE, 0, 0);
+  e->x = (float)width;
+  e->y = (float)height;
+}
+
+int web_event(WebEvent *e)
+{
+  if (web.evpos == web.evtop) {
+    web.evpos = web.evtop = 0;
+    return 0;
+  }
+  *e = web.ev[web.evpos++];
+  return 1;
+}
+
+int web_width(void) { return web.width; }
+int web_height(void) { return web.height; }
+double web_scale(void) { return web_js_scale(); }
+double web_now(void) { return emscripten_get_now(); }
+
+void web_title(const char *title) { web_js_title(title); }
+void web_cursor(const char *name) { web_js_cursor(name); }
+void web_lock(int on) { web_js_lock(on); }
+void web_copy(const char *text) { web_js_copy(text); }
+
+const char *web_pasted(void)
+{
+  static char *text;
+  free(text);
+  return text = web_js_pasted();
+}
+
+/* -- Main loop ------------------------------------------------------------ */
+
+/* Push the error message with a traceback of thread L1. */
+static const char *web_traceback(lua_State *L, lua_State *L1)
+{
+  if (!lua_isstring(L1, -1) && luaL_callmeta(L1, -1, "__tostring"))
+    lua_replace(L1, -2);
+  luaL_traceback(L, L1, lua_isstring(L1, -1) ? lua_tostring(L1, -1) :
+		 lua_pushfstring(L1, "(error object is a %s value)",
+				 luaL_typename(L1, -1)), 0);
+  return lua_tostring(L, -1);
+}
+
+/* An error in a callback from the event loop. The VM calls exit() afterwards.
+** This abandons the C stack, but there may still be other callbacks.
+*/
+static int web_panic(lua_State *L)
+{
+  web_js_error(web_traceback(L, L));
+  luaJIT_suspend(L);
+  return 0;
+}
+
+/* Run the app until it waits for the next frame. Returns 0 at the end. */
+EMSCRIPTEN_KEEPALIVE int web_step(void)
+{
+  int status;
+  web.running = 1;
+  status = lua_resume(web.co, 0);
+  web.running = 0;
+  if (status > LUA_YIELD)
+    web_js_error(web_traceback(web.L, web.co));
+  return status == LUA_YIELD;
+}
+
+/* Get a traceback after the program has crashed, if that's still possible. */
+EMSCRIPTEN_KEEPALIVE const char *web_crash(const char *msg)
+{
+  luaL_traceback(web.L, web.co, msg, 0);
+  return lua_tostring(web.L, -1);
+}
+
+/* Wait for the next frame without returning to web_step().
+** Returns 1 if the browser cannot do this. Returns 2 in a callback from the
+** event loop, because only a single C stack can be suspended.
+*/
+int web_wait(void)
+{
+  int res;
+  if (!web.running || web.suspended) return 2;
+  luaJIT_suspend(web.L);
+  web.suspended = 1;
+  res = web_js_wait();
+  web.suspended = 0;
+  luaJIT_unsuspend(web.L);
+  return res;
+}
+
+/* Load the web module and main.lua. */
+static int web_load(lua_State *L)
+{
+  lua_getglobal(L, "package");
+  lua_pushliteral(L, "./?.lua;./?/init.lua");
+  lua_setfield(L, -2, "path");
+  lua_pushliteral(L, "");
+  lua_setfield(L, -2, "cpath");
+  lua_getglobal(L, "require");
+  lua_pushliteral(L, "web");
+  lua_call(L, 1, 0);  /* This remembers the coroutine. */
+  if (luaL_loadfile(L, "main.lua")) lua_error(L);
+  return 1;
+}
+
+int main(void)
+{
+  lua_State *L = web.L = luaL_newstate();
+  if (!L || chdir("/app")) return 1;
+  lua_atpanic(L, web_panic);
+  luaL_openlibs(L);
+  web.co = lua_newthread(L);
+  luaL_ref(L, LUA_REGISTRYINDEX);
+  lua_pushcfunction(web.co, web_load);
+  if (lua_pcall(web.co, 0, 1, 0))
+    web_js_error(web_traceback(L, web.co));
+  else
+    web_js_start();
+  return 0;  /* The runtime stays alive. */
+}

@@ -65,6 +65,20 @@ The tests compare with a LuaJIT without JIT, whose sources are in
 | `tests/fuzz/run.sh` | random programs |
 | `tests/builds.sh` | builds and checks all configurations |
 
+## Web
+
+`web/build.sh` makes a web page of a directory with a `main.lua`. It needs Emscripten, and
+this VM built with it (`make -C src HOST_CC=clang CC=emcc`) in a copy of the tree:
+
+    web/build.sh --vm <copy>/src --package name=dir <app> <output directory>
+
+- `main.lua` runs in a coroutine and calls `web.poll()` once per frame. `require("web")` has
+  input and time, `require("webgpu")` has the declarations of `webgpu.h`.
+- `hood` and `winit` have backends for it, `hood-webgpu` and `winit-web`. Programs which use them
+  do not need `web` themselves.
+- `EM_PORT` is the path of `emdawnwebgpu.port.py`. The tests in `web/test` need Playwright:
+  `host.sh` for the host, `hood.sh` and `winit.sh` for the two backends.
+
 ## Change the compiler or the C declaration parser
 
 Their sources are in `compiler` and `cparse`. The repository has their bytecode, too, so

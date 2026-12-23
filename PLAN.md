@@ -386,7 +386,9 @@ assembly in the tree.
 ### Phase 3: wasm32
 
 **Done under Node:** 0.70 to 0.74 of native `luajit -joff`, FFI calls and callbacks
-work. Browser app, JSPI suspension and `lua-cjson` are still open.
+work. Browser apps work, too: `web/` has the host and the build script, and `hood` and `winit` have
+web backends which pass their tests in Chromium. `lua-cjson` is still open.
+Next for beat: WGSL shaders in `wonderland`, and FreeType and HarfBuzz as wasm libraries.
 
 32-bit pointers with 64-bit slots, exact function signatures, FFI through run-time modules. Early on
 purpose, so later code stays portable.
