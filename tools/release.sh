@@ -22,7 +22,8 @@ package() {  # directory in dist/
   rm -rf "dist/$1"
 }
 
-make -C src clean
+# The Makefile wants the version on a Mac, for each target.
+MACOSX_DEPLOYMENT_TARGET=11.0 make -C src clean
 rm -rf "dist/libluajit-$name" "dist/luajit-$name"
 mkdir -p "dist/luajit-$name"
 
