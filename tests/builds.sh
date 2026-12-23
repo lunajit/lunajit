@@ -16,7 +16,7 @@ assert(ok ~= (NOFFI or false))'
 build() {  # name, make arguments...
   name=$1; shift
   rm -rf "$work/t"; mkdir "$work/t"
-  (cd "$here/.." && tar cf - --exclude='*.o' --exclude='*.a' --exclude='*.so' --exclude=luajit \
+  (cd "$here/.." && tar cf - --exclude=src/build --exclude='*.a' --exclude='*.so' --exclude=src/luajit \
     src compiler cparse image tools) | (cd "$work/t" && tar xf -)
   cp "$here/../.relver" "$work/t/" 2>/dev/null
   if ! make -C "$work/t/src" clean >/dev/null 2>&1 || ! make -C "$work/t/src" -j4 "$@" >"$work/log" 2>&1; then

@@ -7,7 +7,7 @@
 -- Bytecode positions are absolute indexes into one shared instruction stack:
 -- a nested function is built above its parent, like ls->bcstack in C.
 
--- Private copies of the libraries, and the primitives in lj_compile.c. There are
+-- Private copies of the libraries, and the primitives in src/compile/compile.c. There are
 -- no other globals. Running this chunk creates one instance of the compiler.
 local base, string, bit, throw, more, concat, number, negate, ktab, newproto = ...
 local byte, char, sub, find, match = string.byte, string.char, string.sub, string.find, string.match
@@ -1252,7 +1252,7 @@ local function emit_arith(op, e1, e2)
   if EK[e1] == V_NONRELOC and EI[e1] >= nactvar then freereg = freereg - 1 end
   if EK[e2] == V_NONRELOC and EI[e2] >= nactvar then freereg = freereg - 1 end
   local p = emit(op, 0, rb * 256 + rc)
-  if floor then  -- DIV to a temporary, then round down: BCX_IDIV in lj_bc.h.
+  if floor then  -- DIV to a temporary, then round down: BCX_IDIV in vm/bc.h.
     local r = freereg
     if r >= framesize then reg_bump(r + 1) end
     RA[p] = r
@@ -2245,7 +2245,7 @@ end
 -- Start the code of a function. va: result of params().
 local function body_begin(va)
   proto_begin()
-  if va then  -- Create the table: BCX_VARGT in lj_bc.h.
+  if va then  -- Create the table: BCX_VARGT in vm/bc.h.
     emit(BC_ISTYPE, nactvar, 0xfe00 + numparams)
     var_add(1, va)
     reg_reserve(1)

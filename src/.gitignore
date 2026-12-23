@@ -1,7 +1,5 @@
-luajit
-luajit.h
-luajit_relver.txt
-lj_bcdef.h
-lj_ffdef.h
-lj_libdef.h
-lj_rawbc.h
+/build/
+/luajit
+/luajit.wasm
+/include/luajit.h
+/jit/vmdef.lua

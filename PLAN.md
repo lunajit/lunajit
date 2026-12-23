@@ -134,6 +134,28 @@ unrelated to the module being written.
 
 Later steps may replace ported modules when there is a measured reason.
 
+### Source tree
+
+| Directory in `src` | What is in it |
+|---|---|
+| `include` | the public headers |
+| `core` | objects, strings, tables, buffers, GC, memory, threads |
+| `vm` | interpreter, metamethods, errors, hooks, debug info |
+| `vm/interp` | the parts of the interpreter, included by `vm/interp.c` |
+| `compile` | loader, bytecode reader and writer, the embedded compiler |
+| `ffi` | C types, conversions, calls, callbacks, libraries |
+| `ffi/abi` | one header per calling convention |
+| `text` | conversion of numbers, `string.format`, serialization |
+| `api` | the C API and `lauxlib` |
+| `lib` | the C parts of the standard library |
+| `cli` | the `luajit` program |
+| `host` | tools which run during the build |
+| `jit` | the Lua modules `jit.*` |
+
+A file has the name of its functions: `lj_ccall_*` is in `ffi/ccall.c`. The build puts
+everything it makes into `src/build`, except the programs, the libraries,
+`include/luajit.h` and `jit/vmdef.lua`.
+
 ## 5. VM
 
 ### 5.1 Bytecode: LuaJIT's, unchanged

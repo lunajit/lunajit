@@ -50,7 +50,7 @@ import time
 script_dir, candidate, oracle = sys.argv[1:4]
 candidate = os.path.realpath(candidate)
 oracle = os.path.realpath(oracle)
-headers = os.path.realpath(os.path.join(script_dir, "..", "..", "src"))
+headers = os.path.realpath(os.path.join(script_dir, "..", "..", "src", "include"))
 checksums_path = os.path.join(script_dir, "checksums.txt")
 cache_dir = "/tmp/lj-capi-cache"
 timeout = 120

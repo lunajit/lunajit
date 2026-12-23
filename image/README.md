@@ -1,9 +1,9 @@
 # Compressed bytecode images
 
 `luajit pack.lua in.bc out.img` packs a stripped bytecode dump. `lj_unpack()`
-in `src/lj_unpack.c` unpacks it; the format is described there. The caller stores the
+in `src/compile/unpack.c` unpacks it; the format is described there. The caller stores the
 size of the dump and supplies 65536 bytes of work memory (aligned to 2). The
-model in `pack.lua` and `src/lj_unpack.c` must stay identical. `fuzz.c` is the safety test.
+model in `pack.lua` and `src/compile/unpack.c` must stay identical. `fuzz.c` is the safety test.
 
 ## Alternatives
 

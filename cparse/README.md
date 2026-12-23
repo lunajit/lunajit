@@ -1,8 +1,8 @@
 # C declaration parser for the FFI
 
 `cparse.lua` parses the C declarations and types given to the FFI library. It runs
-on a private thread, see `../src/lj_private.c`, and reaches the C type table only
-through the primitives in `../src/lj_cparse.c`. `make privatebc` in `../src` embeds
+on a private thread, see `../src/compile/private.c`, and reaches the C type table only
+through the primitives in `../src/ffi/cparse.c`. `make privatebc` in `../src` embeds
 it as bytecode, `make checkbc` compares the committed bytecode with the source.
 
 The chunk creates one instance of the parser, which is the function

@@ -17,7 +17,7 @@ bin=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
 DIVERGES_MODDIR=$(mktemp -d "${TMPDIR:-/tmp}/diverges.XXXXXX")
 trap 'rm -rf "$DIVERGES_MODDIR"' EXIT HUP INT TERM
 export DIVERGES_MODDIR
-${CC:-cc} -shared -fPIC -O2 -I"$dir/../../src" -o "$DIVERGES_MODDIR/capi.so" "$dir/capi.c"
+${CC:-cc} -shared -fPIC -O2 -I"$dir/../../src/include" -o "$DIVERGES_MODDIR/capi.so" "$dir/capi.c"
 
 status=0
 for test in "$dir"/*.lua; do

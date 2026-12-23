@@ -1,4 +1,4 @@
--- C declaration parser for the FFI. A port of lj_cparse.c: functions keep the
+-- C declaration parser for the FFI. A port of LuaJIT's lj_cparse.c: functions keep the
 -- structure of their C counterparts, because type ids are given out in the order
 -- of the calls below.
 --
@@ -7,7 +7,7 @@
 -- Info and size words are signed 32 bit numbers, as bit.* returns them, so
 -- the size of an incomplete type is -1. An id is an index into the C type table, 0 is none.
 
--- Private copies of the libraries, the primitives in lj_cparse.c, and what depends
+-- Private copies of the libraries, the primitives in src/ffi/cparse.c, and what depends
 -- on the target. There are no other globals. Running this chunk creates one
 -- instance of the parser.
 local base, string, bit, throw, get, set, setsib, nameof, new, intern, setname, lookup, typeinfo, getfield, repr, typeparam,

@@ -12,7 +12,7 @@ fi
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 NEXT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
-SRC_DIR="$NEXT_DIR/src"
+INCLUDE_DIR="$NEXT_DIR/src/include"
 ORACLE="$SCRIPT_DIR/../oracle-nojit/src/luajit"
 CANDIDATE=$1
 
@@ -34,8 +34,8 @@ trap cleanup EXIT HUP INT TERM
 CC=${CC:-gcc}
 CXX=${CXX:-g++}
 
-"$CC" -shared -fPIC -O2 -I"$SRC_DIR" -o "$WORK/cmod.so" "$SCRIPT_DIR/cmod.c"
-"$CXX" -shared -fPIC -O2 -I"$SRC_DIR" -o "$WORK/cxxmod.so" "$SCRIPT_DIR/cxxmod.cc"
+"$CC" -shared -fPIC -O2 -I"$INCLUDE_DIR" -o "$WORK/cmod.so" "$SCRIPT_DIR/cmod.c"
+"$CXX" -shared -fPIC -O2 -I"$INCLUDE_DIR" -o "$WORK/cxxmod.so" "$SCRIPT_DIR/cxxmod.cc"
 "$CC" -shared -fPIC -O2 -funwind-tables -o "$WORK/cblib.so" "$SCRIPT_DIR/cblib.c"
 "$CXX" -shared -fPIC -O2 -o "$WORK/cblibxx.so" "$SCRIPT_DIR/cblib.cc"
 

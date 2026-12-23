@@ -1,4 +1,4 @@
--- Build the compiler: luajit build.lua [output file, default ../src/lj_compile_bc.h]
+-- Build the compiler: luajit build.lua [output file, default ../src/compile/compile_bc.h]
 --
 -- compiler.lua names opcodes BC_* and expression kinds V_*. They are replaced
 -- by numbers here, so that using one costs no table or upvalue access. The text
@@ -37,4 +37,4 @@ end
 local text = embed.read(dir .. "/compiler.lua"):gsub("%f[%w_]([BV]C?_[A-Z0-9]+)%f[^%w_]", function(name)
   return tostring(value[name] or error("unknown name " .. name))
 end)
-embed.write(arg[1] or dir .. "/../src/lj_compile_bc.h", "lj_compile_bc", "compiler", text)
+embed.write(arg[1] or dir .. "/../src/compile/compile_bc.h", "lj_compile_bc", "compiler", text)

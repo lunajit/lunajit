@@ -1,0 +1,27 @@
+# C style: tabs, attached braces, 100 columns.
+BasedOnStyle: LLVM
+ColumnLimit: 100
+IndentWidth: 4
+TabWidth: 4
+UseTab: AlignWithSpaces
+ContinuationIndentWidth: 4
+AlignAfterOpenBracket: DontAlign
+AlignConsecutiveMacros: Consecutive
+AlignEscapedNewlines: DontAlign
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortFunctionsOnASingleLine: All
+BreakBeforeBraces: Attach
+IncludeBlocks: Preserve
+InsertNewlineAtEOF: true
+PointerAlignment: Right
+SortIncludes: CaseSensitive
+PenaltyReturnTypeOnItsOwnLine: 1000
+AttributeMacros: [LJ_AINLINE, LJ_NOINLINE, LJ_NORET, LJ_CONSTF, VM_COLD]
+StatementMacros:
+  - ERRDEF
+  - LJLIB_ASM_
+  - LJLIB_LUA
+  - LJLIB_NOREG
+  - LJLIB_NOREGUV
+  - LJLIB_PUSH
+  - LJLIB_SET

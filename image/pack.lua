@@ -1,7 +1,7 @@
--- Compress a stripped bytecode dump for lj_unpack.c, which describes the format:
+-- Compress a stripped bytecode dump for src/compile/unpack.c, which describes the format:
 --   luajit pack.lua in.bc out.img
 -- or as a module: dofile("pack.lua")(dump) returns the image. The caller has to
--- store the size of the dump. The model must match lj_unpack.c exactly.
+-- store the size of the dump. The model must match src/compile/unpack.c exactly.
 local bit = require("bit")
 local band, bor, bxor, tobit = bit.band, bit.bor, bit.bxor, bit.tobit
 local lshift, rshift, arshift = bit.lshift, bit.rshift, bit.arshift

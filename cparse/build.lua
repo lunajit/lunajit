@@ -1,6 +1,6 @@
--- Build the parser: luajit build.lua [output file, default ../src/lj_cparse_bc.h]
+-- Build the parser: luajit build.lua [output file, default ../src/ffi/cparse_bc.h]
 --
--- cparse.lua names the constants of lj_ctype.h. They are replaced by numbers here,
+-- cparse.lua names the constants of src/ffi/ctype.h. They are replaced by numbers here,
 -- so that using one costs no table or upvalue access. The text keeps its line
 -- numbers.
 --
@@ -47,4 +47,4 @@ end)
 text = text:gsub("bnot(%([%d+ -]+%))", function(e)  -- LuaJIT does not fold bnot().
   return "(" .. bit.bnot(loadstring("return " .. e)()) .. ")"
 end)
-embed.write(arg[1] or dir .. "/../src/lj_cparse_bc.h", "lj_cparse_bc", "cparse", text)
+embed.write(arg[1] or dir .. "/../src/ffi/cparse_bc.h", "lj_cparse_bc", "cparse", text)

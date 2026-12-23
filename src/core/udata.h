@@ -1,0 +1,12 @@
+// Userdata handling.
+// Derived from LuaJIT, Copyright (C) 2005-2026 Mike Pall. See COPYRIGHT.
+
+#pragma once
+
+#include "core/obj.h"
+
+LJ_FUNC GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env);
+LJ_FUNC void lj_udata_free(global_State *g, GCudata *ud);
+#if LJ_64
+LJ_FUNC void *lj_lightud_intern(lua_State *L, void *p);
+#endif

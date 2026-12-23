@@ -23,7 +23,7 @@ LF="-sSTACK_SIZE=1048576 -sALLOW_MEMORY_GROWTH -sALLOW_TABLE_GROWTH -sENVIRONMEN
 libc=$($CC -print-file-name=libc.a 2>/dev/null || :)
 [ -f "$libc" ] || libc=$(em-config CACHE)/sysroot/lib/wasm32-emscripten/libc.a
 
-compile() { $CC $CF -I"$src" -w -c "$1" -o "$2"; }
+compile() { $CC $CF -I"$src" -I"$src/include" -w -c "$1" -o "$2"; }
 # link <name> <libs for ffigen> <ffigen arguments> <linker arguments>
 link() {
   "$bin" "$here/../../tools/ffigen.lua" -o "$work/$1.syms.c" $2 --lib "c=$libc" $3 2>"$work/$1.gen" ||
@@ -44,8 +44,8 @@ modes() {  # name script expected
   check "$1, thunks only" "$3" env FFI_MODE=thunk $JS "$work/$1-b.js" "$2"
 }
 build() {  # name script objects
-  link "$1-m" "--lib test=$3" "--no-thunks $2" "$src/luajit.o $3 -sEXIT_RUNTIME"
-  link "$1-t" "--lib test=$3" "$2" "$src/luajit.o $3 -sEXIT_RUNTIME"
+  link "$1-m" "--lib test=$3" "--no-thunks $2" "$src/build/cli/luajit.o $3 -sEXIT_RUNTIME"
+  link "$1-t" "--lib test=$3" "$2" "$src/build/cli/luajit.o $3 -sEXIT_RUNTIME"
   cat "$here/block.js" "$work/$1-t.js" >"$work/$1-b.js"
   sed -i "s/$1-b\.wasm/$1-t.wasm/g" "$work/$1-b.js"
 }
@@ -94,7 +94,7 @@ else echo "suspend with JSPI: skipped, not supported by the engine"; fi
 
 # A Lua error runs the destructors of C++ frames. catch (...) doesn't stop it.
 $CC $CF -fwasm-exceptions -c "$here/cxx.cpp" -o "$work/cxx.o"
-link cxx "--lib test=$work/cxx.o" "$here/cxx.lua" "$src/luajit.o $work/cxx.o -fwasm-exceptions -lc++ -lc++abi -sEXIT_RUNTIME"
+link cxx "--lib test=$work/cxx.o" "$here/cxx.lua" "$src/build/cli/luajit.o $work/cxx.o -fwasm-exceptions -lc++ -lc++abi -sEXIT_RUNTIME"
 check "error through a C++ frame" "cxx: ok" $JS "$work/cxx.js" "$here/cxx.lua"
 
 if [ "$fail" = 0 ]; then rm -rf "$work"; else echo "kept: $work"; fi

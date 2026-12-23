@@ -8,7 +8,7 @@
 CC = cc
 AR = ar rcs
 CFLAGS = -O2 -fPIC
-CPPFLAGS = -I../src
+CPPFLAGS = -I../src/include
 
 LDE_A = liblde.a
 STUB_A = liblde_stub.a
