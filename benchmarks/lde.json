@@ -1,7 +1,0 @@
-{
-	"name": "bench",
-	"version": "0.1.0",
-	"scripts": {
-		"list": "lde run -- --list"
-	}
-}

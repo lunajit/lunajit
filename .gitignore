@@ -1,7 +1,7 @@
-target
-Cargo.lock
-/lde.lock
-*.o
-.s*/
-.lye
-benchmarks/web/data
+*.[oa]
+*.so
+*.dll
+*.exe
+__pycache__/
+/.scratch/
+/.lye/

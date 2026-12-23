@@ -1,8 +1,7 @@
-# lj plan: a small, portable, self-hosted LuaJIT
+# lj (lunajit) plan: a small, portable, self-hosted LuaJIT
 
-This replaces the previous plan and design completely. Nothing of the current
-`vm/`, `src/compiler`, `src/stdlib` or `src/trace` is carried over. The
-benchmark harness (`benchmarks/`) and the Lua test cases stay as a corpus.
+"Old lj" below means the first VM in this repository. It was removed after commit
+064ab12, and nothing of it is used here.
 
 Scope: a complete interpreter and a self-hosted compiler. No JIT yet, but no
 decision here may block one.
@@ -83,7 +82,8 @@ Only these. Each needs a test marked `diverges`.
 | 1 | 3.0 syntax extensions | LuaJIT #1475, decided |
 | 2 | Pointer, integer and vector cdata are table keys by value | LuaJIT #1475 comment by Mike Pall |
 | 3 | Scalar number cdata is accepted wherever a number is expected | ours; no upstream statement found |
-| 4 | cdata stores no size unless the type cannot tell it | mostly true in 2.1 already |
+| 4 | `jit.on()` does nothing in a build without a JIT, instead of raising an error | ours |
+| 5 | cdata stores no size unless the type cannot tell it | mostly true in 2.1 already |
 
 Details:
 
@@ -104,7 +104,7 @@ Details:
   an error in these places (`string.rep("a", 3LL)`), so no working program
   changes. A 64-bit value a double cannot represent exactly raises an error
   instead of losing precision. `type()` still returns `"cdata"`.
-- **4.** 2.1 stores a length only for VLA/VLS and over-aligned objects. The
+- **5.** 2.1 stores a length only for VLA/VLS and over-aligned objects. The
   length of a VLA stays, because `ffi.sizeof(vla)`, `ffi.fill` and `ffi.copy`
   callers depend on it. Fixed-size objects never store one.
 
@@ -418,7 +418,7 @@ misses it stays in C.
 
 **Done**, except for `math.deg` and `math.rad`, which still do 64-bit arithmetic.
 
-Syntax extensions, then §3 items 2 to 4.
+Syntax extensions, then §3 items 2 to 5.
 **Gate:** `diverges` tests pass; every other test is unchanged.
 
 ### Phase 7: size and release
@@ -428,8 +428,8 @@ is 192 KB with gcc and 213 KB with clang, so the 100 KB budget for a minimal bui
 is not realistic either: compiler and FFI are only a third of the size.
 
 `lde` built with lj works (scratch copy, Linux x86-64): beat 696 of 697 tests, `beat-ui`,
-`treble`, `texter`, `hood`, `json` and `lye` all pass. The one failure calls
-`jit.on()`, which LuaJIT refuses in builds without a JIT. 7 Vulkan tests of
+`treble`, `texter`, `hood`, `json` and `lye` all pass. The one failure called
+`jit.on()`, which raised an error then. 7 Vulkan tests of
 wonderland fail with stock LuaJIT, too. Without a JIT the `lye` suites take 4 to 10
 times as long, and `lde --version` takes 3.1 ms instead of 0.7 ms.
 
@@ -438,8 +438,6 @@ Trim to §8, lazy images, startup target, `lde` integration.
 place of LuaJIT.
 
 The JIT gets its own plan after phase 7.
-
-New code lives in `next/` until phase 7, when it replaces the old tree.
 
 ## 10. Testing
 

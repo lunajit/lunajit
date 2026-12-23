@@ -1,116 +1,78 @@
 # lj
 
-A Lua VM: a small C interpreter with the compiler and the standard library
-written in Lua and running on the VM itself.
+lj (lunajit) is a small, portable Lua VM which runs LuaJIT 2.1 programs. It is
+made from LuaJIT's sources, with these differences:
 
-The tree is mid-rewrite. `PLAN.md` is the plan that drives it.
+- The interpreter is C, without any assembly. It is about as fast as
+  `luajit -joff`.
+- The compiler and the FFI's C declaration parser are written in Lua and run on
+  the VM itself.
+- FFI calls and callbacks need no code generation. They also work on WebAssembly.
+- There is no JIT compiler yet. `jit.status()` returns `false`, and `jit.on()`
+  does nothing.
 
-## Shape of the thing
+The bytecode format, the `ffi` and `debug` libraries and the Lua/C API are those of
+LuaJIT 2.1. The program is still called `luajit`, and `jit.version` starts with
+`LuaJIT 2.1`, because programs check for it.
 
-| part | what it is |
+## Differences in behavior
+
+| Change | Example |
 |---|---|
-| `vm/` | the C interpreter: NaN-boxed values, a computed-goto dispatch loop, an arena allocator with a mark-and-sweep collector |
-| `src/compiler/` | the compiler, in Lua: lexer, parser, code generator, bytecode serializer |
-| `src/stdlib/` | the standard library, in Lua: strings (with full pattern matching), tables, math, io, os, bit, buffer, package |
+| Syntax of LuaJIT 3.0 | `continue`, `const`, `a?.b`, `a ?? b`, `a += 1`, `7 // 2`, `...name` |
+| 64-bit integers, pointers and vectors are table keys by value | `t[5LL]` and `t[5]` are the same |
+| Number cdata works wherever a number does | `string.rep("a", 3LL)` |
 
-The compiler and the standard library are written in Lua and run on the VM
-itself. C provides only the primitives Lua cannot express. There is no Lua C
-API: C libraries bind through the FFI.
+`tests/diverges` has a test for each of them, and `PLAN.md` the details.
 
-## The rules
+## Build
 
-- **Simple interpreter.** The dispatch loop stays small. The tracing JIT
-  arrives in a later phase; see `PLAN.md` for the plan that drives it.
-- **Self-hosted.** The standard library and the compiler are Lua.
-- **Modular.** GC is the one part allowed to be intricate, because
-  performance depends on it; the allocator and the mark/sweep pass live in
-  `vm/gc.c`/`vm/gc_mark.c` and nothing else does its job.
-- **No debug library.** Keeping the VM internals simple is worth more.
+    make -C src CC=clang
 
-## Build and test
+This needs GNU make and a C compiler. Use clang 19 or later for the best speed: other
+compilers get a slower dispatch loop.
 
-```sh
-just build       # compiles the Lua images with lde, then the C interpreter
-just bootstrap   # compiles the images with plain LuaJIT (run `lde sync` first)
-just test        # the whole suite
-just bench       # fine-grained suite; writes JSON + the static site
-just bench-quick # tagged smoke subset
-just bench-serve # preview benchmarks/web on localhost:8790
-```
+| Goal | Command |
+|---|---|
+| Smallest build | `make -C src amalg CC=gcc CCOPT="-Os -fomit-frame-pointer"` |
+| No FFI | add `XCFLAGS=-DLUAJIT_DISABLE_FFI` |
+| Windows x64, from Linux | `make -C src HOST_CC=clang CC=clang CROSS=x86_64-w64-mingw32- TARGET_SYS=Windows` |
 
-Run a program:
+## Status
 
-```sh
-vm/target/lj program.lua
-vm/target/lj program.ljbc
-```
+| Platform | Tested |
+|---|---|
+| Linux x86-64 | yes |
+| Linux ARM64 | with qemu only |
+| Windows x64 | with wine only |
+| WebAssembly | Node.js, Chromium and Firefox |
+| macOS, iOS, Android | no |
 
-Compiler commands run through `lde`:
+## Tests
 
-```sh
-lde run -- compile file.lua   # write file.ljbc
-lde run -- dis file.lua       # show the bytecode
-```
+The tests compare with a LuaJIT without JIT, whose sources are in
+`tests/oracle-nojit`. Build it once:
 
-## Language
+    make -C tests/oracle-nojit/src XCFLAGS=-DLUAJIT_DISABLE_JIT
 
-lj is Lua 5.1 with a few additions. Each is a compile-time rewrite or a new
-opcode; no existing program changes meaning.
+| Command | What it does |
+|---|---|
+| `tests/run.sh src/luajit` | LuaJIT's, PUC-Rio's and lua-Harness test suites |
+| `tests/diverges/run.sh src/luajit` | the intended differences |
+| `tests/unwind/run.sh src/luajit` | errors through C and C++, callbacks, hooks, GC |
+| `tests/capi/run.sh src/luajit` | lua-cjson, LPeg and LuaSocket. Downloads them |
+| `tests/ffifuzz/run.sh src/luajit` | random C function signatures |
+| `tests/fuzz/run.sh` | random programs |
+| `tests/builds.sh` | builds and checks all configurations |
 
-**Type annotations are documentation.** `local x: number = 5`,
-`local f: number[]`, `local t: table<number, foo[]>` and
-`local function f(a: number)` all parse, and the compiler records the text of
-the type without a single line of code reading it. Nothing is checked and
-nothing is enforced.
+## Change the compiler or the C declaration parser
 
-**A call can take a table constructor or a string directly**, as in Lua:
-`print { 1, 2 }`, `require "foo"`.
+Their sources are in `compiler` and `cparse`. The repository has their bytecode, too, so
+that a build needs no Lua. After a change:
 
-**Decorators** wrap a function declaration:
+    make -C src privatebc   # writes the bytecode
+    make -C src checkbc     # checks that it matches the source
 
-```lua
-@memoize
-local function fib(n) ... end
-```
+## License
 
-is `local fib = memoize(function(n) ... end)`, and the decorated name is not
-in scope inside its own body.
-
-**A struct constructor takes its record in place.** `Point { x = 1, y = 2 }`
-compiles to one `NEWREC` instead of building a table for the ctype's
-`__call` to read back, so no table is allocated — the fields are written
-straight into the struct. A callee that is not a struct ctype still gets the
-table it always did.
-
-## FFI
-
-```lua
-local ffi = require("ffi")
-local libc = ffi.lib("c", {
-    strlen = ffi.fn({ ffi.str }, ffi.u64),
-    puts   = ffi.fn({ ffi.str }, ffi.i32),
-})
-libc.puts("hello")
-
-local Point = ffi.struct({ { "x", ffi.f64 }, { "y", ffi.f64 } })
-local p = Point({ x = 1, y = 2 })
-```
-
-Types are values: `ffi.u64`, `ffi.i32`, `ffi.f64`, `ffi.ptr`, `ffi.void` and
-friends are the ctype objects, usable anywhere a type is expected.
-`ffi.fn(args, ret)` makes a function-pointer type, so machine-code addresses
-are callable. Signatures are parsed once at bind time, so calls do no parsing.
-
-With the default `LJ_FFI_COMPAT` build, LuaJIT's declaration API is available
-too: `ffi.cdef`, `ffi.new`, `ffi.typeof`, `ffi.cast`, `ffi.sizeof`,
-`ffi.alignof`, `ffi.offsetof`, `ffi.istype`, `ffi.load` and `ffi.C` alias the
-`ffi.compat` front-end over the same VM ctypes/cdata. The low-level API remains
-the primitive surface; `LJ_FFI_COMPAT=0` builds a VM without the parser and
-those aliases. Callbacks, varargs, bitfields, packing and data symbols are not
-implemented yet.
-
-## Startup
-
-The standard library and compiler images are embedded in the binary as C
-arrays and read directly. A program that loads `.ljbc` never touches the
-compiler. `LJ_STARTUP=1` prints every phase to stderr.
+MIT, like LuaJIT. See `COPYRIGHT`.
