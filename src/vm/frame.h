@@ -17,7 +17,7 @@ typedef void *CFrameJmpBuf[5];
 // Without a frame longjmp() doesn't unwind the C stack.
 #include <setjmp.h>
 typedef jmp_buf CFrameJmpBuf;
-#define cframe_setjmp(buf)  (_setjmp((buf)) || (((_JUMP_BUFFER *)(buf))->Frame = 0, 0))
+#define cframe_setjmp(buf)  (setjmp((buf)) || (((_JUMP_BUFFER *)(buf))->Frame = 0, 0))
 #define cframe_longjmp(buf) longjmp((buf), 1)
 #else
 #include <setjmp.h>

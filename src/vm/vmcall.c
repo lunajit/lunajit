@@ -54,7 +54,11 @@ static LJ_AINLINE void vm_leave(CFrame **cfp) { cframe_leave(*cfp); }
 // The size of the C stack is set by the executable and may be small. So check
 // what's left, too. The TEB holds the lowest address of the stack of a thread.
 #include <intrin.h>
+#if LJ_TARGET_ARM64
+#define vm_cstack_left(cf) ((uintptr_t)(cf) - *(uintptr_t *)((char *)NtCurrentTeb() + 0x1478))
+#else
 #define vm_cstack_left(cf) ((uintptr_t)(cf) - (uintptr_t)__readgsqword(0x1478))
+#endif
 #define VM_CSTACK_MIN      (128 * 1024) // Raise an error.
 #define VM_CSTACK_MINERR   (48 * 1024)  // Ditto, while handling it.
 #else
