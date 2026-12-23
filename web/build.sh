@@ -58,11 +58,11 @@ if [ ! -e "$work/app/webgpu.lua" ] && xargs -d '\n' grep -qE "require *\(?[\"']w
   emcc -E -P -nostdinc -I"$work/inc" -DWGPU_SKIP_PROCS "$h" -o "$work/webgpu.i"
   set --; [ "$used" ] && while read -r f; do set -- "$@" "$f"; done <"$work/files"
   $lj "$tool/genwebgpu.lua" "$work/webgpu.i" "$h" "$work/app/webgpu.lua" "$@"
-  port=--use-port=$EM_PORT js="--js webgpu"
+  port=--use-port=$EM_PORT js="--js webgpu=wgpu"
 fi
 
 # C libraries, the host and the symbol table.
-emcc $CF -Wall -I"$vm" -I"$tool" -c "$tool/web.c" -o "$work/web.o"
+emcc $CF -Wall -I"$vm" -I"$vm/include" -I"$tool" -c "$tool/web.c" -o "$work/web.o"
 args="--lib web=$work/web.o" link=
 for l in $libs; do
   name=${l%%=*} file=${l#*=}
@@ -75,16 +75,17 @@ if [ "$port" ]; then
   em++ $CF "$port:opt_level=2" "$work/t.cpp" -o "$work/t.js"
   args="$args --lib webgpu=$(ls -t "$(em-config CACHE)"/sysroot/lib/wasm32-emscripten/libemdawnwebgpu-*-O2.a | head -n 1)"
 fi
-libc=$(em-config CACHE)/sysroot/lib/wasm32-emscripten/libc.a
+libc=$(em-config CACHE)/sysroot/lib/wasm32-emscripten
+libc=$libc/libc.a,$libc/libdlmalloc.a
 find "$work/app" -name '*.lua' >"$work/files"
 set --; while read -r f; do set -- "$@" "$f"; done <"$work/files"
 $lj "$vm/../tools/ffigen.lua" -o "$work/syms.c" --no-thunks $used $args --lib "c=$libc" $js "$@"
-emcc $CF -fno-builtin -I"$vm" -c "$work/syms.c" -o "$work/syms.o"
+emcc $CF -fno-builtin -I"$vm" -I"$vm/include" -c "$work/syms.c" -o "$work/syms.o"
 
 em++ $CF "$work/web.o" "$work/syms.o" $link "$vm/libluajit.a" -o "$out/app.js" \
   ${port:+$port:opt_level=2} --js-library "$tool/library_web.js" --pre-js "$tool/pre.js" \
   -sENVIRONMENT=web -sSTACK_SIZE=1048576 -sALLOW_MEMORY_GROWTH -sALLOW_TABLE_GROWTH \
-  --closure 1 -sFORCE_FILESYSTEM -sINCOMING_MODULE_JS_API=canvas,preRun,onAbort ${WEB_LDFLAGS:-}
+  --closure 1 -sFORCE_FILESYSTEM -lidbfs.js -sINCOMING_MODULE_JS_API=canvas,preRun,onAbort ${WEB_LDFLAGS:-}
 
 # The bundle: a tar file in a fixed order.
 (cd "$work/app" && find . -type f ! -path '*/.*' | sed 's/^..//' | LC_ALL=C sort >"$work/files" &&

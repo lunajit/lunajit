@@ -1,6 +1,15 @@
 // Load the bundle, a tar file with or without gzip, into the file system.
 Module['canvas'] = document.getElementById('canvas');
 Module['preRun'] = () => {
+  // The files of the user. They are read from IndexedDB before the program starts and written back
+  // after every change. A private window may not have it: then they last as long as the page.
+  addRunDependency('data');
+  FS.mkdir('/data');
+  FS.mount(IDBFS, { autoPersist: true }, '/data');
+  FS.syncfs(true, (e) => {
+    if (e) { console.warn('files in /data are not kept: ' + e); FS.unmount('/data'); }
+    removeRunDependency('data');
+  });
   addRunDependency('bundle');
   (async () => {
     var r = await fetch('app.bundle', { credentials: 'same-origin' });

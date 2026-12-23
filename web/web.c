@@ -27,6 +27,9 @@ extern void web_js_lock(int on);
 extern void web_js_copy(const char *text);
 extern char *web_js_pasted(void);
 
+/* Lua modules written in C, from the symbol table of the app. */
+__attribute__((weak)) const luaL_Reg web_modules[] = { { 0, 0 } };
+
 /* The program is the only one in this instance of the module. */
 static struct {
   lua_State *L;		/* Main thread. Never runs Lua code of the app. */
@@ -168,6 +171,8 @@ static int web_load(lua_State *L)
   lua_setfield(L, -2, "path");
   lua_pushliteral(L, "");
   lua_setfield(L, -2, "cpath");
+  lua_getfield(L, -1, "preload");
+  luaL_register(L, NULL, web_modules);
   lua_getglobal(L, "require");
   lua_pushliteral(L, "web");
   lua_call(L, 1, 0);  /* This remembers the coroutine. */
@@ -178,7 +183,7 @@ static int web_load(lua_State *L)
 int main(void)
 {
   lua_State *L = web.L = luaL_newstate();
-  if (!L || chdir("/app")) return 1;
+  if (!L || chdir("/app") || setenv("HOME", "/data", 1)) return 1;
   lua_atpanic(L, web_panic);
   luaL_openlibs(L);
   web.co = lua_newthread(L);

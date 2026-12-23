@@ -2,7 +2,8 @@
 -- Must run on lj for wasm32 (the C types have the layout of the target):
 --   node luajit ffigen.lua -o out.c [options] app.lua ...
 --     --lib name=file.a|file.o[,file...]  static library, name for ffi.load()
---     --js name        functions of a JS library; signatures from the cdefs
+--     --js name[=prefix]  functions of a JS library whose names start with
+--                      prefix; signatures from the cdefs
 --     --cdef file.h    more declarations
 --     --all            all exported symbols, not only the declared ones
 --     --common file    also add the signatures listed in the file
@@ -10,9 +11,11 @@
 --     --no-thunks      only the symbol table
 --     --no-thunks-app  only thunks for the signatures from --common
 --     --used           only symbols whose name occurs in an app file
+--     --list file      also write "library name signature" of each symbol; --all
+--                      then includes hidden ones, as those of the C library are
 local ffi, bit = require("ffi"), require("bit")
 
-local out, libs, apps, cdefs = nil, {}, {}, {}
+local out, listname, libs, apps, cdefs = nil, nil, {}, {}, {}
 local all, thunks, appsigs, used, ncb, common = false, true, true, false, 4, nil
 local function die(...) io.stderr:write("ffigen: ", string.format(...), "\n") os.exit(1) end
 local function warn(...) io.stderr:write("ffigen: warning: ", string.format(...), "\n") end
@@ -29,7 +32,9 @@ do
     elseif a == "--lib" then
       local name, files = nxt():match("^([^=]+)=(.+)$")
       libs[#libs+1] = { name = name, files = files }
-    elseif a == "--js" then libs[#libs+1] = { name = nxt(), js = true }
+    elseif a == "--js" then
+      local name, prefix = nxt():match("^([^=]+)=?(.*)$")
+      libs[#libs+1] = { name = name, js = prefix }
     elseif a == "--cdef" then cdefs[#cdefs+1] = nxt()
     elseif a == "--all" then all = true
     elseif a == "--common" then common = nxt()
@@ -37,6 +42,7 @@ do
     elseif a == "--no-thunks" then thunks = false
     elseif a == "--no-thunks-app" then appsigs = false
     elseif a == "--used" then used = true
+    elseif a == "--list" then listname = nxt()
     else apps[#apps+1] = a end
     i = i + 1
   end
@@ -193,7 +199,8 @@ for i in ipairs(apps) do
   end
 end
 
-local declared, callsig, cbsig = {}, {}, {}
+-- alias: the names which programs use for a symbol.
+local declared, alias, callsig, cbsig = {}, {}, {}, {}
 do
   local id = first
   while true do
@@ -207,6 +214,8 @@ do
         if a and bit.rshift(a.info, 28) == 8 and
            bit.band(bit.rshift(a.info, 16), 255) == 4 then sym = a.name end
         declared[sym] = t.sig or "?"
+        alias[sym] = alias[sym] or {}
+        table.insert(alias[sym], t.name)
       elseif t.sig then
         callsig[t.sig] = true
         cbsig[t.sig] = true
@@ -226,7 +235,11 @@ if used then  -- Names outside of the declarations.
     end)
     for name in src:gmatch("[%a_][%w_]*") do names[name] = true end
   end
-  for name in pairs(declared) do if not names[name] then declared[name] = nil end end
+  for sym in pairs(declared) do
+    local isused = names[sym]
+    for _, name in ipairs(alias[sym] or {}) do isused = isused or names[name] end
+    if not isused then declared[sym] = nil end
+  end
 end
 
 local found = {}
@@ -236,12 +249,12 @@ for _, lib in ipairs(libs) do
     for name, sig in pairs(declared) do
       local other = found[name]
       for _, l in ipairs(libs) do other = other or l.syms[name] end
-      if not other and sig ~= "data" then list[#list+1] = { name = name, sig = sig } end
+      if not other and sig ~= "data" and name:sub(1, #lib.js) == lib.js then list[#list+1] = { name = name, sig = sig } end
     end
   else
     for name, s in pairs(lib.syms) do
       local d = declared[name]
-      if not found[name] and (d or (all and not s.hidden)) and name ~= "main" and
+      if not found[name] and (d or (all and (not s.hidden or (listname and not name:find("^_"))))) and name ~= "main" and
          s.sig and not s.sig:find("?", 1, true) and name:find("^[%a_][%w_]*$") then
         list[#list+1] = { name = name, sig = s.sig }
         if d and d ~= s.sig then
@@ -257,8 +270,11 @@ for _, lib in ipairs(libs) do
   table.sort(list, function(a, b) return a.name < b.name end)
   lib.list = list
 end
-for name in pairs(declared) do
-  if not found[name] then warn("%s is declared, but not in any library", name) end
+do  -- Normal for functions of other platforms.
+  local missing = {}
+  for name in pairs(declared) do if not found[name] then missing[#missing+1] = name end end
+  table.sort(missing)
+  if missing[1] then warn("declared, but not in any library: %s", table.concat(missing, " ")) end
 end
 if not appsigs then callsig, cbsig = {}, {} end
 if common then
@@ -266,6 +282,14 @@ if common then
 end
 
 -- Output ------------------------------------------------------------------------
+
+if listname then
+  local fp = assert(io.open(listname, "w"))
+  for _, lib in ipairs(libs) do
+    for _, s in ipairs(lib.list) do fp:write(lib.name, " ", s.name, " ", s.sig, "\n") end
+  end
+  fp:close()
+end
 
 local o = {}
 local function put(...) o[#o+1] = string.format(...) end
@@ -292,7 +316,7 @@ local function sorted(t)
 end
 
 put("/* Generated by ffigen.lua. Compile with -fno-builtin. */")
-put('#include "lj_ccall_wasm.h"\n')
+put('#include "ffi/ccall_wasm.h"\n')
 put("#pragma clang diagnostic ignored \"-Wincompatible-library-redeclaration\"\n")
 
 -- Symbols. The declarations only need the right wasm signature.

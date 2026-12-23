@@ -1,0 +1,41 @@
+name: Web release
+
+# Publishes libluajit-web-wasm32.tar.gz, which `lde compile --target web` downloads.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  EMSDK_VERSION: 7.0.5
+  DAWN_VERSION: v20261105.214757
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Emscripten
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk install "$EMSDK_VERSION"
+          ./emsdk activate "$EMSDK_VERSION"
+          curl -fL -o dawn.zip "https://github.com/google/dawn/releases/download/$DAWN_VERSION/emdawnwebgpu_pkg-$DAWN_VERSION.zip"
+          unzip -q dawn.zip
+
+      - name: Build
+        run: |
+          . "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          export EM_PORT="$RUNNER_TEMP/emsdk/emdawnwebgpu_pkg/emdawnwebgpu.port.py"
+          make -C src -j"$(nproc)" HOST_CC=clang CC=emcc
+          sh web/dist.sh --vm "$PWD/src" libluajit-web-wasm32
+          tar -czf libluajit-web-wasm32.tar.gz libluajit-web-wasm32
+
+      - name: Publish to latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          files: libluajit-web-wasm32.tar.gz

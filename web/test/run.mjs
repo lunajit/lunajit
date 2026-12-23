@@ -94,6 +94,16 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     }
     await p.context().close();
   }
+  // Files in /data are there after the page was loaded again.
+  {
+    const p = await start('persist'), end = () => until(() => p.log.at(-1)?.endsWith('end')); await end(); await sleep(500);
+    compare(kind, 'files are written', p.out(), '/data/some\t0\nend');
+    for (const [name, want] of [['files are kept', '"kept\\0xxx"\ttrue\tnil\t/data/some/file: No such file or directory\tN\nend'], ['renamed files are kept', 'renamed\nend']]) {
+      p.log.length = 0; await p.reload(); await end(); await sleep(500); compare(kind, name, p.out(), want);
+    }
+    if (await p.err()) console.log(await p.err());
+    await p.context().close();
+  }
   {
     const p = await start('audio'); await sleep(300); await p.mouse.click(50, 50);
     try { await until(() => p.evaluate(() => window.peak > 0.05), 4000); } catch {}

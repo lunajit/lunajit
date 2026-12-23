@@ -111,6 +111,23 @@ function modes.input()
   end
 end
 
+-- Run twice: the page is loaded again in between.
+function modes.persist()
+  local dir = os.getenv("HOME") .. "/some"
+  local fp = io.open(dir .. "/file")
+  if fp then
+    print(("%q"):format(fp:read("*a")), os.rename(dir .. "/file", dir .. "/other"), io.open(dir .. "/file"))
+  elseif io.open(dir .. "/other") then
+    print("renamed")
+  else
+    ffi.cdef("int mkdir(const char *, unsigned);")
+    print(dir, C.mkdir(dir, 511))
+    fp = io.open(dir .. "/file", "wb")
+    fp:write("kept\0", ("x"):rep(3))
+    fp:close()
+  end
+end
+
 function modes.audio()
   local audio = require("audio")
   while running do
