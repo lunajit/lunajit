@@ -103,7 +103,12 @@ jobs:
 
       - name: Try the binary
         if: matrix.run
-        run: src/luajit -e 'print(jit.version, jit.os, jit.arch) assert(require("ffi").C.abs(-3) == 3)'
+        run: |
+          src/luajit -e '
+            local ffi = require("ffi")
+            ffi.cdef("int abs(int);")
+            assert(ffi.C.abs(-3) == 3)
+            print(jit.version, jit.os, jit.arch)'
 
       - name: Test
         if: matrix.test

@@ -18,6 +18,8 @@
 #      absolute path of the oracle are both replaced with <LUAJIT>.
 #   3. Timings: decimal/integer numbers followed by a time unit
 #      (seconds/sec/s/milliseconds/msec/ms/us/µs/ns) are replaced with <TIME>.
+#   4. Build number: the time of the commit at the end of the version. The two
+#      programs are built from different commits.
 #
 # No other normalisation is applied (in particular dates, temp file names,
 # locale strings and exit codes are compared literally).
@@ -115,6 +117,7 @@ def normalize(text, bin_paths):
         text = text.replace(p, "<LUAJIT>")
     text = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", text)
     text = TIMING_RE.sub("<TIME>", text)
+    text = re.sub(r"LuaJIT 2\.1\.(\d+|ROLLING)", "LuaJIT 2.1.<BUILD>", text)
     return text
 
 
