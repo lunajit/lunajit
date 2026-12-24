@@ -16,14 +16,35 @@ addToLibrary({
     document.body.append(e);
   },
 
+  // The program has ended.
+  $webDone__deps: ['$webDead', 'fflush', '$FS'],
+  $webDone: () => {
+    if (webDead) return;
+    // The last line may not have an end.
+    _fflush(0);
+    for (var i of [1, 2]) try { FS.streams[i].stream_ops.fsync(FS.streams[i]); } catch (_) {}
+    if (!webLines?.length) return;
+    var e = document.createElement('pre');
+    e.id = 'output';
+    e.textContent = webLines.join('\n');
+    e.style.cssText = 'position:fixed;inset:0;margin:0;padding:1.5em;overflow:auto;' +
+      'white-space:pre-wrap;font:14px/1.5 monospace;color:#ddd;background:#111';
+    document.body.append(e);
+  },
+
   // Exceptions which are not Lua errors: exit() and crashes.
-  $webCatch__deps: ['$webError', 'web_crash', '$stringToNewUTF8', '$UTF8ToString'],
+  $webCatch__deps: ['$webError', '$webDone', 'web_crash', '$stringToNewUTF8', '$UTF8ToString'],
   $webCatch: (e) => {
-    if (e instanceof ExitStatus) return void (webDead = true);
+    if (e instanceof ExitStatus) {
+      webDone();
+      if (e.status) console.error('the program ended with the exit code ' + e.status);
+      return void (webDead = true);
+    }
     var msg = e && e.stack || String(e);
     if (e instanceof WebAssembly.RuntimeError) {
       try { msg = UTF8ToString(_web_crash(stringToNewUTF8('crash: ' + e.message))) + '\n\n' + msg; } catch (_) {}
     }
+    if (e instanceof WebAssembly.Exception) msg = 'a C++ exception which nothing caught';
     webError(msg);
   },
 
@@ -42,8 +63,12 @@ addToLibrary({
     else document.exitPointerLock();
   },
   $webText: 'null',
-  web_js_copy__deps: ['$webText', '$UTF8ToString'],
-  web_js_copy: (s) => { navigator.clipboard?.writeText(webText = UTF8ToString(s)).catch(() => {}); },
+  $webCopied: 'null',  // What the browser did not let the program copy: it can still paste that itself.
+  web_js_copy__deps: ['$webText', '$webCopied', '$UTF8ToString'],
+  web_js_copy: (s) => {
+    var text = webText = webCopied = UTF8ToString(s);
+    navigator.clipboard?.writeText(text).then(() => { if (webCopied == text) webCopied = null; }, () => {});
+  },
   web_js_pasted__deps: ['$webText', '$stringToNewUTF8'],
   web_js_pasted: () => webText ? stringToNewUTF8(webText) : 0,
 
@@ -52,7 +77,7 @@ addToLibrary({
   web_js_wait__deps: ['$webWait'],
   web_js_wait: '=WebAssembly.Suspending ? new WebAssembly.Suspending(webWait) : () => 1',
 
-  $webListen__deps: ['$webDead', '$webCatch', '$webText', '$stringToUTF8', 'web_push', 'web_setsize'],
+  $webListen__deps: ['$webDead', '$webCatch', '$webText', '$webCopied', '$stringToUTF8', 'web_push', 'web_setsize'],
   $webListen: () => {
     var canvas = Module['canvas'], held = new Set();
     var on = (target, names, f) => names.split(' ').forEach((name, i) =>
@@ -77,7 +102,11 @@ addToLibrary({
     };
     on(canvas, 'pointerdown pointermove pointerup pointercancel', (e, i) => {
       e.preventDefault();
-      if (i == 0) { canvas.focus(); canvas.setPointerCapture(e.pointerId); }
+      if (i == 0) {
+        canvas.focus();
+        // Fails if the finger is up again already.
+        try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      }
       if (document.pointerLockElement == canvas && i == 1) {
         var p = push(13, 0, e, 1), s = devicePixelRatio;
         HEAPF32[(p + 36) >> 2] += e.movementX * s;
@@ -87,7 +116,7 @@ addToLibrary({
       pointer(1 + i, e.pointerId, e, i == 1 && e.button == -1);
     });
     on(canvas, 'pointerleave', (e) => pointer(12, e.pointerId, e));
-    on(window, 'paste', (e) => { webText = e.clipboardData.getData('text/plain') || null; });
+    on(window, 'paste', (e) => { webText = e.clipboardData.getData('text/plain') || webCopied; });
     on(canvas, 'wheel', (e) => {
       e.preventDefault();
       var s = devicePixelRatio * [1, 16, canvas.clientHeight][e.deltaMode];
@@ -96,9 +125,12 @@ addToLibrary({
       HEAPF32[(p + 40) >> 2] = e.deltaY * s;
     });
     on(canvas, 'contextmenu', (e) => e.preventDefault());
-    // The browser keeps its shortcuts and function keys.
+    // The browser keeps its shortcuts and function keys, except for those which are about a document:
+    // to save, print, search and select it, and so on.
+    var isOurs = (e) => (e.ctrlKey || e.metaKey) && !e.altKey &&
+      (e.shiftKey ? e.code == 'KeyZ' : /^Key[ADFGOPSYZ]$/.test(e.code));
     on(window, 'keydown keyup', (e, i) => {
-      if (!(e.ctrlKey || e.metaKey || e.altKey || /^F\d/.test(e.code))) e.preventDefault();
+      if (isOurs(e) || !(e.ctrlKey || e.metaKey || e.altKey || /^F\d/.test(e.code))) e.preventDefault();
       if (i) held.delete(e.code); else held.add(e.code);
       var p = push(6 + i, 0, e);
       HEAP32[(p + 24) >> 2] = e.repeat;
@@ -124,9 +156,14 @@ addToLibrary({
     size();
     var ro = new ResizeObserver((r) => { if (!webDead) size(r[0]); });
     try { ro.observe(canvas, { box: 'device-pixel-content-box' }); } catch (_) { ro.observe(canvas); }
+    // Another zoom, or a screen with other pixels.
+    var watchScale = () => window['matchMedia'](`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => {
+      if (!webDead) size(), watchScale();
+    }, { once: true });
+    watchScale();
   },
 
-  web_js_start__deps: ['$webDead', '$webCatch', '$webListen', 'web_step'],
+  web_js_start__deps: ['$webDead', '$webDone', '$webCatch', '$webListen', 'web_step'],
   web_js_start: () => {
     // Exceptions in callbacks which are not called by us.
     for (var name of ['error', 'unhandledrejection']) addEventListener(name, (ev) => {
@@ -137,11 +174,19 @@ addToLibrary({
       }
     });
     webListen();
+    webLines = [];
     // A step may only suspend if it was started like this.
     var step = WebAssembly.promising ? WebAssembly.promising(_web_step) : _web_step;
     var frame = async () => {
       if (webDead) return;
-      try { if (await step()) requestAnimationFrame(frame); } catch (e) { webCatch(e); }
+      try {
+        if (await step()) {
+          webLines = null;  // It has a main loop.
+          requestAnimationFrame(frame);
+        } else {
+          webDone();
+        }
+      } catch (e) { webCatch(e); }
     };
     frame();
   },

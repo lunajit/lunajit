@@ -104,6 +104,13 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     if (await p.err()) console.log(await p.err());
     await p.context().close();
   }
+  // Also if the page is loaded again at once, and while large ones are read.
+  {
+    const p = await start('persistmany'), end = () => until(() => p.log.at(-1)?.endsWith('end')); await end();
+    for (let i = 0; i < 3; i++) { p.log.length = 0; await p.reload(); await end(); }
+    compare(kind, 'many files are kept', p.out(), '8000050\nend');
+    await p.context().close();
+  }
   {
     const p = await start('audio'); await sleep(300); await p.mouse.click(50, 50);
     try { await until(() => p.evaluate(() => window.peak > 0.05), 4000); } catch {}

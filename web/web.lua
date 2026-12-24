@@ -5,6 +5,11 @@ local C = ffi.C
 local running, isyieldable, yield = coroutine.running, coroutine.isyieldable, coroutine.yield
 local app = running()
 
+-- What the luajit program has, too. Many programs use these without a check.
+jit.opt = jit.opt or { start = function() end }
+package.loaded["jit.opt"] = jit.opt
+arg = arg or { [0] = "main.lua" }
+
 local web = {}
 
 --- Wait for the next frame. The browser only draws and reacts in between.

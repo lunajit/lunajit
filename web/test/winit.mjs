@@ -31,6 +31,13 @@ await expect('repeated', 'keyPress key=left\nkeyPress key=left repeated=true\nke
 await expect('a character of two bytes', 'keyPress key=ä text=ä', () => p.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Quote', key: 'ä' }))));
 await expect('a dead key', '', () => p.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Equal', key: 'Dead' }))));
 await expect('cursor', 'keyPress key=f1\nkeyRelease key=f1', () => k.press('F1')); equal('cursor on the page', await p.evaluate(() => canvas.style.cursor), 'pointer');
+const prevented = (code, more) => p.evaluate(([code, more]) => {
+  const e = new KeyboardEvent('keydown', { code, key: '', cancelable: true, ctrlKey: true, ...more });
+  return !window.dispatchEvent(e);
+}, [code, more]);
+equal('shortcuts the program has', (await Promise.all([prevented('KeyS'), prevented('KeyZ', { shiftKey: true }), prevented('KeyA')])).join(), 'true,true,true');
+equal('shortcuts the browser keeps', (await Promise.all([prevented('KeyR'), prevented('KeyV'), prevented('KeyS', { shiftKey: true }), prevented('KeyS', { altKey: true }), prevented('F12', { ctrlKey: false })])).join(), 'false,false,false,false,false');
+await sleep(200);
 await expect('copy', 'keyPress key=f2\ncopied copied ä\nkeyRelease key=f2', () => k.press('F2'));
 await expect('paste', 'keyPress key=v ctrl\npasted from outside', () => p.evaluate(() => {
   window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyV', key: 'v', ctrlKey: true }));

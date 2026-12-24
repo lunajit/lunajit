@@ -20,12 +20,16 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/lj-dist.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 lj="node $vm/luajit"
 CF="-Os -sSUPPORT_LONGJMP=wasm -mbulk-memory -mnontrapping-fptoint -msign-ext"
+# The kind of exceptions which all browsers know.
+export EMCC_CFLAGS="${EMCC_CFLAGS:-} -sWASM_LEGACY_EXCEPTIONS"
 port=--use-port=$EM_PORT:opt_level=2
 mkdir "$out/include" "$out/lib" "$out/web"
 
 cp "$vm/include/"*.h "$vm/include/lua.hpp" "$out/include/"
 cp "$vm/ffi/ccall_wasm.h" "$out/include/lj_ccall_wasm.h"
 cp "$vm/libluajit.a" "$out/lib/"
+# On other systems a Lua module written in C gets the API from this library. Here it is linked into the app.
+printf '!<arch>\n' >"$out/lib/liblde_stub.a"
 emcc $CF -Wall -I"$vm" -I"$vm/include" -I"$tool" -c "$tool/web.c" -o "$out/lib/web.o"
 
 # The Lua modules.
@@ -53,14 +57,14 @@ emcc $CF -w -fno-builtin -I"$vm" -I"$vm/include" -c "$work/syms.c" -o "$work/sym
 # C code of an app can also call functions which are in no library, because they
 # are written in JS: those of the C headers, and what the C libraries use.
 llvm=$(dirname "$(em-config LLVM_ROOT)/x")
-"$llvm/llvm-nm" -u --quiet "$a/libc.a" "$a/libc++-noexcept.a" "$a/libc++abi-noexcept.a" 2>/dev/null |
+"$llvm/llvm-nm" -u --quiet "$a/libc.a" "$a/libc++-legacyexcept.a" "$a/libc++abi-legacyexcept.a" "$a/libunwind-legacyexcept.a" 2>/dev/null |
   sed -n 's/^ *U //p' | sort -u >"$work/undefined"
 node "$tool/dist.mjs" js "$(em-config CACHE)" "$work/undefined" >"$work/js.c"
 emcc $CF -w -fno-builtin -c "$work/js.c" -o "$work/js.o"
-em++ $CF "$out/lib/web.o" "$work/syms.o" "$work/js.o" "$out/lib/libluajit.a" -o "$out/web/app.js" -v \
+em++ $CF -fwasm-exceptions "$out/lib/web.o" "$work/syms.o" "$work/js.o" "$out/lib/libluajit.a" -o "$out/web/app.js" -v \
   "$port" --js-library "$tool/library_web.js" --pre-js "$tool/pre.js" \
-  -O1 -sENVIRONMENT=web -sSTACK_SIZE=1048576 -sALLOW_MEMORY_GROWTH -sALLOW_TABLE_GROWTH \
-  --closure 1 -sFORCE_FILESYSTEM -lidbfs.js -sINCOMING_MODULE_JS_API=canvas,preRun,onAbort \
+  -O1 -sENVIRONMENT=web -sSTACK_SIZE=1048576 -Wl,--stack-first -sALLOW_MEMORY_GROWTH -sALLOW_TABLE_GROWTH \
+  --closure 1 -sFORCE_FILESYSTEM -lidbfs.js -sINCOMING_MODULE_JS_API=canvas,preRun,onAbort,print,printErr \
   2>"$work/log" || { cat "$work/log" >&2; exit 1; }
 cp "$tool/shell.html" "$out/web/index.html"
 
@@ -75,9 +79,10 @@ cat >"$out/clang.cfg" <<'C'
 --target=wasm32-unknown-emscripten
 --sysroot=<CFGDIR>/sysroot
 -idirafter <CFGDIR>/sysroot/include/compat
+-idirafter <CFGDIR>/include
 # As on other systems. For WebAssembly, clang hides all symbols which a library does not mark.
 -fvisibility=default
--fignore-exceptions
+-fwasm-exceptions
 -mllvm -wasm-enable-sjlj
 -mllvm -wasm-use-legacy-eh
 -mbulk-memory

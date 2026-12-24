@@ -112,6 +112,24 @@ function modes.input()
 end
 
 -- Run twice: the page is loaded again in between.
+function modes.persistmany()
+  local names = {}
+  for i = 1, 50 do names[i] = "/data/many" .. i end
+  names[51] = "/data/big"
+  local count = 0
+  for _, name in ipairs(names) do
+    local f = io.open(name, "rb")
+    if f then count = count + #f:read("*a") f:close() end
+  end
+  print(count)
+  if count == 0 then
+    for _, name in ipairs(names) do
+      local f = assert(io.open(name, "wb"))
+      f:write(("x"):rep(name == "/data/big" and 8000000 or 1)) f:close()
+    end
+  end
+  print("end")
+end
 function modes.persist()
   local dir = os.getenv("HOME") .. "/some"
   local fp = io.open(dir .. "/file")

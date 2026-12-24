@@ -163,9 +163,22 @@ int web_wait(void)
   return res;
 }
 
+/* The program is in a coroutine, so that it can wait for the next frame. It
+** should not notice: libraries look for the main thread.
+*/
+static const char web_main[] =
+  "local main, running, isyieldable = coroutine.running(), coroutine.running, coroutine.isyieldable\n"
+  "function coroutine.running()\n"
+  "  local co = running()\n"
+  "  if co ~= main then return co end\n"
+  "end\n"
+  "function coroutine.isyieldable() return running() ~= main and isyieldable() end\n";
+
 /* Load the web module and main.lua. */
 static int web_load(lua_State *L)
 {
+  if (luaL_loadbuffer(L, web_main, sizeof(web_main) - 1, "=coroutine")) lua_error(L);
+  lua_call(L, 0, 0);
   lua_getglobal(L, "package");
   lua_pushliteral(L, "./?.lua;./?/init.lua");
   lua_setfield(L, -2, "path");
@@ -183,7 +196,7 @@ static int web_load(lua_State *L)
 int main(void)
 {
   lua_State *L = web.L = luaL_newstate();
-  if (!L || chdir("/app") || setenv("HOME", "/data", 1)) return 1;
+  if (!L || chdir("/app") || setenv("HOME", "/data", 1) || setenv("PWD", "/app", 1)) return 1;
   lua_atpanic(L, web_panic);
   luaL_openlibs(L);
   web.co = lua_newthread(L);
