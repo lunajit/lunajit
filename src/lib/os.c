@@ -212,6 +212,30 @@ LJLIB_CF(os_date) {
 			}
 			sz += (sz | 1);
 		}
+#if LJ_TARGET_WASM
+		// This C library gives up on a format with a conversion it doesn't know.
+		// Others copy it.
+		if (retry == (MSize)-1) {
+			lj_buf_reset(sb);
+			for (; *s; s++) {
+				char part[4] = { s[0], 0, 0, 0 };
+				if (*s == '%' && s[1]) {
+					part[1] = *++s;
+					if ((*s == 'E' || *s == 'O') && s[1])
+						part[2] = *++s;
+				}
+				char out[128];
+				size_t len = part[1] ? strftime(out, sizeof(out), part, stm) : 0;
+				if (!len && part[1] != 'p' && part[1] != 'Z') {
+					len = strlen(part);
+					memcpy(out, part, len);
+				}
+				lj_buf_putmem(sb, out, (MSize)len);
+			}
+			setstrV(L, L->top++, lj_buf_str(L, sb));
+			lj_gc_check(L);
+		}
+#endif
 	} else {
 		setstrV(L, L->top++, &G(L)->strempty);
 	}

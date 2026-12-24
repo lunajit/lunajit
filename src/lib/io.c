@@ -7,6 +7,10 @@
 #include <errno.h>
 #include <stdio.h>
 
+#ifdef __EMSCRIPTEN__
+#include <stdio_ext.h>
+#endif
+
 #include "lauxlib.h"
 #include "lua.h"
 #include "lualib.h"
@@ -210,6 +214,11 @@ static int io_file_read(lua_State *L, IOFileUD *iof, int start) {
 
 static int io_file_write(lua_State *L, IOFileUD *iof, int start) {
 	FILE *fp = iof->fp;
+#if LJ_TARGET_WASM
+	// This C library writes behind what it has buffered, not behind what was read.
+	if (__freading(fp))
+		fseek(fp, 0, SEEK_CUR);
+#endif
 	int status = 1;
 	for (cTValue *tv = L->base + start; tv < L->top; tv++) {
 		MSize len;
