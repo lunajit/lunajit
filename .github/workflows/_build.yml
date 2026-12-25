@@ -16,6 +16,8 @@ env:
   DAWN_VERSION: v20261105.214757
   FREEBSD_VERSION: "14.5"
   LLVM_MINGW: llvm-mingw-20260311-ucrt-ubuntu-22.04-x86_64
+  # For the Macs. The clang of their default, 16.4, cannot compile the interpreter with tail calls.
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
 jobs:
   build:

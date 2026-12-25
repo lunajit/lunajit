@@ -195,8 +195,11 @@
 #endif
 
 // Shape of the interpreter: tail calls or one big switch. See vm/interp.c.
+// Clang of Xcode before 26.1 has both attributes, but fails to compile their
+// combination: "failed to perform tail call elimination".
 #ifndef LJ_VM_TAIL
-#if __has_attribute(musttail) && __has_attribute(preserve_none)
+#if __has_attribute(musttail) && __has_attribute(preserve_none) && \
+	!(defined(__apple_build_version__) && __apple_build_version__ < 17000404)
 #define LJ_VM_TAIL 1
 #else
 #define LJ_VM_TAIL 0
