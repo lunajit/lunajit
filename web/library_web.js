@@ -221,48 +221,52 @@ addToLibrary({
   $webKeepBlock__deps: ['$webBlocks'],
   $webKeepBlock: (key, block) => {
     webBlocks.set(key, block);
-    // 16 MB of them. The oldest one is the first.
-    for (var old of webBlocks.keys()) if (webBlocks.size > 256 && old != key) webBlocks.delete(old);
+    // 64 MB of them. The oldest one is the first.
+    for (var old of webBlocks.keys()) if (webBlocks.size > 1024 && old != key) webBlocks.delete(old);
       else break;
   },
-  // A program which goes through many files, such as one which reads the tags of all music, would wait for
-  // each of them. So the browser reads the next ones meanwhile, and those are there when it has had a turn.
-  // They all get read at the same places: the start, and the end if that was wanted, too.
-  $webAhead: '{ opened: [], last: null, starts: 0, ends: 0, asked: new Set() }',
-  $webReadAhead__deps: ['$webAhead', '$webBlocks', '$webKeepBlock'],
-  $webReadAhead: (node, index) => {
-    var BLOCK = 65536, FILES = 64, list = node.webList, at = node.webAt;
-    if (webAhead.last != node) {
-      // Only if it has opened several within a second. Playing one after the other is not that.
-      var now = performance.now(), before = webAhead.last;
-      webAhead.opened.push(now);
-      if (webAhead.opened.length > 5) webAhead.opened.shift();
-      if (!before || before.webList != list || before.webAt > at) webAhead.starts = webAhead.ends = 0;
-      webAhead.last = node;
-    }
-    if (webAhead.opened.length < 5 || performance.now() - webAhead.opened[0] > 1000) return;
-    var end = (one) => Math.floor(Math.max(0, one.usedBytes - 1) / BLOCK), isEnd = index && index == end(node);
-    if (index && !isEnd) return;
-    var next = Math.max(at + 1, isEnd ? webAhead.ends : webAhead.starts), stop = Math.min(list.length, at + 1 + FILES);
-    // Several at once, as each one has to look for what there is to do.
-    if (stop - next < FILES / 4 && stop < list.length) return;
-    for (; next < stop; next++) {
-      let one = list[next], place = isEnd ? end(one) : 0, key = one.id + ':' + place;
-      if (webBlocks.has(key) || webAhead.asked.has(key)) continue;
-      webAhead.asked.add(key);
-      one.webFile.slice(place * BLOCK, (place + 1) * BLOCK).arrayBuffer().then((b) => {
-        if (b.byteLength) webKeepBlock(key, new Uint8Array(b));
-      }, () => {}).then(() => webAhead.asked.delete(key));
-    }
-    if (isEnd) webAhead.ends = next;
-    else webAhead.starts = next;
+  // A program which goes through many files must not wait for each one: they may be on a slow disk or network.
+  // So it says which files it does not wait for. A read of those fails if a block is not there, and asks the
+  // browser for all blocks it needed.
+  $webLoad__deps: ['$webKeepBlock'],
+  $webLoad: (node, from, count) => {
+    var BLOCK = 65536;
+    // A file which is read on gets more at once each time: a program may ask for a large picture in small pieces.
+    node.webAhead = from && from == node.webNext ? Math.min(node.webAhead * 4, 64) : 1;
+    count = Math.max(count, node.webAhead);
+    node.webNext = from + count;
+    node.webMissed = 1;
+    node.webLoading = (node.webLoading || 0) + 1;
+    node.webFile.slice(from * BLOCK, (from + count) * BLOCK).arrayBuffer().then((b) => {
+      for (var i = 0; i * BLOCK < b.byteLength; i++)
+        webKeepBlock(node.id + ':' + (from + i), new Uint8Array(b, i * BLOCK, Math.min(BLOCK, b.byteLength - i * BLOCK)));
+    }, () => {}).then(() => { node.webLoading--; });
   },
-  $webReadFile__deps: ['$webBlocks', '$webKeepBlock', '$webReadAhead'],
+  $webNode__deps: ['$FS', '$UTF8ToString'],
+  $webNode: (path) => {
+    var node = FS.analyzePath(UTF8ToString(path)).object;
+    return node?.webFile && node;
+  },
+  web_js_later__deps: ['$webNode'],
+  web_js_later: (path, on) => {
+    var node = webNode(path);
+    if (!node) return 0;
+    var missed = node.webMissed || 0;
+    node.webLater = on;
+    node.webMissed = 0;
+    return missed;
+  },
+  web_js_loading__deps: ['$webNode'],
+  web_js_loading: (path) => +!!webNode(path)?.webLoading,
+  $webReadFile__deps: ['$webBlocks', '$webKeepBlock', '$webLoad'],
   $webReadFile: (node, buffer, offset, length, position) => {
     var BLOCK = 65536, end = Math.min(position + length, node.usedBytes), done = 0;
     for (var p = position; p < end;) {
       var index = Math.floor(p / BLOCK), key = node.id + ':' + index, block = webBlocks.get(key);
-      webReadAhead(node, index);
+      if (!block && node.webLater) {
+        webLoad(node, index, Math.min(Math.ceil(end / BLOCK) - index, 64));
+        break;
+      }
       if (!block) {
         // More of them at once for a program which reads on.
         var count = node.webNext == index ? 8 : 1, from = index * BLOCK;
@@ -305,7 +309,7 @@ addToLibrary({
       FS.rmdir(name);
     };
     remove(path);
-    var folders = new Set(), list = [];
+    var folders = new Set();
     var folder = (name) => {
       if (folders.has(name)) return;
       FS.mkdirTree(name);
@@ -316,8 +320,6 @@ addToLibrary({
       folder(full.slice(0, slash));
       var node = FS.createFile(full.slice(0, slash), full.slice(slash + 1), {}, true, false);
       node.webFile = file;
-      node.webList = list;
-      node.webAt = list.push(node) - 1;
       node.usedBytes = file.size;
       node.atime = node.mtime = node.ctime = file.lastModified;
       node.stream_ops = {

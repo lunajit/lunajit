@@ -158,7 +158,7 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     if (await p.err()) console.log(await p.err());
     await p.context().close(); fs.rmSync(from, { recursive: true });
   }
-  {  // Reading ahead must not change what is read, and save most of the requests which block.
+  {  // Reading without waiting must not change what is read, and nothing may block.
     const from = fs.mkdtempSync('many-'), files = [];
     for (let at = 0; at < 200; at++) { const b = Buffer.alloc(at % 9 == 0 ? 150 + at : 66000 + at * 700); for (let i = 0; i < b.length; i++) b[i] = (i * 7 + at * 13 + (i >> 9)) % 256; files.push(b); fs.writeFileSync(`${from}/${String(at).padStart(3, '0')}.bin`, b); }
     const sum = (order) => { let s = 0; for (const at of order) { const b = files[at], add = (x) => { for (const v of x) s = (s * 31 + v) % 1000003; }; add(b.subarray(0, 100)); add(b.subarray(b.length - 100)); if (at % 50 == 7) add(b); } return s; };
@@ -166,9 +166,8 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     await p.evaluate(() => { window.showDirectoryPicker = undefined; window.blocking = 0; const send = XMLHttpRequest.prototype.send; XMLHttpRequest.prototype.send = function (...a) { window.blocking++; return send.apply(this, a); }; }); await sleep(200);
     p.log.length = 0; const c = p.waitForEvent('filechooser'); await p.mouse.click(50, 50); await (await c).setFiles(path.resolve(from));
     try { await until(() => p.log.at(-1) == 'end', 20000); } catch {}
-    compare(kind, 'many files are read', p.out(), `sum\t${sum(all)}\nsum\t${sum([...all].reverse())}\nend`);
-    const blocking = await p.evaluate(() => window.blocking); compare(kind, 'most were read ahead', String(blocking < 500), 'true');
-    console.log(`${kind}: ${blocking} requests which block, for 400 files`);
+    compare(kind, 'many files are read', p.out(), `sum\t${sum(all)}\nsum\t${sum([...all].reverse())}\nnothing to wait for\t0\t0\nend`);
+    const blocking = await p.evaluate(() => window.blocking); compare(kind, 'none of it held up the page', String(blocking), '0');
     if (await p.err()) console.log(await p.err());
     await p.context().close(); fs.rmSync(from, { recursive: true });
   }

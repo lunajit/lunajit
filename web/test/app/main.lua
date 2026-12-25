@@ -220,7 +220,7 @@ function modes.pick()
     end
   end
 end
--- Many files, one after the other and then backwards: the start and the end of each, and all of some.
+-- Many files without waiting for one, and then backwards: the start and the end of each, and all of some.
 function modes.many()
   local path = ffi.new("char[256]")
   local length
@@ -232,26 +232,45 @@ function modes.many()
     length = C.web_picked(path, 256)
   until length > 0
   local dir = ffi.string(path, length)
-  for _, step in ipairs({ 1, -1 }) do
-    local sum, count = 0, 0
-    for at = step == 1 and 0 or 199, step == 1 and 199 or 0, step do
-      local fp = assert(io.open(("%s/%03d.bin"):format(dir, at), "rb"))
-      local size = fp:seek("end")
+  local function read(name, at)
+    local fp = assert(io.open(name, "rb"))
+    local size = fp:seek("end")
+    fp:seek("set", 0)
+    local data = fp:read(100) or ""
+    fp:seek("set", size - 100)
+    data = data .. (fp:read(100) or "")
+    if at % 50 == 7 then
       fp:seek("set", 0)
-      local data = fp:read(100)
-      fp:seek("set", size - 100)
-      data = data .. fp:read(100)
-      if at % 50 == 7 then
-        fp:seek("set", 0)
-        data = data .. fp:read("*a")
+      data = data .. fp:read("*a")
+    end
+    fp:close()
+    return data
+  end
+  for _, step in ipairs({ 1, -1 }) do
+    local sum, got, left = 0, {}, 200
+    while left > 0 do
+      local asked = 0
+      for at = step == 1 and 0 or 199, step == 1 and 199 or 0, step do
+        local name = ("%s/%03d.bin"):format(dir, at)
+        if not got[at] and asked < 32 then
+          asked = asked + 1
+          if C.web_loading(name) == 0 then
+            C.web_later(name, 1)
+            local data = read(name, at)
+            if C.web_later(name, 0) == 0 then got[at] = data left = left - 1 end
+          end
+        end
       end
-      fp:close()
+      poll()
+    end
+    for at = step == 1 and 0 or 199, step == 1 and 199 or 0, step do
+      local data = got[at]
       for i = 1, #data do sum = (sum * 31 + data:byte(i)) % 1000003 end
-      count = count + 1
-      if count % 8 == 0 then poll() poll() end
     end
     print("sum", sum)
   end
+  print("nothing to wait for", C.web_later("/data/none", 1), C.web_loading("/data/none"))
+  print("end")
 end
 -- A folder of the last visit.
 function modes.folder()

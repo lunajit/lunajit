@@ -38,6 +38,8 @@ extern void web_js_save(const char *name, const void *data, int size);
 extern void web_js_pick(int folder, const char *types);
 extern int web_js_picked(char *path, int size);
 extern int web_js_folder(const char *path);
+extern int web_js_later(const char *path, int on);
+extern int web_js_loading(const char *path);
 extern int web_js_fetch(const char *method, const char *url, const char *headers,
 			const void *body, int size, int timeout);
 extern int web_js_fetched(int request, WebResponse *r);
@@ -143,6 +145,8 @@ void web_save(const char *name, const void *data, int size) { web_js_save(name, 
 void web_pick(int folder, const char *types) { web_js_pick(folder, types); }
 int web_picked(char *path, int size) { return web_js_picked(path, size); }
 int web_folder(const char *path) { return web_js_folder(path); }
+int web_later(const char *path, int on) { return web_js_later(path, on); }
+int web_loading(const char *path) { return web_js_loading(path); }
 
 int web_fetch(const char *method, const char *url, const char *headers,
 	      const void *body, int size, int timeout)

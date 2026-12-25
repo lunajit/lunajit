@@ -78,6 +78,15 @@ int web_picked(char *path, int size);
 ** 2 if the browser remembers it, but asks the user after the next click.
 */
 int web_folder(const char *path);
+/* Reading a picked file holds up the page until the disk has answered. After
+** web_later(path, 1) a read fails instead if its data is not there yet, and
+** the browser gets that data. web_later(path, 0) ends this and returns 1 if a
+** read has failed so: try again when web_loading(path) is 0. The data is only
+** kept for a while, so read normally after a few tries. Go through many files
+** like this, and with several at once.
+*/
+int web_later(const char *path, int on);
+int web_loading(const char *path);
 
 typedef struct WebResponse {
   int32_t status;	/* HTTP status. 0 if there was no answer. */
