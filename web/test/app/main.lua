@@ -220,6 +220,39 @@ function modes.pick()
     end
   end
 end
+-- Many files, one after the other and then backwards: the start and the end of each, and all of some.
+function modes.many()
+  local path = ffi.new("char[256]")
+  local length
+  repeat
+    poll()
+    for name in web.events() do
+      if name == "pointerdown" then C.web_pick(1, "") end
+    end
+    length = C.web_picked(path, 256)
+  until length > 0
+  local dir = ffi.string(path, length)
+  for _, step in ipairs({ 1, -1 }) do
+    local sum, count = 0, 0
+    for at = step == 1 and 0 or 199, step == 1 and 199 or 0, step do
+      local fp = assert(io.open(("%s/%03d.bin"):format(dir, at), "rb"))
+      local size = fp:seek("end")
+      fp:seek("set", 0)
+      local data = fp:read(100)
+      fp:seek("set", size - 100)
+      data = data .. fp:read(100)
+      if at % 50 == 7 then
+        fp:seek("set", 0)
+        data = data .. fp:read("*a")
+      end
+      fp:close()
+      for i = 1, #data do sum = (sum * 31 + data:byte(i)) % 1000003 end
+      count = count + 1
+      if count % 8 == 0 then poll() poll() end
+    end
+    print("sum", sum)
+  end
+end
 -- A folder of the last visit.
 function modes.folder()
   local seen

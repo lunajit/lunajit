@@ -218,11 +218,51 @@ addToLibrary({
   // Files of the user are read a block at a time, when the program does so. It cannot wait, so it takes a
   // request which does not return before the block is there.
   $webBlocks: 'new Map()',
-  $webReadFile__deps: ['$webBlocks'],
+  $webKeepBlock__deps: ['$webBlocks'],
+  $webKeepBlock: (key, block) => {
+    webBlocks.set(key, block);
+    // 16 MB of them. The oldest one is the first.
+    for (var old of webBlocks.keys()) if (webBlocks.size > 256 && old != key) webBlocks.delete(old);
+      else break;
+  },
+  // A program which goes through many files, such as one which reads the tags of all music, would wait for
+  // each of them. So the browser reads the next ones meanwhile, and those are there when it has had a turn.
+  // They all get read at the same places: the start, and the end if that was wanted, too.
+  $webAhead: '{ opened: [], last: null, starts: 0, ends: 0, asked: new Set() }',
+  $webReadAhead__deps: ['$webAhead', '$webBlocks', '$webKeepBlock'],
+  $webReadAhead: (node, index) => {
+    var BLOCK = 65536, FILES = 64, list = node.webList, at = node.webAt;
+    if (webAhead.last != node) {
+      // Only if it has opened several within a second. Playing one after the other is not that.
+      var now = performance.now(), before = webAhead.last;
+      webAhead.opened.push(now);
+      if (webAhead.opened.length > 5) webAhead.opened.shift();
+      if (!before || before.webList != list || before.webAt > at) webAhead.starts = webAhead.ends = 0;
+      webAhead.last = node;
+    }
+    if (webAhead.opened.length < 5 || performance.now() - webAhead.opened[0] > 1000) return;
+    var end = (one) => Math.floor(Math.max(0, one.usedBytes - 1) / BLOCK), isEnd = index && index == end(node);
+    if (index && !isEnd) return;
+    var next = Math.max(at + 1, isEnd ? webAhead.ends : webAhead.starts), stop = Math.min(list.length, at + 1 + FILES);
+    // Several at once, as each one has to look for what there is to do.
+    if (stop - next < FILES / 4 && stop < list.length) return;
+    for (; next < stop; next++) {
+      let one = list[next], place = isEnd ? end(one) : 0, key = one.id + ':' + place;
+      if (webBlocks.has(key) || webAhead.asked.has(key)) continue;
+      webAhead.asked.add(key);
+      one.webFile.slice(place * BLOCK, (place + 1) * BLOCK).arrayBuffer().then((b) => {
+        if (b.byteLength) webKeepBlock(key, new Uint8Array(b));
+      }, () => {}).then(() => webAhead.asked.delete(key));
+    }
+    if (isEnd) webAhead.ends = next;
+    else webAhead.starts = next;
+  },
+  $webReadFile__deps: ['$webBlocks', '$webKeepBlock', '$webReadAhead'],
   $webReadFile: (node, buffer, offset, length, position) => {
     var BLOCK = 65536, end = Math.min(position + length, node.usedBytes), done = 0;
     for (var p = position; p < end;) {
       var index = Math.floor(p / BLOCK), key = node.id + ':' + index, block = webBlocks.get(key);
+      webReadAhead(node, index);
       if (!block) {
         // More of them at once for a program which reads on.
         var count = node.webNext == index ? 8 : 1, from = index * BLOCK;
@@ -241,13 +281,10 @@ addToLibrary({
         for (var i = 0; i * BLOCK < text.length; i++) {
           var part = new Uint8Array(Math.min(BLOCK, text.length - i * BLOCK));
           for (var j = 0; j < part.length; j++) part[j] = text.charCodeAt(i * BLOCK + j);
-          webBlocks.set(node.id + ':' + (index + i), part);
+          webKeepBlock(node.id + ':' + (index + i), part);
         }
         node.webNext = index + i;
         block = webBlocks.get(key);
-        // 16 MB of them. The oldest one is the first.
-        for (var old of webBlocks.keys()) if (webBlocks.size > 256 && old != key) webBlocks.delete(old);
-          else break;
       }
       var at = p - index * BLOCK, n = Math.min(end - p, block.length - at);
       if (n <= 0) break;
@@ -268,7 +305,7 @@ addToLibrary({
       FS.rmdir(name);
     };
     remove(path);
-    var folders = new Set();
+    var folders = new Set(), list = [];
     var folder = (name) => {
       if (folders.has(name)) return;
       FS.mkdirTree(name);
@@ -279,6 +316,8 @@ addToLibrary({
       folder(full.slice(0, slash));
       var node = FS.createFile(full.slice(0, slash), full.slice(slash + 1), {}, true, false);
       node.webFile = file;
+      node.webList = list;
+      node.webAt = list.push(node) - 1;
       node.usedBytes = file.size;
       node.atime = node.mtime = node.ctime = file.lastModified;
       node.stream_ops = {

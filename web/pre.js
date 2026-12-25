@@ -2,6 +2,8 @@
 Module['canvas'] = document.getElementById('canvas');
 // The program gets to know that there is no adapter, instead of an exception in its request for one.
 if (!navigator['gpu']) Object.defineProperty(navigator, 'gpu', { value: { 'requestAdapter': async () => null } });
+// Finding one takes the browser a while, and only the first time. It can do so while the program loads.
+else navigator['gpu']['requestAdapter']({ 'powerPreference': 'high-performance' }).catch(() => {});
 Module['preRun'] = () => {
   // The files of the user. They are read from IndexedDB before the program starts and written back
   // after every change. A private window may not have it: then they last as long as the page.
