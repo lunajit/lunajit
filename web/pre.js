@@ -2,9 +2,45 @@
 Module['canvas'] = document.getElementById('canvas');
 // The program gets to know that there is no adapter, instead of an exception in its request for one.
 if (!navigator['gpu']) Object.defineProperty(navigator, 'gpu', { value: { 'requestAdapter': async () => null } });
-// Finding one takes the browser a while, and only the first time. It can do so while the program loads.
-else navigator['gpu']['requestAdapter']({ 'powerPreference': 'high-performance' }).catch(() => {});
+// Finding one takes the browser a while, and only the first time, and opening the device takes as long
+// again. The browser can do both while the program loads and starts. What it will ask for is what it asked
+// for the last time. If it asks for something else, it gets that, and the device is closed.
+var gpuAsked = null;
+if (self['GPUAdapter']) {
+  let gpu = navigator['gpu'], key = 'gpu:' + location.pathname, last = null, device = null;
+  let ask = gpu['requestAdapter'].bind(gpu), text = (value) => JSON.stringify(value) || '{}';
+  try { last = JSON.parse(self['localStorage'].getItem(key)); } catch (_) {}
+  let early = ask(last ? JSON.parse(last[0]) : { 'powerPreference': 'high-performance' });
+  if (last) {
+    device = early.then((adapter) => adapter['requestDevice'](JSON.parse(last[1])));
+    device.catch(() => {});
+    // The request can only be sent while the program is not running yet. It does not wait for long.
+    gpuAsked = Promise.race([early, new Promise((resolve) => setTimeout(resolve, 150))]);
+  }
+  early.catch(() => {});
+  gpu['requestAdapter'] = async (options) => {
+    delete gpu['requestAdapter'];
+    let isSame = last && text(options) == last[0], adapter = await (isSame ? early : ask(options));
+    if (!adapter) return adapter;
+    let open = adapter['requestDevice'].bind(adapter);
+    adapter['requestDevice'] = async (descriptor) => {
+      delete adapter['requestDevice'];
+      let asked = [text(options), text(descriptor)];
+      try { self['localStorage'].setItem(key, JSON.stringify(asked)); } catch (_) {}
+      if (isSame && asked[1] == last[1]) return device;
+      if (device) device.then((unused) => unused['destroy'](), () => {});
+      // An adapter opens a single device.
+      return isSame ? (await ask(options))['requestDevice'](descriptor) : open(descriptor);
+    };
+    return adapter;
+  };
+}
 Module['preRun'] = () => {
+  if (gpuAsked) {
+    addRunDependency('gpu');
+    let start = () => removeRunDependency('gpu');
+    gpuAsked.then(start, start);
+  }
   // The files of the user. They are read from IndexedDB before the program starts and written back
   // after every change. A private window may not have it: then they last as long as the page.
   addRunDependency('data');
