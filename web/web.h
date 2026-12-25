@@ -57,6 +57,20 @@ int web_audio_delay(int stream);	/* Frames written, but not heard yet. */
 void web_audio_pause(int stream, int on);
 void web_audio_flush(int stream);	/* Drop what was not heard yet. */
 
+typedef struct WebGlyph {
+  double advance;
+  int left, top;	/* From the pen on the baseline, downwards. */
+  int width, height;	/* 0 if there is nothing to see. */
+  int isColour;		/* Like an emoji. Has 4 bytes per pixel then: blue, green, red, multiplied with alpha. */
+  void *pixels;		/* One byte per pixel otherwise. To be freed with free(). */
+} WebGlyph;
+
+/* Draw a character, or a few, with the fonts of the system, which a page
+** cannot read. The size is that of the letters in pixels, the weight as in
+** CSS, and the offset a part of a pixel to the right.
+*/
+void web_glyph(const char *text, double size, int weight, double offset, WebGlyph *glyph);
+
 /* Open a page in another tab. Needs a click or a key shortly before. */
 void web_open(const char *url);
 
@@ -87,6 +101,27 @@ int web_folder(const char *path);
 */
 int web_later(const char *path, int on);
 int web_loading(const char *path);
+
+/* Run Lua code beside the page: in another instance of the app, on a thread of
+** its own. It has the modules of the app, but no page, no GPU and no files
+** other than those: /data is empty and not kept. Audio streams work there and
+** play on whatever the page does. Returns 0 if the browser cannot do this.
+** Two instances only share what they send. The other side of a worker is 0.
+*/
+int web_worker(const char *code, int size);
+int web_isworker(void);
+void web_worker_end(int worker);
+/* Let a worker read a file under the same path. Goes before what is sent next. */
+int web_worker_file(int worker, const char *path);
+void web_send(int worker, const void *data, int size);
+/* The next message, until the next call. Without one, size is -1, or -2 if
+** the worker has ended.
+*/
+const char *web_receive(int worker, int *size);
+/* In a worker, poll() returns as soon as there is a message. Without one it
+** does after this time, or never if it is negative. Holds for one poll().
+*/
+void web_sleep(double ms);
 
 typedef struct WebResponse {
   int32_t status;	/* HTTP status. 0 if there was no answer. */

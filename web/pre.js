@@ -1,12 +1,17 @@
 // Load the bundle, a tar file with or without gzip, into the file system.
-Module['canvas'] = document.getElementById('canvas');
+// The same file is what a worker of the program runs, see web_worker(). There is no page in one.
+var webIsWorker = !self['document'];
+// What the other side has sent, and what to call when there is more. The first message is the program.
+var webInbox = [], webWake = null;
+if (webIsWorker) self.onmessage = (e) => { webInbox.push(e.data); webWake?.(); };
+else Module['canvas'] = document.getElementById('canvas');
 // The program gets to know that there is no adapter, instead of an exception in its request for one.
-if (!navigator['gpu']) Object.defineProperty(navigator, 'gpu', { value: { 'requestAdapter': async () => null } });
+if (!webIsWorker && !navigator['gpu']) Object.defineProperty(navigator, 'gpu', { value: { 'requestAdapter': async () => null } });
 // Finding one takes the browser a while, and only the first time, and opening the device takes as long
 // again. The browser can do both while the program loads and starts. What it will ask for is what it asked
 // for the last time. If it asks for something else, it gets that, and the device is closed.
 var gpuAsked = null;
-if (self['GPUAdapter']) {
+if (!webIsWorker && self['GPUAdapter']) {
   let gpu = navigator['gpu'], key = 'gpu:' + location.pathname, last = null, device = null;
   let ask = gpu['requestAdapter'].bind(gpu), text = (value) => JSON.stringify(value) || '{}';
   try { last = JSON.parse(self['localStorage'].getItem(key)); } catch (_) {}
@@ -35,16 +40,10 @@ if (self['GPUAdapter']) {
     return adapter;
   };
 }
-Module['preRun'] = () => {
-  if (gpuAsked) {
-    addRunDependency('gpu');
-    let start = () => removeRunDependency('gpu');
-    gpuAsked.then(start, start);
-  }
+var webKeepFiles = () => {
   // The files of the user. They are read from IndexedDB before the program starts and written back
   // after every change. A private window may not have it: then they last as long as the page.
   addRunDependency('data');
-  FS.mkdir('/data');
   var mount = FS.mount(IDBFS, { autoPersist: true }, '/data').mount;
   // IDBFS compares the files with the stored ones, and deletes those which it does not have. This is wrong
   // while they are loaded, and if another page of the app has written them. So this one stores what has
@@ -80,6 +79,24 @@ Module['preRun'] = () => {
     else changes((entries) => { stored = new Map([...entries].map(([name, e]) => [name, +e['timestamp']])); });
     removeRunDependency('data');
   });
+};
+Module['preRun'] = () => {
+  if (gpuAsked) {
+    addRunDependency('gpu');
+    let start = () => removeRunDependency('gpu');
+    gpuAsked.then(start, start);
+  }
+  FS.mkdir('/data');
+  if (webIsWorker) {
+    // Its files are its own, and gone with it.
+    addRunDependency('start');
+    let start = () => {
+      webWake = null;
+      FS.writeFile('/worker.lua', webInbox.shift());
+      removeRunDependency('start');
+    };
+    if (webInbox.length) start(); else webWake = start;
+  } else webKeepFiles();
   addRunDependency('bundle');
   (async () => {
     var r = await fetch('app.bundle', { credentials: 'same-origin' });

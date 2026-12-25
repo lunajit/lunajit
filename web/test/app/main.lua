@@ -220,6 +220,79 @@ function modes.pick()
     end
   end
 end
+-- Another instance of the app: what it is sent comes back, also while the page is busy, and it plays sound.
+local worker = [[
+local ffi, web = require("ffi"), require("web")
+local C, size = ffi.C, ffi.new("int[1]")
+local function receive()
+  while true do
+    local data = C.web_receive(0, size)
+    if data ~= nil then return ffi.string(data, size[0]) end
+    C.web_sleep(-1)
+    web.poll()
+  end
+end
+local function send(s) C.web_send(0, s, #s) end
+send(("%s %d %s"):format(package.path, C.web_isworker(), tostring(pcall(require, "lib"))))
+local name = receive()
+send(assert(io.open(name)):read("*a"))
+send(receive():reverse())
+local stream, data = C.web_audio_open(44100, 1), ffi.new("int16_t[22050]")
+for i = 0, 22049 do data[i] = 9000 end
+C.web_audio_write(stream, data, 22050)
+send("delay " .. tostring(C.web_audio_delay(stream) > 20000 and C.web_audio_avail(stream) < 2000))
+local before = web.now()
+repeat C.web_sleep(20) web.poll() until C.web_audio_delay(stream) == 0 or web.now() - before > 5000
+send("played " .. tostring(web.now() - before > 300 and web.now() - before < 3000))
+if receive() == "fail" then error("on purpose") end
+]]
+function modes.worker()
+  local size, id = ffi.new("int[1]"), C.web_worker(worker, #worker)
+  print("a worker", id > 0, C.web_isworker())
+  local function receive()
+    while true do
+      local data = C.web_receive(id, size)
+      if data ~= nil then return ffi.string(data, size[0]) end
+      if size[0] == -2 then return "ended" end
+      poll()
+    end
+  end
+  print(receive())
+  local fp = assert(io.open("/data/given", "w"))
+  fp:write("a file of the page") fp:close()
+  print(C.web_worker_file(id, "/data/given"), C.web_worker_file(id, "/data/none"))
+  C.web_send(id, "/data/given", 11)
+  print(receive())
+  C.web_send(id, "a\0bc", 4)
+  print(("%q"):format(receive()))
+  repeat poll() until web.events()  -- The browser wants a click before there is sound.
+  print(receive(), (receive()))
+  C.web_send(id, "fail", 4)
+  print(receive())
+  C.web_worker_end(id)
+  print("end")
+end
+-- What the browser draws.
+function modes.glyphs()
+  ffi.cdef("void free(void *);")
+  local g = ffi.new("WebGlyph")
+  local function ink(text, size)
+    C.web_glyph(text, size, 400, 0, g)
+    local n, all = 0, 0
+    for i = 0, g.width * g.height - 1 do
+      local a = ffi.cast("uint8_t *", g.pixels)[g.isColour ~= 0 and i * 4 + 3 or i]
+      if a > 128 then n = n + 1 end
+    end
+    all = g.width * g.height
+    C.free(g.pixels)
+    return n, all
+  end
+  local small, all = ink("H", 20)
+  local large = ink("H", 40)
+  print("ink", small > 20 and small < all, large > small * 2, g.advance > 10 and g.advance < 50, g.top < -20 and g.top > -45)
+  print("a space", (ink(" ", 20)), g.width, g.advance > 0)
+  print("end")
+end
 -- Many files without waiting for one, and then backwards: the start and the end of each, and all of some.
 function modes.many()
   local path = ffi.new("char[256]")

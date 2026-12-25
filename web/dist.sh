@@ -63,7 +63,7 @@ node "$tool/dist.mjs" js "$(em-config CACHE)" "$work/undefined" >"$work/js.c"
 emcc $CF -w -fno-builtin -c "$work/js.c" -o "$work/js.o"
 em++ $CF -fwasm-exceptions "$out/lib/web.o" "$work/syms.o" "$work/js.o" "$out/lib/libluajit.a" -o "$out/web/app.js" -v \
   "$port" --js-library "$tool/library_web.js" --pre-js "$tool/pre.js" \
-  -O1 -sENVIRONMENT=web -sSTACK_SIZE=1048576 -Wl,--stack-first -sALLOW_MEMORY_GROWTH -sALLOW_TABLE_GROWTH \
+  -O1 -sENVIRONMENT=web,worker -sSTACK_SIZE=1048576 -Wl,--stack-first -sALLOW_MEMORY_GROWTH -sALLOW_TABLE_GROWTH \
   --closure 1 -sFORCE_FILESYSTEM -lidbfs.js -sINCOMING_MODULE_JS_API=canvas,preRun,onAbort,print,printErr \
   2>"$work/log" || { cat "$work/log" >&2; exit 1; }
 cp "$tool/shell.html" "$out/web/index.html"

@@ -33,6 +33,7 @@ extern int web_js_audio_avail(int stream);
 extern int web_js_audio_delay(int stream);
 extern void web_js_audio_pause(int stream, int on);
 extern void web_js_audio_flush(int stream);
+extern void web_js_glyph(const char *text, double size, int weight, double offset, WebGlyph *glyph);
 extern void web_js_open(const char *url);
 extern void web_js_save(const char *name, const void *data, int size);
 extern void web_js_pick(int folder, const char *types);
@@ -44,6 +45,14 @@ extern int web_js_fetch(const char *method, const char *url, const char *headers
 			const void *body, int size, int timeout);
 extern int web_js_fetched(int request, WebResponse *r);
 extern void web_js_fetch_end(int request);
+
+extern int web_js_isworker(void);
+extern int web_js_worker(const char *code, int size);
+extern void web_js_worker_end(int worker);
+extern int web_js_worker_file(int worker, const char *path);
+extern void web_js_send(int worker, const void *data, int size);
+extern char *web_js_receive(int worker, int *size);
+extern void web_js_sleep(double ms);
 
 /* Lua modules written in C, from the symbol table of the app. */
 __attribute__((weak)) const luaL_Reg web_modules[] = { { 0, 0 } };
@@ -140,6 +149,11 @@ int web_audio_delay(int stream) { return web_js_audio_delay(stream); }
 void web_audio_pause(int stream, int on) { web_js_audio_pause(stream, on); }
 void web_audio_flush(int stream) { web_js_audio_flush(stream); }
 
+void web_glyph(const char *text, double size, int weight, double offset, WebGlyph *glyph)
+{
+  web_js_glyph(text, size, weight, offset, glyph);
+}
+
 void web_open(const char *url) { web_js_open(url); }
 void web_save(const char *name, const void *data, int size) { web_js_save(name, data, size); }
 void web_pick(int folder, const char *types) { web_js_pick(folder, types); }
@@ -160,6 +174,20 @@ int web_fetched(int request, WebResponse *r)
 }
 
 void web_fetch_end(int request) { web_js_fetch_end(request); }
+
+int web_worker(const char *code, int size) { return web_js_worker(code, size); }
+int web_isworker(void) { return web_js_isworker(); }
+void web_worker_end(int worker) { web_js_worker_end(worker); }
+int web_worker_file(int worker, const char *path) { return web_js_worker_file(worker, path); }
+void web_send(int worker, const void *data, int size) { web_js_send(worker, data, size); }
+void web_sleep(double ms) { web_js_sleep(ms); }
+
+const char *web_receive(int worker, int *size)
+{
+  static char *data;
+  free(data);
+  return data = web_js_receive(worker, size);
+}
 
 /* -- Main loop ------------------------------------------------------------ */
 
@@ -245,7 +273,7 @@ static int web_load(lua_State *L)
   lua_call(L, 1, 0);  /* This remembers the coroutine. */
   if (luaL_loadbuffer(L, web_main, sizeof(web_main) - 1, "=coroutine")) lua_error(L);
   lua_call(L, 0, 0);  /* From here on, only that module knows of it. */
-  if (luaL_loadfile(L, "main.lua")) lua_error(L);
+  if (luaL_loadfile(L, web_js_isworker() ? "/worker.lua" : "main.lua")) lua_error(L);
   return 1;
 }
 

@@ -158,6 +158,15 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     if (await p.err()) console.log(await p.err());
     await p.context().close(); fs.rmSync(from, { recursive: true });
   }
+  {
+    const p = await start('worker'); await sleep(1500); await p.mouse.click(50, 50);
+    try { await until(() => p.log.at(-1) == 'end', 8000); } catch {}
+    compare(kind, 'a worker', p.out().split('\n').filter((l) => !/on purpose|stack traceback|^\s|falling back|wasm streaming/.test(l)).join('\n'),
+      'a worker\ttrue\t0\n./?.lua;./?/init.lua 1 true\n1\t0\na file of the page\n"cb\\0a"\ndelay true\tplayed true\nended\nend');
+    await p.context().close();
+    const q = await start('glyphs'); try { await until(() => q.log.at(-1) == 'end', 4000); } catch {}
+    compare(kind, 'glyphs of the browser', q.out(), 'ink\ttrue\ttrue\ttrue\ttrue\na space\t0\t0\ttrue\nend'); await q.context().close();
+  }
   {  // Reading without waiting must not change what is read, and nothing may block.
     const from = fs.mkdtempSync('many-'), files = [];
     for (let at = 0; at < 200; at++) { const b = Buffer.alloc(at % 9 == 0 ? 150 + at : 66000 + at * 700); for (let i = 0; i < b.length; i++) b[i] = (i * 7 + at * 13 + (i >> 9)) % 256; files.push(b); fs.writeFileSync(`${from}/${String(at).padStart(3, '0')}.bin`, b); }

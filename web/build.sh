@@ -84,7 +84,7 @@ emcc $CF -fno-builtin -I"$vm" -I"$vm/include" -c "$work/syms.c" -o "$work/syms.o
 
 em++ $CF "$work/web.o" "$work/syms.o" $link "$vm/libluajit.a" -o "$out/app.js" \
   ${port:+$port:opt_level=2} --js-library "$tool/library_web.js" --pre-js "$tool/pre.js" \
-  -sENVIRONMENT=web -sSTACK_SIZE=1048576 -Wl,--stack-first -sALLOW_MEMORY_GROWTH -sALLOW_TABLE_GROWTH \
+  -sENVIRONMENT=web,worker -sSTACK_SIZE=1048576 -Wl,--stack-first -sALLOW_MEMORY_GROWTH -sALLOW_TABLE_GROWTH \
   --closure 1 -sFORCE_FILESYSTEM -lidbfs.js -sINCOMING_MODULE_JS_API=canvas,preRun,onAbort,print,printErr ${WEB_LDFLAGS:-}
 
 # The bundle: a tar file in a fixed order.
