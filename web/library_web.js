@@ -72,12 +72,424 @@ addToLibrary({
   web_js_pasted__deps: ['$webText', '$stringToNewUTF8'],
   web_js_pasted: () => webText ? stringToNewUTF8(webText) : 0,
 
-  $webWait: () => new Promise((resolve) => requestAnimationFrame(() => resolve(0))),
+  // A stream is a list of buffers, each of which starts where the last one ends. They are timed by the
+  // browser, so what was written plays on while the program is busy. Streams of the same rate share a
+  // context: a program may have one for every sound.
+  $webStreams: 'new Map()',
+  $webContexts: 'new Map()',
+  $webStreamId: 0,
+  $webAudioContext__deps: ['$webContexts', '$webStreams'],
+  $webAudioContext: (rate) => {
+    if (!webContexts.size) {
+      // Only these may start sound. A phone counts the end of a touch.
+      for (var name of ['pointerdown', 'pointerup', 'keydown']) addEventListener(name, () => {
+        for (var stream of webStreams.values()) if (stream.context.state != 'running') stream.context.resume().catch(() => {});
+      }, true);
+    }
+    var context = webContexts.get(rate);
+    if (!context) {
+      // The rate of the samples, or every buffer would be resampled by itself.
+      try { context = new AudioContext({ sampleRate: rate }); } catch (_) { context = new AudioContext(); }
+      webContexts.set(rate, context);
+    }
+    if (context.state != 'running') context.resume().catch(() => {});
+    return context;
+  },
+  // Seconds which are left to play.
+  $webQueued: (stream) => stream.isPaused ? stream.left : Math.max(0, stream.end - stream.context.currentTime),
+  // Play a buffer after the others, without its first seconds.
+  $webSchedule: (stream, buffer, skip) => {
+    var context = stream.context, now = context.currentTime;
+    // A little later than now, which may be over before the browser gets to it.
+    if (stream.end <= now) stream.end = now + 0.02;
+    var node = context.createBufferSource(), part = { buffer, node, from: stream.end - skip };
+    node.buffer = buffer;
+    node.connect(context.destination);
+    node.start(stream.end, skip);
+    stream.end = part.from + buffer.duration;
+    stream.parts.push(part);
+    node.onended = () => {
+      node.disconnect();
+      var i = stream.parts.indexOf(part);
+      if (i >= 0) stream.parts.splice(i, 1);
+    };
+  },
+  // Stop what plays, now or at a time.
+  $webSilence: (stream, time) => {
+    var parts = stream.parts;
+    stream.parts = [];
+    for (let { node } of parts) if (node) {
+      node.onended = () => node.disconnect();
+      node.stop(time || 0);
+    }
+    return parts;
+  },
+
+  web_js_audio_open__deps: ['$webStreams', '$webStreamId', '$webAudioContext'],
+  web_js_audio_open: (rate, channels) => {
+    try {
+      var context = webAudioContext(rate);
+      context.createBuffer(channels, 1, rate);  // Fails if the browser cannot play this.
+      webStreams.set(++webStreamId, { context, rate, channels, parts: [], end: 0, left: 0, isPaused: false });
+      return webStreamId;
+    } catch (e) {
+      console.warn('no audio output: ' + e);
+      return 0;
+    }
+  },
+  web_js_audio_close__deps: ['$webStreams', '$webContexts', '$webSilence'],
+  web_js_audio_close: (id) => {
+    var stream = webStreams.get(id);
+    if (!stream) return;
+    webSilence(stream);
+    webStreams.delete(id);
+    // Lets the device sleep, but not between two sounds.
+    setTimeout(() => {
+      for (var other of webStreams.values()) if (other.context == stream.context) return;
+      stream.context.suspend().catch(() => {});
+    }, 1000);
+  },
+  web_js_audio_write__deps: ['$webStreams', '$webSchedule'],
+  web_js_audio_write: (id, samples, frames) => {
+    var stream = webStreams.get(id);
+    if (!stream) return;
+    var { channels, rate } = stream, buffer = stream.context.createBuffer(channels, frames, rate);
+    for (var channel = 0; channel < channels; channel++) {
+      var data = buffer.getChannelData(channel);
+      for (var i = 0, p = (samples >> 1) + channel; i < frames; i++, p += channels) data[i] = HEAP16[p] / 32768;
+    }
+    if (stream.isPaused) {
+      stream.parts.push({ buffer, node: null, from: 0 });
+      stream.left += buffer.duration;
+    } else {
+      webSchedule(stream, buffer, 0);
+    }
+  },
+  web_js_audio_avail__deps: ['$webStreams', '$webQueued'],
+  web_js_audio_avail: (id) => {
+    var stream = webStreams.get(id);
+    // Enough for a program that is slow at times, and little enough to be heard soon. Nobody sees or hears a page which
+    // is not visible react, and its frames may be a second apart.
+    return stream ? Math.max(0, Math.round(((document.hidden ? 3 : 0.4) - webQueued(stream)) * stream.rate)) : 0;
+  },
+  web_js_audio_delay__deps: ['$webStreams', '$webQueued'],
+  web_js_audio_delay: (id) => {
+    var stream = webStreams.get(id);
+    return stream ? Math.round(webQueued(stream) * stream.rate) : 0;
+  },
+  web_js_audio_pause__deps: ['$webStreams', '$webSchedule', '$webSilence'],
+  web_js_audio_pause: (id, on) => {
+    var stream = webStreams.get(id);
+    if (!stream || stream.isPaused == !!on) return;
+    stream.isPaused = !!on;
+    if (on) {
+      // The browser is ahead of the time it says. So this ends a little later, at a time which both know.
+      var rate = stream.context.sampleRate, end = Math.round((stream.context.currentTime + 0.02) * rate) / rate;
+      var parts = webSilence(stream, end).filter((part) => part.from + part.buffer.duration > end);
+      stream.left = Math.max(0, stream.end - end);
+      stream.skip = parts.length ? Math.max(0, end - parts[0].from) : 0;
+      stream.parts = parts.map((part) => ({ buffer: part.buffer, node: null, from: 0 }));
+    } else {
+      stream.end = 0;
+      webSilence(stream).forEach((part, i) => webSchedule(stream, part.buffer, i ? 0 : stream.skip));
+      stream.skip = 0;
+    }
+  },
+  web_js_audio_flush__deps: ['$webStreams', '$webSilence'],
+  web_js_audio_flush: (id) => {
+    var stream = webStreams.get(id);
+    if (!stream) return;
+    webSilence(stream);
+    stream.end = stream.left = stream.skip = 0;
+  },
+
+  web_js_open__deps: ['$UTF8ToString'],
+  web_js_open: (url) => { window.open(UTF8ToString(url), '_blank', 'noopener'); },
+
+  web_js_save__deps: ['$UTF8ToString'],
+  web_js_save: (name, data, size) => {
+    var link = document.createElement('a'), url = URL.createObjectURL(new Blob([HEAPU8.slice(data, data + size)]));
+    link.href = url;
+    link.download = UTF8ToString(name);
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  },
+
+  // Files of the user are read a block at a time, when the program does so. It cannot wait, so it takes a
+  // request which does not return before the block is there.
+  $webBlocks: 'new Map()',
+  $webReadFile__deps: ['$webBlocks'],
+  $webReadFile: (node, buffer, offset, length, position) => {
+    var BLOCK = 65536, end = Math.min(position + length, node.usedBytes), done = 0;
+    for (var p = position; p < end;) {
+      var index = Math.floor(p / BLOCK), key = node.id + ':' + index, block = webBlocks.get(key);
+      if (!block) {
+        // More of them at once for a program which reads on.
+        var count = node.webNext == index ? 8 : 1, from = index * BLOCK;
+        var url = URL.createObjectURL(node.webFile.slice(from, from + count * BLOCK)), request = new XMLHttpRequest();
+        try {
+          request.open('GET', url, false);
+          request.overrideMimeType('text/plain; charset=x-user-defined');
+          request.send();
+        } catch (_) {
+          break;  // It is gone, or was changed.
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+        var text = request.responseText;
+        if (!text.length) break;
+        for (var i = 0; i * BLOCK < text.length; i++) {
+          var part = new Uint8Array(Math.min(BLOCK, text.length - i * BLOCK));
+          for (var j = 0; j < part.length; j++) part[j] = text.charCodeAt(i * BLOCK + j);
+          webBlocks.set(node.id + ':' + (index + i), part);
+        }
+        node.webNext = index + i;
+        block = webBlocks.get(key);
+        // 16 MB of them. The oldest one is the first.
+        for (var old of webBlocks.keys()) if (webBlocks.size > 256 && old != key) webBlocks.delete(old);
+          else break;
+      }
+      var at = p - index * BLOCK, n = Math.min(end - p, block.length - at);
+      if (n <= 0) break;
+      buffer.set(block.subarray(at, at + n), offset + done);
+      p += n;
+      done += n;
+    }
+    return done;
+  },
+  // Put files into the file system: a list of paths and files.
+  $webMount__deps: ['$FS', '$MEMFS', '$webReadFile'],
+  $webMount: (path, files) => {
+    var remove = (name) => {
+      if (!FS.analyzePath(name).exists) return;
+      FS.chmod(name, 511);
+      if (!FS.isDir(FS.stat(name).mode)) return FS.unlink(name);
+      for (var child of FS.readdir(name)) if (child != '.' && child != '..') remove(name + '/' + child);
+      FS.rmdir(name);
+    };
+    remove(path);
+    var folders = new Set();
+    var folder = (name) => {
+      if (folders.has(name)) return;
+      FS.mkdirTree(name);
+      folders.add(name);
+    };
+    for (var [name, file] of files) {
+      var full = name ? path + '/' + name : path, slash = full.lastIndexOf('/');
+      folder(full.slice(0, slash));
+      var node = FS.createFile(full.slice(0, slash), full.slice(slash + 1), {}, true, false);
+      node.webFile = file;
+      node.usedBytes = file.size;
+      node.atime = node.mtime = node.ctime = file.lastModified;
+      node.stream_ops = {
+        llseek: MEMFS.stream_ops.llseek,
+        read: (stream, buffer, offset, length, position) => webReadFile(stream.node, buffer, offset, length, position),
+      };
+    }
+    if (!files.length) folder(path);
+    // Nothing can be written there: the user would never see it.
+    for (var one of folders) if (one.startsWith(path)) FS.chmod(one, 365);
+    return path;
+  },
+  // All files below a folder which the browser gave access to.
+  $webMountFolder__deps: ['$webMount'],
+  $webMountFolder: async (handle) => {
+    var files = [];
+    var walk = async (folder, prefix) => {
+      var waiting = [];
+      for await (var [name, child] of folder['entries']()) {
+        if (name[0] == '.') continue;
+        let path = prefix + name;
+        if (child['kind'] == 'directory') waiting.push(walk(child, path + '/'));
+        // One that is gone by now is not there.
+        else waiting.push(child['getFile']().then((file) => files.push([path, file]), () => {}));
+      }
+      await Promise.all(waiting);
+    };
+    await walk(handle, '');
+    return webMount('/files/' + (handle['name'] || 'folder'), files);
+  },
+  // The folders of earlier visits. Only some browsers let a page keep access to one: they are in a database,
+  // by path.
+  $webFolders: 'new Map()',
+  $webFolderStore: (f) => new Promise((resolve, reject) => {
+    var request = indexedDB.open('web-folders', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('folders');
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      var db = request.result, t = db.transaction('folders', 'readwrite'), result = f(t.objectStore('folders'));
+      t.oncomplete = () => { db.close(); resolve(result.result); };
+      t.onerror = t.onabort = () => { db.close(); reject(t.error); };
+    };
+  }),
+  $webRestoreFolders__deps: ['$webFolders', '$webFolderStore', '$webMountFolder'],
+  $webRestoreFolders: async () => {
+    if (!window['showDirectoryPicker']) return;
+    for (var handle of await webFolderStore((store) => store.getAll())) webFolders.set('/files/' + handle['name'], handle);
+    if (!webFolders.size) return;
+    var mount = async (ask) => {
+      for (var [path, handle] of webFolders) {
+        var state = await handle[ask ? 'requestPermission' : 'queryPermission']({ 'mode': 'read' });
+        if (state != 'granted') continue;
+        await webMountFolder(handle);
+        webFolders.delete(path);
+      }
+    };
+    await mount(false);
+    if (!webFolders.size) return;
+    var ask = () => {
+      for (var name of ['pointerup', 'keydown']) removeEventListener(name, ask, true);
+      mount(true).catch((e) => console.warn('a folder is not available: ' + e));
+    };
+    for (var name of ['pointerup', 'keydown']) addEventListener(name, ask, true);
+  },
+
+  $webPath: 'undefined',  // What was picked: undefined while the user does, or if there is nothing to say.
+  $webPicking: 0,
+  web_js_pick__deps: ['$webPath', '$webPicking', '$webMount', '$webMountFolder', '$webFolders', '$webFolderStore', '$UTF8ToString'],
+  web_js_pick: (folder, types) => {
+    var pick = ++webPicking, answer = (path) => {
+      input?.remove();
+      if (pick == webPicking) webPath = path;
+    }, input;
+    webPath = undefined;
+    if (folder && window['showDirectoryPicker']) {
+      window['showDirectoryPicker']({ 'mode': 'read' }).then(async (handle) => {
+        var path = await webMountFolder(handle);
+        webFolders.delete(path);
+        await webFolderStore((store) => store.put(handle, path)).catch(() => {});
+        answer(path);
+      }).catch((e) => {
+        if (e.name != 'AbortError') console.warn('the folder could not be opened: ' + e);
+        answer('');
+      });
+      return;
+    }
+    input = document.createElement('input');
+    var isFolder = folder && 'webkitdirectory' in input;
+    input.type = 'file';
+    input['webkitdirectory'] = isFolder;
+    input.multiple = !!folder;
+    if (types && !isFolder) input.accept = UTF8ToString(types);
+    input.addEventListener('cancel', () => answer(''));
+    input.addEventListener('change', () => {
+      var files = [...input.files], name = isFolder && files[0]?.webkitRelativePath.split('/')[0];
+      if (!files.length) return answer('');
+      if (!folder) return answer(webMount('/files/' + files[0].name, [['', files[0]]]));
+      answer(webMount('/files/' + (name || 'Picked files'), files.map((file) =>
+        [isFolder ? file.webkitRelativePath.slice(name.length + 1) : file.name, file]).filter(([path]) => !/(^|\/)\./.test(path))));
+    });
+    // Safari forgets one which is not in the page.
+    input.hidden = true;
+    document.body.append(input);
+    input.click();
+  },
+  web_js_picked__deps: ['$webPath', '$stringToUTF8', '$lengthBytesUTF8'],
+  web_js_picked: (path, size) => {
+    if (webPath === undefined) return -1;
+    var length = lengthBytesUTF8(webPath);
+    stringToUTF8(webPath, path, size);
+    webPath = '';
+    return length;
+  },
+  web_js_folder__deps: ['$webFolders', '$FS', '$UTF8ToString'],
+  web_js_folder: (path) => {
+    path = UTF8ToString(path);
+    return webFolders.has(path) ? 2 : +FS.analyzePath(path).exists;
+  },
+
+  $webRequests: 'new Map()',
+  $webRequestId: 0,
+  web_js_fetch__deps: ['$webRequests', '$webRequestId', '$UTF8ToString', '$stringToNewUTF8', 'malloc'],
+  web_js_fetch: (method, url, headers, body, size, timeout) => {
+    var stop = new AbortController();
+    var r = { stop, isDone: 0, status: 0, size: 0, total: 0, body: 0, headers: 0, isEnded: false };
+    var timer = setTimeout(() => stop.abort(new Error('timed out')), timeout || 30000);
+    webRequests.set(++webRequestId, r);
+    method = UTF8ToString(method);
+    var options = { method, signal: stop.signal, headers: new Headers() };
+    if (body && method != 'GET' && method != 'HEAD') options.body = HEAPU8.slice(body, body + size);
+    (async () => {
+      for (var line of UTF8ToString(headers).split('\n')) {
+        var colon = line.indexOf(':');
+        // The browser sends some of them itself, and refuses others.
+        if (colon > 0) try { options.headers.append(line.slice(0, colon), line.slice(colon + 1).trim()); } catch (_) {}
+      }
+      var response = await fetch(UTF8ToString(url), options), parts = [], part;
+      r.total = +response.headers.get('content-length') || 0;
+      var reader = response.body?.getReader();
+      while (reader && !(part = await reader.read()).done) {
+        parts.push(part.value);
+        r.size += part.value.length;
+      }
+      if (r.isEnded) return;
+      r.body = _malloc(r.size + 1);
+      var p = r.body;
+      for (part of parts) {
+        HEAPU8.set(part, p);
+        p += part.length;
+      }
+      HEAPU8[p] = 0;
+      r.headers = stringToNewUTF8([...response.headers].map(([name, value]) => name + ': ' + value).join('\n'));
+      r.status = response.status;
+    })().catch((e) => {
+      if (!r.isEnded) r.headers = stringToNewUTF8(String(e.message || e));
+    }).finally(() => {
+      clearTimeout(timer);
+      r.isDone = 1;
+    });
+    return webRequestId;
+  },
+  web_js_fetched__deps: ['$webRequests'],
+  web_js_fetched: (id, p) => {
+    var r = webRequests.get(id);
+    if (!r) return 1;
+    HEAP32[p >> 2] = r.status;
+    HEAP32[(p + 4) >> 2] = r.size;
+    HEAPF64[(p + 8) >> 3] = r.total;
+    HEAPU32[(p + 16) >> 2] = r.body;
+    HEAPU32[(p + 20) >> 2] = r.headers;
+    return r.isDone;
+  },
+  web_js_fetch_end__deps: ['$webRequests', 'free'],
+  web_js_fetch_end: (id) => {
+    var r = webRequests.get(id);
+    if (!r) return;
+    webRequests.delete(id);
+    r.isEnded = true;
+    if (!r.isDone) r.stop.abort();
+    _free(r.body);
+    _free(r.headers);
+  },
+
+  // Call a function for the next frame. There are none in a page which is not visible: there it is called
+  // by a timer while there is sound, or the program could not write more of it.
+  $webPending: 'null',
+  $webFrame__deps: ['$webPending', '$webStreams', '$webQueued'],
+  $webFrame: (f) => {
+    var timer = 0, request = requestAnimationFrame(() => run());
+    var run = () => {
+      cancelAnimationFrame(request);
+      clearTimeout(timer);
+      webPending = null;
+      f();
+    };
+    webPending = () => {
+      if (!document.hidden || timer) return;
+      for (var stream of webStreams.values()) if (!stream.isPaused && webQueued(stream)) {
+        timer = setTimeout(run, 50);
+        break;
+      }
+    };
+    webPending();
+  },
+  $webWait__deps: ['$webFrame'],
+  $webWait: () => new Promise((resolve) => webFrame(() => resolve(0))),
   // An import which suspends the C stack. Without JSPI it returns an error.
   web_js_wait__deps: ['$webWait'],
   web_js_wait: '=WebAssembly.Suspending ? new WebAssembly.Suspending(webWait) : () => 1',
 
-  $webListen__deps: ['$webDead', '$webCatch', '$webText', '$webCopied', '$stringToUTF8', 'web_push', 'web_setsize'],
+  $webListen__deps: ['$webDead', '$webCatch', '$webPending', '$webText', '$webCopied', '$stringToUTF8', 'web_push', 'web_setsize'],
   $webListen: () => {
     var canvas = Module['canvas'], held = new Set();
     var on = (target, names, f) => names.split(' ').forEach((name, i) =>
@@ -144,7 +556,7 @@ addToLibrary({
       }
       push(8 + i, 0, e);
     });
-    on(document, 'visibilitychange', (e) => push(document.hidden ? 11 : 10, 0, e));
+    on(document, 'visibilitychange', (e) => { push(document.hidden ? 11 : 10, 0, e); webPending?.(); });
     var size = (r) => {
       var b = r && r.devicePixelContentBoxSize, s = devicePixelRatio;
       var w = canvas.clientWidth * s, h = canvas.clientHeight * s;
@@ -163,7 +575,7 @@ addToLibrary({
     watchScale();
   },
 
-  web_js_start__deps: ['$webDead', '$webDone', '$webCatch', '$webListen', 'web_step'],
+  web_js_start__deps: ['$webDead', '$webDone', '$webCatch', '$webListen', '$webFrame', '$webRestoreFolders', 'web_step'],
   web_js_start: () => {
     // Exceptions in callbacks which are not called by us.
     for (var name of ['error', 'unhandledrejection']) addEventListener(name, (ev) => {
@@ -174,6 +586,7 @@ addToLibrary({
       }
     });
     webListen();
+    webRestoreFolders().catch((e) => console.warn('folders are not remembered: ' + e));
     webLines = [];
     // A step may only suspend if it was started like this.
     var step = WebAssembly.promising ? WebAssembly.promising(_web_step) : _web_step;
@@ -182,7 +595,7 @@ addToLibrary({
       try {
         if (await step()) {
           webLines = null;  // It has a main loop.
-          requestAnimationFrame(frame);
+          webFrame(frame);
         } else {
           webDone();
         }

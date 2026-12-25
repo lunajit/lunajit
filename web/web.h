@@ -42,6 +42,58 @@ void web_lock(int on);		/* Hide the pointer and only report motion. */
 void web_copy(const char *text);	/* Put text on the clipboard. */
 /* Text of the last copy() or paste. Valid until the next call. May be NULL. */
 const char *web_pasted(void);
+
+/* Audio streams of 16 bit samples, interleaved. They are mixed. The browser
+** keeps all of them silent, without losing anything, until the user has clicked
+** or pressed a key. While there is sound to play, frames go on in a page which
+** is not visible, but fewer of them.
+*/
+int web_audio_open(int rate, int channels);	/* Returns 0 if it cannot. */
+void web_audio_close(int stream);
+/* All samples are taken. Later calls to avail() count them. */
+void web_audio_write(int stream, const int16_t *samples, int frames);
+int web_audio_avail(int stream);	/* Frames to write now, to not run out. */
+int web_audio_delay(int stream);	/* Frames written, but not heard yet. */
+void web_audio_pause(int stream, int on);
+void web_audio_flush(int stream);	/* Drop what was not heard yet. */
+
+/* Open a page in another tab. Needs a click or a key shortly before. */
+void web_open(const char *url);
+
+/* Give the user a file: it goes where the browser puts downloads. */
+void web_save(const char *name, const void *data, int size);
+
+/* Let the user pick a file or a folder, shortly after a click or a key. It is
+** then in /files under its own name, read only, and is read when the program
+** does so: a folder may be larger than memory. A browser which cannot pick
+** folders lets the user pick several files, which are in a folder then.
+** The types are for files, like ".flac,.json", and may be NULL.
+*/
+void web_pick(int folder, const char *types);
+/* Returns -1 while the user picks, 0 if there is nothing, or the length of
+** the path. That is only returned once.
+*/
+int web_picked(char *path, int size);
+/* A folder picked in an earlier visit: 0 if it is not there, 1 if it is, and
+** 2 if the browser remembers it, but asks the user after the next click.
+*/
+int web_folder(const char *path);
+
+typedef struct WebResponse {
+  int32_t status;	/* HTTP status. 0 if there was no answer. */
+  int32_t size;		/* Of the body, so far. */
+  double total;		/* Of the body, or 0 if that's not known. */
+  char *body;		/* NULL until all of it is there. */
+  char *headers;	/* Lines of "name: value". Or the error. */
+} WebResponse;
+
+/* A request. Other sites have to allow it. The headers are lines, too.
+** Returns its number for the other functions.
+*/
+int web_fetch(const char *method, const char *url, const char *headers,
+	      const void *body, int size, int timeout);
+int web_fetched(int request, WebResponse *r);	/* 0 until it is done. */
+void web_fetch_end(int request);  /* Free it, or stop it. */
 /* END */
 
 #endif

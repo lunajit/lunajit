@@ -156,6 +156,100 @@ function modes.audio()
   end
 end
 
+-- A second of numbers in many pieces, with a pause. The page checks what is heard.
+function modes.stream()
+  local RATE, TOTAL = 44100, 30000
+  local stream = C.web_audio_open(RATE, 1)
+  local data, written, frame, held = ffi.new("int16_t[?]", TOTAL), 0, 0, nil
+  for i = 0, TOTAL - 1 do data[i] = i + 1 end
+  print(stream > 0, C.web_audio_delay(stream))
+  while written < TOTAL or C.web_audio_delay(stream) > 0 do
+    local n = math.min(C.web_audio_avail(stream), TOTAL - written, 1000)
+    if not held then C.web_audio_write(stream, data + written, n) written = written + n end
+    poll()
+    if written > 15000 then frame = frame + 1 end
+    if frame == 1 then C.web_audio_pause(stream, 1) held = C.web_audio_delay(stream) end
+    if frame == 10 then
+      print("paused", held > 0, C.web_audio_delay(stream) == held)
+      C.web_audio_pause(stream, 0)
+      held = nil
+    end
+  end
+  C.web_audio_write(stream, data, 1000)
+  local before = C.web_audio_delay(stream)
+  C.web_audio_flush(stream)
+  print("flushed", before >= 1000, C.web_audio_delay(stream))
+  C.web_audio_close(stream)
+  print("played")
+  -- Another one goes on in a page nobody sees, for as long as it is written to.
+  stream = C.web_audio_open(RATE, 2)
+  for i = 1, 200 do
+    C.web_audio_write(stream, data, math.min(C.web_audio_avail(stream), RATE / 8))
+    poll()
+  end
+  print("end")
+end
+
+-- Files which the user picks: a click picks a folder, one far to the right a file.
+function modes.pick()
+  local path = ffi.new("char[256]")
+  while true do
+    poll()
+    for name, e in web.events() do
+      if name == "pointerdown" then C.web_pick(e.x < 400 and 1 or 0, "text/*") end
+      if name == "keydown" and e.key[0] == 69 then return end  -- Escape
+    end
+    local length = C.web_picked(path, 256)
+    if length >= 0 and length > 0 then
+      local dir = ffi.string(path, length)
+      print("picked", dir, C.web_folder(dir))
+      local fp = io.open(dir .. "/a/big.bin", "rb")
+      if fp then
+        local all = fp:read("*a")
+        local sum = 0
+        for i = 1, #all, 997 do sum = sum + all:byte(i) end
+        fp:seek("set", 299990)
+        print(#all, sum, #fp:read(100), fp:seek("end"))
+        fp:close()
+        print(io.open(dir .. "/a/new", "wb"))
+        print(io.open(dir .. "/a/big.bin", "ab"))
+        print(os.remove(dir .. "/a/big.bin"))
+      else
+        print(io.open(dir, "rb"):read("*a"))
+      end
+    end
+  end
+end
+-- A folder of the last visit.
+function modes.folder()
+  local seen
+  repeat
+    poll()
+    local state = C.web_folder("/files/kept")
+    if state ~= seen then print("folder", state) seen = state end
+  until state == 1
+  print(io.open("/files/kept/a/b.txt"):read("*a"))
+end
+
+function modes.fetch()
+  ffi.cdef("void *memcpy(void *, const void *, size_t);")
+  local r = ffi.new("WebResponse")
+  local function get(...)
+    local id = C.web_fetch(...)
+    while C.web_fetched(id, r) == 0 do poll() end
+    print(r.status, r.body ~= nil and #ffi.string(r.body, r.size), r.headers ~= nil and ffi.string(r.headers):match("content%-type: [^\n]*"))
+    local body = r.body ~= nil and ffi.string(r.body, r.size)
+    C.web_fetch_end(id)
+    return body
+  end
+  print(get("GET", "app.bundle", "", nil, 0, 0):sub(1, 5))
+  print(get("POST", "echo", "X-Some: thing\nbroken\n: no", "a\0b", 3, 0))
+  get("GET", "nothing", "", nil, 0, 0)
+  get("GET", "http://127.0.0.1:1/", "", nil, 0, 0)
+  get("GET", "slow", "", nil, 0, 200)
+  C.web_fetch_end(C.web_fetch("GET", "slow", "", nil, 0, 0))
+end
+
 local function level3() error("deep error") end
 local function level2() level3() return 1 end
 function modes.error() poll() level2() return 1 end
