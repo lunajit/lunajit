@@ -649,7 +649,7 @@ static void newproxy_weaktable(lua_State *L) {
 	settabV(L, L->top++, t);
 	setgcref(t->metatable, obj2gco(t));
 	setstrV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "__mode")), lj_str_newlit(L, "kv"));
-	t->nomm = (uint8_t)(~(1u << MM_mode));
+	t->nomm = NOMM_ALL & ~(1u << MM_mode);
 }
 
 static void base_register(lua_State *L, const char *libname) {

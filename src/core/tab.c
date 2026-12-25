@@ -98,7 +98,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits) {
 		lj_assertL((sizeof(GCtab) & 7) == 0, "bad GCtab size");
 		t = (GCtab *)lj_mem_newgco(L, sizetabcolo(asize));
 		t->gct = ~LJ_TTAB;
-		t->nomm = (uint8_t)~0;
+		t->nomm = NOMM_ALL;
 		t->colo = (int8_t)asize;
 		setmref(t->array, (TValue *)((char *)t + sizeof(GCtab)));
 		setgcrefnull(t->metatable);
@@ -110,7 +110,7 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits) {
 	} else { // Otherwise separately allocate the array part.
 		t = lj_mem_newobj(L, GCtab);
 		t->gct = ~LJ_TTAB;
-		t->nomm = (uint8_t)~0;
+		t->nomm = NOMM_ALL;
 		t->colo = 0;
 		setmref(t->array, NULL);
 		setgcrefnull(t->metatable);

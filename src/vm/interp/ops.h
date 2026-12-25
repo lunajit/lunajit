@@ -259,7 +259,7 @@ OP(GSET) {
 
 OP(TGETV) {
 	TValue k = base[RC];
-	GETTAB(t, base[RB].u64, SLOW(tget));
+	GETTAB(t, base[RB].u64, CDATAOP(TGETCDV, tget));
 	int32_t i = vm_num2idx(k.n);
 	if (LJ_LIKELY((double)i == k.n))
 		TGETINT(t, i, JUMPOP(TGETHASH)); // False for non-numbers.
@@ -291,9 +291,65 @@ OP(TGETS) {
 	TGETSTR(t, s, JUMPOP(TGETINDEX));
 }
 
-// Follow a chain of __index tables.
+// Load a number from cdata. Everything else needs a C call.
+#if LJ_HASFFI
+#define CDATANUM(key, ofs_) \
+	do { \
+		GETOBJ(GCcdata, cd, base[RB].u64, LJ_TCDATA, SLOW(tget)); \
+		CTState *cts = ctype_ctsG(DISP2G()); \
+		const GCstr *name = (key); \
+		const CTAccess *a = cdata_access(cts, cd, name); \
+		if (LJ_UNLIKELY(a->tag != cdata_accesstag(cd, name) || !cdata_isfast(DISP2G()))) \
+			SLOW(tget); \
+		if (!cdata_loadnum(&base[ra], a->kind, cdata_accessbase(a, cd) + (ofs_))) \
+			SLOW(tget); \
+		NEXT; \
+	} while (0)
+
+OPX(TGETCDV) {
+	TValue k = base[RC];
+	int32_t i = vm_num2idx(k.n);
+	if (LJ_UNLIKELY((double)i != k.n))
+		SLOW(tget);
+	CDATANUM(NULL, (ptrdiff_t)i * a->ofs);
+}
+
+OPX(TGETCDB) { CDATANUM(NULL, (ptrdiff_t)RC * a->ofs); }
+
+OPX(TGETCDS) { CDATANUM(KSTR(RC), a->ofs); }
+
+// Get a function or constant of a C library, which has been used before.
+OPX(TGETCLIB) {
+	const GCudata *ud = &((GCobj *)PTRV(base[RB].u64))->ud;
+	const GCtab *mt = tabref(ud->metatable);
+	if (LJ_LIKELY(ud->udtype == UDTYPE_FFI_CLIB && mt && (mt->nomm & NOMM_CLIB) &&
+				  !(DISP2G()->dispatchmode & DISPMODE_SEESCALLS))) {
+		const GCstr *s = KSTR(RC);
+		const GCtab *t = ((const CLibrary *)uddata(ud))->cache;
+		uint64_t v;
+		FINDSTR(v, t, s);
+		if (LJ_LIKELY(ISCDATAV(v) || ISNUMV(v))) {
+			if (ISCDATAV(v)) {
+				const GCcdata *cd = &((GCobj *)PTRV(v))->cd;
+				if (ctype_isextern(ctype_get(ctype_ctsG(DISP2G()), cd->ctypeid)->info))
+					SLOW(tget);
+			}
+			base[ra].u64 = v;
+			NEXT;
+		}
+	}
+	SLOW(tget);
+}
+#endif
+
 // Method of a string.
 OPX(TGETBASEMT) {
+#if LJ_HASFFI
+	if (ISCDATAV(base[RB].u64))
+		JUMPOP(TGETCDS);
+	if (TAGOF(base[RB].u64) == LJ_TUDATA)
+		JUMPOP(TGETCLIB);
+#endif
 	const GCstr *s = KSTR(RC), *mmname = mmname_str(DISP2G(), MM_index);
 	const GCtab *t = tabref(DISP2G()->gcroot[GCROOT_BASEMT + ~LJ_TSTR]);
 	uint64_t v;
@@ -310,6 +366,7 @@ OPX(TGETBASEMT) {
 	NEXT;
 }
 
+// Follow a chain of __index tables.
 OPX(TGETINDEX) {
 	const GCtab *t = TABV(base[RB].u64);
 	const GCstr *s = KSTR(RC), *mmname = mmname_str(DISP2G(), MM_index);
@@ -334,7 +391,7 @@ OPX(TGETINDEX) {
 }
 
 OP(TGETB) {
-	GETTAB(t, base[RB].u64, SLOW(tget));
+	GETTAB(t, base[RB].u64, CDATAOP(TGETCDB, tget));
 	TGETINT(t, RC, SLOW(tget));
 }
 
@@ -347,9 +404,38 @@ OP(TGETR) {
 	NEXT;
 }
 
+// Store a number to cdata.
+#if LJ_HASFFI
+#define CDATASETNUM(key, ofs_) \
+	do { \
+		GETOBJ(GCcdata, cd, base[RB].u64, LJ_TCDATA, SLOW(tset)); \
+		CTState *cts = ctype_ctsG(DISP2G()); \
+		const GCstr *name = (key); \
+		const CTAccess *a = cdata_access(cts, cd, name); \
+		if (LJ_UNLIKELY(a->tag != cdata_accesstag(cd, name) || !cdata_isfast(DISP2G()) || \
+						!ISNUMV(base[ra].u64))) \
+			SLOW(tset); \
+		if (!cdata_storenum(a->kind, cdata_accessbase(a, cd) + (ofs_), base[ra].n)) \
+			SLOW(tset); \
+		NEXT; \
+	} while (0)
+
+OPX(TSETCDV) {
+	TValue k = base[RC];
+	int32_t i = vm_num2idx(k.n);
+	if (LJ_UNLIKELY((double)i != k.n))
+		SLOW(tset);
+	CDATASETNUM(NULL, (ptrdiff_t)i * a->ofs);
+}
+
+OPX(TSETCDB) { CDATASETNUM(NULL, (ptrdiff_t)RC * a->ofs); }
+
+OPX(TSETCDS) { CDATASETNUM(KSTR(RC), a->ofs); }
+#endif
+
 OP(TSETV) {
 	TValue k = base[RC];
-	GETTAB(t, base[RB].u64, SLOW(tset));
+	GETTAB(t, base[RB].u64, CDATAOP(TSETCDV, tset));
 	int32_t i = vm_num2idx(k.n);
 	if (LJ_LIKELY((double)i == k.n))
 		TSETINT(t, i); // False for non-numbers.
@@ -360,13 +446,13 @@ OP(TSETV) {
 }
 
 OP(TSETS) {
-	GETTAB(t, base[RB].u64, SLOW(tset));
+	GETTAB(t, base[RB].u64, CDATAOP(TSETCDS, tset));
 	GCstr *s = KSTR(RC);
 	TSETSTR(t, s);
 }
 
 OP(TSETB) {
-	GETTAB(t, base[RB].u64, SLOW(tset));
+	GETTAB(t, base[RB].u64, CDATAOP(TSETCDB, tset));
 	TSETINT(t, RC);
 }
 
@@ -386,12 +472,31 @@ OP(TSETR) {
 // RD = nargs+1. The header of the called function does the rest.
 #define DOCALL() \
 	do { \
-		GETFUNC(fn, base[ra].u64, SLOW(call)); \
+		GETFUNC(fn, base[ra].u64, CDATAOP(CALLCD, call)); \
 		base += ra + 2; \
 		base[-1].u64 = (uint64_t)(uintptr_t)pc; \
 		pc = FUNCPC(fn); \
 		ENTER; \
 	} while (0)
+
+#if LJ_HASFFI
+// Call a C function: insert the builtin __call and make it the first argument.
+OPX(CALLCD) {
+	TValue *o = base + ra;
+	if (LJ_LIKELY(ISCDATAV(o->u64) && cdata_isfast(DISP2G()))) {
+		for (VMOpnd i = rd; i > 1; i--)
+			o[i + 1] = o[i];
+		o[2] = o[0];
+		o[0] = ctype_ctsG(DISP2G())->callfn;
+		rd++;
+		base = o + 2;
+		base[-1].u64 = (uint64_t)(uintptr_t)pc;
+		pc = FUNCPC(FUNCV(o[0].u64));
+		ENTER;
+	}
+	SLOW(call);
+}
+#endif
 
 OP(CALLM) {
 	rd = RC + L->multres;

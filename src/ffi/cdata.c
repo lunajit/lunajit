@@ -383,35 +383,142 @@ void lj_cdata_set(CTState *cts, CType *d, uint8_t *dp, TValue *o, CTInfo qual) {
 // The builtin metamethod for __index or __newindex is C code, which can be
 // run without a call. This must not be noticeable: active hooks, metamethods
 // of the C type and everything which may throw an error need a real call.
-static int cdata_isfastmm(global_State *g, GCtab *mt, MMS mm, int ffid) {
-	if (LJ_UNLIKELY(g->dispatchmode) || !mt)
-		return 0;
+static cTValue *cdata_isbuiltin(global_State *g, GCtab *mt, MMS mm, int ffid) {
 	cTValue *mo = lj_tab_getstr(mt, mmname_str(g, mm));
-	return mo && tvisfunc(mo) && funcV(mo)->c.ffid == ffid;
+	return mo && tvisfunc(mo) && funcV(mo)->c.ffid == ffid ? mo : NULL;
 }
 
-static CType *cdata_fastindex(
-	lua_State *L, GCcdata *cd, cTValue *key, uint8_t **pp, CTInfo *qual, MMS mm) {
-	CTState *cts = ctype_cts(L);
-	CType *ct;
-	if (!cdata_isfastmm(G(L), tabref(*basemt_it(G(L), LJ_TCDATA)), mm,
-			mm == MM_index ? FF_ffi_meta___index : FF_ffi_meta___newindex))
-		return NULL;
-	if (!tvisstr(key)) { // Avoid the error for elements without a size.
-		ct = lj_ctype_rawref(cts, cd->ctypeid);
-		if (!tvisnum(key) || !ctype_ispointer(ct->info) ||
-			lj_ctype_size(cts, ctype_cid(ct->info)) == CTSIZE_INVALID)
-			return NULL;
+// Check whether accesses and calls of cdata may use the caches from now on.
+int lj_cdata_checkfast(global_State *g) {
+	GCtab *mt = tabref(*basemt_it(g, LJ_TCDATA));
+	if (LJ_UNLIKELY(g->dispatchmode & DISPMODE_SEESCALLS) || !mt)
+		return 0;
+	if ((mt->nomm & NOMM_CDATA))
+		return 1;
+	if (!cdata_isbuiltin(g, mt, MM_index, FF_ffi_meta___index) ||
+		!cdata_isbuiltin(g, mt, MM_newindex, FF_ffi_meta___newindex))
+		return 0;
+	cTValue *mo = cdata_isbuiltin(g, mt, MM_call, FF_ffi_meta___call);
+	if (!mo)
+		return 0;
+	ctype_ctsG(g)->callfn = *mo;
+	mt->nomm |= NOMM_CDATA;
+	return 1;
+}
+
+// Follows lj_cdata_index() and lj_cdata_get(), but only looks at the types.
+static int cdata_findaccess(CTState *cts, CTAccess *a, GCcdata *cd, GCstr *name) {
+	CType *ct = ctype_get(cts, cd->ctypeid), *s;
+	CTInfo qual = 0;
+	CTSize ofs;
+	a->deref = 0;
+	if (cd->ctypeid == CTID_CTYPEID)
+		return 0;
+	if (ctype_isref(ct->info)) {
+		a->deref = 1;
+		ct = ctype_child(cts, ct);
 	}
-	ct = lj_cdata_index(cts, cd, key, pp, qual);
-	return (*qual & 1) ? NULL : ct;
+	for (;;) {
+		while (ctype_isattrib(ct->info)) {
+			if (ctype_attrib(ct->info) == CTA_QUAL)
+				qual |= ct->size;
+			ct = ctype_child(cts, ct);
+		}
+		if (ctype_isptr(ct->info)) {
+			if (ct->size != CTSIZE_PTR)
+				return 0;
+			a->deref++;
+		}
+		if (!name) {
+			if (!ctype_ispointer(ct->info) || (ct->info & (CTF_VECTOR | CTF_COMPLEX)))
+				return 0;
+			ofs = lj_ctype_size(cts, ctype_cid(ct->info));
+			if (ofs > 0x7fffffff)
+				return 0;
+			break;
+		}
+		if (ctype_isstruct(ct->info)) {
+			CType *fct;
+			if (!ctype_hassize(ct->info) || ct->size == CTSIZE_INVALID)
+				return 0;
+			fct = lj_ctype_getfieldq(cts, ct, name, &ofs, &qual);
+			if (!fct) {
+				a->id = (CTypeID1)ctype_typeid(cts, ct);
+				a->ofs = 0;
+				a->kind = CDA_META;
+				return 1;
+			}
+			ct = fct;
+			if (!ctype_isfield(ct->info) || ofs > 0x7fffffff)
+				return 0;
+			break;
+		}
+		if (!ctype_isptr(ct->info) || !ctype_isstruct(ctype_rawchild(cts, ct)->info))
+			return 0;
+		ct = ctype_child(cts, ct);
+	}
+	a->ofs = (int32_t)ofs;
+	CTypeID sid = ctype_cid(ct->info);
+	s = ctype_get(cts, sid);
+	while (ctype_isattrib(s->info)) {
+		if (ctype_attrib(s->info) == CTA_QUAL)
+			qual |= s->size;
+		s = ctype_child(cts, s);
+	}
+	qual |= s->info;
+	a->id = (CTypeID1)ctype_typeid(cts, s);
+	if (ctype_isnum(s->info)) {
+		a->kind = (uint8_t)cdata_numkind(s);
+		if (a->kind == CDA_META) {
+			if (ctype_isbool(s->info) && s->size == 1)
+				a->kind = CDA_BOOL;
+			else if (ctype_isinteger(s->info) && s->size == 8)
+				a->kind = CDA_COPY8;
+			else
+				return 0;
+		}
+	} else if (ctype_isrefarray(s->info) || ctype_isstruct(s->info)) {
+		a->kind = CDA_REF;
+		a->id = (CTypeID1)lj_ctype_intern(cts, CTINFO_REF(sid), CTSIZE_PTR);
+	} else if (ctype_isptr(s->info) && !ctype_isref(s->info) && s->size == 8) {
+		a->kind = CDA_COPY8;
+	} else if ((ctype_isenum(s->info) || (ctype_isptr(s->info) && !ctype_isref(s->info))) &&
+			   s->size == 4) {
+		a->kind = CDA_COPY4;
+	} else {
+		return 0;
+	}
+	if ((qual & CTF_CONST))
+		a->kind |= CDA_CONST;
+	return 1;
+}
+
+// Get the cached access. Returns NULL if a call is needed.
+static CTAccess *cdata_getaccess(lua_State *L, GCcdata *cd, GCstr *name) {
+	CTState *cts = ctype_cts(L);
+	CTAccess *a = cdata_access(cts, cd, name);
+	uint64_t tag = cdata_accesstag(cd, name);
+	if (LJ_UNLIKELY(a->tag != tag)) {
+		CTAccess na;
+		if (!cdata_findaccess(cts, &na, cd, name))
+			return NULL;
+		na.tag = tag;
+		*a = na;
+	}
+	return a;
 }
 
 // Index a C library. Only for functions and constants already in the cache.
 static int cdata_clib_tget(lua_State *L, TValue *res, GCudata *ud, cTValue *key) {
-	if (ud->udtype != UDTYPE_FFI_CLIB || !tvisstr(key) ||
-		!cdata_isfastmm(G(L), tabref(ud->metatable), MM_index, FF_ffi_clib___index))
+	global_State *g = G(L);
+	GCtab *mt = tabref(ud->metatable);
+	if (ud->udtype != UDTYPE_FFI_CLIB || !tvisstr(key) || LJ_UNLIKELY(g->dispatchmode & DISPMODE_SEESCALLS) || !mt)
 		return 0;
+	if (LJ_UNLIKELY(!(mt->nomm & NOMM_CLIB))) {
+		if (!cdata_isbuiltin(g, mt, MM_index, FF_ffi_clib___index))
+			return 0;
+		mt->nomm |= NOMM_CLIB;
+	}
 	cTValue *tv = lj_tab_getstr(((CLibrary *)uddata(ud))->cache, strV(key));
 	if (!tv || tvisnil(tv) ||
 		(tviscdata(tv) && ctype_isextern(ctype_get(ctype_cts(L), cdataV(tv)->ctypeid)->info)))
@@ -422,44 +529,62 @@ static int cdata_clib_tget(lua_State *L, TValue *res, GCudata *ud, cTValue *key)
 
 // Index C data. Returns 0 if a call is needed, 2 if a GC step is needed.
 int lj_cdata_tget(lua_State *L, TValue *res, cTValue *o, cTValue *key) {
-	CTInfo qual = 0;
-	uint8_t *p;
 	if (tvisudata(o))
 		return cdata_clib_tget(L, res, udataV(o), key);
-	CType *ct = cdata_fastindex(L, cdataV(o), key, &p, &qual, MM_index);
-	if (!ct)
+	if (!lj_cdata_checkfast(G(L)) || !(tvisstr(key) || tvisnum(key)))
 		return 0;
-	if (ctype_isfield(ct->info) || ctype_ispointer(ct->info)) {
-		CTState *cts = ctype_ctsG(G(L));
-		CType *s = ctype_rawchild(cts, ct);
-		if (ctype_isfp(s->info)) {
-			if (s->size == sizeof(double))
-				res->n = *(double *)p;
-			else if (s->size == sizeof(float))
-				res->n = (double)*(float *)p;
-			else
-				return 0;
-			return 1;
-		}
-		if (ctype_isref(s->info))
+	GCcdata *cd = cdataV(o), *cdr;
+	const CTAccess *a = cdata_getaccess(L, cd, tvisstr(key) ? strV(key) : NULL);
+	if (!a)
+		return 0;
+	uint32_t kind = a->kind & ~(uint32_t)CDA_CONST;
+	uint8_t *p = cdata_accessbase(a, cd);
+	p += tvisstr(key) ? a->ofs : (ptrdiff_t)lj_num2i64(numV(key)) * a->ofs;
+	if (cdata_loadnum(res, kind, p))
+		return 1;
+	switch (kind) {
+	case CDA_BOOL: setboolV(res, *p != 0); return 1;
+	case CDA_REF:
+		cdr = lj_cdata_new_(L, a->id, CTSIZE_PTR);
+		*(void **)cdataptr(cdr) = p;
+		break;
+	case CDA_COPY4:
+		cdr = lj_cdata_new_(L, a->id, 4);
+		memcpy(cdataptr(cdr), p, 4);
+		break;
+	case CDA_COPY8:
+		cdr = lj_cdata_new_(L, a->id, 8);
+		memcpy(cdataptr(cdr), p, 8);
+		break;
+	default: {
+		cTValue *tv = lj_ctype_meta(ctype_cts(L), a->id, MM_index);
+		if (!tv || !tvistab(tv) || !(tv = lj_tab_getstr(tabV(tv), strV(key))) || tvisnil(tv))
 			return 0;
-		return 1 + lj_cdata_get(cts, ct, res, p);
+		copyTV(L, res, tv);
+		return 1;
 	}
-	return 0;
+	}
+	setcdataV(L, res, cdr);
+	return 2;
 }
 
 // Store a number to C data. Returns 0 if a call is needed.
 int lj_cdata_tset(lua_State *L, cTValue *o, cTValue *key, cTValue *val) {
-	CTInfo qual = 0;
-	uint8_t *p;
-	if (!tvisnum(val))
+	if (!lj_cdata_checkfast(G(L)) || !tvisnum(val) || !(tvisstr(key) || tvisnum(key)))
 		return 0;
-	CType *ct = cdata_fastindex(L, cdataV(o), key, &p, &qual, MM_newindex);
-	if (ct && (ctype_isfield(ct->info) || ctype_ispointer(ct->info))) {
-		CTState *cts = ctype_ctsG(G(L));
-		CType *d = ctype_child(cts, ct);
-		if (ctype_isnum(d->info) && d->size <= 8 && !((d->info | qual) & (CTF_CONST | CTF_BOOL))) {
-			lj_cconv_ct_ct(cts, d, ctype_get(cts, CTID_DOUBLE), p, (uint8_t *)&val->n, 0);
+	GCcdata *cd = cdataV(o);
+	const CTAccess *a = cdata_getaccess(L, cd, tvisstr(key) ? strV(key) : NULL);
+	if (!a)
+		return 0;
+	uint8_t *p = cdata_accessbase(a, cd);
+	p += tvisstr(key) ? a->ofs : (ptrdiff_t)lj_num2i64(numV(key)) * a->ofs;
+	if (cdata_storenum(a->kind, p, val->n))
+		return 1;
+	if (a->kind == CDA_COPY8) {
+		CType *d = ctype_get(ctype_cts(L), a->id);
+		if (ctype_isnum(d->info)) {
+			*(uint64_t *)p =
+				(d->info & CTF_UNSIGNED) ? lj_num2u64(val->n) : (uint64_t)lj_num2i64(val->n);
 			return 1;
 		}
 	}

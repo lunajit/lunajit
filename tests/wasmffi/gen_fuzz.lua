@@ -159,5 +159,5 @@ fp:write('local ffi = require("ffi")\nffi.cdef[[\n', head, "]]\nlocal C, T, nbad
   "local function ptr(n) return ffi.cast('void *', n) end\n",
   "local function check(a, b, what) if a ~= b then nbad = nbad + 1; print(what, a, b) end end\n",
   table.concat(l, "\n"),
-  string.format("\nfor i = 1, #T do T[i]() if i %% 50 == 0 then collectgarbage() end end\nassert(C.fuzz_result() + nbad == 0, 'fuzz failed')\nprint('%d calls, %d with varargs, %d callback types')\nprint('fuzz: ok')\n", ncase, nva, ncb))
+  string.format("\nfor i = 1, #T do for _ = 1, 3 do T[i]() end if i %% 50 == 0 then collectgarbage() end end\nassert(C.fuzz_result() + nbad == 0, 'fuzz failed')\nprint('%d calls, %d with varargs, %d callback types')\nprint('fuzz: ok')\n", ncase, nva, ncb))
 fp:close()

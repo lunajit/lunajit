@@ -21,6 +21,7 @@
 #if LJ_HASFFI
 #include "ffi/ccallback.h"
 #include "ffi/cdata.h"
+#include "ffi/clib.h"
 #include "ffi/ctype.h"
 #endif
 #include "text/strfmt.h"

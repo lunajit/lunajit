@@ -168,6 +168,44 @@ typedef struct CTCache {
 	CTypeID id; // C type ID.
 } CTCache;
 
+// Cache for accesses to cdata: which C type and which key lead to what. Both
+// never change their meaning, since fields cannot be added to complete types.
+// The names of fields are never collected and other names cannot become one.
+#define CTACCESS_SIZE 256
+
+typedef struct CTAccess {
+	uint64_t tag; // C type ID and name of the field, or no name for a number.
+	int32_t ofs;  // Offset of the field or size of the element.
+	CTypeID1 id;  // C type ID of the result.
+	uint8_t kind; // CTA_*, see ffi/cdata.h.
+	uint8_t deref; // Number of pointers to follow.
+} CTAccess;
+
+// Cache for calls of C functions with scalar arguments: where the arguments go
+// and how to convert them. This only depends on the C type of the function.
+#define CTCALL_SIZE    32
+#define CTCALL_MAXARGS 12
+
+typedef struct CTCallArg {
+	uint16_t ofs;    // Offset of the destination in CCallState.
+	CTypeID1 id;     // Raw C type ID of the argument.
+	CTypeID1 lastid; // C type ID of a cdata, which has been converted to a pointer.
+	uint8_t load;    // How to get the pointer from it: number of loads.
+	uint8_t kind;    // CDA_* for numbers, otherwise CDA_REF for pointers.
+} CTCallArg;
+
+typedef struct CTCall {
+	CTypeID1 id;   // C type ID of the function.
+	uint8_t nargs; // Number of arguments.
+	uint8_t ret;   // Registers for the result, see CCallState.
+	uint8_t kind;  // CDA_* for a number as the result.
+	uint32_t nsp;  // Number of bytes on the stack.
+#if LJ_TARGET_WASM
+	WasmSig sig; // Signature of the function.
+#endif
+	CTCallArg arg[CTCALL_MAXARGS];
+} CTCall;
+
 // C type state.
 typedef struct CTState {
 	CType *tab;                                 // C type table.
@@ -177,10 +215,13 @@ typedef struct CTState {
 	global_State *g;                            // Global state.
 	GCtab *miscmap;                             // Map of -CTypeID to metatable and cb slot to func.
 	CCallback cb;                               // Temporary callback state.
+	TValue callfn;                              // Builtin __call, if NOMM_CDATA is set.
 	uint8_t change;                             // Changes of the C type table by the parser.
 	uint8_t kwhidden;                           // A name hides a keyword.
 	CTypeID1 hash[CTHASH_SIZE];                 // Hash anchors for C type table.
 	CTCache cache[CTCACHE_SETS * CTCACHE_WAYS]; // Cache for single types.
+	CTAccess access[CTACCESS_SIZE];             // Cache for accesses to cdata.
+	CTCall call[CTCALL_SIZE];                   // Cache for calls of C functions.
 } CTState;
 
 #define CTINFO(ct, flags) (((CTInfo)(ct) << CTSHIFT_NUM) + (flags))

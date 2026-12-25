@@ -652,16 +652,21 @@ void lj_ctype_initfin(lua_State *L) {
 	GCtab *t = lj_tab_new(L, 0, 1);
 	setgcref(t->metatable, obj2gco(t));
 	setstrV(L, lj_tab_setstr(L, t, lj_str_newlit(L, "__mode")), lj_str_newlit(L, "k"));
-	t->nomm = (uint8_t)(~(1u << MM_mode));
+	t->nomm = NOMM_ALL & ~(1u << MM_mode);
 	setgcref(G(L)->gcroot[GCROOT_FFI_FIN], obj2gco(t));
 }
 
 // Clear the cache for the types of strings. The GC only clears dead strings.
+// And clear the cache for cdata accesses, if types have changed.
 void lj_ctype_clearcache(CTState *cts, int all) {
 	CTCache *cc = cts->cache, *cce = cc + CTCACHE_SETS * CTCACHE_WAYS;
 	for (; cc < cce; cc++)
 		if (gcref(cc->str) != NULL && (all || iswhite(gcref(cc->str))))
 			setgcrefnull(cc->str);
+	if (all) {
+		memset(cts->access, 0, sizeof(cts->access));
+		memset(cts->call, 0, sizeof(cts->call));
+	}
 }
 
 // Free C type table and state.

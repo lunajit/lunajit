@@ -59,6 +59,13 @@
 
 #define ISCDATAV(v) (LJ_HASFFI && TAGOF(v) == LJ_TCDATA)
 
+// Fast path for operands which may be cdata.
+#if LJ_HASFFI
+#define CDATAOP(name, slow) JUMPOP(name)
+#else
+#define CDATAOP(name, slow) SLOW(slow)
+#endif
+
 #define EQUALV(name, ne) \
 	OP(name) { \
 		const TValue *ap = &base[ra], *bp = &base[rd]; \

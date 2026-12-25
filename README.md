@@ -68,6 +68,7 @@ The tests compare with a LuaJIT without JIT, whose sources are in
 | `tests/unwind/run.sh src/luajit` | errors through C and C++, callbacks, hooks, GC |
 | `tests/capi/run.sh src/luajit` | lua-cjson, LPeg and LuaSocket. Downloads them |
 | `tests/ffifuzz/run.sh src/luajit` | random C function signatures |
+| `tests/fficache/run.sh src/luajit` | caches for cdata and C calls |
 | `tests/fuzz/run.sh` | random programs |
 | `tests/builds.sh` | builds and checks all configurations |
 
@@ -79,7 +80,7 @@ this VM built with it (`make -C src HOST_CC=clang CC=emcc`) in a copy of the tre
     web/build.sh --vm <copy>/src --package name=dir <app> <output directory>
 
 - `main.lua` runs in a coroutine and calls `web.poll()` once per frame. `require("web")` has
-  input and time, `require("webgpu")` has the declarations of `webgpu.h`.
+  input, sound and time, `require("webgpu")` has the declarations of `webgpu.h`.
 - `hood` and `winit` have backends for it, `hood-webgpu` and `winit-web`. Programs which use them
   do not need `web` themselves.
 - `EM_PORT` is the path of `emdawnwebgpu.port.py`. The tests in `web/test` need Playwright:

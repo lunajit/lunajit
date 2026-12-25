@@ -442,6 +442,10 @@ static VM_COLD const BCIns *vm_growc(VMSLOWARGS) {
 
 static VM_COLD const BCIns *vm_call(VMSLOWARGS) {
 	UNUSED(kbase);
+#if LJ_HASFFI
+	if (tviscdata(base + bc_a(pc[-1])))
+		lj_cdata_checkfast(G(L));
+#endif
 	return vm_docall(L, base, base + bc_a(pc[-1]) + 2, (MSize)rd - 1, (uint64_t)(uintptr_t)pc);
 }
 

@@ -139,8 +139,9 @@ class Gen:
         body = "".join(self.show(t, "a%d" % j) for j, t in enumerate(args))
         self.function(ret, "f%d" % i, params,
                       "%s r; memset(&r, 0, sizeof(r)); %s%s return r;" % (ret, body, self.result(ret)))
-        self.lua.append('P("f%d", pcall(function() local r = C.f%d(%s) return ffi.string(C.out()), %s end))' %
-                        (i, i, ", ".join(self.value(t) for t in args), self.lua_show(ret, "r")))
+        for _ in range(3):  # The way to pass the arguments is cached.
+            self.lua.append('P("f%d", pcall(function() local r = C.f%d(%s) return ffi.string(C.out()), %s end))' %
+                            (i, i, ", ".join(self.value(t) for t in args), self.lua_show(ret, "r")))
 
     def callback(self, i):
         r = self.r  # Callbacks only support scalar types.

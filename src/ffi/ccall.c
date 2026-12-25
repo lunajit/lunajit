@@ -95,11 +95,136 @@ static LJ_AINLINE void *ccall_arg_stack(CTState *cts, CCallState *cc, CCallAlloc
 	return al->nsp <= al->maxsp ? dp : NULL;
 }
 
+// Remember where an argument goes. Returns false if it is not a scalar.
+static bool ccall_record_arg(
+	CTState *cts, const CCallState *cc, CTCall *c, const void *dp, CTypeID id, int narg) {
+	const CType *d = ctype_raw(cts, id);
+	uintptr_t ofs = (uintptr_t)dp - (uintptr_t)cc;
+	if (narg > CTCALL_MAXARGS || ofs >= sizeof(CCallState) ||
+		(CCALL_PACK_STACKARG && ofs >= offsetof(CCallState, stack)))
+		return false;
+	CTCallArg *a = &c->arg[narg - 1];
+	a->ofs = (uint16_t)ofs;
+	a->id = (CTypeID1)ctype_typeid(cts, d);
+	a->lastid = 0;
+	a->load = 0;
+	if (ctype_isptr(d->info) && d->size == CTSIZE_PTR) {
+		a->kind = CDA_REF;
+	} else if (ctype_isenum(d->info) && d->size == 4) {
+		a->kind = CDA_U32;
+	} else if (ctype_isnum(d->info)) {
+		a->kind = (uint8_t)cdata_numkind(d);
+		if (a->kind == CDA_META && ctype_isinteger(d->info) && d->size == 8) {
+			a->kind = CDA_COPY8;
+			a->load = (d->info & CTF_UNSIGNED) != 0;
+		}
+	} else {
+		return false;
+	}
+	return true;
+}
+
+// Remember how the arguments have been passed. See CTCall.
+static void ccall_record(CTState *cts, CTypeID id, const CCallState *cc, CTCall *c, int nargs) {
+	CType *ct = ctype_get(cts, id);
+	CType *ctr = ctype_rawchild(cts, ct);
+	if (nargs > CTCALL_MAXARGS || (ct->info & CTF_VARARG) || ctype_isstruct(ctr->info) ||
+		ctype_iscomplex(ctr->info) || ctype_isvector(ctr->info))
+		return;
+	c->id = (CTypeID1)id;
+	c->nargs = (uint8_t)nargs;
+	c->ret = cc->ret;
+	c->kind = (uint8_t)cdata_numkind(ctr);
+	c->nsp = cc->nsp;
+#if LJ_TARGET_WASM
+	c->sig = cc->sig;
+#endif
+	cts->call[id & (CTCALL_SIZE - 1)] = *c;
+}
+
+// How to get a pointer from a cdata, after it has been converted before.
+static void ccall_recordptr(CTState *cts, CTCallArg *a, const GCcdata *cd) {
+	CType *s = ctype_get(cts, cd->ctypeid);
+	uint8_t load = 0;
+	if (ctype_isref(s->info)) {
+		load = 1;
+		s = ctype_child(cts, s);
+	}
+	while (ctype_isattrib(s->info))
+		s = ctype_child(cts, s);
+	if (ctype_isptr(s->info)) {
+		if (s->size != CTSIZE_PTR)
+			return;
+		load++;
+	} else if (!ctype_isrefarray(s->info) && !ctype_isstruct(s->info)) {
+		return;
+	}
+	a->load = load;
+	a->lastid = (CTypeID1)cd->ctypeid;
+}
+
+// Convert the arguments of a function which has been called before.
+static void ccall_cached_args(lua_State *L, CTState *cts, CTCall *c, CCallState *cc) {
+	cc->ret = c->ret;
+	cc->nref = 0;
+	cc->retref = false;
+	cc->nsp = c->nsp;
+#if LJ_TARGET_WASM
+	cc->sig = c->sig;
+#else
+	memset(cc->gpr, 0, sizeof(cc->gpr));
+#endif
+#if CCALL_NUM_FPR
+	memset(cc->fpr, 0, sizeof(cc->fpr));
+#endif
+	TValue *o = L->base + 1;
+	for (int i = 0; i < c->nargs; i++, o++) {
+		CTCallArg *a = &c->arg[i];
+		void *dp = (uint8_t *)cc + a->ofs;
+#if LJ_TARGET_WASM
+		*(uint64_t *)dp = 0;
+#endif
+		if (a->kind == CDA_REF) {
+			if (tviscdata(o) && cdataV(o)->ctypeid == a->lastid) {
+				void *p = cdataptr(cdataV(o));
+				for (uint32_t n = a->load; n; n--)
+					p = *(void **)p;
+				*(void **)dp = p;
+				continue;
+			}
+		} else if (tvisnum(o)) {
+			double n = numV(o);
+			switch (a->kind) { // Extend small integers to 32 bits.
+			case CDA_F64: *(double *)dp = n; continue;
+			case CDA_F32: *(float *)dp = (float)n; continue;
+			case CDA_I8: *(int32_t *)dp = (int8_t)lj_num2i64(n); continue;
+			case CDA_U8: *(uint32_t *)dp = (uint8_t)lj_num2i64(n); continue;
+			case CDA_I16: *(int32_t *)dp = (int16_t)lj_num2i64(n); continue;
+			case CDA_U16: *(uint32_t *)dp = (uint16_t)lj_num2i64(n); continue;
+			case CDA_I32:
+			case CDA_U32: *(uint32_t *)dp = (uint32_t)lj_num2i64(n); continue;
+			case CDA_COPY8:
+				*(uint64_t *)dp = a->load ? lj_num2u64(n) : (uint64_t)lj_num2i64(n);
+				continue;
+			default: break;
+			}
+		}
+		// Note: may reallocate cts->tab.
+		lj_cconv_ct_tv(cts, ctype_get(cts, a->id), (uint8_t *)dp, o, CCF_ARG(i + 1));
+		lj_ctype_extend32(ctype_get(cts, a->id), dp);
+		if (a->kind == CDA_REF && tviscdata(o))
+			ccall_recordptr(cts, a, cdataV(o));
+	}
+}
+
 // Convert all arguments. Returns the number of required GC steps.
 // Note: may reallocate cts->tab and invalidate CType pointers.
-static int ccall_set_args(lua_State *L, CTState *cts, CType *ct, CCallState *cc) {
+// Records how the arguments have been passed, if all of them are scalars.
+static int ccall_set_args(lua_State *L, CTState *cts, CType *ct, CCallState *cc, CTCall *c) {
 	int gcsteps = 0;
+	bool scalars = true;
 	TValue *top = L->top;
+	CTypeID funcid = ctype_typeid(cts, ct);
 	CTInfo info = ct->info; // lj_ccall_ctid_vararg may invalidate ct pointer.
 	CCallAlloc al = {.maxsp = CCALL_SIZE_STACK};
 
@@ -158,8 +283,10 @@ static int ccall_set_args(lua_State *L, CTState *cts, CType *ct, CCallState *cc)
 		} else if (!(CCALL_PACK_STACKARG && ctype_isenum(d->info))) {
 			a.sz = CTSIZE_PTR;
 		}
-		if (status == ABI_ARG_DONE)
+		if (status == ABI_ARG_DONE) {
+			scalars = false;
 			continue;
+		}
 		if (status == ABI_ARG_NYI)
 			goto err_nyi;
 		a.n = (a.sz + CTSIZE_PTR - 1) / CTSIZE_PTR;
@@ -187,6 +314,7 @@ static int ccall_set_args(lua_State *L, CTState *cts, CType *ct, CCallState *cc)
 			o = restorestack(L, oofs);
 			top = restorestack(L, topofs);
 		}
+		scalars = scalars && !a.ref && !a.va && ccall_record_arg(cts, cc, c, dp, a.id, narg);
 		if (!CCALL_PACK_STACKARG || !((uintptr_t)dp & 3))
 			lj_ctype_extend32(d, dp);
 		abi_arg_done(cc, &al, &a, dp);
@@ -196,6 +324,8 @@ static int ccall_set_args(lua_State *L, CTState *cts, CType *ct, CCallState *cc)
 	if (!abi_args_done(cc, &al, info))
 		goto err_nyi;
 	cc->nsp = (al.nsp + CTSIZE_PTR - 1) & ~(CTSIZE_PTR - 1);
+	if (scalars)
+		ccall_record(cts, funcid, cc, c, narg - 1);
 	return gcsteps;
 
 err_nyi:
@@ -246,7 +376,12 @@ int lj_ccall_func(lua_State *L, GCcdata *cd) {
 	CTypeID id = ctype_typeid(cts, ct);
 	CCallState cc;
 	cc.func = (void (*)(void))cdata_getptr(cdataptr(cd), sz);
-	int gcsteps = ccall_set_args(L, cts, ct, &cc);
+	CTCall *c = &cts->call[id & (CTCALL_SIZE - 1)], nc;
+	int gcsteps = 0;
+	if (LJ_LIKELY(c->id == id && L->top - L->base - 1 == c->nargs))
+		ccall_cached_args(L, cts, c, &cc);
+	else
+		gcsteps = ccall_set_args(L, cts, ct, &cc, &nc);
 	cts->cb.slot = ~0u;
 #if LJ_TARGET_WASM
 	if (!lj_wasm_call(cts->cb.cache, cc.func, cc.sig, cc.gpr))
@@ -259,6 +394,16 @@ int lj_ccall_func(lua_State *L, GCcdata *cd) {
 		TValue tv;
 		tv.u64 = ((uintptr_t)(void *)cc.func >> 2) | U64x(800000000, 00000000);
 		setboolV(lj_tab_set(L, cts->miscmap, &tv), 1);
+	}
+	c = &cts->call[id & (CTCALL_SIZE - 1)];
+	if (LJ_LIKELY(c->id == id && c->kind != CDA_META)) {
+#if CCALL_NUM_FPR
+		const void *sp = c->kind <= CDA_F32 ? (void *)cc.fpr : (void *)cc.gpr;
+#else
+		const void *sp = cc.gpr;
+#endif
+		cdata_loadnum(L->top - 1, c->kind, sp);
+		return 1;
 	}
 	ct = ctype_get(cts, id); // Table may have been reallocated.
 	int ret;

@@ -118,6 +118,7 @@ jobs:
           make -C tests/oracle-nojit/src -j"$(nproc)" XCFLAGS=-DLUAJIT_DISABLE_JIT
           tests/run.sh src/luajit
           tests/diverges/run.sh src/luajit
+          tests/fficache/run.sh src/luajit
 
       - name: Upload to the nightly release
         if: inputs.publish == 'nightly'

@@ -84,7 +84,10 @@ fetch:
 			base = vm_profhook(L, base, pc + 1);
 			NEXT; // Dispatch again. Another hook may still be active.
 		} else if ((mode & DISPMODE_INS)) {
-			base = vm_inshook(L, base, pc + 1);
+			if (LJ_LIKELY(gl->hookmask == LUA_MASKCOUNT && gl->hookcount != 1))
+				gl->hookcount--;
+			else
+				base = vm_inshook(L, base, pc + 1);
 		} else if ((mode & DISPMODE_RET) && bc_isret((BCOp)op)) {
 			base = vm_rethook(L, base, pc + 1);
 		}

@@ -194,7 +194,23 @@ Phase 0 measured both on V8: `switch` is 2.5x faster.
 
 - Pinned: `base`, `pc`, constants, dispatch table, `L`.
 - Slow paths are separate cold functions.
-- No quickening and no type-specialized opcodes beyond LuaJIT's own.
+- No quickening and no type-specialized opcodes beyond LuaJIT's own. Measured with
+  prototypes on 2026-12-25, against the same interpreter without them:
+
+  | | tight loops | realistic programs |
+  |---|---|---|
+  | Fusing the 64 most common pairs, x86-64 | 1.03x | 1.00x |
+  | Ditto, V8 | 1.12x | 0.99x |
+  | Bytecode translated to C ahead of time | 1.0-3.3x | 0.94-1.14x |
+  | LTO, PGO | 1.00x | 1.00x |
+
+  Realistic programs need 20 to 130 cycles per instruction. That time is spent in
+  tables, strings, the allocator and the FFI, not in the dispatch.
+- Caches instead, where an operation looks up the same thing again and again. The FFI
+  has two: the meaning of a field or element per C type and key (`CTAccess`), and the
+  way to pass the arguments per C function (`CTCall`). They never change, since types
+  cannot. Flags in the `nomm` byte of a metatable prove that the metamethods are still
+  the builtin ones.
 - Hooks and later trace recording swap the dispatch table in the tail-call
   shape, so they cost nothing when off. The `switch` shape checks a flag
   instead.

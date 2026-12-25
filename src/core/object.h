@@ -248,9 +248,15 @@ typedef struct Node {
 
 static_assert(offsetof(Node, val) == 0, "the value must be the first field of a node");
 
+// Every store of a string key to a table clears NOMM. So these flags of a
+// metatable are a positive cache: its metamethods are still the builtin ones.
+#define NOMM_CDATA 0x80u // __index, __newindex and __call of cdata.
+#define NOMM_CLIB  0x40u // __index of C libraries.
+#define NOMM_ALL   0x3fu // All metamethods are absent.
+
 typedef struct GCtab {
 	GCHeader;
-	uint8_t nomm; // Negative cache for fast metamethods.
+	uint8_t nomm; // Negative cache for fast metamethods and NOMM_* flags.
 	int8_t colo;  // Array colocation.
 	MRef array;   // Array part.
 	GCRef gclist;

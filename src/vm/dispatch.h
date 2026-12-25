@@ -31,6 +31,8 @@ typedef struct GG_State {
 // Internal dispatch mode bits.
 #define DISPMODE_CALL 0x01 // Override call dispatch.
 #define DISPMODE_RET  0x02 // Override return dispatch.
+// Builtin metamethods may only be skipped, if no hook can see their calls.
+#define DISPMODE_SEESCALLS (DISPMODE_CALL | DISPMODE_RET)
 #define DISPMODE_INS  0x04 // Override instruction dispatch.
 #define DISPMODE_PROF 0x40 // Profiling active.
 

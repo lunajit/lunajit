@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compare FFI calls and callbacks with the oracle on random C signatures.
 # Usage: run.sh <binary> [count] [first seed]
-# Every program has 240 calls: scalar, struct, vector and complex arguments and
+# Every program has 400 calls: scalar, struct, vector and complex arguments and
 # results, callbacks with scalar types, and varargs. Uses CC (default: cc).
 # Failing programs are kept.
 set -eu
