@@ -21,35 +21,13 @@ extern void web_js_start(void);
 extern int web_js_wait(void);
 extern void web_js_error(const char *msg);
 extern double web_js_scale(void);
-extern void web_js_title(const char *title);
-extern void web_js_cursor(const char *name);
-extern void web_js_lock(int on);
-extern void web_js_copy(const char *text);
-extern char *web_js_pasted(void);
-extern int web_js_audio_open(int rate, int channels);
-extern void web_js_audio_close(int stream);
-extern void web_js_audio_write(int stream, const int16_t *samples, int frames);
-extern int web_js_audio_avail(int stream);
-extern int web_js_audio_delay(int stream);
-extern void web_js_audio_pause(int stream, int on);
-extern void web_js_audio_flush(int stream);
 extern int web_js_name(const char *name, int size);
 extern int web_js_do(int what, int ref, int name, const WebValue *args, int count, WebValue *result);
 extern int web_js_define(const char *source, int size, const char *kinds, int count, int32_t *length, int run);
 extern void web_js_drop(int ref);
 extern void web_js_closed(int run);
-extern void web_js_glyph(const char *text, double size, int weight, double offset, WebGlyph *glyph);
-extern void web_js_open(const char *url);
-extern void web_js_save(const char *name, const void *data, int size);
-extern void web_js_pick(int folder, const char *types);
-extern int web_js_picked(char *path, int size);
-extern int web_js_folder(const char *path);
 extern int web_js_later(const char *path, int on);
 extern int web_js_loading(const char *path);
-extern int web_js_fetch(const char *method, const char *url, const char *headers,
-			const void *body, int size, int timeout);
-extern int web_js_fetched(int request, WebResponse *r);
-extern void web_js_fetch_end(int request);
 
 extern int web_js_isworker(void);
 extern int web_js_worker(const char *code, int size);
@@ -125,35 +103,6 @@ int web_height(void) { return web.height; }
 double web_scale(void) { return web_js_scale(); }
 double web_now(void) { return emscripten_get_now(); }
 
-void web_title(const char *title) { web_js_title(title); }
-void web_cursor(const char *name) { web_js_cursor(name); }
-void web_lock(int on) { web_js_lock(on); }
-void web_copy(const char *text) { web_js_copy(text); }
-
-const char *web_pasted(void)
-{
-  static char *text;
-  free(text);
-  return text = web_js_pasted();
-}
-
-int web_audio_open(int rate, int channels)
-{
-  return web_js_audio_open(rate, channels);
-}
-
-void web_audio_close(int stream) { web_js_audio_close(stream); }
-
-void web_audio_write(int stream, const int16_t *samples, int frames)
-{
-  if (frames > 0) web_js_audio_write(stream, samples, frames);
-}
-
-int web_audio_avail(int stream) { return web_js_audio_avail(stream); }
-int web_audio_delay(int stream) { return web_js_audio_delay(stream); }
-void web_audio_pause(int stream, int on) { web_js_audio_pause(stream, on); }
-void web_audio_flush(int stream) { web_js_audio_flush(stream); }
-
 int web_name(const char *name, int size) { return web_js_name(name, size); }
 
 int web_do(int what, int ref, int name, const WebValue *args, int count, WebValue *result)
@@ -169,31 +118,8 @@ int web_define(const char *source, int size, const char *kinds, int count, int32
 void web_drop(int ref) { web_js_drop(ref); }
 void web_closed(int run) { web_js_closed(run); }
 
-void web_glyph(const char *text, double size, int weight, double offset, WebGlyph *glyph)
-{
-  web_js_glyph(text, size, weight, offset, glyph);
-}
-
-void web_open(const char *url) { web_js_open(url); }
-void web_save(const char *name, const void *data, int size) { web_js_save(name, data, size); }
-void web_pick(int folder, const char *types) { web_js_pick(folder, types); }
-int web_picked(char *path, int size) { return web_js_picked(path, size); }
-int web_folder(const char *path) { return web_js_folder(path); }
 int web_later(const char *path, int on) { return web_js_later(path, on); }
 int web_loading(const char *path) { return web_js_loading(path); }
-
-int web_fetch(const char *method, const char *url, const char *headers,
-	      const void *body, int size, int timeout)
-{
-  return web_js_fetch(method, url, headers, body, size, timeout);
-}
-
-int web_fetched(int request, WebResponse *r)
-{
-  return web_js_fetched(request, r);
-}
-
-void web_fetch_end(int request) { web_js_fetch_end(request); }
 
 int web_worker(const char *code, int size) { return web_js_worker(code, size); }
 int web_isworker(void) { return web_js_isworker(); }

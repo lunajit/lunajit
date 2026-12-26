@@ -84,7 +84,8 @@ this VM built with it (`make -C src HOST_CC=clang CC=emcc`) in a copy of the tre
 - `hood` and `winit` have backends for it, `hood-webgpu` and `winit-web`. Programs which use them
   do not need `web` themselves.
 - `EM_PORT` is the path of `emdawnwebgpu.port.py`. The tests in `web/test` need Playwright:
-  `host.sh` for the host, `hood.sh` and `winit.sh` for the two backends.
+  `host.sh` for the host, `hood.sh` and `winit.sh` for the two backends, and `packages.sh`
+  for packages with JavaScript of their own.
 
 ## Change the compiler or the C declaration parser
 

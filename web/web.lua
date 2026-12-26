@@ -243,7 +243,12 @@ local makers = {}
 ---   web.define(".getContext", { "string" }, "object")  -- a method, which takes the object first
 ---   web.define("(a, b) => a + b", { "int", "int" }, "int")
 --- JavaScript also finds `memory` there: u8, i16, i32, f32 and f64 are arrays of all memory, string(p, n)
---- reads a string and put(s, p) writes one.
+--- reads a string, put(s, p) writes one and alloc(size) is new memory for C.free(). And `host`:
+---   host.isWorker
+---   host.page(source, args, transfer)  runs a function on the page, also from a worker. It is made once from
+---     its source, and gets a signal which is aborted when that worker ends, and the arguments.
+---   host.awake(f)  frames go on in a page nobody sees while f() is true.
+---   host.mount(path, files)  lets Lua read File objects, a list of [name, file], below a path.
 function web.define(source, params, returns)
   local letters, ctypes = "", {}
   if source:sub(1, 1) == "." then letters, ctypes[1] = "o", "int32_t" end
@@ -274,8 +279,8 @@ function web.define(source, params, returns)
       end
     end
     local answer = ({
-      o = "local x = fn(%s) if x ~= 0 then return Object(x, 0) end",
-      s = "local x = fn(%s) if x ~= nil then return text(x, length[0]) end",
+      o = "local x = fn(%s) if x ~= 0 then return Object(x, 0) end return nil",
+      s = "local x = fn(%s) if x ~= nil then return text(x, length[0]) end return nil",
     })[result[2]] or "return fn(%s)"
     make = assert(loadstring(("local fn, length, refof, Object, text = ... return function(%s) %s %s end"):format(
       table.concat(names, ", "), table.concat(before, " "), answer:format(table.concat(values, ", "))), "=web.define"))

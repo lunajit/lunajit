@@ -1,12 +1,7 @@
 // Tests of the web host: run.mjs <out dir of test/app> [browser ...]
-import { serve, launch, open, sleep, until } from './lib.mjs'; import fs from 'node:fs'; import path from 'node:path'; import zlib from 'node:zlib';
+import { serve, launch, sleep, until, bundler } from './lib.mjs'; import fs from 'node:fs'; import path from 'node:path';
 const [dir, ...kinds] = process.argv.slice(2);
-const orig = zlib.gunzipSync(fs.readFileSync(dir + '/app.bundle'));
-let end = 0; while (orig[end]) end += 512 + (parseInt(orig.subarray(end + 124, end + 136).toString(), 8) + 511 & ~511);
-function bundle(mode) {  // Add the file "mode" to the tar file.
-  const h = Buffer.alloc(1024 + 1024); h.write('mode'); h.write('0000644\0', 100); h.write(mode.length.toString(8).padStart(11, '0'), 124); h.write('0', 156); h.write(mode, 512);
-  return Buffer.concat([orig.subarray(0, end), h]);
-}
+const bundle = bundler(dir);
 let failed = 0;
 const tail = `[C]: in function 'error'\n\tmain.lua:N: in function 'level3'\n\tmain.lua:N: in function `;
 const err = `main.lua:N: deep error\nstack traceback:\n\t` + tail;
@@ -45,7 +40,7 @@ caught\tin Lua
 nested\tend
 no such thing\tJavaScript has nothing like this thread
 define\t5\t1.5\t日本3\tnil\ttrue\t2199023255552LL\t3000000000\t2.5
-define: objects\t6\t2
+define: objects\t6\t2\tnil
 define: memory\t117901063
 define: callback\t21
 define: errors\tundefined\tTypeError: nothing.here is not a function\tSyntaxError
@@ -64,30 +59,13 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     b = await launch(kind, ['--disable-features=WebAssemblyTrapHandler']), has = !kind.endsWith('nojspi');
   const start = async (mode, opts) => {
     const ctx = await b.newContext({ viewport: { width: 800, height: 600 }, ...opts }), p = await ctx.newPage(); p.log = [];
+    p.on('filechooser', () => {});  // From now on, or the first dialog may be missed.
     p.on('console', (m) => p.log.push(m.text())); p.on('pageerror', (e) => p.log.push('PAGEERROR ' + e));
     await p.route('**/app.bundle', (r) => r.fulfill({ body: bundle(mode), contentType: 'application/octet-stream' }));
     if (kind == 'nojspi') await p.addInitScript(() => { delete WebAssembly.Suspending; delete WebAssembly.promising; });
     if (mode == 'audio') await p.addInitScript(() => { const c = AudioNode.prototype.connect; window.peak = 0; AudioNode.prototype.connect = function (d, ...a) {
       if (d === this.context.destination) { const n = this.context.createAnalyser(), v = new Float32Array(n.fftSize); window.ctx = this.context; c.call(this, n); setInterval(() => { n.getFloatTimeDomainData(v); for (const x of v) window.peak = Math.max(window.peak, Math.abs(x)); }, 10); }
       return c.call(this, d, ...a); }; });
-    // Records what is heard, on the thread which plays it.
-    if (mode == 'stream') await p.addInitScript(() => {
-      window.heard = [];
-      const connect = AudioNode.prototype.connect, taps = new WeakMap();
-      const code = `registerProcessor('tap', class extends AudioWorkletProcessor { process([[x]]) { if (x) this.port.postMessage(x.slice()); return true; } })`;
-      AudioNode.prototype.connect = function (to, ...rest) {
-        const c = this.context;
-        if (to != c.destination) return connect.call(this, to, ...rest);
-        if (!taps.has(c)) {
-          const tap = c.createGain(); taps.set(c, tap);
-          c.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))).then(() => {
-            const node = new AudioWorkletNode(c, 'tap'); connect.call(tap, node); connect.call(node, c.destination);
-            node.port.onmessage = (e) => { if (!window.isOver) window.heard.push(...e.data); };
-          });
-        }
-        return connect.call(this, taps.get(c));
-      };
-    });
     await p.goto(s.url);
     p.out = () => p.log.filter((l) => !/wasm streaming|falling back|webgpu|GPU|JavaScript warning|MIME/i.test(l)).join('\n');
     p.err = () => p.evaluate(() => document.getElementById('error')?.textContent || '');
@@ -160,35 +138,12 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     await p.context().close();
   }
   {
-    const p = await start('fetch');
-    await p.route('**/echo', (r) => r.fulfill({ body: r.request().postDataBuffer().toString('hex') + r.request().headers()['x-some'], contentType: 'text/some' }));
-    await p.route('**/slow', () => {});
-    await p.reload(); await until(() => p.log.at(-1) == 'end'); await sleep(50);
-    const lines = p.out().split('\n'); compare(kind, 'fetch', lines.slice(lines.findIndex((l) => l.startsWith('200'))).filter((l) => !/Failed to load|Cross-Origin|blocked/.test(l)).join('\n').replace(/^200\t\d+/, '200\tN'),
-      '200\tN\tcontent-type: application/octet-stream\n./..\n200\t11\tcontent-type: text/some\n610062thing'.replace('./..', p.out().match(/200.*\n(.*)/)[1]));
-    compare(kind, 'fetch: errors', p.out().split('\n').filter((l) => /^(404|0)\t/.test(l)).join('\n'), '404\t0\tnil\n0\tfalse\tnil\n0\tfalse\tnil');
-    await p.context().close();
-  }
-  {
-    const from = fs.mkdtempSync('picked-'), big = Buffer.alloc(300000); for (let i = 0; i < big.length; i++) big[i] = i * 7 % 256;
-    fs.mkdirSync(from + '/a'); fs.writeFileSync(from + '/a/big.bin', big); fs.writeFileSync(from + '/some.txt', 'text');
-    let sum = 0; for (let i = 0; i < big.length; i += 997) sum += big[i];
-    const p = await start('pick'); await p.evaluate(() => { window.showDirectoryPicker = undefined; }); await until(() => p.log.includes('ready'));
-    const pick = async (x, files) => { p.log.length = 0; const c = p.waitForEvent('filechooser'); await p.mouse.click(x, 50); await (await c).setFiles(files); await until(() => p.log.some((l) => l.startsWith('picked'))); await sleep(100); };
-    await pick(50, path.resolve(from));
-    compare(kind, 'a folder is picked', p.out(), `picked\t/files/${from}\t1\n300000\t${sum}\t10\t300000\nnil\t/files/${from}/a/new: Permission denied\t2\nnil\t/files/${from}/a/big.bin: Permission denied\t2\nnil\t/files/${from}/a/big.bin: Permission denied\t2`);
-    await pick(500, from + '/some.txt'); compare(kind, 'a file is picked', p.out(), 'picked\t/files/some.txt\t1\ntext');
-    if (await p.err()) console.log(await p.err());
-    await p.context().close(); fs.rmSync(from, { recursive: true });
-  }
-  {
-    const p = await start('worker'); await sleep(1500); await p.mouse.click(50, 50);
-    try { await until(() => p.log.at(-1) == 'end', 8000); } catch {}
+    const p = await start('worker'); try { await until(() => p.log.at(-1) == 'end', 8000); } catch {}
     compare(kind, 'a worker', p.out().split('\n').filter((l) => !/on purpose|stack traceback|^\s|falling back|wasm streaming/.test(l)).join('\n'),
-      'a worker\ttrue\t0\n./?.lua;./?/init.lua 1 true true\n1\t0\na file of the page\n"cb\\0a"\ndelay true\tplayed true\nended\nend');
+      'a worker\ttrue\t0\n./?.lua;./?/init.lua 1 true true\n1\t0\na file of the page\n"cb\\0a"\nthe title is\tfrom a worker\nended\nend');
     await p.context().close();
-    const q = await start('glyphs'); try { await until(() => q.log.at(-1) == 'end', 4000); } catch {}
-    compare(kind, 'glyphs of the browser', q.out(), 'ink\ttrue\ttrue\ttrue\ttrue\na space\t0\t0\ttrue\nend'); await q.context().close();
+    const q = await start('awake'); try { await until(() => q.log.at(-1) == 'end', 6000); } catch {}
+    compare(kind, 'frames of a hidden page', q.out(), 'frames\ttrue\nend'); await q.context().close();
   }
   {
     const p = await start('js'); try { await until(() => p.log.at(-1) == 'end', 30000); } catch {}
@@ -202,48 +157,13 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     for (let at = 0; at < 200; at++) { const b = Buffer.alloc(at % 9 == 0 ? 150 + at : 66000 + at * 700); for (let i = 0; i < b.length; i++) b[i] = (i * 7 + at * 13 + (i >> 9)) % 256; files.push(b); fs.writeFileSync(`${from}/${String(at).padStart(3, '0')}.bin`, b); }
     const sum = (order) => { let s = 0; for (const at of order) { const b = files[at], add = (x) => { for (const v of x) s = (s * 31 + v) % 1000003; }; add(b.subarray(0, 100)); add(b.subarray(b.length - 100)); if (at % 50 == 7) add(b); } return s; };
     const all = [...files.keys()], p = await start('many');
-    await p.evaluate(() => { window.showDirectoryPicker = undefined; window.blocking = 0; const send = XMLHttpRequest.prototype.send; XMLHttpRequest.prototype.send = function (...a) { window.blocking++; return send.apply(this, a); }; }); await sleep(200);
-    p.log.length = 0; const c = p.waitForEvent('filechooser'); await p.mouse.click(50, 50); await (await c).setFiles(path.resolve(from));
+    await p.evaluate(() => { window.blocking = 0; const send = XMLHttpRequest.prototype.send; XMLHttpRequest.prototype.send = function (...a) { window.blocking++; return send.apply(this, a); }; }); await sleep(200);
+    await until(() => p.log.includes('ready')); p.log.length = 0; const c = p.waitForEvent('filechooser'); await p.mouse.click(50, 50); await (await c).setFiles(fs.readdirSync(from).map((name) => path.resolve(from, name)));
     try { await until(() => p.log.at(-1) == 'end', 20000); } catch {}
     compare(kind, 'many files are read', p.out(), `sum\t${sum(all)}\nsum\t${sum([...all].reverse())}\nnothing to wait for\t0\t0\nend`);
     const blocking = await p.evaluate(() => window.blocking); compare(kind, 'none of it held up the page', String(blocking), '0');
     if (await p.err()) console.log(await p.err());
     await p.context().close(); fs.rmSync(from, { recursive: true });
-  }
-  if (!kind.startsWith('firefox')) {  // A folder which is remembered. The browser's own one needs no dialog.
-    const p = await start('pick'); await until(() => p.log.includes('ready')); p.log.length = 0;
-    await p.evaluate(async () => {
-      const root = await navigator.storage.getDirectory(), a = await (await root.getDirectoryHandle('kept', { create: true })).getDirectoryHandle('a', { create: true });
-      const w = await (await a.getFileHandle('b.txt', { create: true })).createWritable(); await w.write('kept text'); await w.close();
-      window.showDirectoryPicker = () => root.getDirectoryHandle('kept');
-    });
-    p.log.length = 0; await p.mouse.click(50, 50); await until(() => p.log.length); compare(kind, 'a folder is picked with access', p.log[0], 'picked\t/files/kept\t1');
-    await sleep(200); await p.route('**/app.bundle', (r) => r.fulfill({ body: bundle('folder'), contentType: 'application/octet-stream' }));
-    p.log.length = 0; await p.reload(); try { await until(() => p.log.at(-1) == 'end', 4000); } catch {}
-    compare(kind, 'the folder is there again', p.out().split('\n').slice(-3).join('\n'), 'folder\t1\nkept text\nend');
-    // As if the browser wanted to ask.
-    await p.addInitScript(() => { const H = FileSystemHandle.prototype; let state = 'prompt'; H.queryPermission = async () => state; H.requestPermission = async () => state = 'granted'; });
-    p.log.length = 0; await p.reload(); await until(() => p.log.some((l) => l == 'folder\t2')); await sleep(200); await p.mouse.click(50, 50);
-    try { await until(() => p.log.at(-1) == 'end', 4000); } catch {}
-    compare(kind, 'the folder is there after a click', p.out().split('\n').slice(-4).join('\n'), 'folder\t2\nfolder\t1\nkept text\nend');
-    if (await p.err()) console.log(await p.err());
-    await p.context().close();
-  }
-  {
-    const p = await start('stream'), stream = () => p.evaluate(() => window.heard);
-    await until(() => p.log.some((l) => l.startsWith('true'))); await sleep(500); compare(kind, 'audio stream waits for a click', p.out().replace(/^.*AudioContext was.*\n?/gm, ''), 'true\t0');
-    await p.mouse.click(50, 50);
-    try { await until(() => p.log.includes('played'), 8000); } catch {}
-    await p.evaluate(() => { window.isOver = true; });
-    const samples = (await stream()).map((x) => Math.round(x * 32768)).filter((x) => x), wrong = samples.findIndex((x, i) => x != i + 1);
-    compare(kind, 'audio stream', p.out().split('\n').filter((l) => /true|played/.test(l)).join('\n'), 'true\t0\npaused\ttrue\ttrue\nflushed\ttrue\t0\nplayed');
-    compare(kind, 'audio stream is heard whole', `${samples.length >= 30000} ${wrong < 0 || wrong >= 30000 ? 'in order' : `wrong at ${wrong}: ${samples.slice(wrong - 2, wrong + 3)}`}`, 'true in order');
-    // As if another tab were shown: no frames.
-    await p.evaluate(() => { Object.defineProperty(document, 'hidden', { get: () => true }); window.requestAnimationFrame = () => 0; document.dispatchEvent(new Event('visibilitychange')); });
-    try { await until(() => p.log.includes('end'), 30000); } catch {}
-    compare(kind, 'audio goes on in a hidden page', p.log.at(-1), 'end');
-    if (await p.err()) console.log(await p.err());
-    await p.context().close();
   }
   await b.close(); s.close();
 }

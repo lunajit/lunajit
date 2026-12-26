@@ -55,222 +55,31 @@ addToLibrary({
 
   web_js_scale: () => devicePixelRatio,
 
-  web_js_title__deps: ['$UTF8ToString'],
-  web_js_title: (s) => { document.title = UTF8ToString(s); },
-  web_js_cursor__deps: ['$UTF8ToString'],
-  web_js_cursor: (s) => { Module['canvas'].style.cursor = UTF8ToString(s); },
-  // The browser only allows this shortly after a click or a key.
-  web_js_lock: (on) => {
-    if (on) Promise.resolve(Module['canvas'].requestPointerLock()).catch(() => {});
-    else document.exitPointerLock();
-  },
-  $webText: 'null',
-  $webCopied: 'null',  // What the browser did not let the program copy: it can still paste that itself.
-  web_js_copy__deps: ['$webText', '$webCopied', '$UTF8ToString'],
-  web_js_copy: (s) => {
-    var text = webText = webCopied = UTF8ToString(s);
-    navigator.clipboard?.writeText(text).then(() => { if (webCopied == text) webCopied = null; }, () => {});
-  },
-  web_js_pasted__deps: ['$webText', '$stringToNewUTF8'],
-  web_js_pasted: () => webText ? stringToNewUTF8(webText) : 0,
-
-  // A stream is a list of buffers, each of which starts where the last one ends. They are timed by the
-  // browser, so what was written plays on while the program is busy. Streams of the same rate share a
-  // context: a program may have one for every sound.
-  $webStreams: 'new Map()',
-  $webContexts: 'new Map()',
-  $webStreamId: 0,
-  $webAudioContext__deps: ['$webContexts', '$webStreams'],
-  $webAudioContext: (rate) => {
-    if (!webContexts.size) {
-      // Only these may start sound. A phone counts the end of a touch.
-      for (var name of ['pointerdown', 'pointerup', 'keydown']) addEventListener(name, () => {
-        for (var stream of webStreams.values()) if (stream.context.state != 'running') stream.context.resume().catch(() => {});
-      }, true);
-    }
-    var context = webContexts.get(rate);
-    if (!context) {
-      // The rate of the samples, or every buffer would be resampled by itself.
-      try { context = new AudioContext({ sampleRate: rate }); } catch (_) { context = new AudioContext(); }
-      webContexts.set(rate, context);
-    }
-    if (context.state != 'running') context.resume().catch(() => {});
-    return context;
-  },
-  // Seconds which are left to play.
-  $webQueued: (stream) => stream.isPaused ? stream.left : Math.max(0, stream.end - stream.context.currentTime),
-  // Play a buffer after the others, without its first seconds.
-  $webSchedule: (stream, buffer, skip) => {
-    var context = stream.context, now = context.currentTime;
-    // A little later than now, which may be over before the browser gets to it.
-    if (stream.end <= now) stream.end = now + 0.02;
-    var node = context.createBufferSource(), part = { buffer, node, from: stream.end - skip };
-    node.buffer = buffer;
-    node.connect(context.destination);
-    node.start(stream.end, skip);
-    stream.end = part.from + buffer.duration;
-    stream.parts.push(part);
-    node.onended = () => {
-      node.disconnect();
-      var i = stream.parts.indexOf(part);
-      if (i >= 0) stream.parts.splice(i, 1);
-    };
-  },
-  // Stop what plays, now or at a time.
-  $webSilence: (stream, time) => {
-    var parts = stream.parts;
-    stream.parts = [];
-    for (let { node } of parts) if (node) {
-      node.onended = () => node.disconnect();
-      node.stop(time || 0);
-    }
-    return parts;
-  },
-
-  // Lets the device sleep, but not between two sounds.
-  $webRest__deps: ['$webStreams'],
-  $webRest: (context) => {
-    setTimeout(() => {
-      for (var other of webStreams.values()) if (other.context == context) return;
-      context.suspend().catch(() => {});
-    }, 1000);
-  },
-
-  // The sound of a worker. What it writes goes to the audio thread of the browser, past the page, which may be
-  // busy for any time. The page only makes the node and starts the sound after a click.
-  // Where the sound breaks off or starts, the last value fades out and the next ones fade in: there is no click.
-  $webProcessor: () => `registerProcessor('web', class extends AudioWorkletProcessor {
-    constructor(o) {
-      super();
-      this.parts = []; this.at = 0; this.step = o.processorOptions[0] / sampleRate; this.heard = this.told = this.epoch = 0;
-      this.last = []; this.tail = []; this.fade = 0; this.paused = this.ended = this.dry = false;
-      this.port.onmessage = (e) => { this.out = e.data; this.out.onmessage = (e) => this.take(e.data); };
-    }
-    take([kind, a]) {
-      if (kind == 0) this.parts.push(a);
-      else if (kind == 1) { if (this.paused != a) this.cut(); this.paused = a; this.tell(); }
-      else if (kind == 2) { this.cut(); this.parts = []; this.at = this.heard = 0; this.epoch = a; this.tell(); }
-      else { this.cut(); this.parts = []; this.ended = true; }
-    }
-    cut() { this.tail = this.last.slice(); this.fade = 1; }
-    tell() { this.told = this.heard; this.out.postMessage([this.epoch, Math.floor(this.heard), this.paused]); }
-    process(_, [out]) {
-      const channels = out.length, frames = out[0].length;
-      for (let i = 0; i < frames; i++) {
-        let part = this.parts[0];
-        while (part && this.at >= part.length / channels) { this.at -= part.length / channels; this.parts.shift(); part = this.parts[0]; }
-        const plays = part && !this.paused;
-        if (!plays && !this.dry || plays && this.dry) { if (!this.fade) this.cut(); this.dry = !plays; if (this.dry && this.out) this.tell(); }
-        const at = Math.floor(this.at), between = this.at - at;
-        for (let c = 0; c < channels; c++) {
-          let x = 0;
-          if (plays) {
-            x = part[at * channels + c];
-            if (between) {
-              const next = (at + 1) * channels < part.length ? part[(at + 1) * channels + c] : this.parts[1] ? this.parts[1][c] : x;
-              x += (next - x) * between;
-            }
-            x /= 32768;
-          }
-          if (this.fade) x = x * (1 - this.fade) + (this.tail[c] || 0) * this.fade;
-          out[c][i] = this.last[c] = x;
-        }
-        if (this.fade) this.fade = Math.max(0, this.fade - 1 / 256);
-        if (plays) { this.at += this.step; this.heard += this.step; }
-      }
-      if (this.out && this.heard - this.told >= 1024) this.tell();
-      return !this.ended || this.fade > 0;
-    }
-  })`,
-  // Its side of the worker. It gets to know every few milliseconds how much was heard.
-  $webRemote__deps: ['$webStreams', '$webStreamId'],
-  $webRemote: {
-    open: (rate, channels) => {
-      var { port1, port2 } = new MessageChannel(), stream = { port: port1, rate, channels, written: 0, heard: 0, since: 0, epoch: 0, isPaused: false };
-      port1.onmessage = ({ data: [epoch, heard, isPaused] }) => {
-        if (epoch == stream.epoch) stream.heard = heard, stream.since = isPaused ? 0 : performance.now();
-      };
-      webStreams.set(++webStreamId, stream);
-      self.postMessage([2, webStreamId, rate, channels, port2], [port2]);
-      return webStreamId;
-    },
-    write: (stream, samples, frames) => {
-      var part = HEAP16.slice(samples >> 1, (samples >> 1) + frames * stream.channels);
-      stream.port.postMessage([0, part], [part.buffer]);
-      stream.written += frames;
-    },
-    delay: (stream) => {
-      // It moves on in between, but not for long: there may be no sound at all.
-      var since = stream.since && !stream.isPaused ? Math.min(60, performance.now() - stream.since) : 0;
-      return Math.max(0, Math.round(stream.written - stream.heard - since * stream.rate / 1000));
-    },
-    pause: (id, stream, on) => {
-      stream.isPaused = on;
-      stream.port.postMessage([1, on]);
-      self.postMessage([3, id, on]);
-    },
-    flush: (stream) => {
-      stream.written = stream.heard = stream.since = 0;
-      stream.port.postMessage([2, ++stream.epoch]);
-    },
-    close: (id, stream) => {
-      stream.port.postMessage([3]);
-      webStreams.delete(id);
-      self.postMessage([3, id, null]);
-    },
-  },
   // Another instance of the program, which runs beside the page. Nothing is shared but what is sent.
   $webWorkers: 'new Map()',
   $webWorkerId: 0,
-  $webWorkerAudio__deps: ['$webAudioContext', '$webStreams', '$webProcessor'],
-  $webWorkerAudio: async (worker, id, rate, channels, port) => {
-    var context = webAudioContext(rate), stream = { context, isPaused: false, isRemote: true };
-    worker.streams.set(id, stream);
-    webStreams.set(stream, stream);
-    context.webReady ??= context.audioWorklet.addModule(URL.createObjectURL(new Blob([webProcessor()], { type: 'text/javascript' })));
-    await context.webReady;
-    // This is what holds it from now on. It ends by itself.
-    var node = new AudioWorkletNode(context, 'web', { 'numberOfInputs': 0, 'outputChannelCount': [channels], 'processorOptions': [rate] });
-    node.port.postMessage(port, [port]);
-    node.connect(context.destination);
-    stream.node = node;
-  },
-  $webWorkerEnd__deps: ['$webStreams', '$webRest'],
   $webWorkerEnd: (worker) => {
     worker.isEnded = true;
-    worker.terminate();
-    for (var stream of worker.streams.values()) {
-      stream.node?.disconnect();
-      webStreams.delete(stream);
-      webRest(stream.context);
-    }
-    worker.streams.clear();
+    worker.handle.terminate();
+    // What its JavaScript has on the page goes with it.
+    worker.life.abort();
   },
-  web_js_worker__deps: ['$webWorkers', '$webWorkerId', '$webWorkerAudio', '$webWorkerEnd', '$webStreams', '$webRest'],
+  web_js_worker__deps: ['$webWorkers', '$webWorkerId', '$webWorkerEnd', '$webPage'],
   web_js_worker: (code, size) => {
-    if (webIsWorker || !self['AudioWorkletNode']) return 0;
+    if (webIsWorker) return 0;
     try {
       var handle = new Worker('app.js');
     } catch (e) {
       console.warn('no worker: ' + e);
       return 0;
     }
-    var worker = { handle, inbox: [], streams: new Map(), files: new Set(), isEnded: false, terminate: () => handle.terminate() };
+    var worker = { handle, inbox: [], files: new Set(), life: new AbortController(), isEnded: false };
     handle.onmessage = ({ data }) => {
       if (worker.isEnded) return;
-      var [kind, id, on] = data, stream = worker.streams.get(id);
-      if (kind == 1) worker.inbox.push(id);
-      else if (kind == 2) webWorkerAudio(worker, ...data.slice(1)).catch((e) => console.warn('no audio output: ' + e));
-      else if (kind == 3 && stream) {
-        stream.isPaused = !!on;
-        if (on === null) {
-          worker.streams.delete(id);
-          webStreams.delete(stream);
-          // It still fades out.
-          setTimeout(() => stream.node?.disconnect(), 100);
-          webRest(stream.context);
-        }
-      } else if (kind == 4) webWorkerEnd(worker);
+      var [kind, what, args] = data;
+      if (kind == 1) worker.inbox.push(what);
+      else if (kind == 2) webPage(worker.life.signal, what, args);
+      else if (kind == 4) webWorkerEnd(worker);
     };
     handle.onerror = (e) => { console.error('a worker has failed: ' + e.message); webWorkerEnd(worker); };
     webWorkers.set(++webWorkerId, worker);
@@ -324,87 +133,6 @@ addToLibrary({
   web_js_sleep__deps: ['$webSleep'],
   $webSleep: 0,
   web_js_isworker: () => +webIsWorker,
-
-  web_js_audio_open__deps: ['$webStreams', '$webStreamId', '$webAudioContext', '$webRemote'],
-  web_js_audio_open: (rate, channels) => {
-    if (webIsWorker) return webRemote.open(rate, channels);
-    try {
-      var context = webAudioContext(rate);
-      context.createBuffer(channels, 1, rate);  // Fails if the browser cannot play this.
-      webStreams.set(++webStreamId, { context, rate, channels, parts: [], end: 0, left: 0, isPaused: false });
-      return webStreamId;
-    } catch (e) {
-      console.warn('no audio output: ' + e);
-      return 0;
-    }
-  },
-  web_js_audio_close__deps: ['$webStreams', '$webSilence', '$webRest', '$webRemote'],
-  web_js_audio_close: (id) => {
-    var stream = webStreams.get(id);
-    if (!stream) return;
-    if (webIsWorker) return webRemote.close(id, stream);
-    webSilence(stream);
-    webStreams.delete(id);
-    webRest(stream.context);
-  },
-  web_js_audio_write__deps: ['$webStreams', '$webSchedule', '$webRemote'],
-  web_js_audio_write: (id, samples, frames) => {
-    var stream = webStreams.get(id);
-    if (!stream) return;
-    if (webIsWorker) return webRemote.write(stream, samples, frames);
-    var { channels, rate } = stream, buffer = stream.context.createBuffer(channels, frames, rate);
-    for (var channel = 0; channel < channels; channel++) {
-      var data = buffer.getChannelData(channel);
-      for (var i = 0, p = (samples >> 1) + channel; i < frames; i++, p += channels) data[i] = HEAP16[p] / 32768;
-    }
-    if (stream.isPaused) {
-      stream.parts.push({ buffer, node: null, from: 0 });
-      stream.left += buffer.duration;
-    } else {
-      webSchedule(stream, buffer, 0);
-    }
-  },
-  web_js_audio_avail__deps: ['$webStreams', '$webQueued', '$webRemote'],
-  web_js_audio_avail: (id) => {
-    var stream = webStreams.get(id);
-    if (stream && webIsWorker) return Math.max(0, Math.round(stream.rate / 2) - webRemote.delay(stream));
-    // Enough for a program that is slow at times, and little enough to be heard soon. Nobody sees or hears a page which
-    // is not visible react, and its frames may be a second apart.
-    return stream ? Math.max(0, Math.round(((document.hidden ? 3 : 0.4) - webQueued(stream)) * stream.rate)) : 0;
-  },
-  web_js_audio_delay__deps: ['$webStreams', '$webQueued', '$webRemote'],
-  web_js_audio_delay: (id) => {
-    var stream = webStreams.get(id);
-    if (stream && webIsWorker) return webRemote.delay(stream);
-    return stream ? Math.round(webQueued(stream) * stream.rate) : 0;
-  },
-  web_js_audio_pause__deps: ['$webStreams', '$webSchedule', '$webSilence', '$webRemote'],
-  web_js_audio_pause: (id, on) => {
-    var stream = webStreams.get(id);
-    if (!stream || stream.isPaused == !!on) return;
-    if (webIsWorker) return webRemote.pause(id, stream, !!on);
-    stream.isPaused = !!on;
-    if (on) {
-      // The browser is ahead of the time it says. So this ends a little later, at a time which both know.
-      var rate = stream.context.sampleRate, end = Math.round((stream.context.currentTime + 0.02) * rate) / rate;
-      var parts = webSilence(stream, end).filter((part) => part.from + part.buffer.duration > end);
-      stream.left = Math.max(0, stream.end - end);
-      stream.skip = parts.length ? Math.max(0, end - parts[0].from) : 0;
-      stream.parts = parts.map((part) => ({ buffer: part.buffer, node: null, from: 0 }));
-    } else {
-      stream.end = 0;
-      webSilence(stream).forEach((part, i) => webSchedule(stream, part.buffer, i ? 0 : stream.skip));
-      stream.skip = 0;
-    }
-  },
-  web_js_audio_flush__deps: ['$webStreams', '$webSilence', '$webRemote'],
-  web_js_audio_flush: (id) => {
-    var stream = webStreams.get(id);
-    if (!stream) return;
-    if (webIsWorker) return webRemote.flush(stream);
-    webSilence(stream);
-    stream.end = stream.left = stream.skip = 0;
-  },
 
   // -- Any JavaScript from Lua --
   // Objects which Lua has are in this list, and it has their number. 0 is undefined and 1 is null.
@@ -561,14 +289,41 @@ addToLibrary({
     }
   },
   // What JavaScript of a program can use of the memory it shares with Lua. The arrays are others when it has grown.
-  $webMemory__deps: ['$webString', '$webPut'],
+  $webMemory__deps: ['$webString', '$webPut', 'malloc'],
   $webMemory: `{
     get 'u8'() { return HEAPU8; }, get 'i16'() { return HEAP16; }, get 'i32'() { return HEAP32; },
     get 'f32'() { return HEAPF32; }, get 'f64'() { return HEAPF64; },
-    'string': webString, 'put': webPut,
+    'string': webString, 'put': webPut, 'alloc': (size) => _malloc(size),
   }`,
+  // And what only the host can do for it.
+  $webHost__deps: ['$webPage', '$webAwake', '$webMount'],
+  $webHost: `{
+    'isWorker': webIsWorker,
+    'page'(source, args, transfer) {
+      if (webIsWorker) self.postMessage([2, source, args], transfer || []);
+      else webPage(webForever, source, args);
+    },
+    'awake'(f) { webAwake.add(f); },
+    'mount': (path, files) => webMount(path, files),
+  }`,
+  $webEval__deps: ['$webMemory', '$webHost'],
+  $webEval: (source) => new Function('memory', 'host', `return (${source}\n)`)(webMemory, webHost),
+  // Functions on the page, for JavaScript which may run in a worker. The source makes one the first time it is
+  // asked for, so they can keep something. The first argument is a signal for when the worker has ended.
+  $webPages: 'new Map()',
+  $webForever: 'new AbortController().signal',
+  $webPage__deps: ['$webPages', '$webForever', '$webEval'],
+  $webPage: (signal, source, args) => {
+    try {
+      var f = webPages.get(source);
+      if (!f) webPages.set(source, f = webEval(source));
+      f(signal, ...args);
+    } catch (e) { console.error(e); }
+  },
+  // Whether one of these wants frames to go on in a page nobody sees.
+  $webAwake: 'new Set()',
   // Make a function of the C type that the letters stand for, which can be called like any other in the table.
-  web_js_define__deps: ['$webString', '$webRefs', '$webHold', '$webGive', '$webBuffer', '$webMemory', '$webMessage', '$getEmptyTableSlot', '$setWasmTableEntry', '$getWasmTableEntry'],
+  web_js_define__deps: ['$webString', '$webRefs', '$webHold', '$webGive', '$webBuffer', '$webEval', '$webMessage', '$getEmptyTableSlot', '$setWasmTableEntry', '$getWasmTableEntry'],
   web_js_define: (source, size, kinds, count, length, run) => {
     source = webString(source, size);
     kinds = webString(kinds, count);
@@ -597,7 +352,7 @@ addToLibrary({
         if (typeof f?.[last] != 'function') throw TypeError(source + ' is not a function');
         call = `f.${last}(${values})`;
       } else {
-        f = new Function('memory', `return (${source}\n)`)(webMemory);
+        f = webEval(source);
         if (typeof f != 'function') throw TypeError('the source is not a function');
         call = `f(${values})`;
       }
@@ -615,51 +370,6 @@ addToLibrary({
     } catch (e) {
       fail(e);
     }
-  },
-
-  // Text as the browser draws it: it knows all fonts of the system, which a program cannot read.
-  $webGlyphs: 'null',
-  web_js_glyph__deps: ['$webGlyphs', '$UTF8ToString', 'malloc'],
-  web_js_glyph: (text, size, weight, offset, out) => {
-    text = UTF8ToString(text);
-    var c = webGlyphs ??= new OffscreenCanvas(64, 64).getContext('2d', { 'willReadFrequently': true });
-    var set = () => { c.font = `${weight} ${size}px system-ui, sans-serif`; c.fillStyle = '#fff'; };
-    set();
-    var m = c.measureText(text), left = Math.floor(offset - m.actualBoundingBoxLeft) - 1, top = -Math.ceil(m.actualBoundingBoxAscent) - 1;
-    var width = Math.ceil(offset + m.actualBoundingBoxRight) + 1 - left, height = Math.ceil(m.actualBoundingBoxDescent) + 1 - top;
-    HEAPF64[out >> 3] = m.width;
-    HEAP32.set([left, top, 0, 0, 0, 0], (out + 8) >> 2);
-    if (m.actualBoundingBoxRight + m.actualBoundingBoxLeft <= 0 || width > 2048 || height > 2048) return;
-    var canvas = c.canvas;
-    if (canvas.width < width || canvas.height < height) {
-      canvas.width = Math.max(canvas.width, width);
-      canvas.height = Math.max(canvas.height, height);
-      set();
-    }
-    c.clearRect(0, 0, width, height);
-    c.fillText(text, offset - left, -top);
-    var from = c.getImageData(0, 0, width, height).data, n = width * height, isColour = false;
-    // It is drawn in white, so any other colour is its own. A few letters have none left to speak of.
-    for (var i = 0; i < n && !isColour; i++) isColour = from[i * 4 + 3] > 64 && Math.min(from[i * 4], from[i * 4 + 1], from[i * 4 + 2]) < 192;
-    var pixels = _malloc(isColour ? n * 4 : n);
-    for (i = 0; i < n; i++) {
-      var alpha = from[i * 4 + 3];
-      if (!isColour) HEAPU8[pixels + i] = alpha;
-      else for (var k = 0; k < 4; k++) HEAPU8[pixels + i * 4 + k] = k == 3 ? alpha : from[i * 4 + 2 - k] * alpha / 255;
-    }
-    HEAP32.set([width, height, isColour, pixels], (out + 16) >> 2);
-  },
-
-  web_js_open__deps: ['$UTF8ToString'],
-  web_js_open: (url) => { window.open(UTF8ToString(url), '_blank', 'noopener'); },
-
-  web_js_save__deps: ['$UTF8ToString'],
-  web_js_save: (name, data, size) => {
-    var link = document.createElement('a'), url = URL.createObjectURL(new Blob([HEAPU8.slice(data, data + size)]));
-    link.href = url;
-    link.download = UTF8ToString(name);
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
   },
 
   // Files of the user are read a block at a time, when the program does so. It cannot wait, so it takes a
@@ -788,182 +498,11 @@ addToLibrary({
     for (var one of folders.keys()) if (one.startsWith(path)) FS.chmod(one, 365);
     return path;
   },
-  // All files below a folder which the browser gave access to.
-  $webMountFolder__deps: ['$webMount'],
-  $webMountFolder: async (handle) => {
-    var files = [];
-    var walk = async (folder, prefix) => {
-      var waiting = [];
-      for await (var [name, child] of folder['entries']()) {
-        if (name[0] == '.') continue;
-        let path = prefix + name;
-        if (child['kind'] == 'directory') waiting.push(walk(child, path + '/'));
-        // One that is gone by now is not there.
-        else waiting.push(child['getFile']().then((file) => files.push([path, file]), () => {}));
-      }
-      await Promise.all(waiting);
-    };
-    await walk(handle, '');
-    return webMount('/files/' + (handle['name'] || 'folder'), files);
-  },
-  // The folders of earlier visits. Only some browsers let a page keep access to one: they are in a database,
-  // by path.
-  $webFolders: 'new Map()',
-  $webFolderStore: (f) => new Promise((resolve, reject) => {
-    var request = indexedDB.open('web-folders', 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('folders');
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => {
-      var db = request.result, t = db.transaction('folders', 'readwrite'), result = f(t.objectStore('folders'));
-      t.oncomplete = () => { db.close(); resolve(result.result); };
-      t.onerror = t.onabort = () => { db.close(); reject(t.error); };
-    };
-  }),
-  $webRestoreFolders__deps: ['$webFolders', '$webFolderStore', '$webMountFolder'],
-  $webRestoreFolders: async () => {
-    if (!window['showDirectoryPicker']) return;
-    for (var handle of await webFolderStore((store) => store.getAll())) webFolders.set('/files/' + handle['name'], handle);
-    if (!webFolders.size) return;
-    var mount = async (ask) => {
-      for (var [path, handle] of webFolders) {
-        var state = await handle[ask ? 'requestPermission' : 'queryPermission']({ 'mode': 'read' });
-        if (state != 'granted') continue;
-        await webMountFolder(handle);
-        webFolders.delete(path);
-      }
-    };
-    await mount(false);
-    if (!webFolders.size) return;
-    var ask = () => {
-      for (var name of ['pointerup', 'keydown']) removeEventListener(name, ask, true);
-      mount(true).catch((e) => console.warn('a folder is not available: ' + e));
-    };
-    for (var name of ['pointerup', 'keydown']) addEventListener(name, ask, true);
-  },
-
-  $webPath: 'undefined',  // What was picked: undefined while the user does, or if there is nothing to say.
-  $webPicking: 0,
-  web_js_pick__deps: ['$webPath', '$webPicking', '$webMount', '$webMountFolder', '$webFolders', '$webFolderStore', '$UTF8ToString'],
-  web_js_pick: (folder, types) => {
-    var pick = ++webPicking, answer = (path) => {
-      input?.remove();
-      if (pick == webPicking) webPath = path;
-    }, input;
-    webPath = undefined;
-    if (folder && window['showDirectoryPicker']) {
-      window['showDirectoryPicker']({ 'mode': 'read' }).then(async (handle) => {
-        var path = await webMountFolder(handle);
-        webFolders.delete(path);
-        await webFolderStore((store) => store.put(handle, path)).catch(() => {});
-        answer(path);
-      }).catch((e) => {
-        if (e.name != 'AbortError') console.warn('the folder could not be opened: ' + e);
-        answer('');
-      });
-      return;
-    }
-    input = document.createElement('input');
-    var isFolder = folder && 'webkitdirectory' in input;
-    input.type = 'file';
-    input['webkitdirectory'] = isFolder;
-    input.multiple = !!folder;
-    if (types && !isFolder) input.accept = UTF8ToString(types);
-    input.addEventListener('cancel', () => answer(''));
-    input.addEventListener('change', () => {
-      var files = [...input.files], name = isFolder && files[0]?.webkitRelativePath.split('/')[0];
-      if (!files.length) return answer('');
-      if (!folder) return answer(webMount('/files/' + files[0].name, [['', files[0]]]));
-      answer(webMount('/files/' + (name || 'Picked files'), files.map((file) =>
-        [isFolder ? file.webkitRelativePath.slice(name.length + 1) : file.name, file]).filter(([path]) => !/(^|\/)\./.test(path))));
-    });
-    // Safari forgets one which is not in the page.
-    input.hidden = true;
-    document.body.append(input);
-    input.click();
-  },
-  web_js_picked__deps: ['$webPath', '$stringToUTF8', '$lengthBytesUTF8'],
-  web_js_picked: (path, size) => {
-    if (webPath === undefined) return -1;
-    var length = lengthBytesUTF8(webPath);
-    stringToUTF8(webPath, path, size);
-    webPath = '';
-    return length;
-  },
-  web_js_folder__deps: ['$webFolders', '$FS', '$UTF8ToString'],
-  web_js_folder: (path) => {
-    path = UTF8ToString(path);
-    return webFolders.has(path) ? 2 : +FS.analyzePath(path).exists;
-  },
-
-  $webRequests: 'new Map()',
-  $webRequestId: 0,
-  web_js_fetch__deps: ['$webRequests', '$webRequestId', '$UTF8ToString', '$stringToNewUTF8', 'malloc'],
-  web_js_fetch: (method, url, headers, body, size, timeout) => {
-    var stop = new AbortController();
-    var r = { stop, isDone: 0, status: 0, size: 0, total: 0, body: 0, headers: 0, isEnded: false };
-    var timer = setTimeout(() => stop.abort(new Error('timed out')), timeout || 30000);
-    webRequests.set(++webRequestId, r);
-    method = UTF8ToString(method);
-    var options = { method, signal: stop.signal, headers: new Headers() };
-    if (body && method != 'GET' && method != 'HEAD') options.body = HEAPU8.slice(body, body + size);
-    (async () => {
-      for (var line of UTF8ToString(headers).split('\n')) {
-        var colon = line.indexOf(':');
-        // The browser sends some of them itself, and refuses others.
-        if (colon > 0) try { options.headers.append(line.slice(0, colon), line.slice(colon + 1).trim()); } catch (_) {}
-      }
-      var response = await fetch(UTF8ToString(url), options), parts = [], part;
-      r.total = +response.headers.get('content-length') || 0;
-      var reader = response.body?.getReader();
-      while (reader && !(part = await reader.read()).done) {
-        parts.push(part.value);
-        r.size += part.value.length;
-      }
-      if (r.isEnded) return;
-      r.body = _malloc(r.size + 1);
-      var p = r.body;
-      for (part of parts) {
-        HEAPU8.set(part, p);
-        p += part.length;
-      }
-      HEAPU8[p] = 0;
-      r.headers = stringToNewUTF8([...response.headers].map(([name, value]) => name + ': ' + value).join('\n'));
-      r.status = response.status;
-    })().catch((e) => {
-      if (!r.isEnded) r.headers = stringToNewUTF8(String(e.message || e));
-    }).finally(() => {
-      clearTimeout(timer);
-      r.isDone = 1;
-    });
-    return webRequestId;
-  },
-  web_js_fetched__deps: ['$webRequests'],
-  web_js_fetched: (id, p) => {
-    var r = webRequests.get(id);
-    if (!r) return 1;
-    HEAP32[p >> 2] = r.status;
-    HEAP32[(p + 4) >> 2] = r.size;
-    HEAPF64[(p + 8) >> 3] = r.total;
-    HEAPU32[(p + 16) >> 2] = r.body;
-    HEAPU32[(p + 20) >> 2] = r.headers;
-    return r.isDone;
-  },
-  web_js_fetch_end__deps: ['$webRequests', 'free'],
-  web_js_fetch_end: (id) => {
-    var r = webRequests.get(id);
-    if (!r) return;
-    webRequests.delete(id);
-    r.isEnded = true;
-    if (!r.isDone) r.stop.abort();
-    _free(r.body);
-    _free(r.headers);
-  },
-
   // Call a function for the next frame. There are none in a page which is not visible: there it is called
-  // by a timer while there is sound, or the program could not write more of it.
+  // by a timer while someone wants that, like a program which plays music and has to write more of it.
   $webPending: 'null',
   // A worker has none at all. It is called when there is a message, or after the time it wants to sleep.
-  $webFrame__deps: ['$webPending', '$webStreams', '$webQueued', '$webSleep'],
+  $webFrame__deps: ['$webPending', '$webAwake', '$webSleep'],
   $webFrame: (f) => {
     if (webIsWorker) {
       let ms = webInbox.length ? 0 : webSleep, wake = () => { clearTimeout(timer); webWake = null; f(); };
@@ -981,10 +520,7 @@ addToLibrary({
     };
     webPending = () => {
       if (!document.hidden || timer) return;
-      for (var stream of webStreams.values()) if (!stream.isPaused && (stream.isRemote || webQueued(stream))) {
-        timer = setTimeout(run, 50);
-        break;
-      }
+      if ([...webAwake].some((f) => f())) timer = setTimeout(run, 50);
     };
     webPending();
   },
@@ -994,7 +530,7 @@ addToLibrary({
   web_js_wait__deps: ['$webWait'],
   web_js_wait: '=WebAssembly.Suspending ? new WebAssembly.Suspending(webWait) : () => 1',
 
-  $webListen__deps: ['$webDead', '$webCatch', '$webPending', '$webText', '$webCopied', '$stringToUTF8', 'web_push', 'web_setsize'],
+  $webListen__deps: ['$webDead', '$webCatch', '$webPending', '$stringToUTF8', 'web_push', 'web_setsize'],
   $webListen: () => {
     var canvas = Module['canvas'], held = new Set();
     var on = (target, names, f) => names.split(' ').forEach((name, i) =>
@@ -1033,7 +569,6 @@ addToLibrary({
       pointer(1 + i, e.pointerId, e, i == 1 && e.button == -1);
     });
     on(canvas, 'pointerleave', (e) => pointer(12, e.pointerId, e));
-    on(window, 'paste', (e) => { webText = e.clipboardData.getData('text/plain') || webCopied; });
     on(canvas, 'wheel', (e) => {
       e.preventDefault();
       var s = devicePixelRatio * [1, 16, canvas.clientHeight][e.deltaMode];
@@ -1080,7 +615,7 @@ addToLibrary({
     watchScale();
   },
 
-  web_js_start__deps: ['$webDead', '$webDone', '$webCatch', '$webListen', '$webFrame', '$webRestoreFolders', 'web_step'],
+  web_js_start__deps: ['$webDead', '$webDone', '$webCatch', '$webListen', '$webFrame', 'web_step'],
   web_js_start: () => {
     // Exceptions in callbacks which are not called by us.
     for (var name of ['error', 'unhandledrejection']) addEventListener(name, (ev) => {
@@ -1091,7 +626,6 @@ addToLibrary({
       }
     });
     if (!webIsWorker) webListen();
-    if (!webIsWorker) webRestoreFolders().catch((e) => console.warn('folders are not remembered: ' + e));
     webLines = [];
     // A step may only suspend if it was started like this.
     var step = WebAssembly.promising ? WebAssembly.promising(_web_step) : _web_step;

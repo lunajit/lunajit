@@ -156,72 +156,7 @@ function modes.audio()
   end
 end
 
--- A second of numbers in many pieces, with a pause. The page checks what is heard.
-function modes.stream()
-  local RATE, TOTAL = 44100, 30000
-  local stream = C.web_audio_open(RATE, 1)
-  local data, written, frame, held = ffi.new("int16_t[?]", TOTAL), 0, 0, nil
-  for i = 0, TOTAL - 1 do data[i] = i + 1 end
-  print(stream > 0, C.web_audio_delay(stream))
-  while written < TOTAL or C.web_audio_delay(stream) > 0 do
-    local n = math.min(C.web_audio_avail(stream), TOTAL - written, 1000)
-    if not held then C.web_audio_write(stream, data + written, n) written = written + n end
-    poll()
-    if written > 15000 then frame = frame + 1 end
-    if frame == 1 then C.web_audio_pause(stream, 1) held = C.web_audio_delay(stream) end
-    if frame == 10 then
-      print("paused", held > 0, C.web_audio_delay(stream) == held)
-      C.web_audio_pause(stream, 0)
-      held = nil
-    end
-  end
-  C.web_audio_write(stream, data, 1000)
-  local before = C.web_audio_delay(stream)
-  C.web_audio_flush(stream)
-  print("flushed", before >= 1000, C.web_audio_delay(stream))
-  C.web_audio_close(stream)
-  print("played")
-  -- Another one goes on in a page nobody sees, for as long as it is written to.
-  stream = C.web_audio_open(RATE, 2)
-  for i = 1, 200 do
-    C.web_audio_write(stream, data, math.min(C.web_audio_avail(stream), RATE / 8))
-    poll()
-  end
-  print("end")
-end
-
--- Files which the user picks: a click picks a folder, one far to the right a file.
-function modes.pick()
-  local path = ffi.new("char[256]")
-  print("ready")
-  while true do
-    poll()
-    for name, e in web.events() do
-      if name == "pointerdown" then C.web_pick(e.x < 400 and 1 or 0, "text/*") end
-      if name == "keydown" and e.key[0] == 69 then return end  -- Escape
-    end
-    local length = C.web_picked(path, 256)
-    if length >= 0 and length > 0 then
-      local dir = ffi.string(path, length)
-      print("picked", dir, C.web_folder(dir))
-      local fp = io.open(dir .. "/a/big.bin", "rb")
-      if fp then
-        local all = fp:read("*a")
-        local sum = 0
-        for i = 1, #all, 997 do sum = sum + all:byte(i) end
-        fp:seek("set", 299990)
-        print(#all, sum, #fp:read(100), fp:seek("end"))
-        fp:close()
-        print(io.open(dir .. "/a/new", "wb"))
-        print(io.open(dir .. "/a/big.bin", "ab"))
-        print(os.remove(dir .. "/a/big.bin"))
-      else
-        print(io.open(dir, "rb"):read("*a"))
-      end
-    end
-  end
-end
--- Another instance of the app: what it is sent comes back, also while the page is busy, and it plays sound.
+-- Another instance of the app: what it is sent comes back, also while the page is busy.
 local worker = [[
 local ffi, web = require("ffi"), require("web")
 local C, size = ffi.C, ffi.new("int[1]")
@@ -239,13 +174,8 @@ send(("%s %d %s %s"):format(package.path, C.web_isworker(), tostring(pcall(requi
 local name = receive()
 send(assert(io.open(name)):read("*a"))
 send(receive():reverse())
-local stream, data = C.web_audio_open(44100, 1), ffi.new("int16_t[22050]")
-for i = 0, 22049 do data[i] = 9000 end
-C.web_audio_write(stream, data, 22050)
-send("delay " .. tostring(C.web_audio_delay(stream) > 20000 and C.web_audio_avail(stream) < 2000))
-local before = web.now()
-repeat C.web_sleep(20) web.poll() until C.web_audio_delay(stream) == 0 or web.now() - before > 5000
-send("played " .. tostring(web.now() - before > 300 and web.now() - before < 3000))
+web.define("(s) => host.page('(signal, s) => { document.title = s; }', [s])", { "string" }, "void")("from a worker")
+send("title")
 if receive() == "fail" then error("on purpose") end
 ]]
 function modes.worker()
@@ -267,8 +197,8 @@ function modes.worker()
   print(receive())
   C.web_send(id, "a\0bc", 4)
   print(("%q"):format(receive()))
-  repeat poll() until web.events()  -- The browser wants a click before there is sound.
-  print(receive(), (receive()))
+  receive()
+  print("the title is", web.window.document.title)
   C.web_send(id, "fail", 4)
   print(receive())
   C.web_worker_end(id)
@@ -340,12 +270,10 @@ function modes.jsbench()
   local now, delay = web.define("performance.now", {}, "double"), web.define("(id) => { const s = (globalThis.streams ??= new Map()).get(id); return s ? 1 : 0; }", { "int" }, "int")
   time("empty loop", function(n) for i = 1, n do end end)
   time("a C function, no JavaScript", function(n) for i = 1, n do C.web_width() end end)
-  time("predefined: number(int)", function(n) for i = 1, n do C.web_audio_delay(0) end end)
   time("define:     number(int)", function(n) for i = 1, n do delay(0) end end)
   time("predefined: performance.now", function(n) for i = 1, n do C.web_now() end end)
   time("define:     performance.now", function(n) for i = 1, n do now() end end)
   local title = web.define("(s) => { document.title = s; }", { "string" }, "void")
-  time("predefined: document.title = string", function(n) for i = 1, n do C.web_title("a title of a page") end end)
   time("define:     document.title = string", function(n) for i = 1, n do title("a title of a page") end end)
   local upper = web.define(".toUpperCase", {}, "string")
   local object = web.window.Object("text")
@@ -357,39 +285,19 @@ function modes.jsbench()
   time("dynamic:    window.innerWidth", function(n) for i = 1, n do local _ = web.window.innerWidth end end)
   print("end")
 end
--- What the browser draws.
-function modes.glyphs()
-  ffi.cdef("void free(void *);")
-  local g = ffi.new("WebGlyph")
-  local function ink(text, size)
-    C.web_glyph(text, size, 400, 0, g)
-    local n, all = 0, 0
-    for i = 0, g.width * g.height - 1 do
-      local a = ffi.cast("uint8_t *", g.pixels)[g.isColour ~= 0 and i * 4 + 3 or i]
-      if a > 128 then n = n + 1 end
-    end
-    all = g.width * g.height
-    C.free(g.pixels)
-    return n, all
-  end
-  local small, all = ink("H", 20)
-  local large = ink("H", 40)
-  print("ink", small > 20 and small < all, large > small * 2, g.advance > 10 and g.advance < 50, g.top < -20 and g.top > -45)
-  print("a space", (ink(" ", 20)), g.width, g.advance > 0)
-  print("end")
-end
 -- Many files without waiting for one, and then backwards: the start and the end of each, and all of some.
 function modes.many()
-  local path = ffi.new("char[256]")
-  local length
-  repeat
-    poll()
-    for name in web.events() do
-      if name == "pointerdown" then C.web_pick(1, "") end
-    end
-    length = C.web_picked(path, 256)
-  until length > 0
-  local dir = ffi.string(path, length)
+  local dir = "/files/many"
+  local picked = web.define([[() => {
+    const input = document.createElement("input"), state = { done: false };
+    input.type = "file"; input.multiple = true; input.hidden = true;
+    input.onchange = () => { host.mount("/files/many", [...input.files].map((file) => [file.name, file])); state.done = true; };
+    document.body.append(input);
+    addEventListener("click", () => input.click());
+    return state;
+  }]], {}, "object")()
+  print("ready")
+  repeat poll() until picked.done
   local function read(name, at)
     local fp = assert(io.open(name, "rb"))
     local size = fp:seek("end")
@@ -430,34 +338,20 @@ function modes.many()
   print("nothing to wait for", C.web_later("/data/none", 1), C.web_loading("/data/none"))
   print("end")
 end
--- A folder of the last visit.
-function modes.folder()
-  local seen
-  repeat
-    poll()
-    local state = C.web_folder("/files/kept")
-    if state ~= seen then print("folder", state) seen = state end
-  until state == 1
-  print(io.open("/files/kept/a/b.txt"):read("*a"))
-end
-
-function modes.fetch()
-  ffi.cdef("void *memcpy(void *, const void *, size_t);")
-  local r = ffi.new("WebResponse")
-  local function get(...)
-    local id = C.web_fetch(...)
-    while C.web_fetched(id, r) == 0 do poll() end
-    print(r.status, r.body ~= nil and #ffi.string(r.body, r.size), r.headers ~= nil and ffi.string(r.headers):match("content%-type: [^\n]*"))
-    local body = r.body ~= nil and ffi.string(r.body, r.size)
-    C.web_fetch_end(id)
-    return body
-  end
-  print(get("GET", "app.bundle", "", nil, 0, 0):sub(1, 5))
-  print(get("POST", "echo", "X-Some: thing\nbroken\n: no", "a\0b", 3, 0))
-  get("GET", "nothing", "", nil, 0, 0)
-  get("GET", "http://127.0.0.1:1/", "", nil, 0, 0)
-  get("GET", "slow", "", nil, 0, 200)
-  C.web_fetch_end(C.web_fetch("GET", "slow", "", nil, 0, 0))
+-- A hidden page has frames for as long as someone wants them.
+function modes.awake()
+  local awake = web.define("(() => { const s = { on: false }; host.awake(() => s.on); return s; })", {}, "object")()
+  local hide = web.window.Function([[
+    Object.defineProperty(document, "hidden", { get: () => true });
+    window.requestAnimationFrame = () => 0;
+    document.dispatchEvent(new Event("visibilitychange"));]])
+  local frames = 0
+  awake.on = true
+  local after = web.define("(f, ms) => { setTimeout(() => f(), ms); }", { "function", "int" }, "void")
+  hide()
+  for i = 1, 5 do poll() frames = frames + 1 end
+  after(function() awake.on = false after(function() print("frames", frames < 60) print("end") end, 1000) end, 200)
+  while true do poll() frames = frames + 1 end
 end
 
 local function level3() error("deep error") end

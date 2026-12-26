@@ -21,7 +21,7 @@ export function serve(dir, { brotli = false } = {}) {
 const cache = {};
 export const br = (f) => cache[f] ??= zlib.brotliCompressSync(fs.readFileSync(f), { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } });
 const shell = fs.globSync(process.env.HOME + '/.cache/ms-playwright/chromium_headless_shell-1234/*/chrome-headless-shell')[0];
-const base = ['--no-sandbox', '--enable-unsafe-webgpu', '--autoplay-policy=user-gesture-required'];
+const base = ['--no-sandbox', '--enable-unsafe-webgpu', '--autoplay-policy=document-user-activation-required'];
 export const flags = { nvidia: ['--enable-features=Vulkan', '--use-angle=vulkan'], // Without the Vulkan flags the canvas is missing in screenshots, with plain JS, too.
   software: ['--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader', '--use-angle=swiftshader'] };
 export async function launch(kind = 'nvidia', extra = []) {
@@ -40,3 +40,12 @@ export async function open(browser, url, opts = {}) {
 }
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export async function until(f, ms = 10000) { const t = Date.now(); for (;;) { const v = await f(); if (v) return v; if (Date.now() - t > ms) throw Error('timeout: ' + f); await sleep(20); } }
+// The bundle of a program with the file "mode" added to it, which selects a test.
+export function bundler(dir) {
+  const orig = zlib.gunzipSync(fs.readFileSync(dir + '/app.bundle'));
+  let end = 0; while (orig[end]) end += 512 + (parseInt(orig.subarray(end + 124, end + 136).toString(), 8) + 511 & ~511);
+  return (mode) => {
+    const h = Buffer.alloc(1024 + 1024); h.write('mode'); h.write('0000644\0', 100); h.write(mode.length.toString(8).padStart(11, '0'), 124); h.write('0', 156); h.write(mode, 512);
+    return Buffer.concat([orig.subarray(0, end), h]);
+  };
+}
