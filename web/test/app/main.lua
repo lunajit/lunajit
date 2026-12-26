@@ -193,6 +193,7 @@ end
 -- Files which the user picks: a click picks a folder, one far to the right a file.
 function modes.pick()
   local path = ffi.new("char[256]")
+  print("ready")
   while true do
     poll()
     for name, e in web.events() do
@@ -234,7 +235,7 @@ local function receive()
 end
 local function send(s) C.web_send(0, s, #s) end
 send(("%s %d %s %s"):format(package.path, C.web_isworker(), tostring(pcall(require, "lib")),
-  tostring(web.window.document == nil and web.define("Math.max", { "int", "int" }, "int")(2, 7) == 7 and web.await(web.window.Promise:resolve(true)))))
+  tostring(web.window.document == nil and web.define("Math.max", { "int", "int" }, "int")(2, 7) == 7 and web.window.Promise:resolve(true):await())))
 local name = receive()
 send(assert(io.open(name)):read("*a"))
 send(receive():reverse())
@@ -313,7 +314,7 @@ function modes.js()
   print("define: errors", (select(2, pcall(broken, object)):gsub("^.-: ", "", 1)), (select(2, pcall(web.define, "nothing.here", {}, "int")):gsub("^.-: ", "", 1)), (select(2, pcall(web.define, "(", {}, "int")):match("SyntaxError")))
   print("after an error", web.define("() => 1", {}, "int")())
 
-  print("await", web.await(eval("new Promise((r) => setTimeout(() => r('later'), 20))")), pcall(web.await, eval("Promise.reject(Error('no'))")))
+  print("await", eval("new Promise((r) => setTimeout(() => r('later'), 20))"):await(), pcall(function() return eval("Promise.reject(Error('no'))"):await() end))
   local count = 0
   local id = window.setInterval(function() count = count + 1 end, 1)
   repeat web.poll() until count > 3

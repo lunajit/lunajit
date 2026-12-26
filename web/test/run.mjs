@@ -173,7 +173,7 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     const from = fs.mkdtempSync('picked-'), big = Buffer.alloc(300000); for (let i = 0; i < big.length; i++) big[i] = i * 7 % 256;
     fs.mkdirSync(from + '/a'); fs.writeFileSync(from + '/a/big.bin', big); fs.writeFileSync(from + '/some.txt', 'text');
     let sum = 0; for (let i = 0; i < big.length; i += 997) sum += big[i];
-    const p = await start('pick'); await p.evaluate(() => { window.showDirectoryPicker = undefined; }); await sleep(200);
+    const p = await start('pick'); await p.evaluate(() => { window.showDirectoryPicker = undefined; }); await until(() => p.log.includes('ready'));
     const pick = async (x, files) => { p.log.length = 0; const c = p.waitForEvent('filechooser'); await p.mouse.click(x, 50); await (await c).setFiles(files); await until(() => p.log.some((l) => l.startsWith('picked'))); await sleep(100); };
     await pick(50, path.resolve(from));
     compare(kind, 'a folder is picked', p.out(), `picked\t/files/${from}\t1\n300000\t${sum}\t10\t300000\nnil\t/files/${from}/a/new: Permission denied\t2\nnil\t/files/${from}/a/big.bin: Permission denied\t2\nnil\t/files/${from}/a/big.bin: Permission denied\t2`);
@@ -211,7 +211,7 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     await p.context().close(); fs.rmSync(from, { recursive: true });
   }
   if (!kind.startsWith('firefox')) {  // A folder which is remembered. The browser's own one needs no dialog.
-    const p = await start('pick'); await sleep(200);
+    const p = await start('pick'); await until(() => p.log.includes('ready')); p.log.length = 0;
     await p.evaluate(async () => {
       const root = await navigator.storage.getDirectory(), a = await (await root.getDirectoryHandle('kept', { create: true })).getDirectoryHandle('a', { create: true });
       const w = await (await a.getFileHandle('b.txt', { create: true })).createWritable(); await w.write('kept text'); await w.close();

@@ -63,7 +63,7 @@ local NIL, BOOLEAN, NUMBER, STRING, OBJECT, FUNCTION, INT64, LUA = 0, 1, 2, 3, 4
 local type, select, istype, tostring, tonumber = type, select, ffi.istype, tostring, tonumber
 local int64, uint64 = ffi.typeof("int64_t"), ffi.typeof("uint64_t")
 local newvalues = ffi.typeof("WebValue[?]")
-local Object, dispatch
+local Object, dispatch, await
 
 local names = setmetatable({}, { __index = function(names, name)
   local id = C.web_name(name, #name)
@@ -151,6 +151,7 @@ end
 
 local function get(object, key)
   if type(key) == "string" then
+    if key == "await" then return await end
     depth = depth + 1
     local values = pool[depth]
     if not values then values = { size = 6, [0] = newvalues(7) } pool[depth] = values end
@@ -284,8 +285,9 @@ function web.define(source, params, returns)
 end
 
 local settle
---- Waits for a promise, and returns what it comes to. Like poll(), it lets go of the page meanwhile.
-function web.await(promise)
+-- promise:await() waits for a promise, and returns what it comes to. Like poll(), it lets go of the page
+-- meanwhile. Every object has it, as anything can stand for a promise.
+function await(promise)
   settle = settle or web.window.Function("p", "const s = { done: 0 }; Promise.resolve(p).then((x) => { s.value = x; s.done = 1; },"
     .. " (e) => { s.value = e; s.done = 2; }); return s;")
   local settled = settle(promise)
@@ -295,7 +297,7 @@ function web.await(promise)
 end
 end
 
-local lazy = { window = true, new = true, define = true, await = true }
+local lazy = { window = true, new = true, define = true }
 setmetatable(web, { __index = function(_, name)
   if not lazy[name] then return end
   setmetatable(web, nil)
