@@ -406,6 +406,217 @@ addToLibrary({
     stream.end = stream.left = stream.skip = 0;
   },
 
+  // -- Any JavaScript from Lua --
+  // Objects which Lua has are in this list, and it has their number. 0 is undefined and 1 is null.
+  $webRefs: '[undefined, null]',
+  $webFree: '[]',
+  $webHold__deps: ['$webRefs', '$webFree'],
+  $webHold: (x) => {
+    if (x == null) return 0;
+    var ref = webFree.length ? webFree.pop() : webRefs.length;
+    webRefs[ref] = x;
+    return ref;
+  },
+  web_js_drop__deps: ['$webRefs', '$webFree'],
+  web_js_drop: (ref) => {
+    if (ref < 2) return;
+    webRefs[ref] = undefined;
+    webFree.push(ref);
+  },
+  // Strings are UTF-8 on one side and UTF-16 on the other. Most are short, and faster to copy than to hand over.
+  $webDecoder: 'new TextDecoder()',
+  $webString__deps: ['$webDecoder'],
+  $webString: (p, n) => {
+    if (n < 24) {
+      for (var s = '', i = p, c; i < p + n && (c = HEAPU8[i]) < 128; i++) s += String.fromCharCode(c);
+      if (i == p + n) return s;
+    }
+    return webDecoder.decode(HEAPU8.subarray(p, p + n));
+  },
+  $webPut: (s, p) => {
+    if (s.length < 24) {
+      for (var i = 0, c; i < s.length && (c = s.charCodeAt(i)) < 128; i++) HEAPU8[p + i] = c;
+      if (i == s.length) return i;
+    }
+    return new TextEncoder().encodeInto(s, HEAPU8.subarray(p, p + s.length * 3)).written;
+  },
+  // A single string for Lua, which copies it before anything else happens.
+  $webBuffer: '{ p: 0, size: 0, n: 0 }',
+  $webGive__deps: ['$webBuffer', '$webPut', 'malloc', 'free'],
+  $webGive: (s) => {
+    var size = s.length * 3 + 1;
+    if (size > webBuffer.size) {
+      _free(webBuffer.p);
+      webBuffer.p = _malloc(webBuffer.size = Math.max(256, size));
+    }
+    webBuffer.n = webPut(s, webBuffer.p);
+    return webBuffer.p;
+  },
+  $webMessage: (e) => String(e?.message !== undefined && e?.name ? `${e.name}: ${e.message}` : e),
+
+  // A value on its way is a WebValue: its type, a number, and a double. See web.lua.
+  $webRead__deps: ['$webRefs', '$webString', '$webLua'],
+  $webRead: (p) => {
+    var ref = HEAP32[(p + 4) >> 2], number = HEAPF64[(p + 8) >> 3];
+    switch (HEAP32[p >> 2]) {
+      case 1: return !!ref;
+      case 2: return number;
+      case 3: return webString(ref >>> 0, number);
+      case 4: case 5: return webRefs[ref];
+      case 6: return HEAP64[(p + 8) >> 3];
+      case 7: return webLua(ref, number);
+    }
+  },
+  $webWrite__deps: ['$webHold', '$webGive', '$webBuffer', '$webPut', 'malloc'],
+  $webWrite: (p, x, owner, isOneOfMany) => {
+    var type = 0, ref = 0, number = 0;
+    switch (typeof x) {
+      case 'undefined': break;
+      case 'boolean': type = 1; ref = +x; break;
+      case 'number': type = 2; number = x; break;
+      case 'string':
+        type = 3;
+        if (isOneOfMany) number = webPut(x, ref = _malloc(x.length * 3 + 1));
+        else ref = webGive(x), number = webBuffer.n;
+        break;
+      case 'bigint':
+        if (BigInt.asIntN(64, x) == x) {
+          HEAP32[p >> 2] = 6;
+          HEAP64[(p + 8) >> 3] = x;
+          return;
+        }
+      default:
+        if (x === null) break;
+        type = typeof x == 'function' ? 5 : 4;
+        ref = webHold(x);
+        if (type == 5) number = webHold(owner);
+    }
+    HEAP32[p >> 2] = type;
+    HEAP32[(p + 4) >> 2] = ref;
+    HEAPF64[(p + 8) >> 3] = number;
+  },
+  // A Lua function is one JavaScript function as long as that is in use, or nobody could remove a listener.
+  $webLuaFunctions: 'new Map()',
+  $webLuaGone__deps: ['$webLuaFunctions', '$getWasmTableEntry'],
+  $webLuaGone: `new FinalizationRegistry(([key, run, id]) => {
+    // Lua may have asked for it again.
+    if (webLuaFunctions.get(key)?.deref()) return;
+    if (webLuaFunctions.delete(key)) getWasmTableEntry(run)(id, 0, -1);
+  })`,
+  $webLua__deps: ['$webLuaFunctions', '$webLuaGone', '$webRead', '$webWrite', '$getWasmTableEntry', 'malloc', 'free'],
+  $webLua: (id, run) => {
+    var key = run + ':' + id, f = webLuaFunctions.get(key)?.deref();
+    if (f) return f;
+    f = (...values) => {
+      if (!webLuaFunctions.has(key)) throw Error('the Lua state of this function was closed');
+      var p = _malloc((values.length + 1) * 16);
+      values.forEach((x, i) => webWrite(p + i * 16, x, null, true));
+      var strings = values.map((x, i) => typeof x == 'string' ? HEAP32[(p + i * 16 + 4) >> 2] : 0);
+      var hasFailed = getWasmTableEntry(run)(id, p, values.length), result = webRead(p);
+      strings.forEach((s) => _free(s));
+      _free(p);
+      if (hasFailed) throw Error(result);
+      return result;
+    };
+    webLuaFunctions.set(key, new WeakRef(f));
+    webLuaGone.register(f, [key, run, id]);
+    return f;
+  },
+  web_js_closed__deps: ['$webLuaFunctions'],
+  web_js_closed: (run) => {
+    for (var key of webLuaFunctions.keys()) if (key.startsWith(run + ':')) webLuaFunctions.delete(key);
+  },
+
+  $webNames: '[]',
+  web_js_name__deps: ['$webNames', '$webString'],
+  web_js_name: (p, n) => webNames.push(webString(p, n)) - 1,
+  // Returns 0 if that worked, and otherwise the message is the result.
+  web_js_do__deps: ['$webRefs', '$webNames', '$webRead', '$webWrite', '$webMessage'],
+  web_js_do: (what, ref, name, args, count, result) => {
+    try {
+      var on = webRefs[ref], value, owner = null;
+      if (what < 2) {
+        var key = name < 0 ? webRead(args) : webNames[name];
+        if (what) on[key] = webRead(name < 0 ? args + 16 : args);
+        else value = on[key], owner = on;
+      } else {
+        var values = [];
+        for (var i = 0; i < count; i++) values.push(webRead(args + i * 16));
+        if (what == 2) {
+          var self = webRefs[name];
+          // object:method(...) has the object twice.
+          if (self !== undefined && values[0] === self) values.shift();
+          value = Reflect.apply(on, self, values);
+        } else if (what == 3) value = Reflect.construct(on, values);
+        else if (what == 4) value = String(on);
+        else if (what == 5) value = on === webRefs[name];
+        else if (what == 6) value = name ? [] : {};
+        else value = globalThis;
+      }
+      webWrite(result, value, owner);
+      return 0;
+    } catch (e) {
+      webWrite(result, webMessage(e));
+      return 1;
+    }
+  },
+  // What JavaScript of a program can use of the memory it shares with Lua. The arrays are others when it has grown.
+  $webMemory__deps: ['$webString', '$webPut'],
+  $webMemory: `{
+    get 'u8'() { return HEAPU8; }, get 'i16'() { return HEAP16; }, get 'i32'() { return HEAP32; },
+    get 'f32'() { return HEAPF32; }, get 'f64'() { return HEAPF64; },
+    'string': webString, 'put': webPut,
+  }`,
+  // Make a function of the C type that the letters stand for, which can be called like any other in the table.
+  web_js_define__deps: ['$webString', '$webRefs', '$webHold', '$webGive', '$webBuffer', '$webMemory', '$webMessage', '$getEmptyTableSlot', '$setWasmTableEntry', '$getWasmTableEntry'],
+  web_js_define: (source, size, kinds, count, length, run) => {
+    source = webString(source, size);
+    kinds = webString(kinds, count);
+    // An error of JavaScript cannot pass through the VM. One of Lua can, so that raises it.
+    var fail = (e) => { getWasmTableEntry(run)(0, webGive(webMessage(e)), webBuffer.n); };
+    var give = (x) => {
+      if (x == null) return 0;
+      var p = webGive(String(x));
+      HEAP32[length >> 2] = webBuffer.n;
+      return p;
+    };
+    try {
+      var returns = kinds.slice(-1), names = [], values = [], types = [], f = null;
+      [...kinds.slice(0, -1)].forEach((kind, i) => {
+        var a = 'a' + i;
+        names.push(a);
+        types.push({ 'd': 0x7c, 'f': 0x7d, 'l': 0x7e }[kind] || 0x7f);
+        if (kind == 's') names.push(a + '_'), types.push(0x7f);
+        values.push({ 'o': `refs[${a}]`, 's': `(${a} ? string(${a} >>> 0, ${a}_) : undefined)`, 'b': `!!${a}`, 'u': `${a} >>> 0` }[kind] || a);
+      });
+      var call;
+      if (/^\.[\w$]+$/.test(source)) call = `${values.shift()}${source}(${values})`;
+      else if (/^[\w$]+(\.[\w$]+)*$/.test(source)) {
+        var path = source.split('.'), last = path.pop();
+        f = path.reduce((on, name) => on[name], globalThis);
+        if (typeof f?.[last] != 'function') throw TypeError(source + ' is not a function');
+        call = `f.${last}(${values})`;
+      } else {
+        f = new Function('memory', `return (${source}\n)`)(webMemory);
+        if (typeof f != 'function') throw TypeError('the source is not a function');
+        call = `f(${values})`;
+      }
+      call = { 'v': call, 'o': `return hold(${call})`, 's': `return give(${call})`, 'b': `return ${call} ? 1 : 0`, 'd': `return +${call}`, 'f': `return +${call}`,
+        'l': `return BigInt(${call})` }[returns] || `return ${call} | 0`;
+      var js = new Function('f', 'refs', 'string', 'hold', 'give', 'fail',
+        `return (${names}) => { try { ${call}; } catch (e) { fail(e); } }`)(f, webRefs, webString, webHold, give, fail);
+      // The table only takes functions of WebAssembly. This module has nothing but this one, under its type.
+      var result = { 'v': [], 'd': [0x7c], 'f': [0x7d], 'l': [0x7e] }[returns] || [0x7f];
+      var type = [1, 0x60, types.length, ...types, result.length, ...result];
+      var module = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, type.length, ...type, 2, 7, 1, 1, 0x65, 1, 0x66, 0, 0, 7, 5, 1, 1, 0x66, 0, 0]);
+      var slot = getEmptyTableSlot();
+      setWasmTableEntry(slot, new WebAssembly.Instance(new WebAssembly.Module(module), { 'e': { 'f': js } }).exports['f']);
+      return slot;
+    } catch (e) {
+      fail(e);
+    }
+  },
+
   // Text as the browser draws it: it knows all fonts of the system, which a program cannot read.
   $webGlyphs: 'null',
   web_js_glyph__deps: ['$webGlyphs', '$UTF8ToString', 'malloc'],

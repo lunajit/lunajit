@@ -233,7 +233,8 @@ local function receive()
   end
 end
 local function send(s) C.web_send(0, s, #s) end
-send(("%s %d %s"):format(package.path, C.web_isworker(), tostring(pcall(require, "lib"))))
+send(("%s %d %s %s"):format(package.path, C.web_isworker(), tostring(pcall(require, "lib")),
+  tostring(web.window.document == nil and web.define("Math.max", { "int", "int" }, "int")(2, 7) == 7 and web.await(web.window.Promise:resolve(true)))))
 local name = receive()
 send(assert(io.open(name)):read("*a"))
 send(receive():reverse())
@@ -270,6 +271,89 @@ function modes.worker()
   C.web_send(id, "fail", 4)
   print(receive())
   C.web_worker_end(id)
+  print("end")
+end
+-- Any JavaScript, looked up when it is used and declared before.
+function modes.js()
+  local window = web.window
+  local eval = window.Function("s", "return (0, eval)(s)")
+  print("values", eval("1.5"), eval("'tëxt 日本 \\0 😀'") == "tëxt 日本 \0 😀", eval("true"), eval("null"), eval("undefined"), eval("2n ** 40n"))
+  print("long", #eval("'x'.repeat(100000)"), eval("(s) => s.length")(("ä"):rep(5000)))
+  local object = eval("({ n: 1, list: [10, 20, 30], add(x) { return this.n + x; }, ['']: 'none' })")
+  print("objects", object.n, object.list[0], #object.list, object[""], object.missing, object.list == object.list, object == window)
+  object.n, object["key"] = 5, "set"
+  print("methods", object:add(1), object.add(2), (object.add(object.n)), object.key)
+  print("tables", window.JSON.stringify({ a = { 1, 2, { b = true } } }), window.JSON.stringify({}), window.JSON.stringify({ "x" }))
+  print("new", web.new(window.Date, 0):toISOString(), tostring(web.new(window.URL, "https://a.b/c?d").pathname))
+  local seen = {}
+  object.list:forEach(function(x, i) seen[#seen + 1] = x + i end)
+  print("callbacks", table.concat(seen, " "), object.list:map(function(x) return x * 2 end)[2], eval("(f) => f('a', null, [1])[0]")(function(a, b, c) assert(a == "a" and b == nil) return c end))
+  local same = eval("(a, b) => a === b")
+  local f = function() end
+  local bad = web.define("(x) => { throw Error('declared'); }", { "int" }, "int")
+  print("one function", same(f, f), same(f, function() end))
+  print("errors", select(2, pcall(function() return object.missing.x end)), select(2, pcall(eval, "null.x")))
+  local function here() local x = 1; object.nothing() end
+  print("where", (select(2, pcall(here))), (select(2, pcall(function() object.list.length = -1 end))), (select(2, pcall(function() local x = bad(1) end))))
+  print("thrown", pcall(eval("(f) => f()"), function() error("in Lua", 0) end))
+  print("caught", eval("(f) => { try { f(); } catch (e) { return e.message.split('\\n')[0]; } }")(function() error("in Lua", 0) end))
+  print("nested", eval("(f, n) => f(f, n)")(function(f, n) return n == 0 and "end" or eval("(f, n) => f(f, n)")(f, n - 1) end, 20))
+  print("no such thing", (select(2, pcall(function() object.x = coroutine.create(print) end)):gsub("^.-: ", "")))
+
+  print("define", web.define("(a, b) => a + b", { "int", "int" }, "int")(2, 3), web.define("Math.max", { "double", "double" }, "double")(1.5, 0.5),
+    web.define("(a, b) => a + b.length", { "string", "string" }, "string")("日本", "abc"), web.define("(s) => s", { "string" }, "string")(nil),
+    web.define("(x) => !x", { "bool" }, "bool")(false), web.define("(x) => x * 2n", { "int64" }, "int64")(2LL ^ 40), web.define("() => 3e9", {}, "uint")(),
+    web.define("(x) => x / 2", { "float" }, "float")(5), web.define("() => {}", {}, "void")())
+  local join, length = web.define(".concat", { "object" }, "object"), web.define("(a) => a.length", { "object" }, "int")
+  print("define: objects", length(join(object.list, object.list)), length({ 1, 2 }), web.define("(o) => o", { "object" }, "object")(nil))
+  local fill = web.define("(p, n) => { memory.u8.fill(7, p, p + n); return memory.string(p, 0) + memory.i32[p >> 2]; }", { "pointer", "int" }, "string")
+  print("define: memory", fill(ffi.new("int[4]"), 16))
+  print("define: callback", web.define("(f, x) => f(x) + 1", { "function", "double" }, "double")(function(x) return x * 10 end, 2))
+  local broken = web.define("(x) => x.y.z", { "object" }, "int")
+  print("define: errors", (select(2, pcall(broken, object)):gsub("^.-: ", "", 1)), (select(2, pcall(web.define, "nothing.here", {}, "int")):gsub("^.-: ", "", 1)), (select(2, pcall(web.define, "(", {}, "int")):match("SyntaxError")))
+  print("after an error", web.define("() => 1", {}, "int")())
+
+  print("await", web.await(eval("new Promise((r) => setTimeout(() => r('later'), 20))")), pcall(web.await, eval("Promise.reject(Error('no'))")))
+  local count = 0
+  local id = window.setInterval(function() count = count + 1 end, 1)
+  repeat web.poll() until count > 3
+  window.clearInterval(id)
+  -- Objects are given back.
+  local most = 0
+  for i = 1, 200000 do most = math.max(most, object.list.ref) end
+  print("given back", most < 100000)
+  print("end")
+end
+-- How long calls take, in nanoseconds: predefined functions against the same ones declared in Lua.
+function modes.jsbench()
+  local function time(name, f)
+    local n, best = 1000, math.huge
+    repeat
+      local t = web.now() f(n) t = web.now() - t
+      if t < 20 then n = n * 4 end
+    until t >= 20
+    for _ = 1, 7 do local t = web.now() f(n) best = math.min(best, web.now() - t) end
+    print(("%-42s %8.0f"):format(name, best / n * 1e6))
+    poll()
+  end
+  local now, delay = web.define("performance.now", {}, "double"), web.define("(id) => { const s = (globalThis.streams ??= new Map()).get(id); return s ? 1 : 0; }", { "int" }, "int")
+  time("empty loop", function(n) for i = 1, n do end end)
+  time("a C function, no JavaScript", function(n) for i = 1, n do C.web_width() end end)
+  time("predefined: number(int)", function(n) for i = 1, n do C.web_audio_delay(0) end end)
+  time("define:     number(int)", function(n) for i = 1, n do delay(0) end end)
+  time("predefined: performance.now", function(n) for i = 1, n do C.web_now() end end)
+  time("define:     performance.now", function(n) for i = 1, n do now() end end)
+  local title = web.define("(s) => { document.title = s; }", { "string" }, "void")
+  time("predefined: document.title = string", function(n) for i = 1, n do C.web_title("a title of a page") end end)
+  time("define:     document.title = string", function(n) for i = 1, n do title("a title of a page") end end)
+  local upper = web.define(".toUpperCase", {}, "string")
+  local object = web.window.Object("text")
+  time("define:     string method(object)", function(n) for i = 1, n do upper(object) end end)
+  local performance = web.window.performance
+  time("dynamic:    performance:now()", function(n) for i = 1, n do performance:now() end end)
+  local clock = performance.now
+  time("dynamic:    now()", function(n) for i = 1, n do clock() end end)
+  time("dynamic:    window.innerWidth", function(n) for i = 1, n do local _ = web.window.innerWidth end end)
   print("end")
 end
 -- What the browser draws.

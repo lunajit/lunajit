@@ -30,6 +30,29 @@ const all = {
   errorcallback: ['', `${err}'level2'\n\tmain.lua:N: in function <main.lua:N>`],
   crash: ['', 'crash: '], crashcallback: ['', 'crash: '], exit: 'exit',
 };
+const JS = `values\t1.5\ttrue\ttrue\tnil\tnil\t1099511627776LL
+long\t100000\t5000
+objects\t1\t10\t3\tnone\tnil\ttrue\tfalse
+methods\t6\t7\t10\tset
+tables\t{"a":[1,2,{"b":true}]}\t{}\t["x"]
+new\t1970-01-01T00:00:00.000Z\t/c
+callbacks\t10 21 32\t60\t1
+one function\ttrue\tfalse
+errors\tmain.lua:N: attempt to index field 'missing' (a nil value)\tTypeError
+where\tmain.lua:N: attempt to call field 'nothing' (a nil value)\tmain.lua:N: RangeError: \tmain.lua:N: Error: declared
+thrown\tfalse\tError: in Lua
+caught\tin Lua
+nested\tend
+no such thing\tJavaScript has nothing like this thread
+define\t5\t1.5\t日本3\tnil\ttrue\t2199023255552LL\t3000000000\t2.5
+define: objects\t6\t2
+define: memory\t117901063
+define: callback\t21
+define: errors\tundefined\tTypeError: nothing.here is not a function\tSyntaxError
+after an error\t1
+await\tlater\tfalse\tError: no
+given back\ttrue
+end`;
 const norm = (s) => s.replace(/(lua:|directory\t)\d+/g, '$1N');
 function compare(kind, name, got, want) {
   const ok = norm(got).startsWith(want) && (want || !got);
@@ -162,10 +185,17 @@ for (const kind of kinds.length ? kinds : ['software', 'firefox', 'nojspi', 'fir
     const p = await start('worker'); await sleep(1500); await p.mouse.click(50, 50);
     try { await until(() => p.log.at(-1) == 'end', 8000); } catch {}
     compare(kind, 'a worker', p.out().split('\n').filter((l) => !/on purpose|stack traceback|^\s|falling back|wasm streaming/.test(l)).join('\n'),
-      'a worker\ttrue\t0\n./?.lua;./?/init.lua 1 true\n1\t0\na file of the page\n"cb\\0a"\ndelay true\tplayed true\nended\nend');
+      'a worker\ttrue\t0\n./?.lua;./?/init.lua 1 true true\n1\t0\na file of the page\n"cb\\0a"\ndelay true\tplayed true\nended\nend');
     await p.context().close();
     const q = await start('glyphs'); try { await until(() => q.log.at(-1) == 'end', 4000); } catch {}
     compare(kind, 'glyphs of the browser', q.out(), 'ink\ttrue\ttrue\ttrue\ttrue\na space\t0\t0\ttrue\nend'); await q.context().close();
+  }
+  {
+    const p = await start('js'); try { await until(() => p.log.at(-1) == 'end', 30000); } catch {}
+    // Without traces, and what each browser says in its own words.
+    compare(kind, 'any JavaScript', p.out().replace(/\n\s*(stack traceback:|\[C\]:|\S+\.lua:)[^\n]*/g, '').replace(/(TypeError): [^\t\n]*null[^\t\n]*/, '$1')
+      .replace(/(RangeError: )[^\t\n]*/, '$1').replace(/(define: errors\t)[^\t]*/, '$1undefined'), JS);
+    await p.context().close();
   }
   {  // Reading without waiting must not change what is read, and nothing may block.
     const from = fs.mkdtempSync('many-'), files = [];

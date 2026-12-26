@@ -57,6 +57,18 @@ int web_audio_delay(int stream);	/* Frames written, but not heard yet. */
 void web_audio_pause(int stream, int on);
 void web_audio_flush(int stream);	/* Drop what was not heard yet. */
 
+/* What web.window, web.new and web.define of the Lua module are made of. */
+typedef struct WebValue {
+  int32_t type;		/* nil, boolean, number, string, object, function, int64, Lua function. */
+  int32_t ref;		/* A boolean, the number of an object, or the address of a string. */
+  union { double number; int64_t integer; };	/* Also the size of a string. */
+} WebValue;
+int web_name(const char *name, int size);
+int web_do(int what, int ref, int name, const WebValue *args, int count, WebValue *result);
+int web_define(const char *source, int size, const char *kinds, int count, int32_t *length, int run);
+void web_drop(int ref);
+void web_closed(int run);
+
 typedef struct WebGlyph {
   double advance;
   int left, top;	/* From the pen on the baseline, downwards. */

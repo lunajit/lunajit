@@ -33,6 +33,11 @@ extern int web_js_audio_avail(int stream);
 extern int web_js_audio_delay(int stream);
 extern void web_js_audio_pause(int stream, int on);
 extern void web_js_audio_flush(int stream);
+extern int web_js_name(const char *name, int size);
+extern int web_js_do(int what, int ref, int name, const WebValue *args, int count, WebValue *result);
+extern int web_js_define(const char *source, int size, const char *kinds, int count, int32_t *length, int run);
+extern void web_js_drop(int ref);
+extern void web_js_closed(int run);
 extern void web_js_glyph(const char *text, double size, int weight, double offset, WebGlyph *glyph);
 extern void web_js_open(const char *url);
 extern void web_js_save(const char *name, const void *data, int size);
@@ -148,6 +153,21 @@ int web_audio_avail(int stream) { return web_js_audio_avail(stream); }
 int web_audio_delay(int stream) { return web_js_audio_delay(stream); }
 void web_audio_pause(int stream, int on) { web_js_audio_pause(stream, on); }
 void web_audio_flush(int stream) { web_js_audio_flush(stream); }
+
+int web_name(const char *name, int size) { return web_js_name(name, size); }
+
+int web_do(int what, int ref, int name, const WebValue *args, int count, WebValue *result)
+{
+  return web_js_do(what, ref, name, args, count, result);
+}
+
+int web_define(const char *source, int size, const char *kinds, int count, int32_t *length, int run)
+{
+  return web_js_define(source, size, kinds, count, length, run);
+}
+
+void web_drop(int ref) { web_js_drop(ref); }
+void web_closed(int run) { web_js_closed(run); }
 
 void web_glyph(const char *text, double size, int weight, double offset, WebGlyph *glyph)
 {
